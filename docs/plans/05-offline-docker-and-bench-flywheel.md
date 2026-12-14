@@ -379,28 +379,65 @@ func Wire(opts Options) (*App, error) {
 		guard: make(chan guardEvent, guardQueueLen), guardStop: make(chan struct{}),
 	}
 	for _, w := range cfg.Warnings() {
-		// A scripted run has no gateway and no platform of its own.
-		if opts.Scripted && !strings.Contains(w, "arena_base_url") {
+		// A rehearsal on the built-in model has no gateway, so what a warning
+		// says about model profiles is not meant for it. What a warning says
+		// about the range is: a rehearsal may name one, with -check.
+		aboutModels := strings.HasPrefix(w, "no model profile") || strings.HasPrefix(w, "model profile ")
+		if opts.Scripted && aboutModels {
 			continue
 		}
-		if opts.Local && strings.Contains(w, "arena_base_url") {
+		// The built-in testbed is the platform of a rehearsal: no address
+		// is needed, unless the rehearsal named another range.
+		if opts.Local && strings.Contains(w, "arena_base_url") && !strings.HasPrefix(w, "target ") {
 			continue
 		}
 		a.warnings = append(a.warnings, w)
 		logf("[hivestrike] WARNING: %s", w)
 	}
-	a.mode = "arena"
-	switch {
-	case opts.Scripted:
-		a.mode = "local testbed, scripted model"
-	case opts.Local:
-		a.mode = "local testbed"
-	}
 
+	// The children of an earlier run are ended before this one starts any:
+	// an engine that was restarted after a hang, or killed outright, leaves its
+	// bash tools, its background listeners and its MCP servers running, each in
+	// a process group of its own and none of them stopped by anybody. Every
+	// child carries the mark of the run that started it; the ones that carry
+	// another mark are ended here.
+	runID := fmt.Sprintf("%d-%d", a.start.Unix(), os.Getpid())
+	runtime.MarkRun(runID)
+	ended, err := runtime.KillLeftovers(opts.ProcRoot, runID)
+	if err != nil {
+		logf("[hivestrike] children of an earlier run were not looked for: %v", err)
+	} else if ended > 0 {
+		logf("[hivestrike] ended %d processes left by an earlier run", ended)
+	}
 	// Model-driven subprocesses drop to the bee user before anything is built
 	// on top of them: the command guard relaxes only when the drop really works.
 	runtime.InitExecDrop(cfg.BeeUser, nil)
 	firewall.SetCredentialIsolation(runtime.DropActive())
+
+	// Every command the model steers is started under limits, so that one bad
+	// command ends by itself and not the engine with it. The count of
+	// processes is a limit on a user and not on a command: it is set only
+	// where the bees have a user of their own. Where they share the engine's,
+	// it would take in every other process of that user, the engine's own
+	// included, and no command could be started at all.
+	// A configuration built without the defaults (a test, a library caller)
+	// names nothing: it gets what the YAML would have given it.
+	cfgLimits := cfg.BeeLimits
+	if cfgLimits.IsZero() {
+		cfgLimits = config.DefaultBeeLimits()
+	}
+	limits := runtime.Limits{
+		MemoryKB: cfgLimits.MemoryMB << 10,
+		FileKB:   cfgLimits.FileMB << 10,
+		CPUSec:   cfgLimits.CPUSec,
+	}
+	if runtime.DropActive() {
+		limits.Processes = cfgLimits.Processes
+		logf("[hivestrike] a command of the bees may take: %s", limits)
+	} else {
+		logf("[hivestrike] a command of the bees may take: %s; no limit on the count of processes, the bees share the engine's user", limits)
+	}
+	runtime.SetLimits(limits)
 
 	for _, dir := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "artifacts"), filepath.Join(cfg.DataDir, "workspaces")} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -430,16 +467,56 @@ func Wire(opts Options) (*App, error) {
 	a.scope = scope
 	scope.ProtectPaths(dbPath, dbPath+"-wal", dbPath+"-shm", opts.ConfigPath)
 
-	a.arena = arena.NewHTTPClient(cfg.ArenaBaseURL, cfg.ArenaToken)
+	// Which range the engine talks to, and which platform takes its flags:
+	//   - a range the caller brought, in both roles. It is for a rehearsal
+	//     on a range with a lifecycle; its targets are the built-in ones.
+	//   - with -local and no range named, the built-in testbed.
+	//   - otherwise the range the configuration names (internal/app/range.go).
+	//     -local may name one as well: the built-in targets are up then for
+	//     the built-in model, and the range is still the one that was named.
 	if opts.Local {
+		// The built-in targets are up from here, whoever answers as the range.
 		tb := testbed.New(logf)
 		if err := tb.Start(context.Background()); err != nil {
 			return fail(fmt.Errorf("start local testbed: %w", err))
 		}
 		a.testbed = tb
-		a.arena = tb
-	} else if cfg.ArenaBaseURL == "" {
-		a.arena = nil
+	}
+	var rng arena.Range
+	switch {
+	case opts.Range != nil:
+		rng = opts.Range
+	case opts.Local && (cfg.Target == "" || cfg.Target == config.TargetLocal):
+		rng = a.testbed
+	default:
+		rng, a.arena = rangeFor(cfg)
+	}
+	if rng != nil {
+		a.rng = rng
+		if client, ok := rng.(arena.Client); ok {
+			a.arena = client
+		}
+		// A range brought for a rehearsal runs against the built-in targets.
+		if a.testbed != nil {
+			if t, ok := rng.(interface{ SetTargets(*testbed.Testbed) }); ok {
+				t.SetTargets(a.testbed)
+			}
+		}
+	}
+	// The mode says what the engine fights on and with which model, in the
+	// log, the report and the page. A rehearsal that named another range
+	// fights on that range, with the built-in targets behind it: the mode
+	// names the range, and not the testbed alone.
+	a.mode = "arena"
+	switch {
+	case opts.Scripted || opts.Local:
+		a.mode = "local testbed"
+		if rng != nil && rng != a.testbed {
+			a.mode += " + " + a.rangeName() + " range"
+		}
+		if opts.Scripted {
+			a.mode += ", scripted model"
+		}
 	}
 	scope.DenyHosts(a.credentialHosts())
 
@@ -456,10 +533,36 @@ func Wire(opts Options) (*App, error) {
 	if err := rtk.SetFlagPattern(cfg.FlagRegex); err != nil {
 		return fail(fmt.Errorf("flag_regex: %w", err))
 	}
+	// What the board keeps of a bee's tool calls is shown on pages, so a flag
+	// is taken out of it there by the same pattern that finds one.
+	board.SetFlagRedactor(func(text string) string {
+		for _, flag := range rtk.ExtractCandidateFlags(text) {
+			text = strings.ReplaceAll(text, flag, "[flag]")
+		}
+		return text
+	})
 
 	if a.arena != nil {
 		a.counts = arena.NewCountingClient(a.arena)
 		a.arena = a.counts
+	}
+	// A range that starts and closes its targets is spoken to through the
+	// coordinator: it alone makes those calls, and the addresses of a target
+	// belong to its challenge only while the target runs.
+	if rng != nil && rng.Capabilities().HasLifecycle {
+		a.coord = arena.NewCoordinator(rng, b)
+		a.coord.SetHosts = func(id string, hosts []string) { scope.SetChallengeHosts(id, hosts) }
+		a.coord.Logf = logf
+		// A target the bees left unusable is closed and started again, at
+		// most this many times per challenge. The setting is named for the
+		// TSecBench range, the one range today whose targets are started by
+		// the engine; it holds for any range with a lifecycle.
+		a.coord.MaxResets = cfg.TSecBench.ResetsPerChallenge
+		if a.coord.MaxResets > 0 {
+			logf("[hivestrike] a challenge's target is reset at most %d times after its bees leave it unusable", a.coord.MaxResets)
+		} else {
+			logf("[hivestrike] a challenge's target is never reset (tsecbench.resets_per_challenge is 0)")
+		}
 	}
 	a.ledger = arena.NewFlagLedger(b, a.arena)
 	if err := a.ledger.Recover(context.Background()); err != nil {
@@ -468,9 +571,19 @@ func Wire(opts Options) (*App, error) {
 
 	var profiles []config.ModelProfile
 	if opts.Scripted {
+		// The built-in model solves the challenges of the built-in testbed.
+		// A range in front of it answers the table itself; the testbed
+		// answers it when it is the range.
 		tracks := map[string]string{}
-		for _, tg := range a.testbed.Challenges() {
-			tracks[tg.ID] = tg.Track
+		if s, ok := rng.(interface{ ScriptedTracks() map[string]string }); ok {
+			tracks = s.ScriptedTracks()
+		} else if a.testbed != nil {
+			for _, tg := range a.testbed.Challenges() {
+				tracks[tg.ID] = tg.Track
+			}
+		}
+		if len(tracks) == 0 {
+			return fail(errors.New("-scripted needs the built-in challenges: run it with -local"))
 		}
 		a.gateway = scripted.New(tracks)
 		a.gateway.SetLogf(logf)
@@ -512,8 +625,32 @@ func Wire(opts Options) (*App, error) {
 		"http://"+proxy.Addr(), "socks5://"+socks.Addr(), cfg.MaxBeesPerChallenge,
 	)
 	a.spawner.SetFeatures(cfg.Features)
-	a.spawner.SetAutoSubmit(cfg.AutoSubmit())
+	a.spawner.SetMaxNotes(cfg.MaxNotes)
+	// On a range where a wrong submission costs score, the capture path is
+	// off unless the YAML chose otherwise: only the flags a bee hands in are
+	// sent there. The log says so, because a run that sends nothing on its
+	// own looks like a run that found nothing.
+	_, penalises := rng.(arena.Penalises)
+	capture := cfg.CapturePath(penalises)
+	a.spawner.SetAutoSubmit(capture)
+	if !capture {
+		a.logf("[hivestrike] the capture path is off: a flag seen in a tool output is not submitted on its own; only what a bee hands in through submit_flag")
+	}
 	a.spawner.SetLogf(logf)
+	// The management page shows the last lines of the engine's log. It is
+	// built over the board after the board is open, and every later line of
+	// the engine is written to it too.
+	if opts.Console {
+		a.console = console.New(a.board, consoleState{app: a})
+		a.console.SetRange(consoleState{app: a})
+		a.console.SetOperator(&operator{app: a})
+		c := a.console
+		a.logf = func(format string, args ...any) {
+			logf(format, args...)
+			c.Logf(format, args...)
+		}
+		a.spawner.SetLogf(a.logf)
+	}
 
 	a.sealFile(opts.ConfigPath, a.cfg.TokenInFile)
 	a.sealCredentials(dbPath, dbPath+"-wal", dbPath+"-shm")
@@ -523,8 +660,52 @@ func Wire(opts Options) (*App, error) {
 		MaxScoutConcurrency:     cfg.MaxScoutConcurrency,
 		ReasonBudgetRatio:       cfg.ReasonTokenBudgetRatio,
 		DisableFastPath:         !cfg.Features.FastPath,
+		// A plan names no more bees than the swarm would run on one challenge.
+		MaxBeesPerChallenge: cfg.MaxBeesPerChallenge,
 	})
+	// The queen asks a model how to divide the work of a swarm stage. When no
+	// profile answers, or the answer is not usable, it divides by rule.
+	a.queen.SetPlanner(queen.NewModelPlanner(a.router))
+	// Plans name directions, and each bee chooses its lead, when the autonomy
+	// switch is on; the same switch is told to the bees below.
+	a.queen.SetAutonomy(cfg.Features.Autonomy)
+	// A bee may ask the queen for another bee; the queen answers in the room.
+	a.queen.SetRequestBees(cfg.Features.RequestBees)
+	// A conclusion no other bee checked may be checked by a bee of its own.
+	a.queen.SetVerification(cfg.Features.Verification)
+	// A bounty no bee took is a direction for the queen's next plan.
+	a.queen.SetBounties(cfg.Features.Bounties)
+	// The queen is told of the votes of the bees before it plans.
+	a.queen.SetVotes(cfg.Features.Votes)
+	// The queen reads what the room left open before it plans.
+	a.queen.SetDisputes(cfg.Features.Disputes)
+	// The difficulty of a challenge is corrected as the work goes.
+	a.queen.SetAdaptiveDifficulty(cfg.Features.Difficulty)
 	a.queen.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
+	if a.coord != nil {
+		// No bee is sent at a challenge before its target is started. The
+		// coordinator starts it, or answers that the range has no slot.
+		a.queen.SetSpawnGate(func(ctx context.Context, id string) error {
+			if a.coord.Over() {
+				return arena.ErrTaskOver
+			}
+			_, err := a.coord.EnsureStarted(ctx, id)
+			return err
+		})
+		// A challenge with several flags stays open until every flag of it
+		// was taken. What counts is the range's own count, and what this run
+		// had accepted so far when the range's list is older than that.
+		a.spawner.SetFlagsOutstanding(func(id string) bool { return a.flagsOutstanding(id) })
+	}
+	if cfg.Target == config.TargetTSecBench {
+		// A hint on this range costs score by a share the range does not
+		// name until the hint is read. The queen asks before it reads one.
+		a.queen.SetHintGate(a.hintGate(cfg))
+	}
+	if a.coord != nil {
+		// Before a challenge is parked, its target may be started again.
+		a.queen.SetResetter(a.coord.Reset)
+	}
 	// While no profile can take a request the queen holds the ladder: bees
 	// spawned into an outage would only burn every challenge's active budget.
 	a.queen.SetHealthProbe(a.router.Available)
@@ -669,6 +850,12 @@ func (a *App) SyncChallenges(ctx context.Context) error {
 	if a.arena == nil {
 		return nil
 	}
+	if a.coord != nil {
+		// The range's list is read by the coordinator, which also corrects
+		// what is started: a process that was restarted finds the targets it
+		// left running.
+		return a.syncThroughCoordinator(ctx)
+	}
 	chals, err := a.arena.ListChallenges(ctx)
 	if err != nil {
 		a.mu.Lock()
@@ -731,6 +918,11 @@ func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) erro
 			a.logf("[arena] sync failed: %v", err)
 		}
 	}
+	if a.coord != nil {
+		if err := a.coord.Flush(ctx); err != nil && !errors.Is(err, arena.ErrQueueFull) {
+			a.logf("[range] %v", err)
+		}
+	}
 	err := a.queen.Tick(ctx, now, delta)
 	if summaryDue {
 		a.logf("[run] %s", a.summary())
@@ -743,25 +935,54 @@ func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) erro
 func (a *App) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	duration := a.opts.Duration
-	if duration <= 0 {
-		duration = a.cfg.DailyRunDuration
+	configured := a.opts.Duration
+	if configured <= 0 {
+		configured = a.cfg.DailyRunDuration
 	}
-	if duration > 0 {
+	// A task with a deadline bounds the run whatever the configuration asks
+	// for: the engine counts from here, since the document says nothing
+	// about when the platform created the task.
+	var deadline time.Duration
+	if a.rng != nil && a.rng.Capabilities().Timed {
+		deadline = a.cfg.TaskDeadline
+	}
+	duration, unbounded := runDuration(configured, deadline)
+	if unbounded {
+		a.logf("[hivestrike] no run duration: stopping on SIGTERM")
+	} else {
 		logf := a.logf
 		timer := time.AfterFunc(duration, func() {
 			logf("[hivestrike] run duration %s reached", duration)
 			cancel()
 		})
 		defer timer.Stop()
-		a.logf("[hivestrike] run duration %s", duration)
-	} else {
-		a.logf("[hivestrike] no run duration: stopping on SIGTERM")
+		if deadline > 0 && configured != duration {
+			a.logf("[hivestrike] the task ends %s from now: the run stops at %s, with %s to close targets and send the last flags",
+				deadline, duration.Round(time.Second), deadlineMargin)
+		} else {
+			a.logf("[hivestrike] run duration %s", duration)
+		}
+	}
+	// The management page, when the engine runs with one, is up before the
+	// first decision: the operator watches the run from its first tick.
+	if err := a.serveConsole(runCtx); err != nil {
+		_ = a.Finish()
+		return err
 	}
 	interval := a.opts.TickInterval
 	if interval <= 0 {
 		interval = a.cfg.TickInterval
 	}
+
+	// The engine watches its own work from a goroutine of its own: the loop
+	// that would notice a hang is the one that is hung. It watches from the
+	// first sync, which can hang like any tick.
+	stuckAfter := a.opts.StuckAfter
+	if stuckAfter == 0 {
+		stuckAfter = a.cfg.StuckAfter
+	}
+	var watch tickWatch
+	go a.watchTicks(runCtx, &watch, stuckAfter)
 
 	// The first sync happens before the first tick, so the very first decision
 	// already sees the challenge list.
@@ -769,7 +990,10 @@ func (a *App) Run(ctx context.Context) error {
 	a.lastSync = time.Now()
 	a.lastSummary = time.Now()
 	a.mu.Unlock()
-	if err := a.SyncChallenges(runCtx); err != nil {
+	watch.begin(time.Now())
+	firstSyncErr := a.SyncChallenges(runCtx)
+	watch.end()
+	if err := firstSyncErr; err != nil {
 		a.logf("[arena] first sync failed, retrying every %s: %v", a.cfg.ArenaSyncInterval, err)
 	}
 
@@ -780,7 +1004,10 @@ func (a *App) Run(ctx context.Context) error {
 		now := time.Now()
 		delta := now.Sub(last)
 		last = now
-		if err := a.Tick(runCtx, now, delta); err != nil {
+		watch.begin(now)
+		err := a.Tick(runCtx, now, delta)
+		watch.end()
+		if err != nil {
 			a.logf("[queen] tick error: %v", err)
 		}
 		if a.opts.UntilSolved && a.allSolved(runCtx) {
@@ -823,6 +1050,18 @@ func (a *App) Finish() error {
 	flush, cancelFlush := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = a.ledger.RetryPending(flush, 32)
 	cancelFlush()
+
+	// The targets the range still runs for this engine are given back before
+	// anything is closed down: the last flag may have been sent a moment ago,
+	// and whether its challenge was solved or not, a target left running
+	// holds a slot that the next run needs.
+	if a.coord != nil {
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 15*time.Second)
+		if err := a.coord.ReleaseAll(closeCtx); err != nil {
+			a.logf("[hivestrike] WARNING: targets may still be running on the range: %v", err)
+		}
+		cancelClose()
+	}
 
 	report := a.Report()
 	a.mu.Lock()

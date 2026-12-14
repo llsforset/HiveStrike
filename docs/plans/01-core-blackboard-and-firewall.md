@@ -24,6 +24,16 @@
 > - **蜂读到的板子**：`RenderCompactBoard` 多了两节，「HOW THE RECORDS ARE LINKED」和「DISCUSSION ROOM」。另有 `SignalsOf`、`SubmittedFlags`、`RedactFlags`（按引擎配置的 `flag_regex` 把 Flag 换成 `[flag]`，管理页面的所有文字出口都用它；`SwapFlagRedactor` 只给测试换回原来的门用）。
 > - **两个查询的约定**（2026-12-11 核对页面时改正）：`LatestPlan` 在这道题还没有计划时返回 `(nil, nil, nil)`，不是错误——它原来返回 `sql.ErrNoRows`，管理页面把没定过计划的题答成了 404。`ListLinks`、`BeeCallsOf`、`BeeReads` 在没有行时返回 nil 切片，调用方要给页面的列表自己留一份空切片。
 
+> **2026-12-14 实现后说明：** 靶场层和工蜂的自主权落地。源码没有逐字收进本计划的代码块，以源文件为准，契约见总方案 6.10（靶场层）和 6.11（自主权与讨论）：
+>
+> - **靶场层**（新文件 `internal/arena/range.go`、`coordinator.go`）：`Range` 接口（`List`、`StartChallenge`、`StopChallenge`、`Submit`、`UnlockHint`、`PollOperatorMessages`、`Capabilities`）、`Verdict` 及其四个代码、`Capabilities`、可选接口 `Hinted` / `Penalises`、五个错误（`ErrUnsupported`、`ErrRangeDown`、`ErrTaskOver`、`ErrNoTask`、`ErrQueueFull`）、`ErrCompleted`、`ChallengeInfo`，以及协调器 `Coordinator`（`NewCoordinator`、`Sync`、`EnsureStarted`、`Release`、`ReleaseAll`、`Reset`、`ResetsLeft`、`Outstanding`、`Flush`）。上面的 `Client` 接口没有变：它是「接受 Flag 的平台」的接口，靶场层建在它之上。
+> - **线索的尝试记录**（`internal/board/attempts.go`，表 `signal_attempts`）：`OpenAttempt`、`CloseAttempt`、`OpenAttempts`、`SignalHistory`；认领顺序 `RankedForClaim`（`rank.go`，`leadStanding`）；认领关系 `BeeClaimed`（`claim_late.go`）。
+> - **工蜂读到的板子**（`grown.go`）：`GrownFrom`——工蜂读过的记录上，自某一条关系之后新长出的记录。
+> - **辩论**（`votes.go`、`disputes.go`，表 `record_votes`、`rebuttals`）：`Vote`、`VotesOf`、`VoteCounts`、`Vote` 类型、`VoteCount`；`MarkRebuttal`、`OpenDisputes`、`OpenDisputesOf`、`UnansweredHelp`；`NoteHelpReply`（`chat.go`）。
+> - **求蜂与悬赏**（`bee_requests.go`、`bounty.go`）：`OpenBeeRequests`、`BeeRequest`、`OpenBounties`、`SigBounty`、`BountyTakes`。
+> - **核实**（`unverified.go`）：`UnverifiedConclusions`；事实的种类多了一个 `verification`（`FactKindVerification`）。
+> - **难度**（`difficulty.go`，表 `difficulty_lowered`）：`NoteDifficultyLowered`、`DifficultyLowered`。
+
 
 **Architecture:** 纯 Go (`CGO_ENABLED=0`) 无外置依赖；黑板用 `modernc.org/sqlite` 实现正向信息素衰变 + 负向 `DeadEnd` 排斥 + CAS 原子租约；围栏在网络层通过内置 Fail-Closed HTTP/CONNECT 代理锁死出口白名单。
 
