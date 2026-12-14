@@ -250,7 +250,7 @@ func TestCapabilities(t *testing.T) {
 	f := newFake()
 	c := serve(t, f)
 	caps := c.Capabilities()
-	if !caps.HasLifecycle || !caps.MultiFlag || !caps.HasHints || caps.HasMessages || caps.MaxStarted != 3 || !caps.Deadline.IsZero() {
+	if !caps.HasLifecycle || !caps.MultiFlag || !caps.HasHints || caps.HasMessages || caps.MaxStarted != 3 || !caps.Timed {
 		t.Fatalf("capabilities: %+v", caps)
 	}
 }

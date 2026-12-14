@@ -63,6 +63,9 @@ func New(baseURL, token string) *Client {
 func (c *Client) Capabilities() arena.Capabilities {
 	return arena.Capabilities{
 		HasLifecycle: true, MultiFlag: true, HasHints: true, MaxStarted: MaxStarted,
+		// The task ends at its deadline: every call after it answers
+		// invalid_state.
+		Timed: true,
 	}
 }
 

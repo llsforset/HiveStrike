@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"time"
 )
 
 // stubRange is a range with a lifecycle that a test drives by hand. Its
@@ -21,8 +20,8 @@ type stubRange struct {
 	failNext map[string]error
 	// listErr makes List fail.
 	listErr error
-	// deadlines is what Capabilities answers; zero by default.
-	deadline time.Time
+	// timed makes Capabilities say the scoring task ends at a deadline.
+	timed bool
 	// noLifecycle makes Capabilities say the range starts no targets.
 	noLifecycle bool
 
@@ -152,7 +151,7 @@ func (s *stubRange) PollOperatorMessages(context.Context) ([]OperatorMessage, er
 func (s *stubRange) Capabilities() Capabilities {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Capabilities{HasLifecycle: !s.noLifecycle, MaxStarted: s.max, Deadline: s.deadline}
+	return Capabilities{HasLifecycle: !s.noLifecycle, MaxStarted: s.max, Timed: s.timed}
 }
 
 // counters is a copy of the call counts.

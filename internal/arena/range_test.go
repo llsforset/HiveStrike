@@ -14,7 +14,7 @@ import (
 func TestAliCTFStopsAndStartsNothing(t *testing.T) {
 	var r Range = NewHTTPClient("http://127.0.0.1:1", "TOKEN")
 	caps := r.Capabilities()
-	if caps.HasLifecycle || caps.MultiFlag || caps.MaxStarted != 0 || !caps.Deadline.IsZero() {
+	if caps.HasLifecycle || caps.MultiFlag || caps.MaxStarted != 0 || caps.Timed {
 		t.Fatalf("the competition range starts no targets and has no deadline: %+v", caps)
 	}
 	if !caps.HasHints || !caps.HasMessages {

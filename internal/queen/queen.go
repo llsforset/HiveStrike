@@ -46,6 +46,10 @@ type Queen struct {
 	// starts its targets answers here whether the challenge's target is
 	// running; nil means nothing has to be started.
 	gate func(ctx context.Context, challengeID string) error
+	// hintGate is asked before a hint is read for a challenge. Nil means the
+	// queen decides by its own rule on the challenge's points; otherwise the
+	// gate decides, and no hint is read when it says no.
+	hintGate func(challengeID string) bool
 
 	mu      sync.Mutex
 	seenOps map[string]struct{}
@@ -91,6 +95,19 @@ func (q *Queen) BindFlagRetry(fn func(context.Context) error) { q.retryFlags = f
 // moves, and it is asked again on the next tick. A scout is not sent through
 // the gate: it reads the challenge and not its target.
 func (q *Queen) SetSpawnGate(fn func(ctx context.Context, challengeID string) error) { q.gate = fn }
+
+// SetHintGate gives the queen the question to ask before a hint is read:
+// may this challenge have one? A range where a hint costs a share of the
+// score that is not known until the hint is read answers by rule (late in
+// the task, for a challenge with no flag at all, once per challenge). When
+// the gate says no, no hint is read and the challenge is parked as it would
+// be without one. Without a gate the queen weighs the hint against the
+// challenge's points, as it always did.
+func (q *Queen) SetHintGate(fn func(challengeID string) bool) { q.hintGate = fn }
+
+// GatedHints reports whether the queen asks a gate before a hint is read.
+// It is true for a range whose hints cost a share the range does not name.
+func (q *Queen) GatedHints() bool { return q.hintGate != nil }
 
 // SetHealthProbe lets the queen hold the ladder while no model profile can take
 // requests. Without it, a gateway outage would burn every challenge's active
@@ -325,7 +342,11 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			}
 		}
 		if dec.Action == ActionPark {
-			if q.arena != nil && ShouldUnlockHint(c, elapsed, easyQueueEmpty, 0.35, 10) {
+			mayHaveHint := q.hintGate != nil && q.hintGate(c.ID)
+			if q.hintGate == nil {
+				mayHaveHint = ShouldUnlockHint(c, elapsed, easyQueueEmpty, 0.35, 10)
+			}
+			if q.arena != nil && mayHaveHint {
 				if hint, err := q.arena.UnlockHint(ctx, c.ID); err == nil && hint != "" {
 					_ = q.board.MarkHintUnlocked(ctx, c.ID)
 					_ = q.board.SetActiveElapsed(ctx, c.ID, int64((18 * time.Minute).Seconds()))

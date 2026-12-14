@@ -414,6 +414,11 @@ func Wire(opts Options) (*App, error) {
 		// had accepted so far when the range's list is older than that.
 		a.spawner.SetFlagsOutstanding(func(id string) bool { return a.flagsOutstanding(id) })
 	}
+	if cfg.Target == config.TargetTSecBench {
+		// A hint on this range costs score by a share the range does not
+		// name until the hint is read. The queen asks before it reads one.
+		a.queen.SetHintGate(a.hintGate(cfg))
+	}
 	// While no profile can take a request the queen holds the ladder: bees
 	// spawned into an outage would only burn every challenge's active budget.
 	a.queen.SetHealthProbe(a.router.Available)
@@ -901,20 +906,33 @@ func (a *App) summary() string {
 func (a *App) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	duration := a.opts.Duration
-	if duration <= 0 {
-		duration = a.cfg.DailyRunDuration
+	configured := a.opts.Duration
+	if configured <= 0 {
+		configured = a.cfg.DailyRunDuration
 	}
-	if duration > 0 {
+	// A task with a deadline bounds the run whatever the configuration asks
+	// for: the engine counts from here, since the document says nothing
+	// about when the platform created the task.
+	var deadline time.Duration
+	if a.rng != nil && a.rng.Capabilities().Timed {
+		deadline = a.cfg.TaskDeadline
+	}
+	duration, unbounded := runDuration(configured, deadline)
+	if unbounded {
+		a.logf("[hivestrike] no run duration: stopping on SIGTERM")
+	} else {
 		logf := a.logf
 		timer := time.AfterFunc(duration, func() {
 			logf("[hivestrike] run duration %s reached", duration)
 			cancel()
 		})
 		defer timer.Stop()
-		a.logf("[hivestrike] run duration %s", duration)
-	} else {
-		a.logf("[hivestrike] no run duration: stopping on SIGTERM")
+		if deadline > 0 && configured != duration {
+			a.logf("[hivestrike] the task ends %s from now: the run stops at %s, with %s to close targets and send the last flags",
+				deadline, duration.Round(time.Second), deadlineMargin)
+		} else {
+			a.logf("[hivestrike] run duration %s", duration)
+		}
 	}
 	// The management page, when the engine runs with one, is up before the
 	// first decision: the operator watches the run from its first tick.

@@ -3,7 +3,6 @@ package arena
 import (
 	"context"
 	"errors"
-	"time"
 )
 
 // This file is the line between the engine and a range. The engine (the
@@ -114,8 +113,11 @@ type Capabilities struct {
 	HasMessages bool
 	// MaxStarted is the most targets that may run at once. Zero means no limit.
 	MaxStarted int
-	// Deadline is when the scoring task ends. Zero when it never does.
-	Deadline time.Time
+	// Timed says the scoring task ends at a deadline, after which the range
+	// takes no more answers. How long the task lasts is the configuration's
+	// (task_deadline): the document says nothing about when the platform
+	// created the task, so the engine counts from its own start.
+	Timed bool
 }
 
 // Range is what a range offers the engine. Every range answers them; one

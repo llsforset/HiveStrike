@@ -319,11 +319,17 @@ func TestBashTimeoutClamp(t *testing.T) {
 
 func TestScopedEnvCarriesOnlyTheAllowlist(t *testing.T) {
 	t.Setenv("ARENA_TOKEN", "super-secret-token")
+	// The TSecBench platform issues its token under its own name.
+	t.Setenv("BENCHMARK_TOKEN", "00000000-0000-4000-8000-0000000000ff")
+	t.Setenv("BENCHMARK_BASE_URL", "https://tsec.example/api")
 	t.Setenv("SOME_MODEL_KEY", "sk-leak")
 	t.Setenv("HOME", "/root")
 	t.Setenv("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
 	env := strings.Join(ScopedEnv("/data/workspaces/c1", "http://127.0.0.1:18888", "socks5://127.0.0.1:20000"), "\n")
-	for _, forbidden := range []string{"super-secret-token", "sk-leak", "ARENA_TOKEN", "SOME_MODEL_KEY", "HOME=/root"} {
+	for _, forbidden := range []string{
+		"super-secret-token", "sk-leak", "ARENA_TOKEN", "SOME_MODEL_KEY", "HOME=/root",
+		"00000000-0000-4000-8000-0000000000ff", "BENCHMARK_TOKEN", "BENCHMARK_BASE_URL", "tsec.example",
+	} {
 		if strings.Contains(env, forbidden) {
 			t.Fatalf("bee environment leaked %q:\n%s", forbidden, env)
 		}

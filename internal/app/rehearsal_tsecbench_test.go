@@ -59,7 +59,7 @@ func newRehearsalTSecBench(tb *testbed.Testbed, maxStarts int) *rehearsalTSecBen
 var _ arena.Range = (*rehearsalTSecBench)(nil)
 
 func (r *rehearsalTSecBench) Capabilities() arena.Capabilities {
-	return arena.Capabilities{HasLifecycle: true, MultiFlag: true, HasHints: true, MaxStarted: r.maxStarts}
+	return arena.Capabilities{HasLifecycle: true, MultiFlag: true, HasHints: true, MaxStarted: r.maxStarts, Timed: true}
 }
 
 // endpointsOf is what a start and the list answer for a challenge: the

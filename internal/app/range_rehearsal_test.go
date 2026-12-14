@@ -192,3 +192,49 @@ func TestARunThatEndsClosesTheTargetsItLeftStarted(t *testing.T) {
 		t.Fatalf("at least the target that was started must be closed: starts=%d stops=%d", starts, stops)
 	}
 }
+
+// A task ends at its deadline. The run stops by itself before it, with time
+// to close the targets it holds, whatever the duration the configuration
+// asks for: a run that outlasts its task spends bees on a task that takes
+// no more answers. How long a task lasts is the configuration's to set.
+func TestARunStopsBeforeTheTaskEnds(t *testing.T) {
+	rng := newRehearsalTSecBench(nil, 3)
+	cfg := testConfig(t)
+	// The configuration asks for an hour. The task lasts twenty seconds.
+	cfg.DailyRunDuration = time.Hour
+	cfg.TaskDeadline = 20 * time.Second
+	app, err := Wire(Options{
+		Config: cfg, Local: true, Scripted: true, Range: rng,
+		TickInterval: 250 * time.Millisecond, CatalogPath: "../../arsenal/no-catalog.yaml",
+		Logf: func(format string, args ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("wire: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	started := time.Now()
+	go func() { done <- app.Run(ctx) }()
+	select {
+	case <-done:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the run did not stop by itself before the task ended")
+	}
+	took := time.Since(started)
+	// It stopped around the deadline less the margin, not at the hour the
+	// configuration asked for, and not at once.
+	if took < 15*time.Second || took > 30*time.Second {
+		t.Fatalf("the run must stop a little before the task ends: it took %s", took)
+	}
+	// What it held was closed with the time that was left.
+	listed, err := rng.List(context.Background())
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	for _, c := range listed {
+		if c.State != arena.ChStopped {
+			t.Fatalf("%s is still %s on the range after the run ended", c.ID, c.State)
+		}
+	}
+}
