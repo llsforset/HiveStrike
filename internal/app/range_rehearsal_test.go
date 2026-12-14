@@ -30,9 +30,6 @@ func rehearseOnRange(t *testing.T, rng *rehearsalTSecBench, change func(*config.
 	if err != nil {
 		t.Fatalf("wire: %v", err)
 	}
-	// The testbed's targets are up from the moment the engine is wired, and
-	// the range lists them: it must know the testbed before the first sync.
-	rng.tb = app.Testbed()
 	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -162,7 +159,6 @@ func TestARunThatEndsClosesTheTargetsItLeftStarted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("wire: %v", err)
 	}
-	rng.tb = app.Testbed()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- app.Run(ctx) }()

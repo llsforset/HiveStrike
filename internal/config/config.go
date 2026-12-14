@@ -102,7 +102,7 @@ func Load(yamlPath string) (*Config, error) {
 		DailyRunDuration:        8 * time.Hour,
 		TaskDeadline:            DefaultTaskDeadline,
 		TSecBench:               TSecBenchSettings{Hints: HintsLastResort, ResetsPerChallenge: 2},
-		FlagRegex:               `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`,
+		FlagRegex:               DefaultFlagRegex,
 		MaxScoutConcurrency:     6,
 		Features:                DefaultFeatures(),
 		BeeUser:                 "bee",
@@ -194,7 +194,7 @@ func Load(yamlPath string) (*Config, error) {
 		cfg.AutoSubmitFlags = &off
 	}
 	if cfg.FlagRegex == "" {
-		cfg.FlagRegex = `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`
+		cfg.FlagRegex = DefaultFlagRegex
 	}
 	if v := os.Getenv("HIVESTRIKE_TASK_DEADLINE"); v != "" {
 		d, err := time.ParseDuration(v)

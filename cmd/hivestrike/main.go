@@ -22,7 +22,9 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/llsforset/HiveStrike/internal/app"
 	"github.com/llsforset/HiveStrike/internal/config"
@@ -43,6 +45,7 @@ func main() {
 	untilSolved := flag.Bool("until-solved", false, "stop as soon as every challenge on the board is solved")
 	mode := flag.String("mode", "ctf", "ctf: no listener (a competition run); ui: serve the management page")
 	uiListen := flag.String("ui-listen", "127.0.0.1:8080", "port of the management page in -mode ui (the interface is always the loopback one)")
+	target := flag.String("target", "", "which range to fight: tsecbench, alictf, manual or local (default: target from the YAML)")
 	flag.Parse()
 	if *mode != "ctf" && *mode != "ui" {
 		log.Printf("hivestrike: -mode must be ctf or ui, not %q", *mode)
@@ -65,6 +68,17 @@ func main() {
 	if err != nil {
 		log.Printf("hivestrike: %v", err)
 		os.Exit(2)
+	}
+	// The command line decides which range, over the YAML. An unknown name
+	// is refused here, before anything is built: the wiring would build a
+	// range nobody wrote. -local alone is the built-in testbed; -local with
+	// -target looks at a range as well, which is what -check does.
+	if *target != "" {
+		if !config.KnownTarget(*target) {
+			log.Printf("hivestrike: -target must be one of %s, not %q", strings.Join(config.KnownTargets, ", "), *target)
+			os.Exit(2)
+		}
+		cfg.Target = *target
 	}
 	if *mcpDir != "" {
 		cfg.MCPDir = *mcpDir
@@ -108,6 +122,22 @@ func main() {
 			}
 			_ = engine.Shutdown(context.Background())
 			os.Exit(2)
+		}
+		// A range that starts its targets is asked for its list once before
+		// the command says the wiring is fine: an address or a token that is
+		// wrong, or a task that is already over, is found here and not an
+		// hour into an unattended run. Each ends the command as a setup that
+		// cannot run, which the watchdog does not restart.
+		checkCtx, cancelCheck := context.WithTimeout(context.Background(), 30*time.Second)
+		st, err := engine.CheckRange(checkCtx)
+		cancelCheck()
+		if err != nil {
+			log.Printf("hivestrike: the range cannot be used: %v", err)
+			_ = engine.Shutdown(context.Background())
+			os.Exit(2)
+		}
+		if st != nil {
+			fmt.Println(st)
 		}
 		fmt.Println("configuration and wiring are fine")
 		_ = engine.Shutdown(context.Background())

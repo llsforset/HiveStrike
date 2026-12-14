@@ -179,3 +179,88 @@ func TestWarningsNameARangeWithoutItsAddress(t *testing.T) {
 		t.Fatalf("a TSecBench target without its address must be named in the warnings: %v", cfg.Warnings())
 	}
 }
+
+// The capture path submits a flag that was merely seen in a tool output. On
+// a range where a wrong submission costs score, a guess costs score: there
+// the path is off unless the YAML or the environment says otherwise. The
+// bee's own submission through submit_flag is untouched by this, and is
+// the only way a flag goes to such a range.
+func TestTheCapturePathIsOffByDefaultWhereAWrongFlagCosts(t *testing.T) {
+	penalises := true
+	// Not chosen in the YAML: off on a range that penalises, on elsewhere.
+	var cfg Config
+	if cfg.CapturePath(penalises) {
+		t.Fatal("on a range where a wrong flag costs score, the capture path is off unless it is chosen")
+	}
+	if !cfg.CapturePath(!penalises) {
+		t.Fatal("on a range that does not penalise, the capture path is on as it always was")
+	}
+	// Chosen in the YAML: what was chosen goes, on both kinds of range.
+	on, off := true, false
+	cfg.AutoSubmitFlags = &on
+	if !cfg.CapturePath(penalises) || !cfg.CapturePath(!penalises) {
+		t.Fatal("the YAML says on: the path is on")
+	}
+	cfg.AutoSubmitFlags = &off
+	if cfg.CapturePath(penalises) || cfg.CapturePath(!penalises) {
+		t.Fatal("the YAML says off: the path is off")
+	}
+}
+
+// The environment switch is a choice too, for a run that sets no YAML.
+func TestTheEnvironmentSwitchIsAChoiceForTheCapturePath(t *testing.T) {
+	t.Setenv("HIVESTRIKE_NO_AUTOSUBMIT", "1")
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BENCHMARK_BASE_URL", "")
+	t.Setenv("BENCHMARK_TOKEN", "")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.CapturePath(true) || cfg.CapturePath(false) {
+		t.Fatal("HIVESTRIKE_NO_AUTOSUBMIT turns the capture path off, on every range")
+	}
+}
+
+// The TSecBench document does not say what a flag looks like. The engine
+// finds flags by flag_regex, and a flag of another shape is neither found
+// nor covered on a page. So a TSecBench run on the default shape is warned:
+// what the document leaves open cannot be assumed for a scoring task.
+func TestATSecBenchRunIsToldToConfirmTheShapeOfAFlag(t *testing.T) {
+	t.Setenv("BENCHMARK_BASE_URL", "https://tsec.example/api")
+	t.Setenv("BENCHMARK_TOKEN", "00000000-0000-4000-8000-000000000002")
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	cfg.Target = TargetTSecBench
+	var said bool
+	for _, w := range cfg.Warnings() {
+		if strings.Contains(w, "flag_regex") {
+			said = true
+		}
+	}
+	if !said {
+		t.Fatalf("a TSecBench run on the default flag shape must be told to confirm it, warnings: %v", cfg.Warnings())
+	}
+	// A shape of its own was chosen: the operator has thought about it.
+	cfg.FlagRegex = `[A-F0-9]{32}`
+	said = false
+	for _, w := range cfg.Warnings() {
+		if strings.Contains(w, "flag_regex") {
+			said = true
+		}
+	}
+	if said {
+		t.Fatalf("a chosen flag shape needs no warning, warnings: %v", cfg.Warnings())
+	}
+	// Another range: nothing is said about flags by this rule.
+	cfg.FlagRegex = DefaultFlagRegex
+	cfg.Target = TargetAliCTF
+	for _, w := range cfg.Warnings() {
+		if strings.Contains(w, "flag_regex") {
+			t.Fatalf("the rule is the TSecBench range's, warnings: %v", cfg.Warnings())
+		}
+	}
+}

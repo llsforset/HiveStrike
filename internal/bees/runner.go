@@ -286,6 +286,34 @@ func (sr *SwarmRunner) SetLogf(fn func(format string, args ...any)) {
 // model's own submit_flag call and its final JSON send anything to the platform.
 func (sr *SwarmRunner) SetAutoSubmit(on bool) { sr.autoSubmit = on }
 
+// CapturePath reports whether the capture path is on. The page and the report
+// say so, so that an operator sees why a flag that was seen was not sent.
+func (sr *SwarmRunner) CapturePath() bool { return sr.autoSubmit }
+
+// flagsSeenIn is the capture path: flags that a tool's output seems to hold
+// are sent at once, each through the verbatim gate. It does nothing while
+// the path is off. A submission uses a context of its own, so it outlives the
+// bee whose tool wrote the output.
+func (sr *SwarmRunner) flagsSeenIn(flags []string, artID string, ch board.Challenge, beeID string, sess *runtime.Session) {
+	if !sr.autoSubmit {
+		return
+	}
+	for _, fl := range flags {
+		submitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ok, proven, reason, err := sr.validator.VerifyAndSubmitArtifact(submitCtx, ch.ID, fl, artID)
+		cancel()
+		if err != nil {
+			sr.logf("[flag] submit error chal=%s bee=%s err=%v", ch.ID, beeID, err)
+			continue
+		}
+		if ok {
+			sr.markSolved(ch, beeID, fl, proven, stepsOf(sess, 12))
+			return
+		}
+		sr.logf("[flag] refused chal=%s bee=%s flag=%q reason=%q", ch.ID, beeID, clip(fl, 160), clip(reason, 120))
+	}
+}
+
 func (sr *SwarmRunner) Stats() RunnerStats {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
@@ -832,23 +860,7 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	var sess *runtime.Session
 	// A submission must survive the fate of the bee that found the flag.
 	onFlags := func(flags []string, artID, command string) {
-		if !sr.autoSubmit {
-			return
-		}
-		for _, fl := range flags {
-			submitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			ok, proven, reason, err := sr.validator.VerifyAndSubmitArtifact(submitCtx, ch.ID, fl, artID)
-			cancel()
-			if err != nil {
-				sr.logf("[flag] submit error chal=%s bee=%s err=%v", ch.ID, beeID, err)
-				continue
-			}
-			if ok {
-				sr.markSolved(ch, beeID, fl, proven, stepsOf(sess, 12))
-				return
-			}
-			sr.logf("[flag] refused chal=%s bee=%s flag=%q reason=%q", ch.ID, beeID, clip(fl, 160), clip(reason, 120))
-		}
+		sr.flagsSeenIn(flags, artID, ch, beeID, sess)
 	}
 
 	bashTool := runtime.NewBashTool(workDir, sr.proxyURL, sr.socksURL, sr.scope, filter, ch.ID, onFlags)

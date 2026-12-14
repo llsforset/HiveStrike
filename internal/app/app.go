@@ -91,6 +91,8 @@ type App struct {
 	socks  *firewall.SOCKS5Proxy
 	mcpMgr *mcp.Manager
 	arena  arena.Client
+	// rng is the range the engine talks to; nil when there is none.
+	rng arena.Range
 	// coord owns the lifecycle calls of a range that starts its targets;
 	// nil for a range that has nothing to start.
 	coord    *arena.Coordinator
@@ -168,11 +170,16 @@ func Wire(opts Options) (*App, error) {
 		guard: make(chan guardEvent, guardQueueLen), guardStop: make(chan struct{}),
 	}
 	for _, w := range cfg.Warnings() {
-		// A scripted run has no gateway and no platform of its own.
-		if opts.Scripted && !strings.Contains(w, "arena_base_url") {
+		// A rehearsal on the built-in model has no gateway, so what a warning
+		// says about model profiles is not meant for it. What a warning says
+		// about the range is: a rehearsal may name one, with -check.
+		aboutModels := strings.HasPrefix(w, "no model profile") || strings.HasPrefix(w, "model profile ")
+		if opts.Scripted && aboutModels {
 			continue
 		}
-		if opts.Local && strings.Contains(w, "arena_base_url") {
+		// The built-in testbed is the platform of a rehearsal: no address
+		// is needed, unless the rehearsal named another range.
+		if opts.Local && strings.Contains(w, "arena_base_url") && !strings.HasPrefix(w, "target ") {
 			continue
 		}
 		a.warnings = append(a.warnings, w)
@@ -219,25 +226,40 @@ func Wire(opts Options) (*App, error) {
 	a.scope = scope
 	scope.ProtectPaths(dbPath, dbPath+"-wal", dbPath+"-shm", opts.ConfigPath)
 
-	a.arena = arena.NewHTTPClient(cfg.ArenaBaseURL, cfg.ArenaToken)
+	// Which range the engine talks to, and which platform takes its flags:
+	//   - a range the caller brought, in both roles. It is for a rehearsal
+	//     on a range with a lifecycle; its targets are the built-in ones.
+	//   - with -local and no range named, the built-in testbed.
+	//   - otherwise the range the configuration names (internal/app/range.go).
+	//     -local may name one as well: the built-in targets are up then for
+	//     the built-in model, and the range is still the one that was named.
 	if opts.Local {
+		// The built-in targets are up from here, whoever answers as the range.
 		tb := testbed.New(logf)
 		if err := tb.Start(context.Background()); err != nil {
 			return fail(fmt.Errorf("start local testbed: %w", err))
 		}
 		a.testbed = tb
-		a.arena = tb
-	} else if cfg.ArenaBaseURL == "" {
-		a.arena = nil
 	}
-	// A range brought by the caller takes the place of the platform the
-	// configuration names, in both of its roles: a range whose targets are
-	// started and closed, and the platform the ledger submits flags to.
-	if r := opts.Range; r != nil {
-		if client, ok := r.(arena.Client); ok {
+	var rng arena.Range
+	switch {
+	case opts.Range != nil:
+		rng = opts.Range
+	case opts.Local && (cfg.Target == "" || cfg.Target == config.TargetLocal):
+		rng = a.testbed
+	default:
+		rng, a.arena = rangeFor(cfg)
+	}
+	if rng != nil {
+		a.rng = rng
+		if client, ok := rng.(arena.Client); ok {
 			a.arena = client
-		} else {
-			a.arena = nil
+		}
+		// A range brought for a rehearsal runs against the built-in targets.
+		if a.testbed != nil {
+			if t, ok := rng.(interface{ SetTargets(*testbed.Testbed) }); ok {
+				t.SetTargets(a.testbed)
+			}
 		}
 	}
 	scope.DenyHosts(a.credentialHosts())
@@ -271,8 +293,8 @@ func Wire(opts Options) (*App, error) {
 	// A range that starts and closes its targets is spoken to through the
 	// coordinator: it alone makes those calls, and the addresses of a target
 	// belong to its challenge only while the target runs.
-	if r := opts.Range; r != nil && r.Capabilities().HasLifecycle {
-		a.coord = arena.NewCoordinator(r, b)
+	if rng != nil && rng.Capabilities().HasLifecycle {
+		a.coord = arena.NewCoordinator(rng, b)
 		a.coord.SetHosts = func(id string, hosts []string) { scope.SetChallengeHosts(id, hosts) }
 		a.coord.Logf = logf
 	}
@@ -283,9 +305,19 @@ func Wire(opts Options) (*App, error) {
 
 	var profiles []config.ModelProfile
 	if opts.Scripted {
+		// The built-in model solves the challenges of the built-in testbed.
+		// A range in front of it answers the table itself; the testbed
+		// answers it when it is the range.
 		tracks := map[string]string{}
-		for _, tg := range a.testbed.Challenges() {
-			tracks[tg.ID] = tg.Track
+		if s, ok := rng.(interface{ ScriptedTracks() map[string]string }); ok {
+			tracks = s.ScriptedTracks()
+		} else if a.testbed != nil {
+			for _, tg := range a.testbed.Challenges() {
+				tracks[tg.ID] = tg.Track
+			}
+		}
+		if len(tracks) == 0 {
+			return fail(errors.New("-scripted needs the built-in challenges: run it with -local"))
 		}
 		a.gateway = scripted.New(tracks)
 		a.gateway.SetLogf(logf)
@@ -327,7 +359,16 @@ func Wire(opts Options) (*App, error) {
 		"http://"+proxy.Addr(), "socks5://"+socks.Addr(), cfg.MaxBeesPerChallenge,
 	)
 	a.spawner.SetFeatures(cfg.Features)
-	a.spawner.SetAutoSubmit(cfg.AutoSubmit())
+	// On a range where a wrong submission costs score, the capture path is
+	// off unless the YAML chose otherwise: only the flags a bee hands in are
+	// sent there. The log says so, because a run that sends nothing on its
+	// own looks like a run that found nothing.
+	_, penalises := rng.(arena.Penalises)
+	capture := cfg.CapturePath(penalises)
+	a.spawner.SetAutoSubmit(capture)
+	if !capture {
+		a.logf("[hivestrike] the capture path is off: a flag seen in a tool output is not submitted on its own; only what a bee hands in through submit_flag")
+	}
 	a.spawner.SetLogf(logf)
 	// The management page shows the last lines of the engine's log. It is
 	// built over the board after the board is open, and every later line of

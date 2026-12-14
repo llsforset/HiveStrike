@@ -225,6 +225,23 @@ func (r *rehearsalTSecBench) SubmitFlag(ctx context.Context, id, flag string) (b
 	return false, v.Note, nil
 }
 
+// SetTargets is told the built-in targets a rehearsal runs against. The
+// engine starts them and hands them to the range it was given; the range
+// answers about them from then on.
+func (r *rehearsalTSecBench) SetTargets(tb *testbed.Testbed) { r.tb = tb }
+
+// ScriptedTracks is the table the scripted model solves by: the track of
+// every challenge the range lists. The built-in model only knows the
+// challenges of the built-in testbed, which is what this range puts in
+// front of it.
+func (r *rehearsalTSecBench) ScriptedTracks() map[string]string {
+	tracks := map[string]string{}
+	for _, tg := range r.tb.Challenges() {
+		tracks[tg.ID] = tg.Track
+	}
+	return tracks
+}
+
 // counters is a copy of what the range was asked and what it answered.
 func (r *rehearsalTSecBench) counters() (starts, stops, wrong, dupes int) {
 	r.mu.Lock()

@@ -149,3 +149,48 @@ func TestAFlagDoesNotEndAChallengeWithFlagsOutstanding(t *testing.T) {
 		t.Fatalf("once nothing is outstanding the challenge is solved, status=%s", got.Status)
 	}
 }
+
+// The capture path is what submits a flag that was merely seen in a tool
+// output. When it is off, a flag in an output is left where it is: nothing
+// is sent, nothing is marked solved. A range where a wrong submission costs
+// score runs with it off.
+func TestTheCapturePathCanBeTurnedOff(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		sr, b, take := solvedChallenge(t)
+		sr.SetAutoSubmit(on)
+		out := filepath.Join(t.TempDir(), "out.log")
+		if err := os.WriteFile(out, []byte("flag{seen_in_output}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		artID, err := b.AddArtifact(ctx, board.Artifact{ChallengeID: "c01", Kind: "command_output", FilePath: out, SHA256: "x", SizeBytes: 12})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = take
+		// A tool of the challenge just wrote this output.
+		sr.flagsSeenIn([]string{"flag{seen_in_output}"}, artID, board.Challenge{ID: "c01"}, "bee_1", nil)
+		ch, _ := b.GetChallenge(ctx, "c01")
+		led := ledgerFlags(t, b)
+		if on {
+			if ch.Status != board.StatusSolved || len(led["accepted"]) != 1 {
+				t.Fatalf("with the capture path on, a flag in an output is submitted: status=%s ledger=%v", ch.Status, led)
+			}
+		} else if ch.Status == board.StatusSolved || len(led["accepted"]) != 0 {
+			t.Fatalf("with the capture path off, a flag in an output is not submitted: status=%s ledger=%v", ch.Status, led)
+		}
+	}
+}
+
+// CapturePath says whether the capture path is on. The page and the report
+// say it, so that an operator sees why no flag was sent on its own.
+func TestTheRunnerSaysWhetherTheCapturePathIsOn(t *testing.T) {
+	sr, _, _ := solvedChallenge(t)
+	if !sr.CapturePath() {
+		t.Fatal("the capture path is on unless it is turned off")
+	}
+	sr.SetAutoSubmit(false)
+	if sr.CapturePath() {
+		t.Fatal("the capture path is off after it was turned off")
+	}
+}

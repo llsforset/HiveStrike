@@ -428,3 +428,19 @@ func TestReleaseAllClosesWhatTheCoordinatorHolds(t *testing.T) {
 		t.Fatalf("nothing to close is not an error: %v", err)
 	}
 }
+
+// A coordinator that holds nothing has nothing to close, and asks the range
+// for nothing. It is what a look at the range comes to when the engine is
+// shut down: no run happened, and no list is needed.
+func TestReleaseAllAsksForNothingWhenNothingIsHeld(t *testing.T) {
+	f := newFixture(t, 3)
+	if err := f.c.ReleaseAll(context.Background()); err != nil {
+		t.Fatalf("nothing to close is not an error: %v", err)
+	}
+	f.r.mu.Lock()
+	lists, stops := f.r.lists, f.r.stops
+	f.r.mu.Unlock()
+	if lists != 0 || stops != 0 {
+		t.Fatalf("a coordinator that holds nothing must ask for no list and close nothing: lists=%d stops=%d", lists, stops)
+	}
+}

@@ -418,16 +418,24 @@ func (c *Coordinator) Release(ctx context.Context, id string) error {
 // run calls when it ends: whatever is still started, solved or not, is
 // given back to the range.
 //
-// The targets are read off the list first when the range answers one, so a
-// target this process started whose answer was lost is closed as well. A
-// list that does not come through is no reason to leave a target running:
-// what the coordinator holds is closed either way.
+// The list is read first, when anything is held, so that a target this
+// process started whose answer was lost is found and closed as well. A list
+// that does not come through is no reason to leave a target running: what
+// the coordinator holds is closed either way. When nothing is held and
+// nothing is waiting, the range is asked for nothing: there is no list to
+// read a target off.
 //
 // Every close is made, whatever the others came to. The errors are joined
 // and answered, and a target whose close failed stays started: a caller that
 // tries again finds it, and the next list sets the record right.
 func (c *Coordinator) ReleaseAll(ctx context.Context) error {
 	if !c.lifecycle() {
+		return nil
+	}
+	c.mu.Lock()
+	held := len(c.started) + len(c.want)
+	c.mu.Unlock()
+	if held == 0 {
 		return nil
 	}
 	if err := c.Sync(ctx); err != nil && !errors.Is(err, ErrNoTask) && !errors.Is(err, ErrTaskOver) {

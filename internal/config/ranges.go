@@ -32,6 +32,11 @@ var KnownTargets = []string{TargetTSecBench, TargetAliCTF, TargetManual, TargetL
 // otherwise. The TSecBench platform gives a task six hours.
 const DefaultTaskDeadline = 6 * time.Hour
 
+// DefaultFlagRegex is the shape of a flag where nothing else is said. The
+// TSecBench document does not say what its flags look like; a run on that
+// range is told to confirm the shape until one is chosen.
+const DefaultFlagRegex = `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`
+
 // How the TSecBench range may read hints. A hint costs score, and the
 // platform does not say how much until the hint is read.
 const (
@@ -119,6 +124,24 @@ func (c *Config) rangeWarnings() []string {
 		if c.BenchmarkToken == "" {
 			out = append(out, "target tsecbench: BENCHMARK_TOKEN is empty, no scoring task can be reached")
 		}
+		if c.FlagRegex == DefaultFlagRegex {
+			// The document does not say what a flag looks like on this range.
+			out = append(out, "target tsecbench on the default flag shape: the TSecBench document does not say what its flags look like; set flag_regex to their shape, or nothing of another shape is found or covered on the page")
+		}
 	}
 	return out
+}
+
+// CapturePath reports whether the capture path is on for this configuration
+// on a range: a flag seen in any tool output is submitted at once.
+//
+// Left unchosen, it is on, as it always was, except on a range where a wrong
+// submission costs score (penalises): there a guess is paid for, so only
+// the flags a bee hands in through submit_flag go. What the YAML or the
+// environment chose goes on every range.
+func (c *Config) CapturePath(penalises bool) bool {
+	if c.AutoSubmitFlags != nil {
+		return *c.AutoSubmitFlags
+	}
+	return !penalises
 }
