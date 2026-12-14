@@ -394,3 +394,62 @@ const (
 - `tsecbench.hints` 取 `never` 或 `last_resort`（默认）。`last_resort` 是一条规则（`internal/app/hint.go` 的 `lastResort`），四条都要满足才读一次提示：① 任务已过去三分之二（`hintLateShare`）；② 这道题一面 Flag 都没拿到；③ 这道题没取过提示，也没有完成（靶场或黑板上都没有说它完成）；④ 任务里**另有**别的题被解出——这说明蜂能解这个任务的题，问题在这道题；一道都没解出时，提示多半不是缺的那样东西。没有截止时间的任务永远到不了「最后手段」。蜂后经 `Queen.SetHintGate` 在读提示之前问这个问题。
 - `stuck_after`（默认 5 分钟）和 `-stuck` 旗标：一拍卡了这么久，引擎认为自己挂住了并退出，交给 `entrypoint.sh` 重启。启动失败时，清理代码不再吞掉真正的原因（`ef4555f`）。
 - **尚未实现**：`manual` 靶场（渗透测试）。`config.Manual` 的两个键 `scope_file`、`report_file` 和类型已经在配置里，配置校验也会要求 `scope_file`（`-target manual -check` 没有它时以 2 退出，提示 `target manual needs manual.scope_file`）。但还没有实现 `Range` 的包，`internal/app` 里也没有装配它。
+
+### 6.11 2026-12-14 实现增补：工蜂的自主权与讨论机制（落地时新增，均有测试）
+
+整体架构不变。方向由蜂后定，工蜂有较大的自主权，彼此充分讨论，只要最终达到目的。每一条都有一个开关（`features` 下，也可用 `HIVESTRIKE_DISABLE` 关掉）。**这些开关全部关掉时，脚本彩排必须仍然 7 题全解**：`TestARehearsalSolvesEveryChallengeWithTheSwitchesOfTheProposalOnAndOff` 把提案的十个开关（`boardread`、`claimorder`、`rebuttals`、`autonomy`、`requestbees`、`verification`、`bounties`、`votes`、`disputes`、`difficulty`）**一起**关掉再彩排一遍，并检查：开着时每只蜂都是自己挑的线索、计划里没有一行点名线索；关着时反过来。它是两遍彩排（全开、全关），不是每个开关各一遍。早先的五个开关（`rtk`、`observer`、`fastpath`、`deadends`、`arsenal`）由 `TestScriptedRehearsalWithEachSwitchOff` 各关一遍。
+
+**A. 工蜂看得到最新的黑板**（开关 `boardread`）
+
+- 工具 `board_read`：工蜂在运行途中读这道题此刻的黑板（`RenderCompactBoard`），不必等下一次出发。
+- **工蜂读过的记录上长出了新东西，就推进它的收件箱**（`boardNewsFor(beeID, challengeID) func() string`）：两次调模型之间，收件箱把「工蜂读过的某条记录上，自它上一步以来新长出的记录」交给它（`GrownFrom`），每条只交一次；它出发之前就已经连着的不算新闻，因为那是它出发时读到过的。**工蜂手头的调用不被打断**：读一遍就算读过，和讨论室的消息一样。开关关掉时这里什么都不说。
+
+**B. 线索记得被试过几次**（表 `signal_attempts`，开关 `claimorder`）
+
+- 每只蜂在一条线索上的一次尝试是一行：谁、哪条线索、什么时候开始和结束、用的什么做法、结果、它最后说的话。写入用 `OpenAttempt(Attempt) (id, error)`、`CloseAttempt(id, outcome, note)`，读用 `SignalHistory(signalID) (SignalHistory, error)`。
+- 认领顺序读尝试记录：`RankedForClaim(ctx, challengeID, now)` 对每条线索调用 `leadStanding(ctx, s RankedSignal) (float64, error)`，失败过的做法降权、走通过或有记录依赖它的排前。工蜂被告知这条线索上**失败过的做法**（`failedApproachesNote`），同样的做法不再派。
+- 工蜂认领线索之后，认领关系记在 `bee_runs.claimed`（`BeeClaimed(runID, signalID)`），不靠蜂结束时会被清掉的租约。
+- **一只蜂离开时结算它持有的线索**（`settleLead`），无论它怎么离开。题目在它下面被取消（已解出、挂起、`SIGTERM`），或者它因为无模型可用而结束：它是被停下的，没有真正试过，线索**保持**原有强度，尝试记为停止。否则，它这次运行让这道题的死路**增加了**，线索了结（`ResolveSignal`）；没有增加，信息素衰减（`DecaySignalPheromone(id, 0.4)`）。
+
+**C. 工蜂的自主权**（开关 `autonomy`、`requestbees`、`verification`）
+
+- **计划写方向，不写线索。** `RulePlanWith(req PlanRequest, why string, autonomy bool) *PlanWithRoles`：开关开着、且板上有线索时，规则计划的每一行写角色、方向和要回答的问题（`Focus` 是那条线索的标题，`Goal` 是「回答这条线索」），不点名线索，工蜂自己挑，也可以自己开一条。关着时，或者板上一条线索也没有时，它原样回答 `RulePlan` 的计划。模型计划的开关是另一个（`ModelPlanner.SetAutonomy`）：它开着时，提示词要模型给每一行一个方向和一个问题，而不是一条线索。
+- 计划的一行不点名线索时，工蜂出发时不持有任何线索，线索留给那些已经确定目标的蜂。它用 `claim_lead`（`claimLeadTool`）挑一条并开始一次尝试；在它调用之前，没有线索为它保留。没有合它方向的线索时，它可以自己开一条——写进最终报告的 `signals`——不需要先有一条线索才能动手（`directionMission`）。一只蜂一次运行只持有一条线索：`claim_lead` 调第二次得到的回答是「一只蜂做一条线索」。它挑的时候读板上**此刻**的尝试记录：别的蜂在上面时，被告知那些蜂各自的做法（`othersOnLeadText`），并被要求换一种。
+- **工蜂可以请蜂后再派一只蜂**（工具 `request_bee`，`requestBeeTool`）：说角色和理由；蜂后在**下一次规划这道题时**读它，能派就派，并在房间里答复。工蜂请求的正文是 `BEE REQUEST (<角色>): <理由>`，在房间里是一条 `kind: help` 的消息，页面上标成「求蜂」。**一只蜂一次运行最多问一次。** `OpenBeeRequests(challengeID)` 列出这道题里蜂后还没答复的求蜂；蜂后答复的正文以 `BEE REQUEST ANSWERED:` 开头，答复之后调用 `NoteHelpReply`，这条求助在板子上算已回应。规则计划（`withRequestedBees`）给每个求蜂加一行，只要计划里还没有这个角色、并且题目还有名额。名额用完、或者计划里已经有这个角色时，蜂后的答复写明这次没有派蜂（`BEE REQUEST ANSWERED: no <角色> bee is sent with this plan.`）。
+- **几只蜂打同一条线索，各用不同的做法。** 同一条线索上可以同时有几只蜂，各开一条尝试，各用不同的做法；后来加入的蜂被告知先来的蜂各自的做法。
+
+- **蜂后可以派一只蜂去核实另一只蜂的结论**（开关 `verification`）。一条种类不是 `verification` 的事实就是一条「结论」。它被核实，是当**另一只**蜂写下一条 `verification` 事实、并以 `based_on` 挂在它上面（自己核实自己不算，什么都不挂的核实也不算）。`UnverifiedConclusions(challengeID)` 列出没人核实过的结论，最早的在前；交给规划模型的最多 `maxUnchecked`（3）条。计划存下之前，`withVerification` 给最早的那条加一行（**不论计划是模型做的还是规则做的**，只要题目的名额允许、且计划里还没有核实行）：这一行不点名线索，角色是题目的赛道所要求的，任务以 `CHECK THE CONCLUSION <id>` 开头，要工蜂从结论的证据重做一遍，再写下一条 `kind: verification`、以 `based_on` 挂在结论上的事实。工蜂出发时凭 `checkingConclusion(mission)` 认出这种任务：它去核实并报告，不去挑线索。
+
+**F. 悬赏**（开关 `bounties`）
+
+- 悬赏是一条种类为 `bounty` 的线索（`board.SigBounty`），由一只蜂在最终报告的 `signals` 里写出：怀疑的事情是标题，能证明它的角色写在 `payload` 的 `role` 里（`exploit`、`neuro_sym`、`psych_redteam`、`pivot` 之一），它依据的证据是 `artifact_id`。一只蜂在这条线索上留下一次尝试，悬赏就算被认领，不管后来怎么样。`OpenBounties(challengeID)` 列出还没被认领的悬赏：活跃的、强度不低于 0.05 的悬赏里，没有任何尝试记录的，最强的在前。
+- 被派去证明悬赏的蜂，按悬赏要求的角色出发（`SelectRoleForSignal`）；蜂群里没有的角色，按题目的赛道决定。页面和线索图只拿到引擎核对过的角色名（`BountyTakes(kind, payloadJSON) string`）。
+- 开关开着时，没被认领的悬赏在蜂后规划时**单独列为一节**（`UNCLAIMED BOUNTIES`，每条写明它要哪种蜂），是蜂后可以派蜂去的方向；自主权开着时，规则计划给每条悬赏一行，用悬赏要求的角色：这一行和别的行一样**不**持有线索（`Signal` 为空），目标里写出线索的 id 和标题（`Prove or refute the suspicion "…" (sig_…)`），蜂去认领它。开关关着时，悬赏就是一条普通的线索。
+
+**D. 辩论**
+
+- **工蜂可以投票**（工具 `record_vote`，`recordVoteTool`，开关 `votes`）：对一条线索或一条事实说自己核实过它成立（`confirm`）还是怀疑它（`question`），并**必须**带上自己看到的证据（黑板上的记录 id）。没有证据、记录不在黑板上、证据不在黑板上，一律拒绝，什么都不记。一只蜂对一条记录只有一票，后来的取代先前的。板子上是 `Vote(ctx, v Vote) error`、`VotesOf(ctx, challengeID, record) (VoteCount, error)`、`VoteCounts(ctx, challengeID) ([]VoteCount, error)`（被怀疑最多的在前）。
+- **被怀疑的线索排后**：`leadStanding` 在尝试记录和依赖关系之后再乘一个系数——一只蜂怀疑乘 `0.6`，多只蜂怀疑乘 `0.4`，更多的怀疑不再多降。确认的票不加分：没有哪只蜂能把一条线索说上去。紧凑黑板上每条线索的下面写着一行的投票数（`votesLine`），每只蜂和蜂后都读得到；事实的下面没有这一行，投票数由 `VoteCounts` 交给蜂后。
+- **工蜂可以在结束前反驳**（开关 `rebuttals`）：最终报告里的 `rebuttals` 是对房间里某条消息的反驳，引擎把它作为对那条消息的回答贴出来（`postRebuttal`），并告诉板子这是一条反驳（`MarkRebuttal`）。被反驳的蜂在下一轮读到这里。反驳不计入 `maxNotes`（配置 `max_notes`，默认 4，它只限制工蜂一次运行里发的 finding / note 条数）。
+- **蜂后读得到房间里没解决的事**（开关 `disputes`）：规划之前，`UnansweredHelp(challengeID)` 列出没有人回应的求助（一条不是求蜂的 `help` 消息，它在 `help_requests` 里的状态仍是 `open`；有蜂答复的那一刻它就不再是 open，提问的蜂离开时它的求助被关闭，这些都不交给蜂后），`OpenDisputesOf(challengeID)` 列出没了的争议（一条反驳，被反驳的消息的作者从未回答它）。两者写进给规划模型的提示（`HELP NOBODY ANSWERED`、`DISPUTES NOBODY SETTLED`）。
+
+**E. 难度按进展修正**（开关 `difficulty`）
+
+- **起始难度来自靶场**：靶场给出评级（`easy` / `medium` / `hard`）时，它是一道题在黑板上的起始难度（`rangeDifficulty`），**只在题目是黑板上新题的时候写入**；之后工蜂查明的结果不会被靶场的列表覆盖。
+- **一轮蜂群没有拿到 Flag 就升一级**：蜂后记下它派出的蜂群计划（`noteRound`），等到这道题没有蜂在跑、题目仍未解出时，难度升一级（`correctDifficulty`），这一轮就此销账。每轮升一次，`hard` 是顶。这份记录在蜂后的内存里：引擎重启之后，重启期间结束的那一轮不计。
+- **快速解出就降一级**：一道题在活跃时间 5 分钟内解出（常量 `fastSolve`，不是配置项），难度降一级（`lowerDifficultyWhenSolvedFast`），`easy` 是底。板子记下这道题已经降过（表 `difficulty_lowered`，`NoteDifficultyLowered` / `DifficultyLowered`）：蜂后每一拍都看到同一道已解出的题，没有这条记录就会一拍降一级。
+- **蜂的数量跟着难度走**（`beesFor`）：简单少一只，困难多一只，不少于 1、不多于 `PlanMaxBees`（4）。起点是配置 `max_bees_per_challenge`（默认 3）：简单题 2 只，中等题 3 只，困难题 4 只。开关关着时，每道题都是配置的数目。开关开着时，计划的理由末尾写明 `At most N bees in a plan, by the difficulty of the challenge (<difficulty>).`
+
+**管理页面**（`internal/console/web`）
+
+- 计划页的一行不点名线索时写「自己挑线索」，核实结论的那一行写「核实结论」；讨论室里求蜂的消息标成「求蜂 · <角色>」。
+- 记录页的一条线索写着它被试过几次、蜂的投票（`N 只蜂质疑 · N 只蜂确认`）；悬赏写明「悬赏 · 需要<角色>」，没人认领的标「无人认领」。线索图的卡片和侧栏写同样的内容。**页面只拿到引擎核对过的角色名和投票的数量。**
+- 题目接口给一条线索送去它被试过几次（`tries`，`triesView`）、悬赏要的角色（`takes`，`BountyTakes` 的结果）、蜂的投票数（`votes`，`votesView`：只有 `questions` 和 `confirms` 两个数目）。线索图同理（`graphVoted`）。**页面拿不到投票的蜂和它们的证据**，也拿不到蜂写的角色原文。
+- 运行设置页列出此刻生效的开关（`EngineState.Switches()` → `/api/overview` 的 `switches`，按 `HIVESTRIKE_DISABLE` 认识的名字）。开关在启动时定下，运行中不变。
+- 已解出的题上，读者点开的一张卡片在页面重绘后仍然留在侧栏里（`reopen`）：页面每 2.5 秒重绘一次，以前每次都选回 Flag。
+- 计划页「记录之间的关系」里，讨论消息按它正文的前 120 个字称呼（`flat`），整句话放在格子的提示里；题目接口给每条消息送引擎内部的 `id`（`messageView.ID`），页面据此对上。表格的列宽由表头决定（45 / 15 / 40 %），窄屏上三栏都留在屏幕里。
+
+**彩排不覆盖的部分**（写在这里，免得把「7 题全解」读成「都试过了」）
+
+- 脚本模型不调用 `record_vote`、不调用 `request_bee`，不写核实事实，不写悬赏，也不写反驳。所以彩排证明了：这些开关开着和关着，引擎都照常解题；它**没有**证明一只真实的蜂会怎样使用这些工具。它们的板子函数和规划规则各有单元测试（投票的读写和排序、求蜂与答复、核实与未核实的结论、悬赏的认领、没回应的求助和没了的争议），页面上的样子是用一份按引擎的写法种出来的数据看过截图的。
+- 真实模型的彩排（提案的批次 0）还没有跑：没有可用的真实模型密钥。
