@@ -1,0 +1,102 @@
+package board
+
+import (
+	"context"
+	"testing"
+)
+
+// What the queen is told of the room before it plans: the help requests no
+// bee answered, and the disputes nobody settled. A bee that asked for help
+// and got none is a bee going in circles; a rebuttal its author never
+// answered is a question the swarm left open.
+
+// openRoom is a challenge with a room. It gives the board, the channel and
+// two bees' ids.
+func openRoom(t *testing.T) (*Board, string) {
+	t.Helper()
+	b, _, _ := openKnowledgeBoard(t)
+	return b, "k1"
+}
+
+// An unanswered help request is one nobody replied to. One that was answered
+// is not, and the request of a bee for another bee is not a request for help.
+func TestAnUnansweredHelpRequestIsOneNobodyRepliedTo(t *testing.T) {
+	b, ch := openRoom(t)
+	ctx := context.Background()
+	post := func(bee, kind, body, replyTo string) ChatMessage {
+		m, _, err := b.PostMessage(ctx, ChatMessage{Channel: ch, AuthorBee: bee, AuthorRole: "exploit", Kind: kind, Body: body, ReplyTo: replyTo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	unanswered := post("bee_a", MsgHelp, "the WAF blocks every payload I send; how did you get past it?", "")
+	answered := post("bee_b", MsgHelp, "is the admin panel on another port?", "")
+	post("bee_c", MsgReply, "yes, 8443, behind the login at /admin", answered.ID)
+	_ = b.NoteHelpReply(ctx, answered.ID)
+	post("bee_d", MsgHelp, BeeRequestPrefix+" (pivot): a credential for 10.0.0.5", "")
+	// A finding is no request for help.
+	post("bee_e", MsgFinding, "the API answers without a token", "")
+
+	open, err := b.UnansweredHelp(ctx, ch)
+	if err != nil || len(open) != 1 || open[0].ID != unanswered.ID {
+		t.Fatalf("only the request nobody replied to is unanswered: %v %+v", err, open)
+	}
+	if open[0].AuthorBee != "bee_a" || open[0].Body != "the WAF blocks every payload I send; how did you get past it?" {
+		t.Fatalf("the queen reads who asked and what: %+v", open[0])
+	}
+	// When the asking bee leaves, its request is closed and is no longer
+	// one the queen must answer.
+	if err := b.CloseHelpOf(ctx, "bee_a"); err != nil {
+		t.Fatal(err)
+	}
+	if open, err := b.UnansweredHelp(ctx, ch); err != nil || len(open) != 0 {
+		t.Fatalf("a request of a bee that left is not put to the queen: %v %+v", err, open)
+	}
+}
+
+// A dispute is a rebuttal its author never answered. One that was answered is
+// settled.
+func TestADisputeIsARebuttalItsAuthorNeverAnswered(t *testing.T) {
+	b, ch := openRoom(t)
+	ctx := context.Background()
+	post := func(bee, kind, body, replyTo string) ChatMessage {
+		m, _, err := b.PostMessage(ctx, ChatMessage{Channel: ch, AuthorBee: bee, AuthorRole: "exploit", Kind: kind, Body: body, ReplyTo: replyTo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	claim := post("bee_a", MsgFinding, "the login form cannot be injected: I tried five payloads", "")
+	rebuttal := post("bee_b", MsgReply, "it can, with a quote in the username: see fact_x", claim.ID)
+	if err := b.MarkRebuttal(ctx, rebuttal.ID); err != nil {
+		t.Fatal(err)
+	}
+	other := post("bee_c", MsgFinding, "the API is on /api/v2", "")
+	settled := post("bee_d", MsgReply, "it is on /api/v3 since the last commit", other.ID)
+	if err := b.MarkRebuttal(ctx, settled.ID); err != nil {
+		t.Fatal(err)
+	}
+	post("bee_c", MsgReply, "you are right, /api/v3 it is", settled.ID)
+	// An ordinary answer is no dispute.
+	post("bee_e", MsgReply, "noted", claim.ID)
+
+	open, err := b.OpenDisputes(ctx, ch)
+	if err != nil || len(open) != 1 || open[0].ID != rebuttal.ID {
+		t.Fatalf("only the rebuttal its author never answered is an open dispute: %v %+v", err, open)
+	}
+	if open[0].AuthorBee != "bee_b" || open[0].ReplyTo != claim.ID {
+		t.Fatalf("the queen reads who rebutted and what: %+v", open[0])
+	}
+	post("bee_a", MsgReply, "tried the quote; it works. I stand corrected.", rebuttal.ID)
+	if open, err := b.OpenDisputes(ctx, ch); err != nil || len(open) != 0 {
+		t.Fatalf("a rebuttal its author answered is settled: %v %+v", err, open)
+	}
+	// A rebuttal by the author of the message itself settles nothing and
+	// is no dispute.
+	self := post("bee_a", MsgReply, "adding: it also works in the search box", claim.ID)
+	_ = b.MarkRebuttal(ctx, self.ID)
+	if open, err := b.OpenDisputes(ctx, ch); err != nil || len(open) != 0 {
+		t.Fatalf("a message that answers its own author is no dispute: %v %+v", err, open)
+	}
+}

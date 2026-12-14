@@ -165,3 +165,48 @@ func TestABountyOnThePageSaysWhichRoleItTakes(t *testing.T) {
 		t.Fatalf("one bounty of the two names a role the swarm has: %d leads take a role, %q", count, takes)
 	}
 }
+
+// A lead the bees voted on says on the page how: how many doubt it and how
+// many confirm it. A lead nobody voted on says nothing of votes.
+func TestALeadOnThePageSaysHowTheBeesVotedOnIt(t *testing.T) {
+	b := storyBoard(t)
+	ctx := context.Background()
+	sigs, err := b.SignalsOf(ctx, "web-01", time.Now())
+	if err != nil || len(sigs) < 1 {
+		t.Fatalf("the story has a lead: %v", err)
+	}
+	lead := board.RecordRef{Kind: board.RecSignal, ID: sigs[0].ID}
+	for i, bee := range []string{"web-01_exploit_1", "web-01_exploit_2", "web-01_exploit_3"} {
+		stance := board.VoteQuestion
+		if i == 2 {
+			stance = board.VoteConfirm
+		}
+		if err := b.Vote(ctx, board.Vote{Challenge: "web-01", Record: lead, BeeID: bee, Stance: stance, Evidence: []board.RecordRef{lead}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, body := get(t, startConsole(t, b)+"/api/challenges/web-01")
+	var d struct {
+		Signals []struct {
+			ID    string `json:"id"`
+			Votes *struct {
+				Questions int `json:"questions"`
+				Confirms  int `json:"confirms"`
+			} `json:"votes"`
+		} `json:"signals"`
+	}
+	if err := json.Unmarshal([]byte(body), &d); err != nil {
+		t.Fatalf("the detail must be JSON: %v %s", err, body)
+	}
+	for _, s := range d.Signals {
+		if s.ID == lead.ID {
+			if s.Votes == nil || s.Votes.Questions != 2 || s.Votes.Confirms != 1 {
+				t.Fatalf("the lead says how the bees voted on it: %+v", s.Votes)
+			}
+			continue
+		}
+		if s.Votes != nil {
+			t.Fatalf("a lead nobody voted on says nothing of votes: %+v", s)
+		}
+	}
+}

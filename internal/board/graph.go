@@ -235,10 +235,16 @@ func (b *Board) Graph(ctx context.Context) (*Graph, error) {
 	if err != nil {
 		return nil, err
 	}
+	// How the bees voted on each lead, read once too.
+	voted, err := b.votesOf(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	for _, r := range signals {
 		at := when(r.chal, artifactOr(r.artifact, artifactNS, r.created*1e9))
 		add(NodeSignal, r.id, r.chal, r.label, at, graphRecordDetail{Kind: r.kind, Artifact: r.artifact, Creator: r.creator, Tried: tried[r.id],
-			Takes: BountyTakes(r.kind, r.summary)})
+			Takes: BountyTakes(r.kind, r.summary), Voted: voted[r.id]})
 	}
 	for _, r := range deads {
 		add(NodeDead, r.id, r.chal, r.label, when(r.chal, r.created*1e9), graphRecordDetail{Summary: r.summary, Creator: r.creator})
@@ -479,6 +485,15 @@ type graphRecordDetail struct {
 	// the roles of the swarm. What a bee wrote is read by the engine; the
 	// page only gets a name it knows.
 	Takes string `json:"takes,omitempty"`
+	// Voted says how the bees voted on the record, when any did. Counts
+	// only: who voted is on the page of the challenge.
+	Voted *graphVoted `json:"voted,omitempty"`
+}
+
+// graphVoted is how the bees voted on one record, as the graph tells it.
+type graphVoted struct {
+	Questions int `json:"questions"`
+	Confirms  int `json:"confirms"`
 }
 
 // graphTried is how a lead was tried, as the graph of the board tells it.

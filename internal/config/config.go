@@ -70,10 +70,21 @@ type Features struct {
 	// not prove, with the role that could prove it — a direction for the
 	// queen's next plan. Without it a bounty stays a lead any bee may take.
 	Bounties bool `yaml:"bounties"`
+	// Votes gives every bee the tool record_vote: to say of a lead or a
+	// fact that it holds or that the bee doubts it, naming the evidence it
+	// saw. The votes are read on the board and by the queen, and a lead
+	// that bees doubt is tried later. Without it no vote is taken and a
+	// doubt weighs nothing.
+	Votes bool `yaml:"votes"`
+	// Disputes makes the queen read what the room left open before it plans
+	// — help requests no bee answered, and rebuttals their author never
+	// answered — and put them to the planning model. Without it the queen is
+	// told of neither.
+	Disputes bool `yaml:"disputes"`
 }
 
 func DefaultFeatures() Features {
-	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true, Verification: true, Bounties: true}
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true, Verification: true, Bounties: true, Votes: true, Disputes: true}
 }
 
 type Config struct {
@@ -231,6 +242,10 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.Verification = false
 			case "bounties":
 				cfg.Features.Bounties = false
+			case "votes":
+				cfg.Features.Votes = false
+			case "disputes":
+				cfg.Features.Disputes = false
 			}
 		}
 	}

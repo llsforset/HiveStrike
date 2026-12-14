@@ -1,0 +1,28 @@
+-- What the blackboard remembers about votes. A bee that has seen the evidence
+-- a record rests on may say of the record that it holds (confirm) or that it
+-- doubts it (question); each vote names the evidence the bee saw. One bee has
+-- one vote on one record: a later vote takes the place of the earlier one.
+-- Every row is written by a bee through its tool, and the record voted on and
+-- the evidence it names are checked against the board before the row is
+-- written, so nothing here is inferred or made up.
+CREATE TABLE IF NOT EXISTS record_votes (
+    challenge_id TEXT NOT NULL,
+    record_kind TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    bee_id TEXT NOT NULL,
+    stance TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (record_kind, record_id, bee_id)
+);
+CREATE INDEX IF NOT EXISTS idx_votes_chal ON record_votes(challenge_id, record_id);
+
+-- A rebuttal is a reply that says another message of the room is wrong. The
+-- engine writes the row when it posts the rebuttal a bee wrote in its final
+-- report; a reply that says "noted" is no rebuttal and has no row. The row
+-- is what tells a dispute (a rebuttal its author never answered) from any
+-- other reply.
+CREATE TABLE IF NOT EXISTS rebuttals (
+    message_id TEXT PRIMARY KEY,
+    challenge_id TEXT NOT NULL
+);

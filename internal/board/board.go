@@ -29,6 +29,9 @@ var schemaKnowledgeSQL string
 //go:embed schema_attempts.sql
 var schemaAttemptsSQL string
 
+//go:embed schema_votes.sql
+var schemaVotesSQL string
+
 type Board struct {
 	db     *sql.DB
 	mu     sync.RWMutex
@@ -54,9 +57,9 @@ func Open(dbPath string) (*Board, error) {
 	db.SetMaxOpenConns(1)
 	// The later files only add tables and indexes, so an older blackboard is
 	// brought up to date by the same statements.
-	applied := schemaSQL + "\n" + schemaKnowledgeSQL + "\n" + schemaAttemptsSQL
+	applied := schemaSQL + "\n" + schemaKnowledgeSQL + "\n" + schemaAttemptsSQL + "\n" + schemaVotesSQL
 	if _, err := db.Exec(applied); err != nil && strings.Contains(strings.ToLower(err.Error()), "trigram") {
-		applied = strings.ReplaceAll(schemaSQL, "tokenize='trigram'", "tokenize='unicode61'") + "\n" + schemaKnowledgeSQL + "\n" + schemaAttemptsSQL
+		applied = strings.ReplaceAll(schemaSQL, "tokenize='trigram'", "tokenize='unicode61'") + "\n" + schemaKnowledgeSQL + "\n" + schemaAttemptsSQL + "\n" + schemaVotesSQL
 		if _, err2 := db.Exec(applied); err2 != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("apply schema: %w", err2)
@@ -566,6 +569,7 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 			fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, s.Title, s.PayloadJSON)
 		}
 		sb.WriteString(b.triesLine(ctx, s.ID))
+		sb.WriteString(b.votesLine(ctx, challengeID, signalRef(s.ID)))
 	}
 
 	sb.WriteString("\n### DEAD_ENDS (DO NOT REPEAT THESE PATHS)\n")

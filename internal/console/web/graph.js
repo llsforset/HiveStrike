@@ -45,8 +45,10 @@ window.makeGraphPage = function (k) {
         const tried = d.tried ? "  ·  " + triedText(d.tried) : "";
         // 悬赏：副标题写明它要的角色。角色名是引擎核对过的，页面再查一次自己的词表。
         const takes = d.kind === "bounty" && ROLE[d.takes] ? "需要" + ROLE[d.takes] + "  ·  " : "";
+        // 蜂的投票：几只质疑这条线索，写在副标题里。没人投票的不写。
+        const doubted = d.voted && d.voted.questions ? d.voted.questions + " 只蜂质疑  ·  " : "";
         return { kind: "线索 · " + (SIG_KIND[d.kind] || d.kind || "其他"),
-                 sub: takes + (d.creator ? "由 " + shortBee(d.creator) + " 写下" : "") + (when ? "  ·  " + when : "") + tried, tip: n.label + "\n证据原件 " + (d.artifact || "无") + (tried ? "\n" + triedText(d.tried) : "") };
+                 sub: takes + doubted + (d.creator ? "由 " + shortBee(d.creator) + " 写下" : "") + (when ? "  ·  " + when : "") + tried, tip: n.label + "\n证据原件 " + (d.artifact || "无") + (tried ? "\n" + triedText(d.tried) : "") };
       }
       case "dead":
         return { kind: "✕ 死路", sub: flat(d.summary, 200), tip: d.summary || "" };
@@ -59,6 +61,14 @@ window.makeGraphPage = function (k) {
   }
 
   // 一条线索被试过几次，说成一句。都是引擎自己的计数，没有蜂写下的字。
+  // 一条线索上蜂的投票，排成一句：质疑的在前，确认的在后。
+  function votesText(v) {
+    const parts = [];
+    if (v.questions) parts.push(v.questions + " 只蜂质疑");
+    if (v.confirms) parts.push(v.confirms + " 只蜂确认");
+    return parts.join(" · ");
+  }
+
   function triedText(t) {
     const parts = ["试过 " + t.tries + " 次"];
     if (t.open) parts.push(t.open + " 只在上面");
@@ -324,6 +334,9 @@ window.makeGraphPage = function (k) {
       if (n.kind === "signal") row("线索种类", SIG_KIND[d.kind] || d.kind);
       // 悬赏要的角色：引擎只送来蜂群里有的角色名。
       if (n.kind === "signal" && d.kind === "bounty") row("需要的蜂", ROLE[d.takes] || "没有写");
+      // 蜂的投票：几只质疑、几只确认。引擎只送来数量。
+      if (n.kind === "signal" && d.voted) row("蜂的投票", votesText(d.voted));
+      // 蜂的投票：几只质疑、几只确认。引擎只送来数量。
       if (n.kind === "signal" && d.tried) row("被试过", triedText(d.tried));
     }
     if (n.kind === "dead") {

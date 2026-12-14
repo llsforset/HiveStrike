@@ -698,3 +698,100 @@ func TestWithTheBountySwitchOffTheQueenPlansAsIfThereWereNone(t *testing.T) {
 		t.Fatalf("with the switch off the model is not asked about bounties: %q", prompt)
 	}
 }
+
+// The queen is told of the votes on the board before it plans: which leads
+// and facts the bees confirmed or doubt, most doubted first. With the votes
+// switch off it is told of none.
+func TestTheQueenIsToldOfTheVotesOnTheBoard(t *testing.T) {
+	ctx := context.Background()
+	votedBoard := func(t *testing.T) *board.Board {
+		t.Helper()
+		b := openQueenBoard(t)
+		swarmChallenge(t, b)
+		sigs, err := b.ActiveSignals(ctx, "c1", time.Now(), 0.05)
+		if err != nil || len(sigs) == 0 {
+			t.Fatalf("the challenge has a lead: %v", err)
+		}
+		lead := board.RecordRef{Kind: board.RecSignal, ID: sigs[0].ID}
+		for _, bee := range []string{"bee_a", "bee_b"} {
+			if err := b.Vote(ctx, board.Vote{Challenge: "c1", Record: lead, BeeID: bee, Stance: board.VoteQuestion, Evidence: []board.RecordRef{{Kind: board.RecSignal, ID: sigs[len(sigs)-1].ID}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return b
+	}
+	planner := NewModelPlanner(&planModel{text: `{"rationale":"x","roles":[{"role":"exploit","count":1,"goal":"a"}]}`})
+	q := New(votedBoard(t), nil, &capturingSpawner{}, QueenConfig{MaxBeesPerChallenge: 3})
+	q.SetPlanner(planner)
+	q.SetVotes(true)
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	prompt := planner.lastPrompt()
+	for _, want := range []string{"VOTES ON THE BOARD", "2 bees doubt", "sqli in /login"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("the question tells the model of the votes; %q is missing from:\n%s", want, prompt)
+		}
+	}
+	// With the switch off the queen is not told of votes, and a doubt does
+	// not move the order of the leads it names.
+	off := New(votedBoard(t), nil, &capturingSpawner{}, QueenConfig{MaxBeesPerChallenge: 3})
+	plannerOff := NewModelPlanner(&planModel{text: `{"rationale":"x","roles":[{"role":"exploit","count":1,"goal":"a"}]}`})
+	off.SetPlanner(plannerOff)
+	if err := off.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if p := plannerOff.lastPrompt(); strings.Contains(p, "VOTES ON THE BOARD") {
+		t.Fatalf("with the switch off the model is not asked about votes: %q", p)
+	}
+}
+
+// Before it plans, the queen reads what the room left open: help requests no
+// bee answered and disputes nobody settled. Both are put to the planning
+// model. With the disputes switch off the queen is told of neither.
+func TestTheQueenIsToldOfUnansweredHelpAndOpenDisputes(t *testing.T) {
+	ctx := context.Background()
+	roomBoard := func(t *testing.T) *board.Board {
+		t.Helper()
+		b := openQueenBoard(t)
+		swarmChallenge(t, b)
+		claim, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "c1", AuthorBee: "bee_a", AuthorRole: "exploit", Kind: board.MsgFinding, Body: "the login form cannot be injected"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "c1", AuthorBee: "bee_b", AuthorRole: "exploit", Kind: board.MsgReply, Body: "it can, with a quote in the username", ReplyTo: claim.ID}); err != nil {
+			t.Fatal(err)
+		}
+		rebuttal, _ := b.MessagesOf(ctx, "c1", 0)
+		if err := b.MarkRebuttal(ctx, rebuttal[len(rebuttal)-1].ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "c1", AuthorBee: "bee_c", AuthorRole: "exploit", Kind: board.MsgHelp, Body: "the WAF blocks every payload; how did you get past it?"}); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	planner := NewModelPlanner(&planModel{text: `{"rationale":"x","roles":[{"role":"exploit","count":1,"goal":"a"}]}`})
+	q := New(roomBoard(t), nil, &capturingSpawner{}, QueenConfig{MaxBeesPerChallenge: 3})
+	q.SetPlanner(planner)
+	q.SetDisputes(true)
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	prompt := planner.lastPrompt()
+	for _, want := range []string{"HELP NOBODY ANSWERED", "the WAF blocks every payload; how did you get past it?", "bee_c", "DISPUTES NOBODY SETTLED", "it can, with a quote in the username", "bee_b"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("the question tells the model what the room left open; %q is missing from:\n%s", want, prompt)
+		}
+	}
+	// With the switch off the queen is told of neither.
+	off := New(roomBoard(t), nil, &capturingSpawner{}, QueenConfig{MaxBeesPerChallenge: 3})
+	plannerOff := NewModelPlanner(&planModel{text: `{"rationale":"x","roles":[{"role":"exploit","count":1,"goal":"a"}]}`})
+	off.SetPlanner(plannerOff)
+	if err := off.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if p := plannerOff.lastPrompt(); strings.Contains(p, "HELP NOBODY ANSWERED") || strings.Contains(p, "DISPUTES NOBODY SETTLED") {
+		t.Fatalf("with the switch off the model is not told what the room left open: %q", p)
+	}
+}

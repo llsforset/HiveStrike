@@ -64,11 +64,17 @@ func (sr *SwarmRunner) postRebuttal(ctx context.Context, challengeID, beeID, rol
 		sr.logf("[chat] %s rebutted %s with a flag in the words: not posted", beeID, to)
 		return
 	}
-	if _, _, err := sr.board.PostMessage(ctx, board.ChatMessage{
+	msg, _, err := sr.board.PostMessage(ctx, board.ChatMessage{
 		Channel: challengeID, AuthorBee: beeID, AuthorRole: role, Kind: board.MsgReply, Body: body, ReplyTo: to,
-	}); err != nil {
+	})
+	if err != nil {
 		sr.logf("[chat] the rebuttal of %s to %s was not posted: %v", beeID, to, err)
 		return
+	}
+	// The board is told that this reply is a rebuttal, so that a dispute
+	// is told from any other reply.
+	if err := sr.board.MarkRebuttal(ctx, msg.ID); err != nil {
+		sr.logf("[chat] the rebuttal of %s to %s was posted but not marked: %v", beeID, to, err)
 	}
 	sr.logf("[chat] %s rebutted %s: %s", beeID, to, clip(firstLine(body), 160))
 }

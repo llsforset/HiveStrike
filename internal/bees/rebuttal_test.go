@@ -151,3 +151,26 @@ func TestHowManyNotesABeeMayPostIsSettable(t *testing.T) {
 		t.Fatalf("a note past the set limit is refused, got %q", out)
 	}
 }
+
+// A posted rebuttal is marked on the board as one, so that a dispute — a
+// rebuttal its author never answered — is told from any other reply.
+func TestAPostedRebuttalIsMarkedOnTheBoard(t *testing.T) {
+	f := newLeadFixture(t, func(string) string {
+		return `{"facts":[],"signals":[],"dead_ends":[],"flags":[]}`
+	})
+	ctx := context.Background()
+	disputed := f.postSaid(t, "bee_author", "finding", "The upload form accepts a web shell.")
+	f.sr.postRebuttals(ctx, f.ch, "bee_rebutting", "exploit", `{"facts":[],"signals":[],"dead_ends":[],"flags":[],"rebuttals":[{"to":"`+disputed+`","body":"It does not: the server strips the extension."}]}`)
+	open, err := f.b.OpenDisputes(ctx, "c1")
+	if err != nil || len(open) != 1 || open[0].AuthorBee != "bee_rebutting" || open[0].ReplyTo != disputed {
+		t.Fatalf("the rebuttal is an open dispute until its author answers: %v %+v", err, open)
+	}
+	// An answer of the author settles it.
+	author := &chatSendTool{board: f.b, challenge: "c1", beeID: "bee_author", role: "scout"}
+	if out := call(t, author, map[string]any{"kind": "reply", "body": "you are right", "reply_to": open[0].ID}); !strings.Contains(out, "posted as") {
+		t.Fatalf("the answer must be posted, got %q", out)
+	}
+	if open, err := f.b.OpenDisputes(ctx, "c1"); err != nil || len(open) != 0 {
+		t.Fatalf("once the author answers, the dispute is settled: %v %+v", err, open)
+	}
+}

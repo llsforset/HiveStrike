@@ -25,6 +25,13 @@ const (
 	claimFailFactor = 0.7
 	// claimWorkedFactor is what a lead that worked once is multiplied by.
 	claimWorkedFactor = 1.5
+	// What the doubts of the bees multiply a lead's weight by. One bee that
+	// doubts it is a doubt; several are a lead the swarm does not trust.
+	// The floor is the most they may take, so that a doubted lead is still
+	// tried once the others were. A confirming vote adds nothing, so no bee
+	// can talk a lead up.
+	claimDoubtOne  = 0.6
+	claimDoubtMany = 0.4
 )
 
 // ClaimSignal is a lead as the claim order sees it: the signal, its strength
@@ -34,6 +41,7 @@ type ClaimSignal struct {
 	// ClaimWeight is the effective weight moved by the lead's history: lower
 	// for every attempt that failed, higher when one worked or other records
 	// rest on the lead.
+	// rest on the lead, and lower when bees doubt it.
 	ClaimWeight float64
 }
 
@@ -49,7 +57,7 @@ func (b *Board) RankedForClaim(ctx context.Context, challengeID string, now time
 	out := make([]ClaimSignal, 0, len(sigs))
 	for _, s := range sigs {
 		weight := s.EffectiveWeight
-		if standing, err := b.leadStanding(ctx, s.ID); err == nil {
+		if standing, err := b.leadStanding(ctx, s); err == nil {
 			weight *= standing
 		}
 		out = append(out, ClaimSignal{RankedSignal: s, ClaimWeight: weight})
@@ -59,9 +67,12 @@ func (b *Board) RankedForClaim(ctx context.Context, challengeID string, now time
 }
 
 // leadStanding is what the history of a lead multiplies its strength by. A
-// lead that was never tried and that nothing rests on stands at 1.
-func (b *Board) leadStanding(ctx context.Context, signalID string) (float64, error) {
-	h, err := b.SignalHistory(ctx, signalID)
+// lead that was never tried, that nothing rests on and that nobody voted on
+// stands at 1. The votes are kept apart from the rest: their doubts bring a
+// lead down to a floor of their own, and do not give back what a failed
+// attempt took.
+func (b *Board) leadStanding(ctx context.Context, s RankedSignal) (float64, error) {
+	h, err := b.SignalHistory(ctx, s.ID)
 	if err != nil {
 		return 1, err
 	}
@@ -72,10 +83,29 @@ func (b *Board) leadStanding(ctx context.Context, signalID string) (float64, err
 	// What rests on the lead: a record whose based_on names it. A chat message
 	// that names it is not a record that came out of it.
 	refs, err := b.countRow(ctx, `SELECT COUNT(*) FROM links WHERE src_kind = ? AND src_id = ? AND kind = ? AND dst_kind != ?`,
-		RecSignal, signalID, LinkBasedOn, RecChat)
+		RecSignal, s.ID, LinkBasedOn, RecChat)
 	if err != nil {
 		return standing, err
 	}
 	standing *= 1 + math.Min(claimRefStep*float64(refs), claimRefCap)
-	return standing, nil
+	// What the bees say of the lead: a doubt is worth hearing, several are
+	// worth stepping aside for. Confirming it adds nothing.
+	counts, err := b.VotesOf(ctx, s.ChallengeID, signalRef(s.ID))
+	if err != nil {
+		return standing, err
+	}
+	doubt := 1.0
+	if counts.Questions > 0 {
+		doubt = claimDoubtOne
+	}
+	// More doubts do not take more: claimDoubtMany is the floor.
+	if counts.Questions > 1 {
+		doubt = claimDoubtMany
+	}
+	return standing * doubt, nil
+}
+
+// signalRef is one lead as a record a vote is on.
+func signalRef(signalID string) RecordRef {
+	return RecordRef{Kind: RecSignal, ID: signalID}
 }

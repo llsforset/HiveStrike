@@ -476,6 +476,10 @@ func Wire(opts Options) (*App, error) {
 	a.queen.SetVerification(cfg.Features.Verification)
 	// A bounty no bee took is a direction for the queen's next plan.
 	a.queen.SetBounties(cfg.Features.Bounties)
+	// The queen is told of the votes of the bees before it plans.
+	a.queen.SetVotes(cfg.Features.Votes)
+	// The queen reads what the room left open before it plans.
+	a.queen.SetDisputes(cfg.Features.Disputes)
 	a.queen.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
 	if a.coord != nil {
 		// No bee is sent at a challenge before its target is started. The

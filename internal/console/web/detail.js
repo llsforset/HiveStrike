@@ -267,6 +267,8 @@ window.makeDetailPages = function (k) {
       // 悬赏：一只蜂怀疑、自己证明不了的线索，写明它要哪种蜂来证明。角色名是引擎核对过的，
       // 这里再查一次页面自己的词表；查不到的只说是悬赏。
       if (kind === "signal" && r.kind === "bounty") words.appendChild(bountyLine(r.takes));
+      if (kind === "signal" && r.votes) words.appendChild(votesLine(r.votes));
+      // 蜂的投票：几只质疑、几只确认。引擎只送来数量；没人投票的线索不写这一行。
       row.appendChild(words);
       const side = el("div", "r-side");
       if (kind === "signal" && r.held_by) side.appendChild(el("span", "holder", "由 " + ROLE[r.held_by.split("_")[1]] + " 持有"));
@@ -284,6 +286,14 @@ window.makeDetailPages = function (k) {
   function bountyLine(takes) {
     const role = ROLE[takes];
     return el("div", "r-sub r-bounty", role ? "悬赏 · 需要" + role : "悬赏 · 没有写需要哪种蜂");
+  }
+
+  // 一条线索上蜂的投票，排成一行：质疑的在前，确认的在后。
+  function votesLine(v) {
+    const parts = [];
+    if (v.questions) parts.push(v.questions + " 只蜂质疑");
+    if (v.confirms) parts.push(v.confirms + " 只蜂确认");
+    return el("div", "r-sub r-votes", parts.join(" · "));
   }
 
   // 一条线索被试过的情况，排成一行。没说过的部分不占位置。

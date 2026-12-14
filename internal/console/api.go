@@ -325,6 +325,14 @@ type signalView struct {
 	// of the swarm. The engine reads it out of what a bee wrote and keeps
 	// only a name it knows; it is left out for any other lead.
 	Takes string `json:"takes,omitempty"`
+	// Votes is how the bees voted on the lead, when any did. Counts only.
+	Votes *votesView `json:"votes,omitempty"`
+}
+
+// votesView is how the bees voted on a lead, as the page shows it.
+type votesView struct {
+	Questions int `json:"questions"`
+	Confirms  int `json:"confirms"`
 }
 
 // triesView is how a lead was tried, as the page shows it.
@@ -513,6 +521,12 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 		}
 		// What role a bounty takes, when it names one of the swarm.
 		sv.Takes = board.BountyTakes(string(s.Kind), s.PayloadJSON)
+		// How the bees voted on the lead, when any did.
+		if v, err := c.board.VotesOf(ctx, s.ChallengeID, board.RecordRef{Kind: board.RecSignal, ID: s.ID}); err != nil {
+			return nil, err
+		} else if v.Questions+v.Confirms > 0 {
+			sv.Votes = &votesView{Questions: v.Questions, Confirms: v.Confirms}
+		}
 		// How the lead was tried, when it was. What was said of how it went
 		// was written by a bee, so a flag is taken out of it.
 		if h, err := c.board.SignalHistory(ctx, s.ID); err != nil {

@@ -77,7 +77,21 @@ type Queen struct {
 	// bounties says the unclaimed bounties of a challenge are put to the
 	// queen as directions.
 	bounties bool
+	// votes says the queen is told of the votes of the bees on the board
+	// before it plans.
+	votes bool
+	// disputes says the queen reads what the room left open before it
+	// plans: help requests no bee answered and disputes nobody settled.
+	disputes bool
 }
+
+// SetDisputes says whether the queen reads what the room left open before it
+// plans: help requests no bee answered and disputes nobody settled.
+func (q *Queen) SetDisputes(on bool) { q.disputes = on }
+
+// SetVotes says whether the queen is told of the votes of the bees on the
+// board before it plans.
+func (q *Queen) SetVotes(on bool) { q.votes = on }
 
 // SetBounties says whether the unclaimed bounties of a challenge are put to
 // the queen as directions.
@@ -549,6 +563,13 @@ func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDec
 	}
 	if q.bounties {
 		req.Bounties, _ = q.board.OpenBounties(ctx, c.ID)
+	}
+	if q.votes {
+		req.Votes, _ = q.board.VoteCounts(ctx, c.ID)
+	}
+	if q.disputes {
+		req.Help, _ = q.board.UnansweredHelp(ctx, c.ID)
+		req.Disputes, _ = q.board.OpenDisputesOf(ctx, c.ID)
 	}
 	if q.verification {
 		if unchecked, err := q.board.UnverifiedConclusions(ctx, c.ID); err == nil && len(unchecked) > maxUnchecked {

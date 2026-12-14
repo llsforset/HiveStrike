@@ -313,6 +313,9 @@ func (sr *SwarmRunner) sharedTools(ch board.Challenge, beeID string, role BeeRol
 	if sr.features.RequestBees {
 		tools = append(tools, &requestBeeTool{board: sr.board, challenge: ch.ID, beeID: beeID, role: string(role), logf: sr.logf})
 	}
+	if sr.features.Votes {
+		tools = append(tools, &recordVoteTool{board: sr.board, challenge: ch.ID, beeID: beeID, logf: sr.logf})
+	}
 	return tools
 }
 

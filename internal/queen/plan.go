@@ -68,6 +68,13 @@ type PlanRequest struct {
 	// Bounties are the bounties of the challenge that no bee took yet,
 	// strongest first.
 	Bounties []board.RankedSignal
+	// Votes is how the bees voted on the records of the challenge, most
+	// doubted first.
+	Votes []board.VoteCount
+	// Help is the help requests of the challenge that no bee answered, and
+	// Disputes the rebuttals their author never answered; oldest first.
+	Help     []board.ChatMessage
+	Disputes []board.Dispute
 }
 
 // PlanWithRoles is a plan with its lines.
@@ -229,6 +236,33 @@ func planUserPrompt(req PlanRequest) string {
 		sb.WriteString("\nUNCHECKED CONCLUSIONS (a bee says it found these and shows evidence; no other bee checked them. Send a bee to check one when the work rests on it):\n")
 		for _, u := range req.Unverified {
 			fmt.Fprintf(&sb, "- [%s] %s — %s (by %s)\n", u.ID, u.Title, u.Summary, u.CreatorBee)
+		}
+	}
+	if len(req.Votes) > 0 {
+		sb.WriteString("\nVOTES ON THE BOARD (bees that saw the evidence say of a record that it holds or that they doubt it; a lead several bees doubt should wait, or be sent at only to settle the doubt):\n")
+		for i, v := range req.Votes {
+			if i >= 20 {
+				break
+			}
+			fmt.Fprintf(&sb, "- [%s] %s (%s): %s\n", v.Record.ID, votedTitle(req, v.Record), v.Record.Kind, votesWord(v))
+		}
+	}
+	if len(req.Help) > 0 {
+		sb.WriteString("\nHELP NOBODY ANSWERED (a bee is stuck and asked the room; no bee replied. Answer it in your plan: send a bee that can, or name what it should try):\n")
+		for i, m := range req.Help {
+			if i >= 10 {
+				break
+			}
+			fmt.Fprintf(&sb, "- [%s] %s asks: %s\n", m.ID, m.AuthorBee, clipRunes(m.Body, 400))
+		}
+	}
+	if len(req.Disputes) > 0 {
+		sb.WriteString("\nDISPUTES NOBODY SETTLED (a bee said another's message is wrong; the author never answered. Send a bee to settle it, with evidence):\n")
+		for i, m := range req.Disputes {
+			if i >= 10 {
+				break
+			}
+			fmt.Fprintf(&sb, "- [%s] %s rebuts what %s said (msg %s): %s\n", m.Rebuttal.ID, m.Rebuttal.AuthorBee, m.Disputed, m.Rebuttal.ReplyTo, clipRunes(m.Rebuttal.Body, 400))
 		}
 	}
 	if len(req.Requests) > 0 {
@@ -580,4 +614,45 @@ func bountyRole(s board.RankedSignal, ch board.Challenge) string {
 		return payload.Role
 	}
 	return roleForChallenge(ch)
+}
+
+// votedTitle is the title of a record the bees voted on, or its id when the
+// record is not among those the request lists.
+func votedTitle(req PlanRequest, r board.RecordRef) string {
+	switch r.Kind {
+	case board.RecSignal:
+		for _, s := range req.Signals {
+			if s.ID == r.ID {
+				return s.Title
+			}
+		}
+	case board.RecFact:
+		for _, f := range req.Facts {
+			if f.ID == r.ID {
+				return f.Title
+			}
+		}
+	}
+	return "a record no longer on the board"
+}
+
+// votesWord is how the votes on one record stand, in the words the board
+// says them under the record, so that the queen and the bees read the same.
+func votesWord(v board.VoteCount) string {
+	var parts []string
+	if v.Questions > 0 {
+		parts = append(parts, beesWord(v.Questions, "doubt", "doubts")+" it")
+	}
+	if v.Confirms > 0 {
+		parts = append(parts, beesWord(v.Confirms, "confirm", "confirms")+" it")
+	}
+	return strings.Join(parts, ", ")
+}
+
+// beesWord is "N bees doubt" or "1 bee doubts".
+func beesWord(n int, plural, singular string) string {
+	if n == 1 {
+		return fmt.Sprintf("1 bee %s", singular)
+	}
+	return fmt.Sprintf("%d bees %s", n, plural)
 }
