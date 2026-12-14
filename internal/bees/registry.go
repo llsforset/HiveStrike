@@ -1,6 +1,8 @@
 package bees
 
 import (
+	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/llsforset/HiveStrike/internal/board"
@@ -37,6 +39,10 @@ var RoleRegistry = map[BeeRole]RoleSpec{
 
 func SelectRoleForSignal(ch board.Challenge, sig board.Signal) BeeRole {
 	switch sig.Kind {
+	case board.SigBounty:
+		// A bounty names the role that could prove it; one the swarm has
+		// not sends the bee as the track calls for.
+		return bountyRoleOf(sig.PayloadJSON, roleForTrack(ch))
 	case board.SigCredential, board.SigShellSession, board.SigInternalNet:
 		return RolePivot
 	case board.SigBinarySample, board.SigSourceRepo:
@@ -44,6 +50,11 @@ func SelectRoleForSignal(ch board.Challenge, sig board.Signal) BeeRole {
 	case board.SigAIAgentTarget:
 		return RolePsychRedTeam
 	}
+	return roleForTrack(ch)
+}
+
+// roleForTrack is the role a lead of no special kind sends its bee as.
+func roleForTrack(ch board.Challenge) BeeRole {
 	switch ch.Track {
 	case board.TrackBinary, board.TrackSource:
 		return RoleNeuroSym
@@ -54,4 +65,20 @@ func SelectRoleForSignal(ch board.Challenge, sig board.Signal) BeeRole {
 	default:
 		return RoleExploit
 	}
+}
+
+// bountyRoleOf reads the role a bounty asks for out of its payload. A bounty
+// that names no role the swarm has leaves the choice to the track.
+func bountyRoleOf(payloadJSON string, fallback BeeRole) BeeRole {
+	var payload struct {
+		Role string `json:"role"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
+		return fallback
+	}
+	switch r := BeeRole(strings.TrimSpace(payload.Role)); r {
+	case RoleExploit, RoleNeuroSym, RolePsychRedTeam, RolePivot:
+		return r
+	}
+	return fallback
 }

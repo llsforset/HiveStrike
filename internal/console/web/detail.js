@@ -264,9 +264,13 @@ window.makeDetailPages = function (k) {
       // 这条线索被试过的情况：几次、几只在上面、哪些做法失败过、上一只蜂说了什么。
       // 都是蜂写下的字，只经 textContent 放进来。
       if (kind === "signal" && r.tries) words.appendChild(triesLine(r.tries));
+      // 悬赏：一只蜂怀疑、自己证明不了的线索，写明它要哪种蜂来证明。角色名是引擎核对过的，
+      // 这里再查一次页面自己的词表；查不到的只说是悬赏。
+      if (kind === "signal" && r.kind === "bounty") words.appendChild(bountyLine(r.takes));
       row.appendChild(words);
       const side = el("div", "r-side");
       if (kind === "signal" && r.held_by) side.appendChild(el("span", "holder", "由 " + ROLE[r.held_by.split("_")[1]] + " 持有"));
+      else if (kind === "signal" && r.kind === "bounty") side.appendChild(el("span", null, r.resolved ? "已了结" : "无人认领"));
       else if (kind === "signal") side.appendChild(el("span", null, r.resolved ? "已了结" : "空闲"));
       side.appendChild(el("span", null, clock(r.at)));
       row.appendChild(side);
@@ -274,6 +278,12 @@ window.makeDetailPages = function (k) {
     }
     card.appendChild(box);
     root.appendChild(card);
+  }
+
+  // 一条悬赏写明它要的角色。引擎只送来蜂群里有的角色名；没有的话只说是悬赏。
+  function bountyLine(takes) {
+    const role = ROLE[takes];
+    return el("div", "r-sub r-bounty", role ? "悬赏 · 需要" + role : "悬赏 · 没有写需要哪种蜂");
   }
 
   // 一条线索被试过的情况，排成一行。没说过的部分不占位置。

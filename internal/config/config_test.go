@@ -272,3 +272,25 @@ func TestHowManyNotesABeeMayPostIsReadFromTheYAML(t *testing.T) {
 		t.Fatalf("rebuttals are switched off by name and the others stay on: %+v %v", cfg.Features, err)
 	}
 }
+
+// The bounty switch is named like the others, is on unless it is switched
+// off, and switching it off leaves the others alone.
+func TestTheBountySwitchIsReadFromTheEnvironment(t *testing.T) {
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("HIVESTRIKE_DISABLE", "BOUNTIES")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Features.Bounties || !cfg.Features.Verification || !cfg.Features.RequestBees {
+		t.Fatalf("bounties is off by its name and the others stay on: %+v", cfg.Features)
+	}
+	t.Setenv("HIVESTRIKE_DISABLE", "")
+	on, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !on.Features.Bounties {
+		t.Fatalf("bounties is on unless it is switched off: %+v", on.Features)
+	}
+}

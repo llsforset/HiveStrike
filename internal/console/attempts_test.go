@@ -122,3 +122,46 @@ type switchState struct {
 }
 
 func (s switchState) Switches() map[string]bool { return s.on }
+
+// A bounty on the page says which role it takes, and nothing else does: the
+// name is one of the roles of the swarm, read out of what a bee wrote by the
+// engine. A bounty that names a role the swarm has not takes none, and no
+// other kind of lead takes one.
+func TestABountyOnThePageSaysWhichRoleItTakes(t *testing.T) {
+	b := storyBoard(t)
+	ctx := context.Background()
+	sigs, err := b.SignalsOf(ctx, "web-01", time.Now())
+	if err != nil || len(sigs) == 0 {
+		t.Fatalf("the story has a lead: %v", err)
+	}
+	art := sigs[0].EvidenceArtifactID
+	for id, payload := range map[string]string{"takes_pivot": `{"role":"pivot"}`, "takes_none": `{"role":"wizard"}`} {
+		if _, err := b.EmitSignal(ctx, board.Signal{ChallengeID: "web-01", Kind: board.SigBounty, Title: "suspicion " + id, PayloadJSON: payload, PheromoneBase: 1, CreatorBee: "web-01_scout_1", EvidenceArtifactID: art}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, body := get(t, startConsole(t, b)+"/api/challenges/web-01")
+	var d struct {
+		Signals []struct {
+			ID    string `json:"id"`
+			Kind  string `json:"kind"`
+			Takes string `json:"takes"`
+		} `json:"signals"`
+	}
+	if err := json.Unmarshal([]byte(body), &d); err != nil {
+		t.Fatalf("the detail must be JSON: %v %s", err, body)
+	}
+	count := 0
+	var takes string
+	for _, s := range d.Signals {
+		if s.Takes != "" {
+			count++
+			takes = s.Takes
+		}
+	}
+	// Two bounties were written: one names a role of the swarm, one does
+	// not. Only the first says what it takes.
+	if count != 1 || takes != "pivot" {
+		t.Fatalf("one bounty of the two names a role the swarm has: %d leads take a role, %q", count, takes)
+	}
+}

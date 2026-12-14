@@ -591,3 +591,110 @@ func TestAModelPlanIsToldOfUncheckedConclusions(t *testing.T) {
 		t.Fatalf("the question tells the model of the unchecked conclusion: %q", prompt)
 	}
 }
+
+// A bounty no bee took is a direction the queen may send a bee in. The
+// model is told of the unclaimed bounties with the plan, and a plan made by
+// rule sends a bee towards the strongest one when the challenge has room.
+func TestUnclaimedBountiesAreDirectionsForTheQueen(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	art, err := b.AddArtifact(ctx, board.Artifact{ChallengeID: "c1", Kind: "command_output", FilePath: t.TempDir() + "/b.log", SHA256: "00", SizeBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bounty, err := b.EmitSignal(ctx, board.Signal{ChallengeID: "c1", Kind: board.SigBounty, Title: "the reset token looks predictable", PayloadJSON: `{"role":"neuro_sym"}`, PheromoneBase: 2, CreatorBee: "bee_a", EvidenceArtifactID: art})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The rule plan, with autonomy on: a line towards each open lead, the
+	// bounty among them, and its line names the role the bounty asks for.
+	q := New(b, nil, &capturingSpawner{}, QueenConfig{MaxBeesPerChallenge: 3})
+	q.SetAutonomy(true)
+	q.SetPlanner(NewModelPlanner(&planModel{err: errors.New("503 upstream")}))
+	q.SetBounties(true)
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	_, roles, err := b.LatestPlan(ctx, "c1")
+	if err != nil || len(roles) != 2 {
+		t.Fatalf("one line for the open lead and one for the bounty: %v %+v", err, roles)
+	}
+	var line *board.PlanRole
+	for i := range roles {
+		if roles[i].Focus == "the reset token looks predictable" {
+			line = &roles[i]
+		}
+	}
+	if line == nil || line.Role != RoleNeuroSym || line.Signal != "" || !strings.Contains(line.Goal, bounty) {
+		t.Fatalf("the bounty is a direction: the line names the role it asks for, the lead, and holds it for nobody: %+v", roles)
+	}
+	// The model is told of the bounties apart from the other leads.
+	q2 := New(openBountyBoard(t, art), nil, &capturingSpawner{}, QueenConfig{MaxBeesPerChallenge: 3})
+	planner := NewModelPlanner(&planModel{text: `{"rationale":"x","roles":[{"role":"exploit","count":1,"goal":"a"}]}`})
+	q2.SetPlanner(planner)
+	q2.SetBounties(true)
+	if err := q2.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if prompt := planner.lastPrompt(); !strings.Contains(prompt, "UNCLAIMED BOUNTIES") || !strings.Contains(prompt, "the reset token looks predictable") {
+		t.Fatalf("the question tells the model of the unclaimed bounties: %q", prompt)
+	}
+}
+
+// openBountyBoard is a swarm challenge with one unclaimed bounty on it.
+func openBountyBoard(t *testing.T, art string) *board.Board {
+	t.Helper()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	if _, err := b.EmitSignal(context.Background(), board.Signal{ChallengeID: "c1", Kind: board.SigBounty, Title: "the reset token looks predictable", PayloadJSON: `{"role":"neuro_sym"}`, PheromoneBase: 2, CreatorBee: "bee_a", EvidenceArtifactID: art}); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// With the bounty switch off a bounty is a lead like any other for the queen:
+// it is not put to the model apart from the others, and no line of the rule
+// plan is made for it as a bounty.
+func TestWithTheBountySwitchOffTheQueenPlansAsIfThereWereNone(t *testing.T) {
+	ctx := context.Background()
+	b := openBountyBoard(t, "")
+	// The rule plan under autonomy names a direction for each open lead; a
+	// bounty among them would be sent at with the role it asks for, were the
+	// switch on. Off, its line is the one any lead gets.
+	// Under autonomy each open lead is a direction; that is where a bounty
+	// would be made a direction with the role it asks for, were the switch
+	// on.
+	q := New(b, nil, &capturingSpawner{}, QueenConfig{MaxBeesPerChallenge: 3})
+	q.SetAutonomy(true)
+	q.SetPlanner(NewModelPlanner(&planModel{err: errors.New("503 upstream")}))
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	_, roles, err := b.LatestPlan(ctx, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line *board.PlanRole
+	for i := range roles {
+		if roles[i].Focus == "the reset token looks predictable" {
+			line = &roles[i]
+		}
+	}
+	if line == nil {
+		t.Fatalf("the bounty is a lead the plan sends a bee towards: %+v", roles)
+	}
+	if line.Role != RoleExploit || strings.Contains(line.Goal, "bounty no bee took") {
+		t.Fatalf("with the switch off the bounty is a lead like any other, sent at with the role its track calls for: %+v", line)
+	}
+	// The model is not told of bounties apart from the other leads.
+	q2 := New(openBountyBoard(t, ""), nil, &capturingSpawner{}, QueenConfig{MaxBeesPerChallenge: 3})
+	planner := NewModelPlanner(&planModel{text: `{"rationale":"x","roles":[{"role":"exploit","count":1,"goal":"a"}]}`})
+	q2.SetPlanner(planner)
+	if err := q2.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if prompt := planner.lastPrompt(); strings.Contains(prompt, "UNCLAIMED BOUNTIES") {
+		t.Fatalf("with the switch off the model is not asked about bounties: %q", prompt)
+	}
+}

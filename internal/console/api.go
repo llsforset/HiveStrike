@@ -321,6 +321,10 @@ type signalView struct {
 	HeldBy string `json:"held_by,omitempty"`
 	// Tries is how the lead was tried. It is left out when it never was.
 	Tries *triesView `json:"tries,omitempty"`
+	// Takes is the role a bounty says could prove it, as one of the roles
+	// of the swarm. The engine reads it out of what a bee wrote and keeps
+	// only a name it knows; it is left out for any other lead.
+	Takes string `json:"takes,omitempty"`
 }
 
 // triesView is how a lead was tried, as the page shows it.
@@ -507,6 +511,8 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 			Weight: s.EffectiveWeight, Resolved: s.Resolved, Creator: s.CreatorBee, Artifact: s.EvidenceArtifactID,
 			At: s.CreatedAt.Unix(), HeldBy: holders[s.ID],
 		}
+		// What role a bounty takes, when it names one of the swarm.
+		sv.Takes = board.BountyTakes(string(s.Kind), s.PayloadJSON)
 		// How the lead was tried, when it was. What was said of how it went
 		// was written by a bee, so a flag is taken out of it.
 		if h, err := c.board.SignalHistory(ctx, s.ID); err != nil {

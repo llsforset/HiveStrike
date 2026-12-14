@@ -474,6 +474,8 @@ func Wire(opts Options) (*App, error) {
 	a.queen.SetRequestBees(cfg.Features.RequestBees)
 	// A conclusion no other bee checked may be checked by a bee of its own.
 	a.queen.SetVerification(cfg.Features.Verification)
+	// A bounty no bee took is a direction for the queen's next plan.
+	a.queen.SetBounties(cfg.Features.Bounties)
 	a.queen.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
 	if a.coord != nil {
 		// No bee is sent at a challenge before its target is started. The

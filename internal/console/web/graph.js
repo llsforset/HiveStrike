@@ -43,8 +43,10 @@ window.makeGraphPage = function (k) {
                  sub: flat(d.summary, 200) + (when ? "  ·  " + when : ""), tip: (d.summary || "") + "\n证据原件 " + (d.artifact || "无") };
       case "signal": {
         const tried = d.tried ? "  ·  " + triedText(d.tried) : "";
+        // 悬赏：副标题写明它要的角色。角色名是引擎核对过的，页面再查一次自己的词表。
+        const takes = d.kind === "bounty" && ROLE[d.takes] ? "需要" + ROLE[d.takes] + "  ·  " : "";
         return { kind: "线索 · " + (SIG_KIND[d.kind] || d.kind || "其他"),
-                 sub: (d.creator ? "由 " + shortBee(d.creator) + " 写下" : "") + (when ? "  ·  " + when : "") + tried, tip: n.label + "\n证据原件 " + (d.artifact || "无") + (tried ? "\n" + triedText(d.tried) : "") };
+                 sub: takes + (d.creator ? "由 " + shortBee(d.creator) + " 写下" : "") + (when ? "  ·  " + when : "") + tried, tip: n.label + "\n证据原件 " + (d.artifact || "无") + (tried ? "\n" + triedText(d.tried) : "") };
       }
       case "dead":
         return { kind: "✕ 死路", sub: flat(d.summary, 200), tip: d.summary || "" };
@@ -320,6 +322,8 @@ window.makeGraphPage = function (k) {
       row("证据原件", d.artifact);
       row("写下的蜂", d.creator);
       if (n.kind === "signal") row("线索种类", SIG_KIND[d.kind] || d.kind);
+      // 悬赏要的角色：引擎只送来蜂群里有的角色名。
+      if (n.kind === "signal" && d.kind === "bounty") row("需要的蜂", ROLE[d.takes] || "没有写");
       if (n.kind === "signal" && d.tried) row("被试过", triedText(d.tried));
     }
     if (n.kind === "dead") {

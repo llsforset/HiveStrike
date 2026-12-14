@@ -66,10 +66,14 @@ type Features struct {
 	// other bee checked, when the challenge has room for one. Without it
 	// conclusions are checked only by the bees that build on them.
 	Verification bool `yaml:"verification"`
+	// Bounties makes an unclaimed bounty — a lead a bee suspected and could
+	// not prove, with the role that could prove it — a direction for the
+	// queen's next plan. Without it a bounty stays a lead any bee may take.
+	Bounties bool `yaml:"bounties"`
 }
 
 func DefaultFeatures() Features {
-	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true, Verification: true}
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true, Verification: true, Bounties: true}
 }
 
 type Config struct {
@@ -225,6 +229,8 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.RequestBees = false
 			case "verification":
 				cfg.Features.Verification = false
+			case "bounties":
+				cfg.Features.Bounties = false
 			}
 		}
 	}

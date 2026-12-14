@@ -237,7 +237,8 @@ func (b *Board) Graph(ctx context.Context) (*Graph, error) {
 	}
 	for _, r := range signals {
 		at := when(r.chal, artifactOr(r.artifact, artifactNS, r.created*1e9))
-		add(NodeSignal, r.id, r.chal, r.label, at, graphRecordDetail{Kind: r.kind, Artifact: r.artifact, Creator: r.creator, Tried: tried[r.id]})
+		add(NodeSignal, r.id, r.chal, r.label, at, graphRecordDetail{Kind: r.kind, Artifact: r.artifact, Creator: r.creator, Tried: tried[r.id],
+			Takes: BountyTakes(r.kind, r.summary)})
 	}
 	for _, r := range deads {
 		add(NodeDead, r.id, r.chal, r.label, when(r.chal, r.created*1e9), graphRecordDetail{Summary: r.summary, Creator: r.creator})
@@ -474,6 +475,10 @@ type graphRecordDetail struct {
 	// Tried says how a lead was tried, when it was: counts and nothing of
 	// what a bee said, which stays on the page of the challenge.
 	Tried *graphTried `json:"tried,omitempty"`
+	// Takes is the role a bounty says could prove it, when that is one of
+	// the roles of the swarm. What a bee wrote is read by the engine; the
+	// page only gets a name it knows.
+	Takes string `json:"takes,omitempty"`
 }
 
 // graphTried is how a lead was tried, as the graph of the board tells it.

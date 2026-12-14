@@ -65,6 +65,9 @@ type PlanRequest struct {
 	// Unverified are the conclusions of the challenge that no other bee
 	// checked yet, oldest first, at most three.
 	Unverified []board.Fact
+	// Bounties are the bounties of the challenge that no bee took yet,
+	// strongest first.
+	Bounties []board.RankedSignal
 }
 
 // PlanWithRoles is a plan with its lines.
@@ -214,6 +217,12 @@ func planUserPrompt(req PlanRequest) string {
 		sb.WriteString("\nPrevious plan and how it stands:\n")
 		for _, r := range req.Previous.Roles {
 			fmt.Fprintf(&sb, "- %s x%d at %s: %s\n", r.Role, r.Count, orEmpty(r.Signal, "any lead"), r.Goal)
+		}
+	}
+	if len(req.Bounties) > 0 {
+		sb.WriteString("\nUNCLAIMED BOUNTIES (a bee suspects this and could not prove it; it says which role could. They are directions you may send a bee in):\n")
+		for _, u := range req.Bounties {
+			fmt.Fprintf(&sb, "- [%s] %s — takes %s (by %s)\n", u.ID, u.Title, bountyRole(u, req.Challenge), u.CreatorBee)
 		}
 	}
 	if len(req.Unverified) > 0 {
@@ -453,6 +462,14 @@ func RulePlanWith(req PlanRequest, why string, autonomy bool) *PlanWithRoles {
 	for i, r := range p.Roles {
 		s := req.Signals[i]
 		roles[i] = board.PlanRole{Role: r.Role, Count: 1, Focus: s.Title, Goal: fmt.Sprintf("Answer the lead %q: %s", s.Title, clipRunes(s.PayloadJSON, 200))}
+		// A bounty is a direction with the role it asks for, and names its
+		// lead: the bee that goes may take the bounty itself. Only while
+		// bounties are directions for the queen; with the switch off a
+		// bounty is a lead like any other.
+		if s.Kind == board.SigBounty && len(req.Bounties) > 0 {
+			roles[i] = board.PlanRole{Role: bountyRole(s, req.Challenge), Count: 1, Focus: s.Title,
+				Goal: fmt.Sprintf("Prove or refute the suspicion %q (%s), a bounty no bee took: %s", s.Title, s.ID, clipRunes(s.PayloadJSON, 200))}
+		}
 	}
 	p.Roles = roles
 	division := make([]string, len(roles))
@@ -551,3 +568,16 @@ func withVerification(plan *PlanWithRoles, req PlanRequest) *PlanWithRoles {
 // checkGoalPrefix starts the goal of a line that sends a bee to check a
 // conclusion, and is how such a line is told apart.
 const checkGoalPrefix = "CHECK THE CONCLUSION "
+
+// bountyRole is the role a bounty says could prove it, when the swarm has
+// that role; else the role the challenge's track calls for.
+func bountyRole(s board.RankedSignal, ch board.Challenge) string {
+	var payload struct {
+		Role string `json:"role"`
+	}
+	_ = json.Unmarshal([]byte(s.PayloadJSON), &payload)
+	if rePlanRole[payload.Role] {
+		return payload.Role
+	}
+	return roleForChallenge(ch)
+}

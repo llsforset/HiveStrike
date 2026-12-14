@@ -558,7 +558,13 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		if i >= 25 {
 			break
 		}
-		fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, s.Title, s.PayloadJSON)
+		if s.Kind == SigBounty {
+			// A bounty says what role could prove it, in words a bee reads
+			// at once; the payload stays for whoever wants it.
+			fmt.Fprintf(&sb, "- [%s][w=%.2f][bounty] %s takes a %s bee payload=%s\n", s.ID, s.EffectiveWeight, s.Title, bountyRoleName(s.PayloadJSON), s.PayloadJSON)
+		} else {
+			fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, s.Title, s.PayloadJSON)
+		}
 		sb.WriteString(b.triesLine(ctx, s.ID))
 	}
 

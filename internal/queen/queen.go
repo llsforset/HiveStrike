@@ -74,7 +74,14 @@ type Queen struct {
 	// verification says the queen sends a bee to check a conclusion no other
 	// bee checked.
 	verification bool
+	// bounties says the unclaimed bounties of a challenge are put to the
+	// queen as directions.
+	bounties bool
 }
+
+// SetBounties says whether the unclaimed bounties of a challenge are put to
+// the queen as directions.
+func (q *Queen) SetBounties(on bool) { q.bounties = on }
 
 // SetVerification says whether the queen sends a bee to check what another
 // bee concluded.
@@ -539,6 +546,9 @@ func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDec
 	}
 	if q.requestBees {
 		req.Requests, _ = q.board.OpenBeeRequests(ctx, c.ID)
+	}
+	if q.bounties {
+		req.Bounties, _ = q.board.OpenBounties(ctx, c.ID)
 	}
 	if q.verification {
 		if unchecked, err := q.board.UnverifiedConclusions(ctx, c.ID); err == nil && len(unchecked) > maxUnchecked {
