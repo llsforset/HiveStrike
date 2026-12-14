@@ -194,6 +194,31 @@ func (b *Board) SetStatus(ctx context.Context, id string, status ChallengeStatus
 	return nil
 }
 
+// SetTargetEndpoints writes the addresses of a challenge's target: what a
+// range answered when it started the target, and nothing when the target
+// was closed. Only that column is written, and only when it changed, so a
+// target that stays where it was does not bump the board version under the
+// bees that read it.
+func (b *Board) SetTargetEndpoints(ctx context.Context, id string, endpoints []string) error {
+	if endpoints == nil {
+		endpoints = []string{}
+	}
+	raw, err := json.Marshal(endpoints)
+	if err != nil {
+		return err
+	}
+	res, err := b.db.ExecContext(ctx, `UPDATE challenges SET target_endpoints_json = ?, updated_at = ? WHERE id = ? AND target_endpoints_json IS NOT ?`,
+		string(raw), time.Now().Unix(), id, string(raw))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	b.bumpVersion(ctx, id)
+	return nil
+}
+
 func (b *Board) SetClassification(ctx context.Context, id string, track Track, diff Difficulty) error {
 	_, err := b.db.ExecContext(ctx, `UPDATE challenges SET track = ?, difficulty = ?, updated_at = ? WHERE id = ?`, string(track), string(diff), time.Now().Unix(), id)
 	if err == nil {

@@ -157,3 +157,46 @@ func TestUpsertDoesNotClobberRuntimeState(t *testing.T) {
 		t.Fatalf("runtime state clobbered: %+v", got)
 	}
 }
+
+// A range answers a challenge's addresses when it starts the target, and
+// takes them back when the target is closed. Only that column moves: the
+// status, the clocks and the version are the engine's.
+func TestSetTargetEndpointsMovesOnlyThatColumn(t *testing.T) {
+	ctx := context.Background()
+	b := openEmptyBoard(t)
+	if err := b.UpsertChallenge(ctx, Challenge{ID: "c01", Title: "t", Status: StatusSwarm}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	_ = b.SetActiveElapsed(ctx, "c01", 77)
+	before, _ := b.GetChallenge(ctx, "c01")
+
+	if err := b.SetTargetEndpoints(ctx, "c01", []string{"10.0.1.5:8080"}); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	got, _ := b.GetChallenge(ctx, "c01")
+	if len(got.TargetEndpoints) != 1 || got.TargetEndpoints[0] != "10.0.1.5:8080" {
+		t.Fatalf("endpoints not written: %+v", got.TargetEndpoints)
+	}
+	if got.Status != StatusSwarm || got.ActiveElapsedSec != 77 || got.BoardVersion != before.BoardVersion+1 {
+		t.Fatalf("status=%s active=%d version=%d (was %d): only the endpoints and the version may move",
+			got.Status, got.ActiveElapsedSec, got.BoardVersion, before.BoardVersion)
+	}
+
+	// Writing the same addresses again is not a change.
+	if err := b.SetTargetEndpoints(ctx, "c01", []string{"10.0.1.5:8080"}); err != nil {
+		t.Fatalf("set again: %v", err)
+	}
+	again, _ := b.GetChallenge(ctx, "c01")
+	if again.BoardVersion != got.BoardVersion {
+		t.Fatalf("the same addresses must not bump the version: %d then %d", got.BoardVersion, again.BoardVersion)
+	}
+
+	// A closed target has no address. A nil list is an empty one.
+	if err := b.SetTargetEndpoints(ctx, "c01", nil); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	closed, _ := b.GetChallenge(ctx, "c01")
+	if closed.TargetEndpoints == nil || len(closed.TargetEndpoints) != 0 {
+		t.Fatalf("a closed target must hold an empty list, not nil: %+v", closed.TargetEndpoints)
+	}
+}

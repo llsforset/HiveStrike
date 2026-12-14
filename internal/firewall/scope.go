@@ -14,13 +14,18 @@ import (
 type DenialFunc func(kind, host, detail string)
 
 type Scope struct {
-	mu        sync.RWMutex
-	hosts     map[string]struct{}
-	denyHosts map[string]struct{}
-	cidrs     []*net.IPNet
-	denyCIDRs []*net.IPNet
-	protected []string
-	onDeny    DenialFunc
+	mu    sync.RWMutex
+	hosts map[string]struct{}
+	// challengeHosts holds the addresses a range handed to each challenge,
+	// by challenge id. They are set as a whole and taken back as a whole,
+	// because a range gives an address to a challenge only between the
+	// start and the stop of its target.
+	challengeHosts map[string]map[string]struct{}
+	denyHosts      map[string]struct{}
+	cidrs          []*net.IPNet
+	denyCIDRs      []*net.IPNet
+	protected      []string
+	onDeny         DenialFunc
 
 	dnsMu    sync.Mutex
 	dnsCache map[string]dnsEntry
@@ -33,9 +38,10 @@ type dnsEntry struct {
 
 func NewScope(allowedHosts []string, allowedCIDRs []string) (*Scope, error) {
 	s := &Scope{
-		hosts:     make(map[string]struct{}),
-		denyHosts: make(map[string]struct{}),
-		dnsCache:  make(map[string]dnsEntry),
+		hosts:          make(map[string]struct{}),
+		challengeHosts: make(map[string]map[string]struct{}),
+		denyHosts:      make(map[string]struct{}),
+		dnsCache:       make(map[string]dnsEntry),
 	}
 	if err := s.Add(allowedHosts, allowedCIDRs); err != nil {
 		return nil, err
@@ -159,7 +165,10 @@ func (s *Scope) prepare(host string, ips []net.IP) (string, []net.IP) {
 	}
 	s.mu.RLock()
 	_, denied := s.denyHosts[host]
-	_, listed := s.hosts[host]
+	listed := s.hosts[host] != struct{}{}
+	if !denied && !listed {
+		listed = s.challengeHoldsLocked(host)
+	}
 	s.mu.RUnlock()
 	if denied || listed {
 		return host, nil
@@ -185,6 +194,9 @@ func (s *Scope) allowDialLocked(host string, ips []net.IP) bool {
 		}
 	}
 	if _, ok := s.hosts[host]; ok {
+		return true
+	}
+	if s.challengeHoldsLocked(host) {
 		return true
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -268,4 +280,39 @@ func joinIPs(ips []net.IP) string {
 		parts = append(parts, ip.String())
 	}
 	return strings.Join(parts, ",")
+}
+
+// SetChallengeHosts makes hosts the addresses challenge id may reach, and
+// takes back the ones it held before. An empty or nil list closes the
+// challenge: none of its addresses is reachable until it is set again.
+//
+// A denial is not undone by it: the platform and the model endpoints are
+// denied below in allowDialLocked, whatever a challenge holds.
+func (s *Scope) SetChallengeHosts(challengeID string, hosts []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.challengeHosts, challengeID)
+	if len(hosts) == 0 {
+		return
+	}
+	set := make(map[string]struct{}, len(hosts))
+	for _, h := range hosts {
+		if h = normalizeHost(h); h != "" {
+			set[h] = struct{}{}
+		}
+	}
+	if len(set) > 0 {
+		s.challengeHosts[challengeID] = set
+	}
+}
+
+// challengeHoldsLocked reports whether any challenge holds host. The caller
+// holds the lock, for reading or for writing.
+func (s *Scope) challengeHoldsLocked(host string) bool {
+	for _, set := range s.challengeHosts {
+		if _, ok := set[host]; ok {
+			return true
+		}
+	}
+	return false
 }

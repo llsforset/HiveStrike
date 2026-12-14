@@ -1,0 +1,326 @@
+package arena
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/llsforset/HiveStrike/internal/board"
+)
+
+// These tests hold the coordinator to the rules every range with a
+// lifecycle needs: a target is started before anything works on its
+// challenge, no more targets run than the range allows, a target is closed
+// when its challenge is done, and what the engine believes is set right by
+// the range's list.
+
+// coordinatorFixture is a coordinator over a stub range and a fresh board.
+// hosts records what the coordinator asked to be reachable, per challenge.
+type coordinatorFixture struct {
+	r     *stubRange
+	b     *board.Board
+	c     *Coordinator
+	hosts map[string][]string
+}
+
+func newFixture(t *testing.T, max int) *coordinatorFixture {
+	t.Helper()
+	f := &coordinatorFixture{r: newStubRange(max), hosts: map[string][]string{}}
+	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	if err != nil {
+		t.Fatalf("open board: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	f.b = b
+	f.c = NewCoordinator(f.r, b)
+	f.c.Wait = time.Millisecond
+	f.c.SetHosts = func(id string, hosts []string) { f.hosts[id] = hosts }
+	return f
+}
+
+// sync brings the challenge list onto the board, as the engine does before
+// the first decision.
+func (f *coordinatorFixture) bringUp(t *testing.T) {
+	t.Helper()
+	if err := f.c.Sync(context.Background()); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+}
+
+// A challenge is started before anything works on it, and what the start
+// answered is where its bees may go.
+func TestAChallengeIsStartedBeforeItIsWorkedOn(t *testing.T) {
+	f := newFixture(t, 3)
+	f.r.add("c1")
+	f.bringUp(t)
+	want := "10.0.0.1"
+	if got := f.hosts["c1"]; len(got) != 0 {
+		t.Fatalf("before a start none of the challenge's addresses may be reachable, got %v", got)
+	}
+	addrs, err := f.c.EnsureStarted(context.Background(), "c1")
+	if err != nil || len(addrs) != 1 || addrs[0] != want+":80" {
+		t.Fatalf("start: %v %v", addrs, err)
+	}
+	if starts, _, _ := f.r.counters(); starts != 1 {
+		t.Fatalf("one start call, got %d", starts)
+	}
+	if got := f.hosts["c1"]; len(got) != 1 || got[0] != want {
+		t.Fatalf("after the start its address must be reachable, got %v", got)
+	}
+	// A challenge that runs is started again by no one: the call is
+	// idempotent on the range, but it is a call to a scoring platform.
+	if _, err := f.c.EnsureStarted(context.Background(), "c1"); err != nil {
+		t.Fatalf("second start: %v", err)
+	}
+	if starts, _, _ := f.r.counters(); starts != 1 {
+		t.Fatalf("a running challenge must not be started again, starts=%d", starts)
+	}
+}
+
+// No more targets run at once than the range allows. The rest wait.
+func TestNoMoreTargetsRunThanTheRangeAllows(t *testing.T) {
+	f := newFixture(t, 2)
+	for _, id := range []string{"c1", "c2", "c3"} {
+		f.r.add(id)
+	}
+	f.bringUp(t)
+	for _, id := range []string{"c1", "c2"} {
+		if _, err := f.c.EnsureStarted(context.Background(), id); err != nil {
+			t.Fatalf("start %s: %v", id, err)
+		}
+	}
+	if _, err := f.c.EnsureStarted(context.Background(), "c3"); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("the third start must wait for a slot, got %v", err)
+	}
+	if err := f.c.Release(context.Background(), "c1"); err != nil {
+		t.Fatalf("release c1: %v", err)
+	}
+	if _, err := f.c.EnsureStarted(context.Background(), "c3"); err != nil {
+		t.Fatalf("after a release the waiting challenge must start: %v", err)
+	}
+	if _, stops, _ := f.r.counters(); stops != 1 {
+		t.Fatalf("the released challenge's target must be closed, stops=%d", stops)
+	}
+	if got := f.hosts["c1"]; len(got) != 0 {
+		t.Fatalf("a released challenge has no reachable address, got %v", got)
+	}
+}
+
+// A bee reads where the target is from the board, so the addresses a start
+// answered must be on the board as the bee uses them, port included.
+func TestAStartedChallengeCarriesItsAddressesOnTheBoard(t *testing.T) {
+	f := newFixture(t, 3)
+	f.r.add("c1")
+	f.bringUp(t)
+	if _, err := f.c.EnsureStarted(context.Background(), "c1"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	ch, err := f.b.GetChallenge(context.Background(), "c1")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if len(ch.TargetEndpoints) != 1 || ch.TargetEndpoints[0] != f.r.addr("c1") {
+		t.Fatalf("the board must hold the address the range answered, got %v want %s", ch.TargetEndpoints, f.r.addr("c1"))
+	}
+	if err := f.c.Release(context.Background(), "c1"); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	ch, _ = f.b.GetChallenge(context.Background(), "c1")
+	if len(ch.TargetEndpoints) != 0 {
+		t.Fatalf("a closed target has no address on the board, got %v", ch.TargetEndpoints)
+	}
+}
+
+// A start that the range did not answer is made again later on its own. A
+// hosted run has nobody to restart it by hand.
+func TestAStartThatFailedIsTriedAgainLater(t *testing.T) {
+	f := newFixture(t, 3)
+	f.r.add("c1")
+	f.bringUp(t)
+	f.r.failNext["start"] = ErrRangeDown
+	if _, err := f.c.EnsureStarted(context.Background(), "c1"); !errors.Is(err, ErrRangeDown) {
+		t.Fatalf("a start that failed must report why: %v", err)
+	}
+	// Before its next attempt the same error is answered and nothing is
+	// called: a retry on every tick would be a storm against the range.
+	if _, err := f.c.EnsureStarted(context.Background(), "c1"); !errors.Is(err, ErrRangeDown) {
+		t.Fatalf("before the wait is over the same error is answered: %v", err)
+	}
+	if starts, _, _ := f.r.counters(); starts != 1 {
+		t.Fatalf("one start call so far, got %d", starts)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := f.c.Flush(context.Background()); err != nil {
+		t.Fatalf("flush must start what waited: %v", err)
+	}
+	if starts, _, _ := f.r.counters(); starts != 2 {
+		t.Fatalf("the start must be made again, starts=%d", starts)
+	}
+	if got := f.hosts["c1"]; len(got) != 1 {
+		t.Fatalf("and its address must be reachable, got %v", got)
+	}
+}
+
+// A process that was restarted finds the targets it left running on the
+// range's list. It takes them over and starts none of them again, and it
+// holds no more than the range allows.
+func TestARestartedProcessTakesOverTheTargetsItLeftRunning(t *testing.T) {
+	f := newFixture(t, 2)
+	for _, id := range []string{"c1", "c2", "c3"} {
+		f.r.add(id)
+	}
+	// The earlier process started two targets and then died.
+	_, _ = f.r.StartChallenge(context.Background(), "c1")
+	_, _ = f.r.StartChallenge(context.Background(), "c2")
+	beforeStarts, _, _ := f.r.counters()
+
+	f.bringUp(t)
+	started, _ := f.c.Started()
+	if len(started) != 2 {
+		t.Fatalf("the two running targets must be taken over, started=%v", started)
+	}
+	if len(f.hosts["c1"]) != 1 || len(f.hosts["c2"]) != 1 {
+		t.Fatalf("a target found running must be reachable at once: %v", f.hosts)
+	}
+	if starts, _, _ := f.r.counters(); starts != beforeStarts {
+		t.Fatalf("nothing may be started on a sync, starts=%d", starts)
+	}
+	// Both slots are taken by the targets that were found.
+	if _, err := f.c.EnsureStarted(context.Background(), "c3"); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("the third challenge must wait: %v", err)
+	}
+	addrs, err := f.c.EnsureStarted(context.Background(), "c1")
+	if err != nil || len(addrs) != 1 {
+		t.Fatalf("a target found running answers its address: %v %v", addrs, err)
+	}
+	if starts, _, _ := f.r.counters(); starts != beforeStarts {
+		t.Fatalf("a target found running must not be started again, starts=%d", starts)
+	}
+}
+
+// A close that the range did not answer is made again later, and until it
+// succeeds the challenge keeps its slot: the range may still be running the
+// target, and starting another in its place would exceed the range's limit.
+func TestAFailedCloseIsRetriedAndKeepsTheSlot(t *testing.T) {
+	f := newFixture(t, 1)
+	f.r.add("c1")
+	f.r.add("c2")
+	f.bringUp(t)
+	if _, err := f.c.EnsureStarted(context.Background(), "c1"); err != nil {
+		t.Fatalf("start c1: %v", err)
+	}
+	f.r.failNext["stop"] = ErrRangeDown
+	if err := f.c.Release(context.Background(), "c1"); !errors.Is(err, ErrRangeDown) {
+		t.Fatalf("a close that failed must report why: %v", err)
+	}
+	if _, err := f.c.EnsureStarted(context.Background(), "c2"); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("a target that could not be closed still holds its slot: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := f.c.Flush(context.Background()); err != nil {
+		t.Fatalf("flush must close what waited: %v", err)
+	}
+	if starts, stops, _ := f.r.counters(); stops != 2 {
+		t.Fatalf("the close must be made again, stops=%d starts=%d", stops, starts)
+	}
+	if _, err := f.c.EnsureStarted(context.Background(), "c2"); err != nil {
+		t.Fatalf("once the target is closed its slot is free: %v", err)
+	}
+	if got := f.hosts["c1"]; len(got) != 0 {
+		t.Fatalf("a closed target has no reachable address, got %v", got)
+	}
+}
+
+// A start may be answered before the target has an address. The challenge is
+// then started and holds its slot, and the next sync brings its address:
+// nothing is started again.
+func TestAStartThatGaveNoAddressWaitsForTheList(t *testing.T) {
+	f := newFixture(t, 1)
+	f.r.add("c1")
+	c1 := f.r.chals["c1"]
+	c1.addr = nil
+	f.bringUp(t)
+	if addrs, err := f.c.EnsureStarted(context.Background(), "c1"); err != nil || len(addrs) != 0 {
+		t.Fatalf("a start with no address yet is no failure: %v %v", addrs, err)
+	}
+	if started, _ := f.c.Started(); len(started) != 1 {
+		t.Fatalf("the challenge holds a slot from the moment the range started it: %v", started)
+	}
+	if len(f.hosts["c1"]) != 0 {
+		t.Fatalf("and nothing of it is reachable yet: %v", f.hosts["c1"])
+	}
+	// The target comes up and the list says where it is.
+	f.r.mu.Lock()
+	c1.addr = []string{"10.0.0.9:443"}
+	f.r.mu.Unlock()
+	if err := f.c.Sync(context.Background()); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if got := f.hosts["c1"]; len(got) != 1 || got[0] != "10.0.0.9" {
+		t.Fatalf("the address from the list must be reachable: %v", got)
+	}
+	ch, _ := f.b.GetChallenge(context.Background(), "c1")
+	if len(ch.TargetEndpoints) != 1 || ch.TargetEndpoints[0] != "10.0.0.9:443" {
+		t.Fatalf("and on the board: %v", ch.TargetEndpoints)
+	}
+}
+
+// When the range says the scoring task has ended, the coordinator remembers
+// it: the engine ends the run cleanly instead of asking a dead task forever.
+func TestAnEndedTaskIsRemembered(t *testing.T) {
+	f := newFixture(t, 3)
+	f.r.add("c1")
+	f.bringUp(t)
+	if f.c.Over() {
+		t.Fatal("a task that answered the list is not over")
+	}
+	f.r.listErr = fmt.Errorf("%w: the task ran out of time", ErrTaskOver)
+	if err := f.c.Sync(context.Background()); !errors.Is(err, ErrTaskOver) {
+		t.Fatalf("sync must report what the range said: %v", err)
+	}
+	if !f.c.Over() {
+		t.Fatal("an ended task must be remembered")
+	}
+}
+
+// A token the range does not know is not the end of the task: nothing was
+// ever scored. The start-up check refuses on it.
+func TestAnUnknownTokenIsNotAnEndedTask(t *testing.T) {
+	f := newFixture(t, 3)
+	f.r.add("c1")
+	f.r.listErr = ErrNoTask
+	if err := f.c.Sync(context.Background()); !errors.Is(err, ErrNoTask) {
+		t.Fatalf("sync must report the token: %v", err)
+	}
+	if f.c.Over() {
+		t.Fatal("an unknown token is not an ended task")
+	}
+}
+
+// A range that has no lifecycle is left alone: its list carries the
+// addresses, and nothing is ever started or closed for it.
+func TestARangeWithoutALifecycleIsLeftAlone(t *testing.T) {
+	f := newFixture(t, 0)
+	c1 := f.r.add("c1")
+	c1.info.Endpoints = []string{"10.0.0.7:80"}
+	c1.info.State = ChRunning
+	// The range says it has no lifecycle.
+	f.r.noLifecycle = true
+	f.bringUp(t)
+	if starts, stops, _ := f.r.counters(); starts != 0 || stops != 0 {
+		t.Fatalf("nothing may be started or closed: starts=%d stops=%d", starts, stops)
+	}
+	addrs, err := f.c.EnsureStarted(context.Background(), "c1")
+	if err != nil || len(addrs) != 1 || addrs[0] != "10.0.0.7:80" {
+		t.Fatalf("the addresses come from the list: %v %v", addrs, err)
+	}
+	if err := f.c.Release(context.Background(), "c1"); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if starts, stops, _ := f.r.counters(); starts != 0 || stops != 0 {
+		t.Fatalf("still nothing started or closed: starts=%d stops=%d", starts, stops)
+	}
+}
