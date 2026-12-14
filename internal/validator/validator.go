@@ -1,0 +1,117 @@
+package validator
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/llsforset/HiveStrike/internal/arena"
+	"github.com/llsforset/HiveStrike/internal/board"
+)
+
+type Validator struct {
+	board  *board.Board
+	ledger *arena.FlagLedger
+}
+
+// fallbackArtifacts is how many of a challenge's recent artifacts are searched
+// when the caller cannot point at the one that holds the flag.
+const fallbackArtifacts = 40
+
+func New(b *board.Board, ledger *arena.FlagLedger) *Validator {
+	return &Validator{board: b, ledger: ledger}
+}
+
+// VerifyAndSubmit is the verbatim flag gate. The flag has to appear byte for
+// byte in a raw artifact of this challenge before it is sent to the platform.
+func (v *Validator) VerifyAndSubmitFlag(ctx context.Context, challengeID, candidateFlag, artifactID string) (bool, string, error) {
+	ok, _, reason, err := v.VerifyAndSubmitArtifact(ctx, challengeID, candidateFlag, artifactID)
+	return ok, reason, err
+}
+
+// VerifyAndSubmitArtifact is VerifyAndSubmitFlag and also reports which
+// artifact proved the flag. When the named artifact does not hold it, the
+// challenge's other recent artifacts are searched before the gate refuses:
+// the proof is what matters, not the pointer the model typed.
+func (v *Validator) VerifyAndSubmitArtifact(ctx context.Context, challengeID, candidateFlag, artifactID string) (accepted bool, provenArtifact, reason string, err error) {
+	flag := strings.TrimSpace(candidateFlag)
+	if flag == "" {
+		return false, "", "missing flag", nil
+	}
+	if artifactID != "" {
+		art, err := v.board.GetArtifact(ctx, artifactID)
+		if err == nil && art.ChallengeID != challengeID {
+			return false, "", "artifact belongs to a different challenge", nil
+		}
+		if err == nil {
+			holds, rerr := fileContains(art.FilePath, flag)
+			if rerr == nil && holds {
+				return v.submit(ctx, challengeID, flag, artifactID)
+			}
+		}
+	}
+	arts, err := v.board.ListArtifacts(ctx, challengeID, fallbackArtifacts)
+	if err != nil {
+		return false, "", "artifact lookup failed", err
+	}
+	for _, art := range arts {
+		holds, rerr := fileContains(art.FilePath, flag)
+		if rerr == nil && holds {
+			return v.submit(ctx, challengeID, flag, art.ID)
+		}
+	}
+	return false, "", "PROVENANCE_REJECTED: flag does not appear verbatim in any artifact output of this challenge", nil
+}
+
+func (v *Validator) submit(ctx context.Context, challengeID, flag, artifactID string) (bool, string, string, error) {
+	accepted, err := v.ledger.RecordAndSubmit(ctx, challengeID, flag, artifactID)
+	if err != nil {
+		return false, artifactID, "arena submit error", err
+	}
+	if !accepted {
+		return false, artifactID, "arena rejected flag", nil
+	}
+	return true, artifactID, "verified_and_accepted", nil
+}
+
+// fileContains searches a file in bounded memory for a literal string.
+func fileContains(path, needle string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	if needle == "" {
+		return true, nil
+	}
+	want := []byte(needle)
+	overlap := len(want) - 1
+	r := bufio.NewReaderSize(f, 1<<20)
+	buf := make([]byte, 1<<20)
+	// tail carries the last overlap bytes of a block so a match across a block
+	// boundary is still seen.
+	var window, tail []byte
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			window = append(window[:0], tail...)
+			window = append(window, buf[:n]...)
+			if bytes.Contains(window, want) {
+				return true, nil
+			}
+			if len(window) > overlap {
+				window = window[len(window)-overlap:]
+			}
+			tail = append(tail[:0], window...)
+		}
+		if rerr == io.EOF {
+			return false, nil
+		}
+		if rerr != nil {
+			return false, rerr
+		}
+	}
+}

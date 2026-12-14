@@ -1,0 +1,192 @@
+# HiveStrike 配置。镜像内是 /app/config.yaml。文件里不放密钥：模型密钥放在环境变量里，
+# 由每个 profile 的 api_key_env 指定变量名；平台令牌也可以用环境变量 ARENA_TOKEN。
+#
+# 没有配置任何模型时，进程以退出码 2 结束，看门狗不会重启它。先用 -check 检查一遍：
+#   hivestrike -config /app/config.yaml -check
+
+data_dir: /data
+
+# 模型能操纵的子进程（bash 工具、后台进程、MCP 服务）以这个系统用户运行，读不到平台令牌。
+# 引擎不是 root、该用户不存在、或系统里没有 setpriv 时，它们与引擎同用户。
+bee_user: bee
+
+# MCP 服务目录，每个子目录一个 server.py。目录不存在时只是不提供延迟工具。
+mcp_dir: /app/mcp
+
+proxy_listen_addr: 127.0.0.1:18888
+max_concurrent_challenges: 3
+max_bees_per_challenge: 3
+max_scout_concurrency: 6
+reason_token_budget_ratio: 0.25
+daily_run_duration: 8h
+
+# 蜂后的决策间隔，和向平台同步题目的间隔。
+tick_interval: 5s
+arena_sync_interval: 30s
+
+flag_regex: '(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}'
+
+# 默认开着：工具输出里一出现 Flag 就由引擎提交。平台对错误提交扣分时可以关掉，
+# 关掉后只提交模型自己调用 submit_flag 给出的 Flag。
+# auto_submit_flags: false
+
+features:
+  rtk: true
+  observer: true
+  fastpath: true
+  deadends: true
+  arsenal: true
+
+# 平台。开放调试后按官方手册填写；环境变量 ARENA_BASE_URL 和 ARENA_TOKEN 可以覆盖这两项。
+# 令牌优先走环境变量：挂载进容器的这个文件保持宿主机权限（通常 0644），bee 用户读得到。
+# 令牌确实写在文件里时，-check 会以退出码 2 结束并说明原因。
+# arena_base_url: http://PLATFORM_HOST:PORT
+# arena_token: REPLACE_ME
+
+# Flag 的格式，对着平台手册核对。
+
+# 所有 profile 共用的网关。某个 profile 没写 base_url 时才用到它。
+# llm_gateway_url: http://GATEWAY_HOST:PORT/v1
+
+# 模型分三档：
+#   fast   侦察、突击、旁路观察。要快、要便宜，不要思考。
+#   code   蜂群解题。
+#   reason 只在开赛 18 到 30 分钟的双路升级时使用，受 reason_token_budget_ratio 限制。
+# 每一档至少一个 profile。reason 档放两个 family 不同的模型，双路升级才会各出一个角度。
+#
+# max_concurrency 是单个 profile 的并发上限，超出的调用排队，排队时间算在工蜂预算里。
+# 思考型模型的思考 token 计入 max_tokens，给小了会在答案出来之前被截断。
+#
+# 下面四组各是一家的档位，选一组去掉每行开头的 "# "，放到 models: 下面（把 models: [] 这一行删掉）。
+# 端点、模型名和思考开关是 2026-12-10 按各厂商文档核对的；价格、上下文长度和模型阵容变得很快，
+# 用之前再对一次厂商的模型页面。档位怎么分以你自己的实测为准。
+models: []
+
+# 阿里云百炼（通义千问）。按量付费的通用地址，不需要业务空间 ID。
+# qwen4、qwen3.8、qwen3.7 系列默认开启思考，用 enable_thinking 开关；qwen-flash 默认不思考。
+# 没写 context_window 时按 128000 做上下文压缩规划，也没有填价格，报告里的费用会是 0。
+#  - id: qwen-fast
+#    tier: fast
+#    model: qwen-flash
+#    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+#    api_key_env: DASHSCOPE_API_KEY
+#    family: qwen
+#    enable_thinking: false
+#    stream_usage: true
+#    max_tokens: 8192
+#    max_concurrency: 8
+#  - id: qwen-code
+#    tier: code
+#    model: qwen3.7-plus
+#    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+#    api_key_env: DASHSCOPE_API_KEY
+#    family: qwen
+#    stream_usage: true
+#    max_tokens: 8192
+#    max_concurrency: 4
+#  - id: qwen-reason
+#    tier: reason
+#    model: qwen4-max
+#    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+#    api_key_env: DASHSCOPE_API_KEY
+#    family: qwen
+#    stream_usage: true
+#    max_tokens: 8192
+#    max_concurrency: 2
+
+# DeepSeek。思考默认打开，用 thinking_type 开关；reasoning_effort 取 low、high、max。
+# 价格是高峰时段的人民币定价，输入为缓存未命中价；空闲时段减半。
+#  - id: ds-fast
+#    tier: fast
+#    model: deepseek-flash
+#    base_url: https://api.deepseek.com
+#    api_key_env: DEEPSEEK_API_KEY
+#    family: deepseek
+#    thinking_type: disabled
+#    context_window: 1000000
+#    max_tokens: 8192
+#    max_concurrency: 8
+#    input_cost_per_1m: 2
+#    output_cost_per_1m: 8
+#  - id: ds-code
+#    tier: code
+#    model: deepseek-flash
+#    base_url: https://api.deepseek.com
+#    api_key_env: DEEPSEEK_API_KEY
+#    family: deepseek
+#    thinking_type: enabled
+#    reasoning_effort: high
+#    context_window: 1000000
+#    max_tokens: 32768
+#    max_concurrency: 4
+#    input_cost_per_1m: 2
+#    output_cost_per_1m: 8
+#  - id: ds-reason
+#    tier: reason
+#    model: deepseek-v4-pro
+#    base_url: https://api.deepseek.com
+#    api_key_env: DEEPSEEK_API_KEY
+#    family: deepseek
+#    thinking_type: enabled
+#    reasoning_effort: high
+#    context_window: 1000000
+#    max_tokens: 65536
+#    max_concurrency: 2
+#    input_cost_per_1m: 9
+#    output_cost_per_1m: 27
+
+# 智谱。thinking_type 的写法与 DeepSeek 相同。没有核到价格，报告里的费用会是 0。
+# glm-4.7-flash 是免费档；更新、更快的 glm-5.3-flash 也可以放快速档。
+#  - id: glm-fast
+#    tier: fast
+#    model: glm-4.7-flash
+#    base_url: https://open.bigmodel.cn/api/paas/v4
+#    api_key_env: ZHIPU_API_KEY
+#    family: glm
+#    thinking_type: disabled
+#    context_window: 200000
+#    max_tokens: 8192
+#    max_concurrency: 8
+#  - id: glm-code
+#    tier: code
+#    model: glm-5.4
+#    base_url: https://open.bigmodel.cn/api/paas/v4
+#    api_key_env: ZHIPU_API_KEY
+#    family: glm
+#    thinking_type: enabled
+#    context_window: 1000000
+#    max_tokens: 32768
+#    max_concurrency: 4
+#  - id: glm-reason
+#    tier: reason
+#    model: glm-5.4
+#    base_url: https://open.bigmodel.cn/api/paas/v4
+#    api_key_env: ZHIPU_API_KEY
+#    family: glm
+#    thinking_type: enabled
+#    context_window: 1000000
+#    max_tokens: 65536
+#    max_concurrency: 2
+
+# 月之暗面 Kimi。K3 系列始终思考、关不掉，所以不放快速档；把这里的 reason 档
+# 和上面任意一家的档位放在一起，reason 档就有了两个 family。
+#  - id: kimi-code
+#    tier: code
+#    model: kimi-k3
+#    base_url: https://api.moonshot.cn/v1
+#    api_key_env: MOONSHOT_API_KEY
+#    family: kimi
+#    reasoning_effort: high
+#    context_window: 1048576
+#    max_tokens: 32768
+#    max_concurrency: 4
+#  - id: kimi-reason
+#    tier: reason
+#    model: kimi-k3.1-pro
+#    base_url: https://api.moonshot.cn/v1
+#    api_key_env: MOONSHOT_API_KEY
+#    family: kimi
+#    reasoning_effort: max
+#    context_window: 1048576
+#    max_tokens: 65536
+#    max_concurrency: 2

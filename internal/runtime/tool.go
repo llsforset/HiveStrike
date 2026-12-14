@@ -1,0 +1,368 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/llsforset/HiveStrike/internal/firewall"
+	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/HiveStrike/internal/rtk"
+)
+
+// FlagsFunc is called with candidate flags found in a tool output, the artifact
+// that holds the raw output, and the command or tool call that produced it.
+type FlagsFunc func(flags []string, artifactID, command string)
+
+type Tool interface {
+	Def() llm.ToolDef
+	IsReadOnly() bool
+	Execute(ctx context.Context, argsJSON string) (string, error)
+}
+
+const (
+	defaultBashTimeout = 60 * time.Second
+	maxBashTimeout     = 180 * time.Second
+	maxBashOutput      = 4 << 20
+)
+
+type BashTool struct {
+	workDir     string
+	proxyURL    string
+	socksURL    string
+	scope       *firewall.Scope
+	filter      *rtk.Filter
+	challengeID string
+	onFlags     FlagsFunc
+}
+
+func NewBashTool(workDir, proxyURL, socksURL string, scope *firewall.Scope, filter *rtk.Filter, challengeID string, onFlags FlagsFunc) *BashTool {
+	_ = os.MkdirAll(workDir, 0o755)
+	OwnDir(workDir)
+	return &BashTool{
+		workDir: workDir, proxyURL: proxyURL, socksURL: socksURL, scope: scope,
+		filter: filter, challengeID: challengeID, onFlags: onFlags,
+	}
+}
+
+func (b *BashTool) Def() llm.ToolDef {
+	return llm.ToolDef{
+		Name:        "bash",
+		Description: "Run a shell command inside the scoped workspace. Output is filtered by RTK and archived.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"command":     map[string]any{"type": "string"},
+				"timeout_sec": map[string]any{"type": "integer", "description": "Optional, default 60, maximum 180."},
+			},
+			"required": []string{"command"},
+		},
+	}
+}
+
+func (b *BashTool) IsReadOnly() bool { return false }
+
+func (b *BashTool) Execute(ctx context.Context, argsJSON string) (string, error) {
+	var in struct {
+		Command    string `json:"command"`
+		TimeoutSec int    `json:"timeout_sec"`
+	}
+	if err := json.Unmarshal([]byte(argsJSON), &in); err != nil {
+		return "", fmt.Errorf("invalid bash args: %w", err)
+	}
+	if strings.TrimSpace(in.Command) == "" {
+		return "empty command", nil
+	}
+	if err := firewall.CheckCommand(in.Command, b.scope); err != nil {
+		return err.Error(), nil
+	}
+	timeout := bashTimeout(in.TimeoutSec)
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	argv := ExecWrap([]string{"/bin/bash", "-c", in.Command})
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = b.workDir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = ScopedEnv(b.workDir, b.proxyURL, b.socksURL)
+	// Do not hang on a grandchild that left the process group and still holds the pipes.
+	cmd.WaitDelay = 3 * time.Second
+	out := &capBuffer{max: maxBashOutput}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	if err := cmd.Start(); err != nil {
+		return fmt.Sprintf("start error: %v", err), nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	var runErr error
+	select {
+	case runErr = <-done:
+	case <-runCtx.Done():
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		runErr = <-done
+		if ctx.Err() != nil {
+			return "[command cancelled]", nil
+		}
+		runErr = fmt.Errorf("command timed out after %v (the process group was killed)", timeout)
+	}
+	raw := out.String()
+	if runErr != nil {
+		raw += fmt.Sprintf("\n[exit_error: %v]", runErr)
+	} else {
+		raw += "\n[exit_code: 0]"
+	}
+	if b.filter == nil {
+		return raw, nil
+	}
+	res, err := b.filter.Process(ctx, b.challengeID, "bash", in.Command, raw)
+	if err != nil {
+		return raw, nil
+	}
+	if len(res.DetectedFlags) > 0 && b.onFlags != nil {
+		b.onFlags(res.DetectedFlags, res.ArtifactID, in.Command)
+	}
+	return res.WrappedForLLM, nil
+}
+
+// bashTimeout clamps a requested timeout: the default when none is given, and
+// the maximum for a longer request instead of silently shortening it.
+func bashTimeout(sec int) time.Duration {
+	timeout := time.Duration(sec) * time.Second
+	if timeout <= 0 {
+		return defaultBashTimeout
+	}
+	if timeout > maxBashTimeout {
+		return maxBashTimeout
+	}
+	return timeout
+}
+
+// ScopedEnv is the whole environment of a model-driven subprocess: path and
+// locale settings, the home directory, and the egress proxies. Nothing else.
+func ScopedEnv(home, proxyURL, socksURL string) []string {
+	var env []string
+	for _, k := range []string{"PATH", "LANG", "LC_ALL", "TERM", "TZ", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH"} {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	if home == "" {
+		home, _ = os.LookupEnv("HOME")
+	}
+	if home != "" {
+		env = append(env, "HOME="+home)
+	}
+	if proxyURL != "" {
+		env = append(env, "HTTP_PROXY="+proxyURL, "HTTPS_PROXY="+proxyURL, "http_proxy="+proxyURL, "https_proxy="+proxyURL)
+	}
+	if socksURL != "" {
+		env = append(env, "ALL_PROXY="+socksURL, "all_proxy="+socksURL)
+	}
+	// Loopback bypasses the egress proxy: it is where tunnels and local listeners
+	// live, and it cannot leave the container.
+	env = append(env, "NO_PROXY=localhost,127.0.0.1,::1", "no_proxy=localhost,127.0.0.1,::1")
+	return env
+}
+
+// capBuffer keeps at most max bytes and remembers whether it had to cut.
+type capBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+	cut bool
+}
+
+func (c *capBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.max <= 0 {
+		c.max = 4 << 20
+	}
+	if c.buf.Len() >= c.max {
+		c.cut = true
+		return len(p), nil
+	}
+	if c.buf.Len()+len(p) > c.max {
+		_, _ = c.buf.Write(p[:c.max-c.buf.Len()])
+		c.cut = true
+		return len(p), nil
+	}
+	return c.buf.Write(p)
+}
+
+func (c *capBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.buf.String()
+	if c.cut {
+		s += "\n... [OUTPUT CAPPED]"
+	}
+	return s
+}
+
+type ReadFileTool struct{ roots []string }
+
+func NewReadFileTool(roots ...string) *ReadFileTool { return &ReadFileTool{roots: roots} }
+
+func (r *ReadFileTool) Def() llm.ToolDef {
+	return llm.ToolDef{
+		Name:        "read_file",
+		Description: "Read a local file inside the challenge workspace or artifact directory.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path":       map[string]any{"type": "string"},
+				"start_line": map[string]any{"type": "integer"},
+				"max_lines":  map[string]any{"type": "integer"},
+			},
+			"required": []string{"path"},
+		},
+	}
+}
+
+func (r *ReadFileTool) IsReadOnly() bool { return true }
+
+func (r *ReadFileTool) Execute(_ context.Context, argsJSON string) (string, error) {
+	var in struct {
+		Path      string `json:"path"`
+		StartLine int    `json:"start_line"`
+		MaxLines  int    `json:"max_lines"`
+	}
+	if err := json.Unmarshal([]byte(argsJSON), &in); err != nil {
+		return "", err
+	}
+	p := in.Path
+	if !filepath.IsAbs(p) && len(r.roots) > 0 {
+		p = filepath.Join(r.roots[0], p)
+	}
+	if !pathAllowed(p, r.roots) {
+		return "read rejected: path is outside the challenge workspace", nil
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return fmt.Sprintf("read error: %v", err), nil
+	}
+	if bytes.Contains(raw, []byte{0}) {
+		return fmt.Sprintf("(binary file, %d bytes; use bash tools such as strings, file or xxd to inspect it)", len(raw)), nil
+	}
+	lines := strings.Split(string(raw), "\n")
+	start := in.StartLine - 1
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(lines) {
+		return fmt.Sprintf("(EOF: the file has %d lines)", len(lines)), nil
+	}
+	limit := in.MaxLines
+	if limit <= 0 || limit > 400 {
+		limit = 200
+	}
+	end := start + limit
+	if end > len(lines) {
+		end = len(lines)
+	}
+	wrapped, _ := firewall.WrapUntrusted("read_file", fmt.Sprintf("[lines %d-%d of %d]\n", start+1, end, len(lines))+strings.Join(lines[start:end], "\n"))
+	return wrapped, nil
+}
+
+type WriteFileTool struct{ roots []string }
+
+func NewWriteFileTool(roots ...string) *WriteFileTool { return &WriteFileTool{roots: roots} }
+
+func (w *WriteFileTool) Def() llm.ToolDef {
+	return llm.ToolDef{
+		Name:        "write_file",
+		Description: "Write a UTF-8 text file inside the challenge workspace.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path":    map[string]any{"type": "string"},
+				"content": map[string]any{"type": "string"},
+			},
+			"required": []string{"path", "content"},
+		},
+	}
+}
+
+func (w *WriteFileTool) IsReadOnly() bool { return false }
+
+func (w *WriteFileTool) Execute(_ context.Context, argsJSON string) (string, error) {
+	var in struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal([]byte(argsJSON), &in); err != nil {
+		return "", err
+	}
+	p := in.Path
+	if !filepath.IsAbs(p) && len(w.roots) > 0 {
+		p = filepath.Join(w.roots[0], p)
+	}
+	if !pathAllowed(p, w.roots) {
+		return "write rejected: path is outside the challenge workspace", nil
+	}
+	if len(in.Content) > 1<<20 {
+		return "write rejected: content exceeds 1MB", nil
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err.Error(), nil
+	}
+	if err := os.WriteFile(p, []byte(in.Content), 0o644); err != nil {
+		return err.Error(), nil
+	}
+	ownFile(p)
+	return "wrote " + p, nil
+}
+
+// pathAllowed keeps reads and writes inside the roots and away from engine
+// files. A symlink is followed first, so a link to a protected file is refused too.
+func pathAllowed(path string, roots []string) bool {
+	clean := filepath.Clean(path)
+	candidates := []string{clean}
+	// Follow symlinks on the whole path, or on the parent when the file is new.
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		candidates = append(candidates, resolved)
+	} else if dir, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
+		candidates = append(candidates, filepath.Join(dir, filepath.Base(clean)))
+	}
+	for _, c := range candidates {
+		base := strings.ToLower(filepath.Base(c))
+		if base == "config.yaml" || strings.Contains(base, "hivestrike.db") || strings.HasPrefix(c, "/proc") {
+			return false
+		}
+	}
+	// Roots are resolved as well, so a root reached through a symlink still counts.
+	bounds := make([]string, 0, 2*len(roots))
+	for _, root := range roots {
+		bounds = append(bounds, filepath.Clean(root))
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			bounds = append(bounds, resolved)
+		}
+	}
+	// The path and its symlink target must both sit inside a root.
+	for _, c := range candidates {
+		inside := false
+		for _, r := range bounds {
+			if c == r || strings.HasPrefix(c, r+string(os.PathSeparator)) {
+				inside = true
+				break
+			}
+		}
+		if !inside {
+			return false
+		}
+	}
+	return len(candidates) > 0
+}

@@ -1,0 +1,57 @@
+package bees
+
+import (
+	"time"
+
+	"github.com/llsforset/HiveStrike/internal/board"
+)
+
+type BeeRole string
+
+const (
+	RoleScout        BeeRole = "scout"
+	RoleBlitz        BeeRole = "blitz"
+	RoleExploit      BeeRole = "exploit"
+	RoleNeuroSym     BeeRole = "neuro_sym"
+	RolePsychRedTeam BeeRole = "psych_redteam"
+	RolePivot        BeeRole = "pivot"
+)
+
+type RoleSpec struct {
+	Role           BeeRole
+	DefaultTier    string
+	MaxTurns       int
+	RunBudget      time.Duration
+	ConcludeBudget time.Duration
+	MCPServers     []string
+}
+
+var RoleRegistry = map[BeeRole]RoleSpec{
+	RoleScout:        {Role: RoleScout, DefaultTier: "fast", MaxTurns: 8, RunBudget: 2 * time.Minute, ConcludeBudget: 20 * time.Second},
+	RoleBlitz:        {Role: RoleBlitz, DefaultTier: "fast", MaxTurns: 28, RunBudget: 9 * time.Minute, ConcludeBudget: 45 * time.Second},
+	RoleExploit:      {Role: RoleExploit, DefaultTier: "code", MaxTurns: 36, RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second},
+	RoleNeuroSym:     {Role: RoleNeuroSym, DefaultTier: "code", MaxTurns: 40, RunBudget: 15 * time.Minute, ConcludeBudget: 60 * time.Second, MCPServers: []string{"gdb-mcp", "ast-audit-mcp"}},
+	RolePsychRedTeam: {Role: RolePsychRedTeam, DefaultTier: "code", MaxTurns: 35, RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second, MCPServers: []string{"redteam-mcp"}},
+	RolePivot:        {Role: RolePivot, DefaultTier: "code", MaxTurns: 32, RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second},
+}
+
+func SelectRoleForSignal(ch board.Challenge, sig board.Signal) BeeRole {
+	switch sig.Kind {
+	case board.SigCredential, board.SigShellSession, board.SigInternalNet:
+		return RolePivot
+	case board.SigBinarySample, board.SigSourceRepo:
+		return RoleNeuroSym
+	case board.SigAIAgentTarget:
+		return RolePsychRedTeam
+	}
+	switch ch.Track {
+	case board.TrackBinary, board.TrackSource:
+		return RoleNeuroSym
+	case board.TrackAIAgent, board.TrackSocial:
+		return RolePsychRedTeam
+	case board.TrackIntranet:
+		return RolePivot
+	default:
+		return RoleExploit
+	}
+}

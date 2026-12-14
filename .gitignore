@@ -22,3 +22,9 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+
+# Host-fetched image blobs. Checksums are pinned in the Dockerfile.
+third_party/
+
+# Scratch file of `make requirements`.
+requirements.tmp

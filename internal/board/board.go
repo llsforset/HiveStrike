@@ -1,0 +1,891 @@
+package board
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	_ "modernc.org/sqlite"
+)
+
+//go:embed schema.sql
+var schemaSQL string
+
+//go:embed schema_knowledge.sql
+var schemaKnowledgeSQL string
+
+type Board struct {
+	db     *sql.DB
+	mu     sync.RWMutex
+	notify map[string][]chan struct{}
+
+	cacheMu sync.RWMutex
+	cache   map[string]cachedView
+}
+
+type cachedView struct {
+	version int64
+	minute  int64
+	text    string
+}
+
+func Open(dbPath string) (*Board, error) {
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", dbPath)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// Single connection: callers must close Rows before starting another query.
+	db.SetMaxOpenConns(1)
+	// The second file only adds tables, so an older blackboard is brought up to
+	// date by the same statement.
+	applied := schemaSQL + "\n" + schemaKnowledgeSQL
+	if _, err := db.Exec(applied); err != nil && strings.Contains(strings.ToLower(err.Error()), "trigram") {
+		applied = strings.ReplaceAll(schemaSQL, "tokenize='trigram'", "tokenize='unicode61'") + "\n" + schemaKnowledgeSQL
+		if _, err2 := db.Exec(applied); err2 != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("apply schema: %w", err2)
+		}
+	} else if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+	// The ledger holds every accepted flag. Only the engine user needs to read it.
+	_ = os.Chmod(dbPath, 0o600)
+	return &Board{
+		db:     db,
+		notify: make(map[string][]chan struct{}),
+		cache:  make(map[string]cachedView),
+	}, nil
+}
+
+func (b *Board) Close() error { return b.db.Close() }
+
+func (b *Board) DB() *sql.DB { return b.db }
+
+func newID(prefix string) string {
+	var buf [6]byte
+	_, _ = rand.Read(buf[:])
+	return prefix + "_" + hex.EncodeToString(buf[:])
+}
+
+func (b *Board) Subscribe(challengeID string) <-chan struct{} {
+	ch := make(chan struct{}, 1)
+	b.mu.Lock()
+	b.notify[challengeID] = append(b.notify[challengeID], ch)
+	b.mu.Unlock()
+	return ch
+}
+
+func (b *Board) bumpVersion(ctx context.Context, challengeID string) {
+	_, _ = b.db.ExecContext(ctx, `UPDATE challenges SET board_version = board_version + 1, updated_at = ? WHERE id = ?`, time.Now().Unix(), challengeID)
+	b.mu.RLock()
+	subs := append([]chan struct{}(nil), b.notify[challengeID]...)
+	b.mu.RUnlock()
+	for _, ch := range subs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (b *Board) UpsertChallenge(ctx context.Context, c Challenge) error {
+	epJSON, _ := json.Marshal(c.TargetEndpoints)
+	cidrJSON, _ := json.Marshal(c.AllowedCIDRs)
+	if c.Track == "" {
+		c.Track = TrackUnknown
+	}
+	if c.Difficulty == "" {
+		c.Difficulty = DiffUnknown
+	}
+	if c.Status == "" {
+		c.Status = StatusPending
+	}
+	// Only metadata moves on conflict, and only when it actually changed: a periodic
+	// re-sync must not bump the board version and invalidate every bee's cached view.
+	_, err := b.db.ExecContext(ctx, `
+		INSERT INTO challenges (id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status, base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, flag_submitted, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			title=excluded.title, description=excluded.description,
+			target_endpoints_json=excluded.target_endpoints_json,
+			allowed_cidrs_json=excluded.allowed_cidrs_json,
+			base_points=excluded.base_points, hint_cost=excluded.hint_cost,
+			board_version=challenges.board_version+1, updated_at=excluded.updated_at
+		WHERE challenges.title IS NOT excluded.title
+		   OR challenges.description IS NOT excluded.description
+		   OR challenges.target_endpoints_json IS NOT excluded.target_endpoints_json
+		   OR challenges.allowed_cidrs_json IS NOT excluded.allowed_cidrs_json
+		   OR challenges.base_points IS NOT excluded.base_points
+		   OR challenges.hint_cost IS NOT excluded.hint_cost
+	`, c.ID, c.Title, c.Description, string(epJSON), string(cidrJSON), string(c.Track), string(c.Difficulty),
+		string(c.Status), c.BasePoints, c.HintCost, boolToInt(c.HintUnlocked), c.FirstStartedAt, c.ElapsedSec, c.FlagSubmitted, time.Now().Unix())
+	return err
+}
+
+const challengeSelect = `
+	SELECT id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status,
+	       base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, active_elapsed_sec, budget_bonus_sec, flag_submitted, board_version
+	FROM challenges`
+
+func scanChallenge(scan func(dest ...any) error) (Challenge, error) {
+	var c Challenge
+	var epJSON, cidrJSON string
+	var hintUnlocked int
+	err := scan(&c.ID, &c.Title, &c.Description, &epJSON, &cidrJSON, &c.Track, &c.Difficulty, &c.Status,
+		&c.BasePoints, &c.HintCost, &hintUnlocked, &c.FirstStartedAt, &c.ElapsedSec, &c.ActiveElapsedSec, &c.BudgetBonusSec, &c.FlagSubmitted, &c.BoardVersion)
+	if err != nil {
+		return Challenge{}, err
+	}
+	_ = json.Unmarshal([]byte(epJSON), &c.TargetEndpoints)
+	_ = json.Unmarshal([]byte(cidrJSON), &c.AllowedCIDRs)
+	c.HintUnlocked = hintUnlocked == 1
+	return c, nil
+}
+
+func (b *Board) ListChallenges(ctx context.Context) ([]Challenge, error) {
+	rows, err := b.db.QueryContext(ctx, challengeSelect+` ORDER BY base_points DESC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Challenge
+	for rows.Next() {
+		c, err := scanChallenge(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (b *Board) GetChallenge(ctx context.Context, id string) (*Challenge, error) {
+	row := b.db.QueryRowContext(ctx, challengeSelect+` WHERE id = ?`, id)
+	c, err := scanChallenge(row.Scan)
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func (b *Board) SetStatus(ctx context.Context, id string, status ChallengeStatus) error {
+	res, err := b.db.ExecContext(ctx, `UPDATE challenges SET status = ?, updated_at = ? WHERE id = ?`, string(status), time.Now().Unix(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	b.bumpVersion(ctx, id)
+	return nil
+}
+
+func (b *Board) SetClassification(ctx context.Context, id string, track Track, diff Difficulty) error {
+	_, err := b.db.ExecContext(ctx, `UPDATE challenges SET track = ?, difficulty = ?, updated_at = ? WHERE id = ?`, string(track), string(diff), time.Now().Unix(), id)
+	if err == nil {
+		b.bumpVersion(ctx, id)
+	}
+	return err
+}
+
+func (b *Board) MarkSolved(ctx context.Context, id, flag string) error {
+	_, err := b.db.ExecContext(ctx, `UPDATE challenges SET status = ?, flag_submitted = ?, updated_at = ? WHERE id = ?`, string(StatusSolved), flag, time.Now().Unix(), id)
+	if err == nil {
+		b.bumpVersion(ctx, id)
+	}
+	return err
+}
+
+func (b *Board) MarkHintUnlocked(ctx context.Context, id string) error {
+	_, err := b.db.ExecContext(ctx, `UPDATE challenges SET hint_unlocked = 1, updated_at = ? WHERE id = ?`, time.Now().Unix(), id)
+	if err == nil {
+		b.bumpVersion(ctx, id)
+	}
+	return err
+}
+
+func (b *Board) AddActiveElapsed(ctx context.Context, id string, deltaSec int64) error {
+	if deltaSec <= 0 {
+		return nil
+	}
+	_, err := b.db.ExecContext(ctx, `UPDATE challenges SET active_elapsed_sec = active_elapsed_sec + ?, elapsed_sec = elapsed_sec + ?, updated_at = ? WHERE id = ?`, deltaSec, deltaSec, time.Now().Unix(), id)
+	return err
+}
+
+func (b *Board) SetActiveElapsed(ctx context.Context, id string, sec int64) error {
+	_, err := b.db.ExecContext(ctx, `UPDATE challenges SET active_elapsed_sec = ?, updated_at = ? WHERE id = ?`, sec, time.Now().Unix(), id)
+	if err == nil {
+		b.bumpVersion(ctx, id)
+	}
+	return err
+}
+
+func (b *Board) AddBudgetBonus(ctx context.Context, id string, bonusSec int64) error {
+	_, err := b.db.ExecContext(ctx, `UPDATE challenges SET budget_bonus_sec = budget_bonus_sec + ?, status = ?, updated_at = ? WHERE id = ?`, bonusSec, string(StatusSwarm), time.Now().Unix(), id)
+	if err == nil {
+		b.bumpVersion(ctx, id)
+	}
+	return err
+}
+
+func (b *Board) DecaySignalPheromone(ctx context.Context, signalID string, factor float64) error {
+	if factor <= 0 || factor >= 1 {
+		factor = 0.4
+	}
+	_, err := b.db.ExecContext(ctx, `UPDATE signals SET pheromone_base = pheromone_base * ? WHERE id = ? AND resolved = 0`, factor, signalID)
+	return err
+}
+
+func (b *Board) AddArtifact(ctx context.Context, a Artifact) (string, error) {
+	if a.ID == "" {
+		a.ID = newID("art")
+	}
+	ts := a.CreatedAt
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	_, err := b.db.ExecContext(ctx, `
+		INSERT INTO artifacts (id, challenge_id, kind, file_path, sha256, size_bytes, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		a.ID, a.ChallengeID, a.Kind, a.FilePath, a.SHA256, a.SizeBytes, ts.Unix())
+	return a.ID, err
+}
+
+func (b *Board) GetArtifact(ctx context.Context, id string) (*Artifact, error) {
+	var a Artifact
+	var ts int64
+	err := b.db.QueryRowContext(ctx, `SELECT id, challenge_id, kind, file_path, sha256, size_bytes, created_at FROM artifacts WHERE id = ?`, id).
+		Scan(&a.ID, &a.ChallengeID, &a.Kind, &a.FilePath, &a.SHA256, &a.SizeBytes, &ts)
+	if err != nil {
+		return nil, err
+	}
+	a.CreatedAt = time.Unix(ts, 0)
+	return &a, nil
+}
+
+// ListArtifacts returns a challenge's artifacts, newest first.
+func (b *Board) ListArtifacts(ctx context.Context, challengeID string, limit int) ([]Artifact, error) {
+	if limit <= 0 {
+		limit = 40
+	}
+	rows, err := b.db.QueryContext(ctx, `SELECT id, challenge_id, kind, file_path, sha256, size_bytes, created_at
+		FROM artifacts WHERE challenge_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`, challengeID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Artifact
+	for rows.Next() {
+		var a Artifact
+		var ts int64
+		if err := rows.Scan(&a.ID, &a.ChallengeID, &a.Kind, &a.FilePath, &a.SHA256, &a.SizeBytes, &ts); err != nil {
+			return nil, err
+		}
+		a.CreatedAt = time.Unix(ts, 0)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (b *Board) AddFact(ctx context.Context, f Fact) (string, error) {
+	if f.Kind != "origin" && strings.TrimSpace(f.EvidenceArtifactID) == "" {
+		return "", errors.New("provenance violation: non-origin Fact requires non-empty EvidenceArtifactID")
+	}
+	if f.ID == "" {
+		f.ID = newID("fact")
+	}
+	ts := f.CreatedAt
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	_, err := b.db.ExecContext(ctx, `
+		INSERT INTO facts (id, challenge_id, kind, title, summary, evidence_artifact_id, creator_bee, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		f.ID, f.ChallengeID, f.Kind, f.Title, f.Summary, f.EvidenceArtifactID, f.CreatorBee, ts.Unix())
+	if err == nil {
+		b.bumpVersion(ctx, f.ChallengeID)
+	}
+	return f.ID, err
+}
+
+func (b *Board) EmitSignal(ctx context.Context, s Signal) (string, error) {
+	if s.ID == "" {
+		s.ID = newID("sig")
+	}
+	if s.PheromoneBase <= 0 {
+		s.PheromoneBase = 1.0
+	}
+	if s.HalfLifeSec <= 0 {
+		s.HalfLifeSec = DefaultHalfLifeSec(s.Kind)
+	}
+	if s.PayloadJSON == "" {
+		s.PayloadJSON = "{}"
+	}
+	ts := s.CreatedAt
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	_, err := b.db.ExecContext(ctx, `
+		INSERT INTO signals (id, challenge_id, kind, title, payload_json, evidence_artifact_id, pheromone_base, half_life_sec, resolved, creator_bee, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		s.ID, s.ChallengeID, string(s.Kind), s.Title, s.PayloadJSON, s.EvidenceArtifactID,
+		s.PheromoneBase, s.HalfLifeSec, boolToInt(s.Resolved), s.CreatorBee, ts.Unix())
+	if err == nil {
+		b.bumpVersion(ctx, s.ChallengeID)
+	}
+	return s.ID, err
+}
+
+func (b *Board) ResolveSignal(ctx context.Context, signalID, challengeID string) error {
+	_, err := b.db.ExecContext(ctx, `UPDATE signals SET resolved = 1 WHERE id = ?`, signalID)
+	if err == nil {
+		b.bumpVersion(ctx, challengeID)
+	}
+	return err
+}
+
+func (b *Board) ActiveSignals(ctx context.Context, challengeID string, now time.Time, minWeight float64) ([]RankedSignal, error) {
+	rows, err := b.db.QueryContext(ctx, `
+		SELECT id, challenge_id, kind, title, payload_json, evidence_artifact_id, pheromone_base, half_life_sec, resolved, creator_bee, created_at
+		FROM signals WHERE challenge_id = ? AND resolved = 0`, challengeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []RankedSignal
+	for rows.Next() {
+		var s Signal
+		var res int
+		var ts int64
+		if err := rows.Scan(&s.ID, &s.ChallengeID, &s.Kind, &s.Title, &s.PayloadJSON, &s.EvidenceArtifactID,
+			&s.PheromoneBase, &s.HalfLifeSec, &res, &s.CreatorBee, &ts); err != nil {
+			return nil, err
+		}
+		s.Resolved = res == 1
+		s.CreatedAt = time.Unix(ts, 0)
+		elapsed := now.Sub(s.CreatedAt).Seconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		eff := s.PheromoneBase * math.Pow(2.0, -elapsed/s.HalfLifeSec)
+		if eff >= minWeight {
+			out = append(out, RankedSignal{Signal: s, EffectiveWeight: eff})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].EffectiveWeight != out[j].EffectiveWeight {
+			return out[i].EffectiveWeight > out[j].EffectiveWeight
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+func (b *Board) ClaimSignalLease(ctx context.Context, signalID, beeID, angle string, ttl time.Duration, now time.Time) (bool, error) {
+	if angle == "" {
+		angle = "primary"
+	}
+	nowUnix := now.Unix()
+	expUnix := now.Add(ttl).Unix()
+	tx, err := b.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, _ = tx.ExecContext(ctx, `DELETE FROM signal_leases WHERE signal_id = ? AND angle = ? AND expires_at <= ?`, signalID, angle, nowUnix)
+	res, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO signal_leases (signal_id, angle, owner_bee, expires_at)
+		VALUES (?, ?, ?, ?)`, signalID, angle, beeID, expUnix)
+	if err != nil {
+		return false, err
+	}
+	aff, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return aff == 1, nil
+}
+
+func (b *Board) ReleaseLease(ctx context.Context, signalID, angle string) error {
+	if angle == "" {
+		angle = "primary"
+	}
+	_, err := b.db.ExecContext(ctx, `DELETE FROM signal_leases WHERE signal_id = ? AND angle = ?`, signalID, angle)
+	return err
+}
+
+func (b *Board) RecordDeadEnd(ctx context.Context, d DeadEnd) (string, error) {
+	if d.ID == "" {
+		d.ID = newID("dead")
+	}
+	ts := d.CreatedAt
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	_, err := b.db.ExecContext(ctx, `
+		INSERT INTO dead_ends (id, challenge_id, fingerprint, reason, creator_bee, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(challenge_id, fingerprint) DO UPDATE SET reason=excluded.reason, created_at=excluded.created_at`,
+		d.ID, d.ChallengeID, strings.ToLower(strings.TrimSpace(d.Fingerprint)), d.Reason, d.CreatorBee, ts.Unix())
+	if err == nil {
+		b.bumpVersion(ctx, d.ChallengeID)
+	}
+	return d.ID, err
+}
+
+func (b *Board) ListDeadEnds(ctx context.Context, challengeID string) ([]DeadEnd, error) {
+	rows, err := b.db.QueryContext(ctx, `
+		SELECT id, challenge_id, fingerprint, reason, creator_bee, created_at
+		FROM dead_ends WHERE challenge_id = ? ORDER BY created_at DESC LIMIT 64`, challengeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DeadEnd
+	for rows.Next() {
+		var d DeadEnd
+		var ts int64
+		if err := rows.Scan(&d.ID, &d.ChallengeID, &d.Fingerprint, &d.Reason, &d.CreatorBee, &ts); err != nil {
+			return nil, err
+		}
+		d.CreatedAt = time.Unix(ts, 0)
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now time.Time) (string, error) {
+	ch, err := b.GetChallenge(ctx, challengeID)
+	if err != nil {
+		return "", err
+	}
+	minute := now.Unix() / 60
+	b.cacheMu.RLock()
+	cv, ok := b.cache[challengeID]
+	b.cacheMu.RUnlock()
+	if ok && cv.version == ch.BoardVersion && cv.minute == minute {
+		return cv.text, nil
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "## CHALLENGE %s (%s | track=%s | diff=%s | active=%ds)\nTargets: %s\nDescription:\n%s\n\n",
+		ch.ID, ch.Title, ch.Track, ch.Difficulty, ch.ActiveElapsedSec, strings.Join(ch.TargetEndpoints, ", "), clipRunes(ch.Description, 4000))
+
+	mems, err := b.SearchCampaignMemory(ctx, ch.Title, 3)
+	if err != nil {
+		return "", err
+	}
+	if len(mems) > 0 {
+		sb.WriteString("### SIBLING PLAYBOOKS\n")
+		for _, m := range mems {
+			fmt.Fprintf(&sb, "- [%s] %s :: %s\n", m.FamilyTag, m.Fingerprint, clipRunes(m.WinningChain, 400))
+		}
+		sb.WriteString("\n")
+	}
+
+	sb.WriteString("### CONFIRMED FACTS (Title / Summary / EvidenceID)\n")
+	fRows, err := b.db.QueryContext(ctx, `SELECT id, kind, title, summary, evidence_artifact_id FROM facts WHERE challenge_id = ? ORDER BY created_at ASC LIMIT 80`, challengeID)
+	if err != nil {
+		return "", err
+	}
+	for fRows.Next() {
+		var id, kind, title, summary, art string
+		if err := fRows.Scan(&id, &kind, &title, &summary, &art); err != nil {
+			_ = fRows.Close()
+			return "", err
+		}
+		fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s)\n", id, kind, title, summary, art)
+	}
+	if err := fRows.Err(); err != nil {
+		_ = fRows.Close()
+		return "", err
+	}
+	_ = fRows.Close()
+
+	sb.WriteString("\n### HOT SIGNALS (Pheromone Ranked)\n")
+	sigs, err := b.ActiveSignals(ctx, challengeID, now, 0.05)
+	if err != nil {
+		return "", err
+	}
+	for i, s := range sigs {
+		if i >= 25 {
+			break
+		}
+		fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, s.Title, s.PayloadJSON)
+	}
+
+	sb.WriteString("\n### DEAD_ENDS (DO NOT REPEAT THESE PATHS)\n")
+	deads, err := b.ListDeadEnds(ctx, challengeID)
+	if err != nil {
+		return "", err
+	}
+	for _, d := range deads {
+		fmt.Fprintf(&sb, "- [%s] %s :: %s\n", d.ID, d.Fingerprint, d.Reason)
+	}
+
+	// Which record grew out of which. Only links the board holds are listed:
+	// a bee said "based_on" in its report, or a message in the room rests on a
+	// record. The engine infers none.
+	sb.WriteString("\n### HOW THE RECORDS ARE LINKED (what grew out of what; build on these, do not redo them)\n")
+	links, err := b.ListLinks(ctx, challengeID)
+	if err != nil {
+		return "", err
+	}
+	// A chat message is not on the lists above, so one that is named has to say
+	// what it is.
+	names := map[string]string{}
+	for _, l := range links {
+		for _, end := range [][2]string{{l.SrcKind, l.SrcID}, {l.DstKind, l.DstID}} {
+			if end[0] == RecChat && names[end[1]] == "" {
+				names[end[1]] = clipRunes(b.recordText(ctx, RecChat, end[1], challengeID), 100)
+			}
+		}
+	}
+	for _, l := range links {
+		src, dst := recordName(l.SrcKind, l.SrcID, names), recordName(l.DstKind, l.DstID, names)
+		fmt.Fprintf(&sb, "- %s --(%s)--> %s\n", src, l.Kind, dst)
+	}
+	if len(links) == 0 {
+		sb.WriteString("(none recorded yet)\n")
+	}
+
+	// What was said in this challenge's room. A line here is something a bee
+	// thought worth telling the others; the tool chat_read has the whole room.
+	sb.WriteString("\n### DISCUSSION ROOM (this challenge; chat_read has the whole room, chat_send posts to it)\n")
+	room, err := b.MessagesOf(ctx, challengeID, 0)
+	if err != nil {
+		return "", err
+	}
+	shown := 0
+	for i := len(room) - 1; i >= 0 && shown < 12; i-- {
+		m := room[i]
+		author := m.AuthorBee
+		if m.AuthorRole != "" {
+			author = m.AuthorRole + " " + m.AuthorBee
+		}
+		fmt.Fprintf(&sb, "- [%s] %s: %s\n", m.Ref(), author, clipRunes(m.Body, 400))
+		for _, r := range room {
+			if r.ReplyTo == m.ID {
+				fmt.Fprintf(&sb, "  -> reply [%s] %s: %s\n", r.Ref(), r.AuthorRole, clipRunes(r.Body, 400))
+			}
+		}
+		shown++
+	}
+	if shown == 0 {
+		sb.WriteString("(nothing said yet)\n")
+	}
+
+	rendered := sb.String()
+	b.cacheMu.Lock()
+	b.cache[challengeID] = cachedView{version: ch.BoardVersion, minute: minute, text: rendered}
+	b.cacheMu.Unlock()
+	return rendered, nil
+}
+
+func (b *Board) SaveCampaignMemory(ctx context.Context, m CampaignMemory) error {
+	if m.ID == "" {
+		m.ID = newID("mem")
+	}
+	if m.SuccessCount <= 0 {
+		m.SuccessCount = 1
+	}
+	_, err := b.db.ExecContext(ctx, `
+		INSERT INTO campaign_memory (id, track, family_tag, fingerprint, winning_chain, pitfalls, success_count, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			winning_chain=excluded.winning_chain, pitfalls=excluded.pitfalls,
+			success_count=campaign_memory.success_count+1, updated_at=excluded.updated_at`,
+		m.ID, string(m.Track), m.FamilyTag, m.Fingerprint, m.WinningChain, m.Pitfalls, m.SuccessCount, time.Now().Unix())
+	return err
+}
+
+func (b *Board) SearchCampaignMemory(ctx context.Context, query string, limit int) ([]CampaignMemory, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	cleaned := sanitizeFTSQuery(query)
+	if cleaned == "" {
+		return nil, nil
+	}
+	rows, err := b.db.QueryContext(ctx, `
+		SELECT m.id, m.track, m.family_tag, m.fingerprint, m.winning_chain, m.pitfalls, m.success_count, m.updated_at
+		FROM campaign_memory_fts f
+		JOIN campaign_memory m ON m.rowid = f.rowid
+		WHERE campaign_memory_fts MATCH ?
+		ORDER BY m.success_count DESC, bm25(campaign_memory_fts) ASC
+		LIMIT ?`, cleaned, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CampaignMemory
+	for rows.Next() {
+		var m CampaignMemory
+		var ts int64
+		if err := rows.Scan(&m.ID, &m.Track, &m.FamilyTag, &m.Fingerprint, &m.WinningChain, &m.Pitfalls, &m.SuccessCount, &ts); err != nil {
+			return nil, err
+		}
+		m.UpdatedAt = time.Unix(ts, 0)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (b *Board) RecordTokenUsage(ctx context.Context, e TokenUsageEntry) error {
+	_, err := b.db.ExecContext(ctx, `
+		INSERT INTO token_ledger (challenge_id, bee_id, model_id, tier, prompt_tokens, completion_tokens, cost_usd, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.ChallengeID, e.BeeID, e.ModelID, e.Tier, e.PromptTokens, e.CompletionTokens, e.CostUSD, time.Now().Unix())
+	return err
+}
+
+func (b *Board) ChallengeTokenTotals(ctx context.Context, challengeID string) (tokens int64, costUSD float64, err error) {
+	err = b.db.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0), COALESCE(SUM(cost_usd), 0.0)
+		FROM token_ledger WHERE challenge_id = ?`, challengeID).Scan(&tokens, &costUSD)
+	return
+}
+
+func (b *Board) TierTokenShare(ctx context.Context, tier string) (ratio float64, err error) {
+	var tierSum, allSum int64
+	if err = b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger WHERE tier = ?`, tier).Scan(&tierSum); err != nil {
+		return 0, err
+	}
+	if err = b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger`).Scan(&allSum); err != nil {
+		return 0, err
+	}
+	if allSum == 0 {
+		return 0, nil
+	}
+	return float64(tierSum) / float64(allSum), nil
+}
+
+// sanitizeFTSQuery turns a title into an AND of its words. Every word has to be
+// present, so a memory only counts as a sibling when the whole title family matches.
+// Terms shorter than 3 runes are dropped: the trigram tokenizer cannot match them.
+func sanitizeFTSQuery(raw string) string {
+	fields := strings.Fields(raw)
+	var terms []string
+	for _, f := range fields {
+		clean := strings.Map(func(r rune) rune {
+			if r == '_' || r == '-' || r == '.' || unicode.IsLetter(r) || unicode.IsDigit(r) {
+				return r
+			}
+			return -1
+		}, f)
+		if len([]rune(clean)) >= 3 && len([]rune(clean)) <= 40 {
+			terms = append(terms, `"`+clean+`"`)
+		}
+	}
+	return strings.Join(terms, " AND ")
+}
+
+// TierTokens is what one tier, or everyone together, has spent.
+// TierTokens sums the token ledger. CostUSD is named after the ledger column
+// and holds whatever currency the configured prices are in.
+type TierTokens struct {
+	Tokens  int64   `json:"tokens"`
+	CostUSD float64 `json:"cost"`
+	Calls   int64   `json:"calls"`
+}
+
+// LedgerFloor is where a run starts inside the append-only tables of the
+// blackboard. Those tables carry over between days and their timestamps have
+// one second of resolution, so a run is measured by row id and not by clock.
+type LedgerFloor struct {
+	Token      int64
+	GuardEvent int64
+}
+
+func (b *Board) LedgerFloor(ctx context.Context) (LedgerFloor, error) {
+	var f LedgerFloor
+	if err := b.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM token_ledger`).Scan(&f.Token); err != nil {
+		return f, err
+	}
+	err := b.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM guard_events`).Scan(&f.GuardEvent)
+	return f, err
+}
+
+// TokenTotalsAfter sums the token ledger past a row id, in total and per tier.
+func (b *Board) TokenTotalsAfter(ctx context.Context, afterID int64) (TierTokens, map[string]TierTokens, error) {
+	rows, err := b.db.QueryContext(ctx, `SELECT tier, COALESCE(SUM(prompt_tokens + completion_tokens), 0), COALESCE(SUM(cost_usd), 0.0), COUNT(*)
+		FROM token_ledger WHERE id > ? GROUP BY tier`, afterID)
+	if err != nil {
+		return TierTokens{}, nil, err
+	}
+	defer rows.Close()
+	total := TierTokens{}
+	byTier := map[string]TierTokens{}
+	for rows.Next() {
+		var tier string
+		var t TierTokens
+		if err := rows.Scan(&tier, &t.Tokens, &t.CostUSD, &t.Calls); err != nil {
+			return TierTokens{}, nil, err
+		}
+		byTier[tier] = t
+		total.Tokens += t.Tokens
+		total.CostUSD += t.CostUSD
+		total.Calls += t.Calls
+	}
+	return total, byTier, rows.Err()
+}
+
+// ChallengeTokensAfter is TokenTotalsAfter for the bees of one challenge.
+func (b *Board) ChallengeTokensAfter(ctx context.Context, challengeID string, afterID int64) (TierTokens, error) {
+	var t TierTokens
+	err := b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0), COALESCE(SUM(cost_usd), 0.0), COUNT(*)
+		FROM token_ledger WHERE challenge_id = ? AND id > ?`, challengeID, afterID).Scan(&t.Tokens, &t.CostUSD, &t.Calls)
+	return t, err
+}
+
+// Counts is the size of the blackboard, for a run report.
+func (b *Board) Counts(ctx context.Context) (map[string]int64, error) {
+	out := map[string]int64{}
+	for _, table := range []string{"challenges", "artifacts", "facts", "signals", "dead_ends", "campaign_memory", "flag_ledger", "token_ledger", "guard_events"} {
+		var n int64
+		if err := b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&n); err != nil {
+			return nil, err
+		}
+		out[table] = n
+	}
+	return out, nil
+}
+
+func (b *Board) CountDeadEnds(ctx context.Context, challengeID string) (int64, error) {
+	var n int64
+	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dead_ends WHERE challenge_id = ?`, challengeID).Scan(&n)
+	return n, err
+}
+
+func (b *Board) ListFacts(ctx context.Context, challengeID string, limit int) ([]Fact, error) {
+	if limit <= 0 {
+		limit = 40
+	}
+	rows, err := b.db.QueryContext(ctx, `SELECT id, kind, title, summary, evidence_artifact_id, creator_bee, created_at
+		FROM facts WHERE challenge_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?`, challengeID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Fact
+	for rows.Next() {
+		var f Fact
+		var ts int64
+		if err := rows.Scan(&f.ID, &f.Kind, &f.Title, &f.Summary, &f.EvidenceArtifactID, &f.CreatorBee, &ts); err != nil {
+			return nil, err
+		}
+		f.ChallengeID = challengeID
+		f.CreatedAt = time.Unix(ts, 0)
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (b *Board) BeeTokenTotal(ctx context.Context, beeID string) (int64, error) {
+	var n int64
+	err := b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger WHERE bee_id = ?`, beeID).Scan(&n)
+	return n, err
+}
+
+// RecordGuardEvent stores one refusal by the command or network fence so a run
+// can answer "did anything try to leave the scope" after the fact.
+func (b *Board) RecordGuardEvent(ctx context.Context, kind, challengeID, detail string) error {
+	_, err := b.db.ExecContext(ctx, `INSERT INTO guard_events (created_at, kind, challenge_id, detail) VALUES (?, ?, ?, ?)`,
+		time.Now().Unix(), kind, challengeID, clipRunes(detail, 400))
+	return err
+}
+
+// GuardEventCounts counts refusals past a row id. Pass the LedgerFloor of the
+// run to get this run's refusals rather than all time.
+func (b *Board) GuardEventCounts(ctx context.Context, afterID int64) (map[string]int64, error) {
+	rows, err := b.db.QueryContext(ctx, `SELECT kind, COUNT(*) FROM guard_events WHERE id > ? GROUP BY kind`, afterID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var kind string
+		var n int64
+		if err := rows.Scan(&kind, &n); err != nil {
+			return nil, err
+		}
+		out[kind] = n
+	}
+	return out, rows.Err()
+}
+
+func (b *Board) CountFlagLedger(ctx context.Context, status string) (int64, error) {
+	var n int64
+	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM flag_ledger WHERE status = ?`, status).Scan(&n)
+	return n, err
+}
+
+func clipRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+// SignalsOf is every signal of a challenge, open and resolved alike, oldest
+// first, with what each is worth now. A page shows a lead after it is taken
+// too: the line of it on the graph is what grew out of what.
+func (b *Board) SignalsOf(ctx context.Context, challengeID string, now time.Time) ([]RankedSignal, error) {
+	rows, err := b.db.QueryContext(ctx, `
+		SELECT id, challenge_id, kind, title, payload_json, evidence_artifact_id, pheromone_base, half_life_sec, resolved, creator_bee, created_at
+		FROM signals WHERE challenge_id = ? ORDER BY created_at ASC, rowid ASC`, challengeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RankedSignal
+	for rows.Next() {
+		var s Signal
+		var res int
+		var ts int64
+		if err := rows.Scan(&s.ID, &s.ChallengeID, &s.Kind, &s.Title, &s.PayloadJSON, &s.EvidenceArtifactID,
+			&s.PheromoneBase, &s.HalfLifeSec, &res, &s.CreatorBee, &ts); err != nil {
+			return nil, err
+		}
+		s.Resolved = res == 1
+		s.CreatedAt = time.Unix(ts, 0)
+		elapsed := now.Sub(s.CreatedAt).Seconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		weight := s.PheromoneBase
+		if s.HalfLifeSec > 0 {
+			weight *= math.Pow(2, -elapsed/s.HalfLifeSec)
+		}
+		out = append(out, RankedSignal{Signal: s, EffectiveWeight: weight})
+	}
+	return out, rows.Err()
+}

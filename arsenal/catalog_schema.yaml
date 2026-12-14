@@ -1,0 +1,18 @@
+# Format of arsenal/catalog.yaml, for filling it before the image freeze.
+#
+# One entry is one check: how to confirm a product and its exact version.
+# It carries no exploitation steps. A lookup that matches nothing returns
+# NO_EXACT_MATCH, so list only versions and ranges that were verified.
+#
+# The loader refuses a catalog with a missing field, an id used twice, or an
+# entry over 600 runes (id + product + fingerprint + verify_template +
+# success_oracle + pitfall), so a broken file cannot reach the image.
+entries:
+  - id: "SAMPLE-DIAG-001"          # unique, PRODUCT-VER-NNN
+    product: "sample-service"      # the name lookups are normalized to
+    aliases: ["sample-svc"]        # optional: other names for the same product
+    versions: ["1.0.0", ">=2.0.0,<2.5.0", "2024-01-31"]  # exact versions, ranges, calendar versions
+    fingerprint: "Server: sample-service/1.0.0"          # what the product looks like
+    verify_template: "curl -sS http://{target}/api/version"  # one command line
+    success_oracle: "expected_response_marker"           # what confirms it
+    pitfall: "What gives a false answer, and where else to look."

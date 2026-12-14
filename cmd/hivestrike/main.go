@@ -1,0 +1,127 @@
+// Command hivestrike runs the swarm.
+//
+//	hivestrike -config /app/config.yaml                             against a platform
+//	hivestrike -check                                               wiring and keys only, then exit
+//	hivestrike -local -duration 5m -report report.md                built-in testbed, real models
+//	hivestrike -local -scripted -tick 300ms -duration 1m            built-in testbed, built-in model
+//	hivestrike -mode ui -config /app/config.yaml                    the same, with the management page on 127.0.0.1:8080
+//	hivestrike -local -scripted -mode ui -ui-listen 8090            a rehearsal watched from the page
+//
+// -mode is ctf (the default) or ui. ctf opens no listener and is what a
+// competition run uses; ui serves the management page on the loopback
+// interface beside the swarm.
+//
+// Parsing flags is all this file does. The wiring, the loop, the shutdown and
+// the report live in internal/app, so they can be tested without a process.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/llsforset/HiveStrike/internal/app"
+	"github.com/llsforset/HiveStrike/internal/config"
+)
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	cfgPath := flag.String("config", "/app/config.yaml", "YAML configuration")
+	catalogPath := flag.String("catalog", "/app/arsenal/catalog.yaml", "offline exact-match catalog (missing file: no arsenal_lookup tool)")
+	mcpDir := flag.String("mcp-dir", "", "directory of <name>/server.py MCP servers (default: mcp_dir from the YAML)")
+	dataDir := flag.String("data", "", "blackboard and workspaces (default: data_dir from the YAML; a scratch directory with -local)")
+	local := flag.Bool("local", false, "fight the built-in testbed instead of a platform")
+	scripted := flag.Bool("scripted", false, "run on the built-in scripted model and spend no tokens; needs -local")
+	tick := flag.Duration("tick", 0, "queen decision interval (default: tick_interval from the YAML, 5s)")
+	duration := flag.Duration("duration", 0, "stop after this long (default: daily_run_duration from the YAML)")
+	reportPath := flag.String("report", "", "write the run report here (.md, or .json for machine readable)")
+	check := flag.Bool("check", false, "validate the configuration and the wiring, then exit")
+	untilSolved := flag.Bool("until-solved", false, "stop as soon as every challenge on the board is solved")
+	mode := flag.String("mode", "ctf", "ctf: no listener (a competition run); ui: serve the management page")
+	uiListen := flag.String("ui-listen", "127.0.0.1:8080", "port of the management page in -mode ui (the interface is always the loopback one)")
+	flag.Parse()
+	if *mode != "ctf" && *mode != "ui" {
+		log.Printf("hivestrike: -mode must be ctf or ui, not %q", *mode)
+		os.Exit(2)
+	}
+
+	// A rehearsal needs no YAML: the defaults are a complete configuration.
+	if *local && *cfgPath == "/app/config.yaml" {
+		if _, err := os.Stat(*cfgPath); err != nil {
+			*cfgPath = ""
+		}
+	}
+	// Outside the image the catalog sits in the repository.
+	if _, err := os.Stat(*catalogPath); err != nil && *catalogPath == "/app/arsenal/catalog.yaml" {
+		*catalogPath = "arsenal/catalog.yaml"
+	}
+	// Exit status 2 is reserved for a configuration that cannot run: the
+	// watchdog does not restart on it, because the same file fails the same way.
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		log.Printf("hivestrike: %v", err)
+		os.Exit(2)
+	}
+	if *mcpDir != "" {
+		cfg.MCPDir = *mcpDir
+	}
+	if *dataDir != "" {
+		cfg.DataDir = *dataDir
+	} else if *local && os.Getenv("HIVESTRIKE_DATA_DIR") == "" {
+		// A rehearsal proves the engine from an empty board, and never touches
+		// the blackboard of a real campaign. Each one gets a directory of its
+		// own: on a board that an earlier rehearsal had already solved there
+		// would be nothing left to do, and the report would read as a success
+		// without a single bee having run.
+		scratch, err := os.MkdirTemp(os.TempDir(), "hivestrike-rehearsal-")
+		if err != nil {
+			log.Printf("hivestrike: could not create a directory for the rehearsal: %v", err)
+			os.Exit(2)
+		}
+		cfg.DataDir = scratch
+		log.Printf("[hivestrike] local rehearsal, data goes to %s (-data to keep one board)", scratch)
+	}
+	if *duration > 0 {
+		cfg.DailyRunDuration = *duration
+	}
+
+	engine, err := app.Wire(app.Options{
+		Config: cfg, ConfigPath: *cfgPath, CatalogPath: *catalogPath,
+		Local: *local, Scripted: *scripted, TickInterval: *tick, ReportPath: *reportPath, UntilSolved: *untilSolved,
+		Console: *mode == "ui", ConsoleAddr: *uiListen,
+		Logf: log.Printf,
+	})
+	if err != nil {
+		log.Printf("hivestrike: %v", err)
+		os.Exit(2)
+	}
+	if *check {
+		// A file that holds the arena token and can be read by the bees is not
+		// a warning to read past: the check fails until it is fixed.
+		if leaks := engine.CredentialLeaks(); len(leaks) > 0 {
+			for _, leak := range leaks {
+				log.Printf("hivestrike: %s", leak)
+			}
+			_ = engine.Shutdown(context.Background())
+			os.Exit(2)
+		}
+		fmt.Println("configuration and wiring are fine")
+		_ = engine.Shutdown(context.Background())
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := engine.Run(ctx); err != nil {
+		log.Printf("hivestrike: %v", err)
+		os.Exit(1)
+	}
+	// The report closes the log of every run.
+	if r := engine.LastReport(); r != nil {
+		fmt.Println(r.Markdown())
+	}
+}

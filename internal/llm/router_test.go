@@ -1,0 +1,305 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/llsforset/HiveStrike/internal/config"
+)
+
+func TestRouterFailoverQuotaExhaustedAndThinkingMirror(t *testing.T) {
+	t.Setenv("KEY_A", "sk-a")
+	t.Setenv("KEY_B", "sk-b")
+
+	var callsA, callsB atomic.Int32
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callsA.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"insufficient_quota: credit balance depleted"}}`))
+	}))
+	defer srvA.Close()
+
+	var gotReasoning string
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callsB.Add(1)
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if v, ok := payload["reasoning_effort"].(string); ok {
+			gotReasoning = v
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"choices":[{"message":{"role":"assistant","content":"PONG"},"finish_reason":"stop"}],
+			"usage":{"prompt_tokens":100,"completion_tokens":20}
+		}`))
+	}))
+	defer srvB.Close()
+
+	router := NewRouter([]config.ModelProfile{
+		{ID: "m-a", Tier: "fast", Model: "ds-flash", BaseURL: srvA.URL, APIKeyEnv: "KEY_A"},
+		{ID: "m-b", Tier: "fast", Model: "qwen-flash", BaseURL: srvB.URL, APIKeyEnv: "KEY_B", ReasoningEffort: "medium"},
+	}, nil)
+
+	resp, err := router.Complete(context.Background(), CompletionRequest{
+		ChallengeID: "c01", BeeID: "scout-1", Tier: "fast",
+		Messages: []Message{{Role: "user", Content: "ping"}},
+	})
+	if err != nil {
+		t.Fatalf("Complete failed: %v", err)
+	}
+	if resp.Content != "PONG" || resp.ModelID != "m-b" {
+		t.Fatalf("unexpected resp: %+v", resp)
+	}
+	if callsA.Load() != 1 || callsB.Load() != 1 {
+		t.Fatalf("want callsA=1 callsB=1, got A=%d B=%d", callsA.Load(), callsB.Load())
+	}
+	if gotReasoning != "medium" {
+		t.Fatalf("expected reasoning_effort=medium mirrored, got %q", gotReasoning)
+	}
+}
+
+// Gateways switch thinking in two ways: thinking.type, or a plain
+// enable_thinking flag. A profile sends only the one it was given, because a
+// gateway that does not know a field answers 400.
+func TestThinkingSwitchesFollowTheProfile(t *testing.T) {
+	type switches struct{ thinking, enableThinking any }
+	for _, tc := range []struct {
+		name     string
+		profile  config.ModelProfile
+		expected switches
+	}{
+		{"unset", config.ModelProfile{}, switches{}},
+		{"thinking type", config.ModelProfile{ThinkingType: "disabled"}, switches{thinking: map[string]any{"type": "disabled"}}},
+		{"flag off", config.ModelProfile{EnableThinking: ptrOf(false)}, switches{enableThinking: false}},
+		{"flag on with effort", config.ModelProfile{EnableThinking: ptrOf(true), ReasoningEffort: "high"}, switches{enableThinking: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got switches
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				got.thinking, got.enableThinking = payload["thinking"], payload["enable_thinking"]
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+			}))
+			defer srv.Close()
+			tc.profile.ID, tc.profile.Tier, tc.profile.Model, tc.profile.BaseURL = "m", "fast", "x", srv.URL
+			router := NewRouter([]config.ModelProfile{tc.profile}, nil)
+			if _, err := router.Complete(context.Background(), CompletionRequest{Tier: "fast", Messages: []Message{{Role: "user", Content: "ping"}}}); err != nil {
+				t.Fatalf("Complete: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.expected) {
+				t.Fatalf("switches sent: %+v, want %+v", got, tc.expected)
+			}
+		})
+	}
+}
+
+func ptrOf(v bool) *bool { return &v }
+
+// Only an answer that was lost is worth asking for again.
+func TestLostAnswerNamesWhatIsWorthAnotherCall(t *testing.T) {
+	wrapped := func(ae *apiError) error { return fmt.Errorf("%w: %w", ErrExhausted, ae) }
+	for _, tc := range []struct {
+		name string
+		err  error
+		lost bool
+	}{
+		{"stream broke after it started", wrapped(&apiError{Committed: true, Body: "stream idle after commit"}), true},
+		{"connection failed", wrapped(&apiError{StatusCode: 0, Retryable: true}), true},
+		{"quota", wrapped(&apiError{StatusCode: 402, QuotaExhausted: true}), false},
+		{"invalid request", wrapped(&apiError{StatusCode: 400, Body: "bad request"}), false},
+		{"server error", wrapped(&apiError{StatusCode: 503, Retryable: true}), false},
+		{"not a gateway error", ErrExhausted, false},
+	} {
+		if got := LostAnswer(tc.err); got != tc.lost {
+			t.Errorf("%s: LostAnswer=%v, want %v", tc.name, got, tc.lost)
+		}
+	}
+	// The cause of an exhausted call can still be read by callers.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"invalid request"}}`))
+	}))
+	defer srv.Close()
+	router := NewRouter([]config.ModelProfile{{ID: "m", Tier: "fast", Model: "x", BaseURL: srv.URL}}, nil)
+	_, err := router.Complete(context.Background(), CompletionRequest{Tier: "fast"})
+	var ae *apiError
+	if !errors.Is(err, ErrExhausted) || !errors.As(err, &ae) || ae.StatusCode != 400 {
+		t.Fatalf("an exhausted call should keep its cause: %v (%T)", err, err)
+	}
+	if LostAnswer(err) {
+		t.Fatal("an invalid request must not be sent again")
+	}
+}
+
+// A stream without a usage block must still land in the token ledger: the
+// reason-tier quota lock reads that ledger.
+func TestStreamWithoutUsageGetsEstimatedTokens(t *testing.T) {
+	var recorded int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if _, hasOpt := payload["stream_options"]; hasOpt {
+			t.Errorf("stream_options must stay off unless the profile asks for it")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hello world\"},\"finish_reason\":\"stop\"}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	router := NewRouter([]config.ModelProfile{{ID: "m", Tier: "fast", Model: "x", BaseURL: srv.URL, ContextWindow: 32000}},
+		recorderFunc(func(_ context.Context, _, _, _, _ string, promptTok, compTok int, _ float64) {
+			recorded = promptTok + compTok
+		}))
+	_, err := router.Complete(context.Background(), CompletionRequest{
+		Tier: "fast",
+		Messages: []Message{
+			{Role: "system", Content: strings.Repeat("abcdef ghij ", 400)},
+			{Role: "user", Content: "ping"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if recorded < 1100 || recorded > 1400 {
+		t.Fatalf("expected an estimate near 4800 chars / 4 plus completion, got %d", recorded)
+	}
+	if w := router.WindowForTier("fast", ""); w != 32000 {
+		t.Fatalf("WindowForTier = %d", w)
+	}
+}
+
+func TestStreamUsageOptIn(t *testing.T) {
+	var seen bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		_, seen = payload["stream_options"]
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2}}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+	router := NewRouter([]config.ModelProfile{{ID: "m", Tier: "fast", Model: "x", BaseURL: srv.URL, StreamUsage: true}}, nil)
+	resp, err := router.Complete(context.Background(), CompletionRequest{Tier: "fast", Messages: []Message{{Role: "user", Content: "ping"}}})
+	if err != nil || !seen {
+		t.Fatalf("stream_options not sent: seen=%v err=%v", seen, err)
+	}
+	if resp.PromptTokens != 11 || resp.CompletionTokens != 2 {
+		t.Fatalf("gateway usage must win over the estimate: %+v", resp)
+	}
+}
+
+// Every profile in cooldown used to fail the bee at once. It now waits for the
+// circuit to reopen, bounded, and reports ErrExhausted when it never does.
+func TestRouterWaitsForCooldownInsteadOfFailing(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+	}))
+	defer srv.Close()
+	router := NewRouter([]config.ModelProfile{{ID: "m", Tier: "fast", Model: "x", BaseURL: srv.URL}}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	_, err := router.Complete(ctx, CompletionRequest{Tier: "fast", Messages: []Message{{Role: "user", Content: "ping"}}})
+	if !errors.Is(err, ErrExhausted) {
+		t.Fatalf("want ErrExhausted once the retries are spent, got %v", err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("want the 3 in-call retries, got %d", calls.Load())
+	}
+	// One exhausted call is a single strike. The third consecutive one trips the
+	// circuit, and from then on callers wait instead of hammering the gateway.
+	for i := 0; i < 2; i++ {
+		_, _ = router.Complete(ctx, CompletionRequest{Tier: "fast", Messages: []Message{{Role: "user", Content: "ping"}}})
+	}
+	if router.Available() {
+		t.Fatalf("a tripped circuit must report unavailable")
+	}
+	if calls.Load() != 9 {
+		t.Fatalf("want exactly three calls of three attempts, got %d", calls.Load())
+	}
+	shortCtx, cancelNow := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancelNow()
+	_, err = router.Complete(shortCtx, CompletionRequest{Tier: "fast", Messages: []Message{{Role: "user", Content: "ping"}}})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a caller must wait on the open circuit until its own context ends, got %v", err)
+	}
+	if calls.Load() != 9 {
+		t.Fatalf("no request may reach the gateway while its profile is cooling down, got %d", calls.Load())
+	}
+}
+
+type recorderFunc func(ctx context.Context, challengeID, beeID, modelID, tier string, promptTok, compTok int, costUSD float64)
+
+func (f recorderFunc) RecordTokens(ctx context.Context, challengeID, beeID, modelID, tier string, promptTok, compTok int, costUSD float64) {
+	f(ctx, challengeID, beeID, modelID, tier, promptTok, compTok, costUSD)
+}
+
+// A stream that arrives in one piece used to race the EOF signal against the
+// buffered lines and fail about half the time. Run it many times.
+func TestShortStreamIsNeverMisreadAsTruncated(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"id\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+	router := NewRouter([]config.ModelProfile{{ID: "m", Tier: "fast", Model: "x", BaseURL: srv.URL}}, nil)
+	for i := 0; i < 200; i++ {
+		resp, err := router.Complete(context.Background(), CompletionRequest{Tier: "fast", Messages: []Message{{Role: "user", Content: "ping"}}})
+		if err != nil {
+			t.Fatalf("run %d: %v", i, err)
+		}
+		if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != "bash" || resp.ToolCalls[0].ID != "c1" {
+			t.Fatalf("run %d: tool call lost: %+v", i, resp)
+		}
+	}
+}
+
+// Gateways that stop after the finish_reason chunk, without a [DONE] line,
+// must not be treated as a broken stream.
+func TestStreamClosedAfterFinishReasonIsAccepted(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n"))
+	}))
+	defer srv.Close()
+	router := NewRouter([]config.ModelProfile{{ID: "m", Tier: "fast", Model: "x", BaseURL: srv.URL}}, nil)
+	resp, err := router.Complete(context.Background(), CompletionRequest{Tier: "fast", Messages: []Message{{Role: "user", Content: "ping"}}})
+	if err != nil || resp.Content != "done" || resp.FinishReason != "stop" {
+		t.Fatalf("stream closed after finish_reason must be accepted: %+v err=%v", resp, err)
+	}
+}
+
+func TestTruncatedStreamIsNotReplayed(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"partial ans\"}}]}\n\n"))
+	}))
+	defer srv.Close()
+	router := NewRouter([]config.ModelProfile{{ID: "m", Tier: "fast", Model: "x", BaseURL: srv.URL}}, nil)
+	_, err := router.Complete(context.Background(), CompletionRequest{Tier: "fast", Messages: []Message{{Role: "user", Content: "ping"}}})
+	if !errors.Is(err, ErrExhausted) {
+		t.Fatalf("a stream cut before finish_reason is an error, got %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("a stream that already delivered content must not be replayed, got %d calls", calls.Load())
+	}
+}

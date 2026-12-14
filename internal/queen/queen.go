@@ -1,0 +1,442 @@
+package queen
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/llsforset/HiveStrike/internal/arena"
+	"github.com/llsforset/HiveStrike/internal/board"
+)
+
+type BeeSpawner interface {
+	SpawnForStage(ctx context.Context, ch board.Challenge, dec StageDecision) error
+	CancelChallenge(challengeID string)
+	ActiveSolveChallenges() int
+	ActiveScoutCount() int
+	RunningBees(challengeID string) int
+}
+
+type QueenConfig struct {
+	MaxConcurrentChallenges int
+	MaxScoutConcurrency     int
+	ReasonBudgetRatio       float64
+	DisableFastPath         bool
+	// MaxBeesPerChallenge is how many bees a plan may name for one challenge.
+	// It is the limit the swarm enforces; 0 means 3.
+	MaxBeesPerChallenge int
+}
+
+type Queen struct {
+	board      *board.Board
+	arena      arena.Client
+	spawner    BeeSpawner
+	cfg        QueenConfig
+	retryFlags func(context.Context) error
+	health     func() bool
+	// planner divides the work of a swarm stage. Nil means the queen divides
+	// it by rule.
+	planner Planner
+
+	mu      sync.Mutex
+	seenOps map[string]struct{}
+	// held is why the ladder is standing still. The two reasons are kept
+	// apart: the gateway coming back clears its own, never the operator's.
+	held struct {
+		gateway  bool
+		operator bool
+	}
+	// plannedAt is when a challenge was last planned, by challenge id.
+	plannedAt map[string]time.Time
+}
+
+func New(b *board.Board, arenaClient arena.Client, spawner BeeSpawner, cfg QueenConfig) *Queen {
+	if cfg.MaxConcurrentChallenges <= 0 {
+		cfg.MaxConcurrentChallenges = 3
+	}
+	if cfg.MaxScoutConcurrency <= 0 {
+		cfg.MaxScoutConcurrency = 6
+	}
+	if cfg.ReasonBudgetRatio <= 0 {
+		cfg.ReasonBudgetRatio = 0.25
+	}
+	return &Queen{
+		board:     b,
+		arena:     arenaClient,
+		spawner:   spawner,
+		cfg:       cfg,
+		seenOps:   make(map[string]struct{}),
+		plannedAt: make(map[string]time.Time),
+	}
+}
+
+// SetPlanner gives the queen a model to divide the work with. Without one the
+// work is divided by rule.
+func (q *Queen) SetPlanner(p Planner) { q.planner = p }
+
+func (q *Queen) BindFlagRetry(fn func(context.Context) error) { q.retryFlags = fn }
+
+// SetHealthProbe lets the queen hold the ladder while no model profile can take
+// requests. Without it, a gateway outage would burn every challenge's active
+// budget on bees that never get to think.
+func (q *Queen) SetHealthProbe(fn func() bool) { q.health = fn }
+
+// Paused says whether the queen is holding the ladder, whoever asked for it.
+func (q *Queen) Paused() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.held.gateway || q.held.operator
+}
+
+// Hold is the operator's word: the queen stops deciding, and the bees that are
+// at work run to their end. A second call is harmless; Release takes it back.
+func (q *Queen) Hold() {
+	q.mu.Lock()
+	was := q.PausedLocked()
+	q.held.operator = true
+	q.mu.Unlock()
+	if !was {
+		log.Printf("[queen] held by the operator; the ladder stands still, bees at work run on")
+	}
+}
+
+// Release takes the operator's hold away. The ladder stays still when the
+// model gateway is still out.
+func (q *Queen) Release() {
+	q.mu.Lock()
+	q.held.operator = false
+	still := q.held.gateway
+	q.mu.Unlock()
+	if !still {
+		log.Printf("[queen] released by the operator; the ladder moves again")
+	}
+}
+
+// PausedLocked is Paused for a caller that holds the mutex.
+func (q *Queen) PausedLocked() bool { return q.held.gateway || q.held.operator }
+
+// heldOperator says whether the operator is holding the ladder.
+func (q *Queen) heldOperator() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.held.operator
+}
+
+// WhyHeld says in words why the ladder stands still: the operator asked for
+// it, the model gateway is out, or both. Empty when the queen is not held.
+func (q *Queen) WhyHeld() string {
+	q.mu.Lock()
+	operator, gateway := q.held.operator, q.held.gateway
+	q.mu.Unlock()
+	switch {
+	case operator && gateway:
+		return "held by the operator, and no model available"
+	case operator:
+		return "held by the operator"
+	case gateway:
+		return "no model available"
+	}
+	return ""
+}
+
+// Pause is the word the health probe uses: the gateway is out.
+func (q *Queen) Pause() {
+	q.mu.Lock()
+	q.held.gateway = true
+	q.mu.Unlock()
+}
+
+// Resume is the word the health probe uses: the gateway is back.
+func (q *Queen) Resume() {
+	q.mu.Lock()
+	q.held.gateway = false
+	q.mu.Unlock()
+}
+
+func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) error {
+	if q.retryFlags != nil {
+		_ = q.retryFlags(ctx)
+	}
+	if q.arena != nil {
+		if msgs, err := q.arena.PollOperatorMessages(ctx); err == nil {
+			for _, m := range msgs {
+				q.mu.Lock()
+				_, seen := q.seenOps[m.ID]
+				if !seen {
+					q.seenOps[m.ID] = struct{}{}
+				}
+				q.mu.Unlock()
+				if seen {
+					continue
+				}
+				p, _ := json.Marshal(map[string]string{"operator_hint": m.Text})
+				_, _ = q.board.EmitSignal(ctx, board.Signal{
+					ChallengeID:   m.ChallengeID,
+					Kind:          board.SigHumanHint,
+					Title:         "OPERATOR_HINT: " + m.Text,
+					PayloadJSON:   string(p),
+					PheromoneBase: 10.0,
+					HalfLifeSec:   14400,
+					CreatorBee:    "operator",
+					CreatedAt:     now,
+				})
+				_ = q.board.SetStatus(ctx, m.ChallengeID, board.StatusSwarm)
+				log.Printf("[queen] operator hint applied to %s", m.ChallengeID)
+			}
+		}
+	}
+	if q.health != nil && !q.health() {
+		if !q.Paused() {
+			log.Printf("[queen] no model profile is available; holding the ladder and the clocks")
+			q.Pause()
+		}
+		return nil
+	}
+	// The gateway is back, whichever way it was marked. The operator's hold
+	// is the operator's to take away.
+	q.Resume()
+	if q.heldOperator() {
+		return nil
+	}
+
+	challenges, err := q.board.ListChallenges(ctx)
+	if err != nil {
+		return err
+	}
+	// The easy queue is the work still worth harvesting before the reason tier is
+	// spent. A parked challenge is not in the queue any more: it has had its turn.
+	easyQueueEmpty := true
+	for _, c := range challenges {
+		if c.Status != board.StatusSolved && c.Status != board.StatusParked && (c.Difficulty == board.DiffEasy || c.Difficulty == board.DiffUnknown) {
+			easyQueueEmpty = false
+			break
+		}
+	}
+	sort.Slice(challenges, func(i, j int) bool {
+		ri, rj := diffRank(challenges[i].Difficulty), diffRank(challenges[j].Difficulty)
+		if ri != rj {
+			return ri < rj
+		}
+		return challenges[i].BasePoints > challenges[j].BasePoints
+	})
+	reasonShare, _ := q.board.TierTokenShare(ctx, "reason")
+
+	activeUnparked := 0
+	for _, c := range challenges {
+		if c.Status != board.StatusSolved && c.Status != board.StatusParked {
+			activeUnparked++
+		}
+	}
+	if activeUnparked == 0 {
+		best := -1
+		for i := range challenges {
+			if challenges[i].Status != board.StatusParked {
+				continue
+			}
+			if best < 0 || challenges[i].BasePoints > challenges[best].BasePoints {
+				best = i
+			}
+		}
+		if best >= 0 {
+			_ = q.board.AddBudgetBonus(ctx, challenges[best].ID, 20*60)
+			challenges[best].Status = board.StatusSwarm
+			challenges[best].BudgetBonusSec += 20 * 60
+			log.Printf("[queen] endgame: unfreezing %s for 20 more minutes", challenges[best].ID)
+		}
+	}
+
+	for i := range challenges {
+		c := challenges[i]
+		// The list was read at the top of the tick. A bee that ended in between
+		// has written its report since, so an idle challenge is read again
+		// before a decision is made on it. Without this a scout that just
+		// classified the challenge got a second one sent after it.
+		if q.spawner.RunningBees(c.ID) == 0 {
+			if fresh, err := q.board.GetChallenge(ctx, c.ID); err == nil {
+				c = *fresh
+			}
+		}
+		if c.Status == board.StatusSolved {
+			q.spawner.CancelChallenge(c.ID)
+			continue
+		}
+		if c.Status == board.StatusParked {
+			continue
+		}
+		if delta > 0 && q.spawner.RunningBees(c.ID) > 0 {
+			sec := int64(delta.Seconds())
+			if sec < 1 {
+				sec = 1
+			}
+			_ = q.board.AddActiveElapsed(ctx, c.ID, sec)
+			c.ActiveElapsedSec += sec
+		}
+		elapsed := time.Duration(c.ActiveElapsedSec) * time.Second
+		if elapsed >= ScoutWindow && (c.Track == board.TrackUnknown || c.Difficulty == board.DiffUnknown) {
+			// The scout window is over and nobody classified the challenge. Guess
+			// from the text so the ladder and the role selection keep moving.
+			track, diff := c.Track, c.Difficulty
+			if track == board.TrackUnknown {
+				track = InferTrack(c)
+			}
+			if diff == board.DiffUnknown {
+				diff = board.DiffMedium
+			}
+			_ = q.board.SetClassification(ctx, c.ID, track, diff)
+			c.Track, c.Difficulty = track, diff
+		}
+		dec := DecideStage(c, elapsed, easyQueueEmpty, reasonShare, q.cfg.ReasonBudgetRatio)
+		if q.cfg.DisableFastPath && dec.Action == ActionBlitz {
+			dec = StageDecision{Action: ActionSwarm, Tier: "code", Note: "fast path disabled"}
+		}
+		if dec.Action == ActionScout {
+			if q.spawner.RunningBees(c.ID) > 0 || q.spawner.ActiveScoutCount() >= q.cfg.MaxScoutConcurrency {
+				continue
+			}
+		} else if q.spawner.RunningBees(c.ID) == 0 && q.spawner.ActiveSolveChallenges() >= q.cfg.MaxConcurrentChallenges {
+			continue
+		}
+		if dec.Action == ActionPark {
+			if q.arena != nil && ShouldUnlockHint(c, elapsed, easyQueueEmpty, 0.35, 10) {
+				if hint, err := q.arena.UnlockHint(ctx, c.ID); err == nil && hint != "" {
+					_ = q.board.MarkHintUnlocked(ctx, c.ID)
+					_ = q.board.SetActiveElapsed(ctx, c.ID, int64((18 * time.Minute).Seconds()))
+					_ = q.board.SetStatus(ctx, c.ID, board.StatusSwarm)
+					p, _ := json.Marshal(map[string]string{"hint_chest": hint})
+					_, _ = q.board.EmitSignal(ctx, board.Signal{
+						ChallengeID: c.ID, Kind: board.SigHumanHint, Title: "HINT_CHEST: " + hint,
+						PayloadJSON: string(p), PheromoneBase: 10.0, HalfLifeSec: 14400, CreatorBee: "queen", CreatedAt: now,
+					})
+					log.Printf("[queen] hint chest opened for %s", c.ID)
+					dec = StageDecision{Action: ActionSwarm, Tier: "code", Note: "post-hint resumed"}
+				}
+			} else {
+				_ = q.board.SetStatus(ctx, c.ID, board.StatusParked)
+				q.spawner.CancelChallenge(c.ID)
+				log.Printf("[queen] %s parked after %s active", c.ID, elapsed)
+				continue
+			}
+		}
+		// The decision is written back, which is what carries a challenge out of pending.
+		if target := statusFor(dec.Action); c.Status != target {
+			_ = q.board.SetStatus(ctx, c.ID, target)
+			c.Status = target
+		}
+		if c.FirstStartedAt == 0 {
+			_, _ = q.board.DB().ExecContext(ctx, `UPDATE challenges SET first_started_at = ? WHERE id = ? AND first_started_at = 0`, now.Unix(), c.ID)
+		}
+		dec.Plan = q.planFor(ctx, c, dec, elapsed, now, easyQueueEmpty)
+		_ = q.spawner.SpawnForStage(ctx, c, dec)
+	}
+	return nil
+}
+
+// planFor is the division of labour of a swarm stage. The ladder has said when
+// to escalate and how much to spend; the plan says which roles go and what
+// each is sent at.
+//
+// A plan is made when the challenge enters the stage, and again after
+// PlanMinInterval while the stage lasts, so a challenge that is stuck gets a
+// different division instead of the same bees over and over. Scout, blitz and
+// park are one bee or none, and carry no plan.
+//
+// The model is asked first; a failed call or an unusable answer falls back on
+// the rules, and the plan then says so. A plan is stored with its lines and
+// told to the room of the challenge, so the bees read what was decided for
+// them.
+func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecision, elapsed time.Duration, now time.Time, easyQueueEmpty bool) *PlanWithRoles {
+	if dec.Action != ActionSwarm && dec.Action != ActionDualHetero {
+		return nil
+	}
+	q.mu.Lock()
+	last := q.plannedAt[c.ID]
+	q.mu.Unlock()
+	running := q.spawner.RunningBees(c.ID)
+	if !runningDue(last, now, running) {
+		return nil
+	}
+	req := q.planRequest(ctx, c, dec, elapsed)
+	var plan *PlanWithRoles
+	if q.planner != nil {
+		p, err := q.planner.Plan(ctx, req)
+		if err != nil {
+			log.Printf("[queen] plan for %s by rule: %v", c.ID, err)
+			plan = RulePlan(req, err.Error())
+		} else {
+			plan = p
+		}
+	} else {
+		plan = RulePlan(req, "no planner is set")
+	}
+	if err := q.board.SavePlan(ctx, plan.Plan, plan.Roles); err != nil {
+		log.Printf("[queen] plan for %s was not stored: %v", c.ID, err)
+	}
+	q.mu.Lock()
+	q.plannedAt[c.ID] = now
+	q.mu.Unlock()
+	q.tellRoom(ctx, c, dec, plan)
+	log.Printf("[queen] plan for %s (%s, %s tier) by %s: %s", c.ID, dec.Action, dec.Tier, plan.Plan.Source, strings.Join(plan.Plan.Division, "; "))
+	return plan
+}
+
+// runningDue reports whether a challenge is due for a plan: when it has none
+// yet, or when the last one is PlanMinInterval old and no bee is running.
+// A plan is never rewritten under bees that are working on the one before.
+func runningDue(last time.Time, now time.Time, running int) bool {
+	if last.IsZero() {
+		return true
+	}
+	return running == 0 && now.Sub(last) >= PlanMinInterval
+}
+
+// planRequest gathers what the queen knows about a challenge for the planner.
+func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDecision, elapsed time.Duration) PlanRequest {
+	req := PlanRequest{
+		Challenge: c, Action: dec.Action, Tier: dec.Tier, Elapsed: elapsed,
+		MaxBees: q.cfg.MaxBeesPerChallenge,
+	}
+	if req.MaxBees <= 0 {
+		req.MaxBees = 3
+	}
+	req.Facts, _ = q.board.ListFacts(ctx, c.ID, 40)
+	req.Signals, _ = q.board.ActiveSignals(ctx, c.ID, time.Now(), 0.05)
+	req.DeadEnds, _ = q.board.ListDeadEnds(ctx, c.ID)
+	req.Bees, _ = q.board.BeeRunsOf(ctx, c.ID)
+	if p, roles, err := q.board.LatestPlan(ctx, c.ID); err == nil && p != nil {
+		req.Previous = &PlanWithRoles{Plan: *p, Roles: roles}
+	}
+	return req
+}
+
+// tellRoom writes the plan into the discussion room of the challenge. The
+// room refuses the same line twice, so a plan that repeats the one before
+// leaves no second line; the plan itself is stored either way.
+func (q *Queen) tellRoom(ctx context.Context, c board.Challenge, dec StageDecision, plan *PlanWithRoles) {
+	if len(plan.Roles) == 0 {
+		return
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "PLAN for this stage (%s): ", plan.Plan.Source)
+	for i, r := range plan.Roles {
+		if i > 0 {
+			sb.WriteString("; ")
+		}
+		fmt.Fprintf(&sb, "%s x%d", r.Role, r.Count)
+		if r.Signal != "" {
+			fmt.Fprintf(&sb, " at signal %s", r.Signal)
+		}
+		if r.Goal != "" {
+			fmt.Fprintf(&sb, ": %s", r.Goal)
+		}
+	}
+	if _, _, err := q.board.PostMessage(ctx, board.ChatMessage{
+		Channel: c.ID, AuthorBee: "queen", AuthorRole: "queen", Kind: board.MsgPlan, Body: sb.String(),
+	}); err != nil {
+		log.Printf("[queen] plan for %s was not told to the room: %v", c.ID, err)
+	}
+}

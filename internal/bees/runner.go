@@ -1,0 +1,1178 @@
+package bees
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/HiveStrike/internal/evolution"
+	"github.com/llsforset/HiveStrike/internal/firewall"
+	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/HiveStrike/internal/mcp"
+	"github.com/llsforset/HiveStrike/internal/observer"
+	"github.com/llsforset/HiveStrike/internal/queen"
+	"github.com/llsforset/HiveStrike/internal/rtk"
+	"github.com/llsforset/HiveStrike/internal/runtime"
+	"github.com/llsforset/HiveStrike/internal/validator"
+)
+
+type BeeOutput struct {
+	Track      board.Track      `json:"track"`
+	Difficulty board.Difficulty `json:"difficulty"`
+	Facts      []struct {
+		Kind       string   `json:"kind"`
+		Title      string   `json:"title"`
+		Summary    string   `json:"summary"`
+		ArtifactID string   `json:"artifact_id"`
+		BasedOn    []string `json:"based_on"`
+	} `json:"facts"`
+	Signals []struct {
+		Kind       board.SignalKind `json:"kind"`
+		Title      string           `json:"title"`
+		Payload    map[string]any   `json:"payload"`
+		Pheromone  float64          `json:"pheromone"`
+		ArtifactID string           `json:"artifact_id"`
+		BasedOn    []string         `json:"based_on"`
+	} `json:"signals"`
+	DeadEnds []struct {
+		Fingerprint string   `json:"fingerprint"`
+		Reason      string   `json:"reason"`
+		BasedOn     []string `json:"based_on"`
+	} `json:"dead_ends"`
+	Flags []struct {
+		Flag       string `json:"flag"`
+		ArtifactID string `json:"artifact_id"`
+	} `json:"flags"`
+}
+
+func ApplyBeeOutput(ctx context.Context, b *board.Board, val *validator.Validator, ch board.Challenge, beeID, rawText string, now time.Time) (bool, error) {
+	solved, _, _, _ := applyBeeOutput(ctx, b, val, ch, beeID, rawText, now, true, nil)
+	return solved, nil
+}
+
+// applyBeeOutput is the one writer of bee results: classification, facts,
+// signals and dead ends land on the board only through the contract JSON.
+// The last result is how many rows the report put on the board.
+func applyBeeOutput(ctx context.Context, b *board.Board, val *validator.Validator, ch board.Challenge, beeID, rawText string, now time.Time, recordDeadEnds bool, logf func(format string, args ...any)) (solved bool, flag, artifactID string, written int) {
+	jsonStr := extractJSON(rawText)
+	if jsonStr == "" {
+		return false, "", "", 0
+	}
+	var out BeeOutput
+	if err := json.Unmarshal([]byte(jsonStr), &out); err != nil {
+		return false, "", "", 0
+	}
+	track, diff := ch.Track, ch.Difficulty
+	if out.Track != "" && ch.Track == board.TrackUnknown {
+		track = out.Track
+	}
+	if out.Difficulty != "" && ch.Difficulty == board.DiffUnknown {
+		diff = out.Difficulty
+	}
+	if track != ch.Track || diff != ch.Difficulty {
+		_ = b.SetClassification(ctx, ch.ID, track, diff)
+		written++
+	}
+	for _, f := range out.Facts {
+		if f.ArtifactID == "" {
+			continue
+		}
+		if id, err := b.AddFact(ctx, board.Fact{
+			ChallengeID: ch.ID, Kind: f.Kind, Title: clip(f.Title, 160), Summary: clip(f.Summary, 600),
+			EvidenceArtifactID: f.ArtifactID, CreatorBee: beeID, CreatedAt: now,
+		}); err == nil {
+			written++
+			linkReport(ctx, b, logf, ch.ID, board.RecFact, id, f.BasedOn)
+		}
+	}
+	for _, s := range out.Signals {
+		pJSON, _ := json.Marshal(s.Payload)
+		w := s.Pheromone
+		if w <= 0 {
+			w = 2
+		}
+		if id, err := b.EmitSignal(ctx, board.Signal{
+			ChallengeID: ch.ID, Kind: s.Kind, Title: clip(s.Title, 200), PayloadJSON: clip(string(pJSON), 2000),
+			EvidenceArtifactID: s.ArtifactID, PheromoneBase: w, CreatorBee: beeID, CreatedAt: now,
+		}); err == nil {
+			written++
+			linkReport(ctx, b, logf, ch.ID, board.RecSignal, id, s.BasedOn)
+		}
+	}
+	if recordDeadEnds {
+		for _, d := range out.DeadEnds {
+			if strings.TrimSpace(d.Fingerprint) == "" {
+				continue
+			}
+			if id, err := b.RecordDeadEnd(ctx, board.DeadEnd{
+				ChallengeID: ch.ID, Fingerprint: clip(d.Fingerprint, 160), Reason: clip(d.Reason, 400), CreatorBee: beeID, CreatedAt: now,
+			}); err == nil {
+				written++
+				linkReport(ctx, b, logf, ch.ID, board.RecDead, id, d.BasedOn)
+			}
+		}
+	}
+	for _, fl := range out.Flags {
+		ok, proven, _, err := val.VerifyAndSubmitArtifact(ctx, ch.ID, fl.Flag, fl.ArtifactID)
+		if err == nil && ok {
+			// Column-level write, never a whole-row upsert of the stale copy.
+			_ = b.MarkSolved(ctx, ch.ID, fl.Flag)
+			return true, fl.Flag, proven, written
+		}
+	}
+	return false, "", "", written
+}
+
+// linkReport joins a record the bee just wrote to the records the bee says it
+// grew out of. The bee writes the ids; the board refuses an id that is not a
+// record of this challenge, and the rest of the report is kept either way.
+func linkReport(ctx context.Context, b *board.Board, logf func(string, ...any), challengeID, kind, id string, basedOn []string) {
+	refs, unknown := splitRecordRefs(basedOn)
+	if id == "" || len(refs) == 0 && len(unknown) == 0 {
+		return
+	}
+	dropped, _ := b.AddLinkRefs(ctx, challengeID, kind, id, refs)
+	if missed := missedRefs(dropped, unknown); missed != "" && logf != nil {
+		logf("[bee] report of %s names records that are not on challenge %s: %s", id, challengeID, missed)
+	}
+}
+
+// emptyBeePause is the wait before the next bee on a challenge whose last bee
+// ended almost at once without putting anything on the board. Each further
+// such bee in a row doubles it, up to four times.
+var emptyBeePause = 15 * time.Second
+
+type emptyBee struct {
+	count int
+	until time.Time
+}
+
+// noteBeeEnd remembers whether the bee that just ended on a challenge left
+// nothing behind and hardly ran. Without this a model that answers at once
+// with an empty report is relaunched on every tick, and spends tokens for
+// nothing. A bee that reported something, solved, or used its time clears it.
+func (sr *SwarmRunner) noteBeeEnd(challengeID string, empty bool, waited time.Duration) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	if !empty {
+		delete(sr.emptyEnds, challengeID)
+		return
+	}
+	e := sr.emptyEnds[challengeID]
+	e.count++
+	shift := e.count - 1
+	if shift > 3 {
+		shift = 3
+	}
+	e.until = time.Now().Add(waited << shift)
+	sr.emptyEnds[challengeID] = e
+	sr.logf("[swarm] chal=%s: bee %d in a row ended almost at once with an empty report; the next one waits %s",
+		challengeID, e.count, waited<<shift)
+}
+
+// holdingAfterEmptyBee reports whether a challenge is inside that wait.
+func (sr *SwarmRunner) holdingAfterEmptyBee(challengeID string) bool {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	e, ok := sr.emptyEnds[challengeID]
+	return ok && time.Now().Before(e.until)
+}
+
+// RunnerStats is the bee side of a run report.
+type RunnerStats struct {
+	Launched            map[string]int // by role
+	LaunchedByChallenge map[string]int
+	Done                int
+	Panics              int
+	Active              int
+}
+
+type SwarmRunner struct {
+	board      *board.Board
+	router     *llm.Router
+	filter     *rtk.Filter
+	observer   *observer.Observer
+	validator  *validator.Validator
+	extraTools []runtime.Tool
+	mcp        *mcp.Manager
+	workRoot   string
+	proxyURL   string
+	socksURL   string
+	scope      *firewall.Scope
+	features   config.Features
+	maxBees    int
+	autoSubmit bool
+	logf       func(format string, args ...any)
+
+	// solveMu serializes the finish of a challenge; finalized remembers which
+	// ones already had their closing steps, since the board row itself may be
+	// marked solved by ApplyBeeOutput first.
+	solveMu   sync.Mutex
+	finalized map[string]bool
+
+	// wg tracks every launched bee so a shutdown can wait for the last writes.
+	wg sync.WaitGroup
+
+	emptyEnds map[string]emptyBee
+
+	mu sync.Mutex
+	// launchedOf is how many bees of the plan in force were sent on a
+	// challenge, by challenge id, and the id of that plan. A line of a plan
+	// is sent as often as its count says and never again: bees that ended
+	// do not open their lines a second time. The queen writes a new plan
+	// when it is time to send more.
+	launchedOf   map[string]planProgress
+	cancels      map[string]context.CancelFunc
+	contexts     map[string]context.Context
+	running      map[string]int
+	scouts       map[string]int
+	bg           map[string]*runtime.BackgroundRegistry
+	calls        map[string]*beeCalls
+	launched     map[string]int
+	perChallenge map[string]int
+	done         int
+	panics       int
+}
+
+func NewSwarmRunner(b *board.Board, router *llm.Router, filter *rtk.Filter, obs *observer.Observer, val *validator.Validator, extraTools []runtime.Tool, mcpMgr *mcp.Manager, scope *firewall.Scope, workRoot, proxyURL, socksURL string, maxBees int) *SwarmRunner {
+	if maxBees <= 0 {
+		maxBees = 3
+	}
+	return &SwarmRunner{
+		board: b, router: router, filter: filter, observer: obs, validator: val,
+		extraTools: extraTools, mcp: mcpMgr, scope: scope, features: config.DefaultFeatures(), autoSubmit: true,
+		workRoot: workRoot, proxyURL: proxyURL, socksURL: socksURL, maxBees: maxBees,
+		logf:         log.Printf,
+		cancels:      make(map[string]context.CancelFunc),
+		contexts:     make(map[string]context.Context),
+		running:      make(map[string]int),
+		scouts:       make(map[string]int),
+		bg:           make(map[string]*runtime.BackgroundRegistry),
+		calls:        make(map[string]*beeCalls),
+		launched:     make(map[string]int),
+		perChallenge: make(map[string]int),
+		finalized:    make(map[string]bool),
+		emptyEnds:    make(map[string]emptyBee),
+		launchedOf:   make(map[string]planProgress),
+	}
+}
+
+func (sr *SwarmRunner) SetFeatures(f config.Features) { sr.features = f }
+
+// SetLogf redirects the bee life cycle lines.
+func (sr *SwarmRunner) SetLogf(fn func(format string, args ...any)) {
+	if fn != nil {
+		sr.logf = fn
+	}
+}
+
+// SetAutoSubmit turns the capture path on or off. When it is off, only the
+// model's own submit_flag call and its final JSON send anything to the platform.
+func (sr *SwarmRunner) SetAutoSubmit(on bool) { sr.autoSubmit = on }
+
+func (sr *SwarmRunner) Stats() RunnerStats {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	launched := make(map[string]int, len(sr.launched))
+	for k, v := range sr.launched {
+		launched[k] = v
+	}
+	byChallenge := make(map[string]int, len(sr.perChallenge))
+	for k, v := range sr.perChallenge {
+		byChallenge[k] = v
+	}
+	active := 0
+	for _, n := range sr.running {
+		active += n
+	}
+	return RunnerStats{Launched: launched, LaunchedByChallenge: byChallenge, Done: sr.done, Panics: sr.panics, Active: active}
+}
+
+// WaitIdle blocks until every launched bee has returned. A bee that is
+// cancelled returns without a Conclude turn, so this is short.
+func (sr *SwarmRunner) WaitIdle(ctx context.Context) error {
+	idle := make(chan struct{})
+	go func() {
+		sr.wg.Wait()
+		close(idle)
+	}()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// CancelAll stops every running bee. It is how a shutdown reaches challenges
+// that have no row on the board any more.
+func (sr *SwarmRunner) CancelAll() {
+	sr.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(sr.cancels))
+	for _, cancel := range sr.cancels {
+		cancels = append(cancels, cancel)
+	}
+	sr.cancels = make(map[string]context.CancelFunc)
+	sr.contexts = make(map[string]context.Context)
+	sr.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+// goRun launches a bee so WaitIdle can account for it.
+func (sr *SwarmRunner) goRun(fn func()) {
+	sr.wg.Add(1)
+	go func() {
+		defer sr.wg.Done()
+		fn()
+	}()
+}
+
+func (sr *SwarmRunner) RunningBees(challengeID string) int {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	return sr.running[challengeID]
+}
+
+func (sr *SwarmRunner) ActiveScoutCount() int {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	n := 0
+	for _, c := range sr.scouts {
+		n += c
+	}
+	return n
+}
+
+func (sr *SwarmRunner) ActiveSolveChallenges() int {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	cnt := 0
+	for id, n := range sr.running {
+		if n-sr.scouts[id] > 0 {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func (sr *SwarmRunner) CancelChallenge(challengeID string) {
+	sr.mu.Lock()
+	cancel, ok := sr.cancels[challengeID]
+	delete(sr.cancels, challengeID)
+	delete(sr.contexts, challengeID)
+	sr.mu.Unlock()
+	if ok {
+		cancel()
+	}
+}
+
+// Redispatch is the operator's word to a challenge: the bees on it are
+// stopped, and the queen decides on it again at its next tick. The wait after
+// an empty report is lifted with them, because the operator asked for a bee and
+// not for the wait. It returns how many bees were stopped.
+func (sr *SwarmRunner) Redispatch(challengeID string) int {
+	sr.mu.Lock()
+	cancel, ok := sr.cancels[challengeID]
+	delete(sr.cancels, challengeID)
+	delete(sr.contexts, challengeID)
+	delete(sr.emptyEnds, challengeID)
+	stopped := sr.running[challengeID]
+	sr.mu.Unlock()
+	if ok {
+		cancel()
+	}
+	return stopped
+}
+
+func (sr *SwarmRunner) challengeCtx(ctx context.Context, id string) context.Context {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	if existing, ok := sr.contexts[id]; ok {
+		return existing
+	}
+	chalCtx, cancel := context.WithCancel(ctx)
+	sr.cancels[id] = cancel
+	sr.contexts[id] = chalCtx
+	return chalCtx
+}
+
+// workDirFor is the challenge's working directory. Every bee on the challenge
+// shares it, so a download, an exploit or the scout's wordlist is there for the
+// next bee instead of being fetched again.
+func (sr *SwarmRunner) workDirFor(chID string) string {
+	dir := filepath.Join(sr.workRoot, safeDirName(chID))
+	_ = os.MkdirAll(dir, 0o755)
+	runtime.OwnDir(dir)
+	return dir
+}
+
+func (sr *SwarmRunner) artifactDir() string {
+	artifactDir := filepath.Dir(sr.workRoot)
+	if artifactDir == "." || artifactDir == sr.workRoot {
+		artifactDir = filepath.Join(sr.workRoot, "artifacts")
+	} else {
+		artifactDir = filepath.Join(artifactDir, "artifacts")
+	}
+	return artifactDir
+}
+
+func (sr *SwarmRunner) bgRegistry(chalCtx context.Context, chID, workDir string, filter *rtk.Filter, onFlags runtime.FlagsFunc) *runtime.BackgroundRegistry {
+	sr.mu.Lock()
+	if reg, ok := sr.bg[chID]; ok {
+		sr.mu.Unlock()
+		return reg
+	}
+	sr.mu.Unlock()
+	reg := runtime.NewBackgroundRegistry(chalCtx, chID, workDir, sr.proxyURL, sr.socksURL, sr.scope, filter, onFlags)
+	sr.mu.Lock()
+	if existing, ok := sr.bg[chID]; ok {
+		reg = existing
+	} else {
+		sr.bg[chID] = reg
+	}
+	sr.mu.Unlock()
+	return reg
+}
+
+func pickDistinctFamilies(profs []config.ModelProfile) (config.ModelProfile, config.ModelProfile, bool) {
+	if len(profs) == 0 {
+		return config.ModelProfile{}, config.ModelProfile{}, false
+	}
+	a := profs[0]
+	for _, p := range profs[1:] {
+		if p.Family != "" && p.Family != a.Family {
+			return a, p, true
+		}
+	}
+	if len(profs) > 1 {
+		return a, profs[1], true
+	}
+	return a, config.ModelProfile{}, false
+}
+
+func (sr *SwarmRunner) claimNext(ctx context.Context, ch board.Challenge, angle, beeID string, ttl time.Duration) (board.RankedSignal, bool) {
+	sigs, err := sr.board.ActiveSignals(ctx, ch.ID, time.Now(), 0.05)
+	if err != nil {
+		return board.RankedSignal{}, false
+	}
+	for _, s := range sigs {
+		ok, err := sr.board.ClaimSignalLease(ctx, s.ID, beeID, angle, ttl, time.Now())
+		if err == nil && ok {
+			return s, true
+		}
+	}
+	return board.RankedSignal{}, false
+}
+
+func (sr *SwarmRunner) SpawnForStage(ctx context.Context, ch board.Challenge, dec queen.StageDecision) error {
+	running := sr.RunningBees(ch.ID)
+	if running == 0 && sr.holdingAfterEmptyBee(ch.ID) {
+		return nil
+	}
+	switch dec.Action {
+	case queen.ActionScout, queen.ActionBlitz:
+		if running > 0 {
+			return nil
+		}
+	default:
+		if running >= sr.maxBees {
+			return nil
+		}
+	}
+	chalCtx := sr.challengeCtx(ctx, ch.ID)
+	switch dec.Action {
+	case queen.ActionScout:
+		sr.goRun(func() {
+			sr.launchBee(chalCtx, ch, RoleScout, dec.Tier, "", "primary", "", "Perform a 2-minute recon, classify track and difficulty, and emit leads.")
+		})
+	case queen.ActionBlitz:
+		sr.goRun(func() {
+			sr.launchBee(chalCtx, ch, RoleBlitz, dec.Tier, "", "primary", "", "Bootstrap fast-path: solve directly and capture the flag.")
+		})
+	default:
+		// A swarm stage follows the plan in force for this challenge: the one
+		// the queen handed over with this decision, or else the latest one
+		// stored for it.
+		plan := dec.Plan
+		if plan == nil {
+			plan = sr.LatestPlan(ch.ID)
+		}
+		if plan == nil || len(plan.Roles) == 0 {
+			// Never planned: the old rules, by signals and roles alone.
+			sr.launchUnplanned(chalCtx, ch, dec, running)
+			return nil
+		}
+		// A dual stage is the flagship escalation: the bees of the plan are
+		// spread over two model families, so two bees do not share a blind
+		// spot.
+		sr.launchPlan(chalCtx, ch, dec, plan, running, dec.Action == queen.ActionDualHetero)
+	}
+	return nil
+}
+
+// launchPlan sends the bees of a plan that were not sent yet, up to the limit
+// of the challenge. The lines are taken in order and each one as often as its
+// count says. What was sent is counted per plan, so a bee that ended does not
+// make its line free again: the rest of the plan goes out, and nothing more
+// until the queen writes the next plan.
+func (sr *SwarmRunner) launchPlan(ctx context.Context, ch board.Challenge, dec queen.StageDecision, plan *queen.PlanWithRoles, running int, twoFamilies bool) {
+	total := 0
+	for _, line := range plan.Roles {
+		total += line.Count
+	}
+	// What is about to be sent is counted before any bee leaves, so two ticks
+	// in a row cannot both send the same line.
+	sr.mu.Lock()
+	// A new plan starts from its first line; the plan in force goes on from
+	// where it stopped being sent.
+	progress := sr.launchedOf[ch.ID]
+	if progress.planID != plan.Plan.ID {
+		progress = planProgress{planID: plan.Plan.ID}
+	}
+	now := total - progress.sent
+	if room := sr.maxBees - running; now > room {
+		now = room
+	}
+	if now <= 0 {
+		sr.mu.Unlock()
+		return
+	}
+	sr.launchedOf[ch.ID] = planProgress{planID: plan.Plan.ID, sent: progress.sent + now}
+	sr.mu.Unlock()
+
+	var a, b string
+	if twoFamilies {
+		if pa, pb, ok := pickDistinctFamilies(sr.router.ProfilesByTier(dec.Tier)); ok {
+			a, b = pa.ID, pb.ID
+		} else if ps := sr.router.ProfilesByTier(dec.Tier); len(ps) > 0 {
+			a = ps[0].ID
+		}
+	}
+	// The bees of this tick go on from where the plan stopped being sent: the
+	// lines that were already sent are walked over, not sent again.
+	n, left, skip := progress.sent, now, progress.sent
+	for _, line := range plan.Roles {
+		for i := 0; i < line.Count && left > 0; i++ {
+			if skip > 0 {
+				skip--
+				continue
+			}
+			// The angle names the lease of the bee and is part of its id, so
+			// it is short and different for every bee of the plan.
+			angle := fmt.Sprintf("plan%d", n)
+			profile := ""
+			if twoFamilies {
+				profile = a
+				if n%2 == 1 {
+					profile = b
+				}
+			}
+			n++
+			left--
+			sr.goRun(func() {
+				sr.launchBee(ctx, ch, BeeRole(line.Role), dec.Tier, profile, angle, line.Signal, planGoal(line))
+			})
+		}
+	}
+}
+
+// planProgress is how far a plan was sent on one challenge.
+type planProgress struct {
+	planID string
+	sent   int
+}
+
+// planGoal is what the plan asks of one bee: the goal it was sent for, kept
+// apart from the signal it ends up holding.
+func planGoal(line board.PlanRole) string {
+	goal := line.Goal
+	if goal == "" {
+		goal = line.Focus
+	}
+	if line.Signal != "" && goal != "" {
+		return fmt.Sprintf("The queen's plan for this challenge sends you at this signal: %s", goal)
+	}
+	if goal != "" {
+		return "The queen's plan for this challenge asks this of you: " + goal
+	}
+	return ""
+}
+
+// launchUnplanned is how a swarm stage was launched before there were plans:
+// one bee that picks its role from the signal it claims.
+func (sr *SwarmRunner) launchUnplanned(ctx context.Context, ch board.Challenge, dec queen.StageDecision, running int) {
+	if dec.Action == queen.ActionDualHetero {
+		sigs, _ := sr.board.ActiveSignals(ctx, ch.ID, time.Now(), 0.05)
+		role := RoleExploit
+		if len(sigs) > 0 {
+			role = SelectRoleForSignal(ch, sigs[0].Signal)
+		} else {
+			role = SelectRoleForSignal(ch, board.Signal{})
+		}
+		a, b, okB := pickDistinctFamilies(sr.router.ProfilesByTier(dec.Tier))
+		sr.goRun(func() {
+			sr.launchBee(ctx, ch, role, dec.Tier, a.ID, "angle_a", "", "Orthogonal angle A. Do not repeat DEAD_ENDS.")
+		})
+		if okB && running+1 < sr.maxBees {
+			second := ""
+			if len(sigs) > 1 {
+				second = sigs[1].ID
+			}
+			sr.goRun(func() {
+				sr.launchBee(ctx, ch, role, dec.Tier, b.ID, "angle_b", second, "Orthogonal angle B from a different model family.")
+			})
+		}
+		return
+	}
+	sr.goRun(func() { sr.launchBee(ctx, ch, "", dec.Tier, "", "primary", "", "") })
+}
+
+// LatestPlan is the plan in force for one challenge, nil when it was never
+// planned.
+func (sr *SwarmRunner) LatestPlan(challengeID string) *queen.PlanWithRoles {
+	p, roles, err := sr.board.LatestPlan(context.Background(), challengeID)
+	if err != nil || p == nil {
+		return nil
+	}
+	return &queen.PlanWithRoles{Plan: *p, Roles: roles}
+}
+
+// markSolved is the single place a challenge becomes solved, whichever path
+// found the flag: an automatic capture, the submit_flag tool, or the final JSON.
+func (sr *SwarmRunner) markSolved(ch board.Challenge, beeID, flag, artifactID, steps string) {
+	sr.solveMu.Lock()
+	defer sr.solveMu.Unlock()
+	ctx := context.Background()
+	if sr.finalized[ch.ID] {
+		return
+	}
+	sr.finalized[ch.ID] = true
+	if artifactID != "" {
+		if steps == "" {
+			steps = "captured through the submit_flag tool"
+		}
+		_, _ = sr.board.AddFact(ctx, board.Fact{
+			ChallengeID: ch.ID, Kind: "loot", Title: "flag captured",
+			Summary: "steps: " + steps, EvidenceArtifactID: artifactID, CreatorBee: beeID,
+		})
+	}
+	_ = sr.board.MarkSolved(ctx, ch.ID, flag)
+	_ = evolution.DistillSolved(ctx, sr.board, ch.ID)
+	sr.CancelChallenge(ch.ID)
+	sr.logf("[flag] accepted chal=%s bee=%s", ch.ID, beeID)
+}
+
+func stepsOf(sess *runtime.Session, n int) string {
+	if sess == nil {
+		return ""
+	}
+	var parts []string
+	for _, ev := range sess.RecentTrace(n) {
+		parts = append(parts, ev.ToolName+"("+clip(ev.Arguments, 160)+")")
+	}
+	s := strings.Join(parts, " -> ")
+	if r := []rune(s); len(r) > 900 {
+		s = "..." + string(r[len(r)-900:])
+	}
+	return s
+}
+
+// LooksLikeFinalJSON reports whether a text reply carries the contract JSON.
+func LooksLikeFinalJSON(text string) bool {
+	var probe map[string]any
+	return json.Unmarshal([]byte(extractJSON(text)), &probe) == nil
+}
+
+func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role BeeRole, tier, pinnedProfile, angle, preferSignal, mission string) {
+	beeID := fmt.Sprintf("%s_%s_%s_%d", safeDirName(ch.ID), role, angle, time.Now().UnixNano()%1000000)
+	sr.mu.Lock()
+	sr.running[ch.ID]++
+	if role == RoleScout {
+		sr.scouts[ch.ID]++
+	}
+	sr.perChallenge[ch.ID]++
+	sr.mu.Unlock()
+	started := time.Now()
+	// res and runErr are named so the deferred functions can read how the run
+	// ended, whatever way it ends.
+	var res runtime.RunResult
+	var runErr error
+	defer func() {
+		// One broken bee must never take the engine down: the watchdog would
+		// restart it into the same state and hit the same fault again.
+		if r := recover(); r != nil {
+			sr.mu.Lock()
+			sr.panics++
+			sr.mu.Unlock()
+			sr.logf("[bee] panic recovered chal=%s bee=%s: %v", ch.ID, beeID, r)
+		}
+		sr.mu.Lock()
+		if sr.running[ch.ID] > 0 {
+			sr.running[ch.ID]--
+		}
+		if role == RoleScout && sr.scouts[ch.ID] > 0 {
+			sr.scouts[ch.ID]--
+		}
+		sr.done++
+		sr.mu.Unlock()
+	}()
+
+	// A bee that works on a signal holds a lease on it, whichever way the
+	// signal was chosen: the plan named it, or the bee took the next free one.
+	// The named signal is claimed and never assumed, because a bee of an
+	// earlier plan may still hold it; when the claim fails the bee takes the
+	// strongest lead that is free and its mission says so.
+	// A bee that works on a signal holds a lease on it, whichever way the
+	// signal was chosen: its mission named it, or it took the next free one.
+	// A named signal is claimed and never assumed, because a bee of an earlier
+	// plan may still hold it. The mission keeps what the bee was sent for and
+	// says which signal it holds.
+	claimed, named := "", false
+	var sig board.RankedSignal
+	if role != RoleScout && role != RoleBlitz {
+		if preferSignal != "" {
+			if ok, err := sr.board.ClaimSignalLease(ctx, preferSignal, beeID, angle, signalLeaseTTL, time.Now()); err == nil && ok {
+				claimed, named = preferSignal, true
+			}
+		}
+		if claimed == "" {
+			var ok bool
+			if sig, ok = sr.claimNext(ctx, ch, angle, beeID, signalLeaseTTL); ok {
+				claimed = sig.ID
+			}
+		}
+		if claimed != "" {
+			if role == "" {
+				role = SelectRoleForSignal(ch, sig.Signal)
+			}
+			switch {
+			case named:
+				// It holds the signal its mission named.
+			case mission != "":
+				// The signal of its mission is taken; it is told what it holds
+				// and what it was sent for.
+				mission = fmt.Sprintf("Signal [%s] is held by another bee; you hold signal [%s] (%s payload=%s). %s",
+					preferSignal, sig.ID, sig.Title, clip(sig.PayloadJSON, 400), mission)
+			default:
+				mission = fmt.Sprintf("Claimed signal [%s]: %s payload=%s", sig.ID, sig.Title, clip(sig.PayloadJSON, 600))
+			}
+		} else {
+			if role == "" {
+				role = SelectRoleForSignal(ch, board.Signal{})
+			}
+			if mission == "" {
+				mission = "No free signal. Read the board and open a new lead, or record a DeadEnd."
+			}
+		}
+	}
+	// The role decides the budget, so the lease must cover it from here on.
+	spec, ok := RoleRegistry[role]
+	if !ok {
+		spec = RoleRegistry[RoleExploit]
+		role = RoleExploit
+	}
+	if tier == "" {
+		tier = spec.DefaultTier
+	}
+	// Counted once the role is final: a swarm bee picks its role from the
+	// signal it claims.
+	sr.mu.Lock()
+	sr.launched[string(role)]++
+	sr.mu.Unlock()
+	workDir := sr.workDirFor(ch.ID)
+	// The rtk switch turns off the denoising and nothing else. The artifact,
+	// the flag scan and the untrusted wrapper stay: a flag is verified against
+	// the artifact, so a bee without them could never get one accepted.
+	filter := sr.filter
+	if filter != nil && !sr.features.RTK {
+		filter = filter.WithoutCompression()
+	}
+
+	var sess *runtime.Session
+	// A submission must survive the fate of the bee that found the flag.
+	onFlags := func(flags []string, artID, command string) {
+		if !sr.autoSubmit {
+			return
+		}
+		for _, fl := range flags {
+			submitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ok, proven, reason, err := sr.validator.VerifyAndSubmitArtifact(submitCtx, ch.ID, fl, artID)
+			cancel()
+			if err != nil {
+				sr.logf("[flag] submit error chal=%s bee=%s err=%v", ch.ID, beeID, err)
+				continue
+			}
+			if ok {
+				sr.markSolved(ch, beeID, fl, proven, stepsOf(sess, 12))
+				return
+			}
+			sr.logf("[flag] refused chal=%s bee=%s flag=%q reason=%q", ch.ID, beeID, clip(fl, 160), clip(reason, 120))
+		}
+	}
+
+	bashTool := runtime.NewBashTool(workDir, sr.proxyURL, sr.socksURL, sr.scope, filter, ch.ID, onFlags)
+	artifactDir := sr.artifactDir()
+	tools := []runtime.Tool{
+		bashTool,
+		runtime.NewReadFileTool(workDir, artifactDir),
+		runtime.NewWriteFileTool(workDir),
+	}
+	tools = append(tools, sr.bgRegistry(ctx, ch.ID, workDir, filter, onFlags).Tools()...)
+	for _, tool := range sr.extraTools {
+		if !sr.features.Arsenal && tool.Def().Name == "arsenal_lookup" {
+			continue
+		}
+		tools = append(tools, tool)
+	}
+	if sr.mcp != nil {
+		tools = append(tools, sr.mcp.DeferredTools(filter, ch.ID, onFlags)...)
+	}
+	tools = append(tools, submitFlagTool{v: sr.validator, chal: ch.ID, onAccepted: func(flag, artifactID string) {
+		sr.markSolved(ch, beeID, flag, artifactID, stepsOf(sess, 12))
+	}})
+	// The room of this challenge: speak when there is something to say, and
+	// read it when the inbox is not enough.
+	notes := new(int)
+	tools = append(tools,
+		&chatSendTool{board: sr.board, challenge: ch.ID, beeID: beeID, role: string(role), logf: sr.logf, said: notes},
+		&chatReadTool{board: sr.board, challenge: ch.ID, beeID: beeID},
+	)
+
+	beeCtx, beeCancel := context.WithCancel(ctx)
+	defer beeCancel()
+	// Every tool call is kept for the record of the run: it is what lets a
+	// page say what a bee actually did, without reading its transcript.
+	calls := &beeCalls{}
+	sr.mu.Lock()
+	sr.calls[beeID] = calls
+	sr.mu.Unlock()
+	defer func() {
+		outcome := beeOutcome(runErr, ctx.Err(), &res)
+		// Every tool call of the run is kept on the board, so a page can show
+		// what a bee did after it is gone, including the calls a fence refused
+		// and the ones cancelled before they finished.
+		kept := make([]board.BeeCall, 0, len(calls.list()))
+		for _, c := range calls.list() {
+			kept = append(kept, board.BeeCall{Turn: c.Turn, Tool: c.Tool, Arguments: c.Arguments, Result: c.Result, At: c.At.UnixNano()})
+		}
+		sr.mu.Lock()
+		delete(sr.calls, beeID)
+		sr.mu.Unlock()
+		if len(kept) > 0 {
+			_ = sr.board.SaveBeeCalls(context.Background(), beeID, kept)
+		}
+		_ = sr.board.EndBeeRun(context.Background(), beeID, outcome, res.Turns)
+		_ = sr.board.CloseHelpOf(context.Background(), beeID)
+	}()
+	sess = runtime.NewSession(runtime.SessionConfig{
+		ChallengeID:     ch.ID,
+		BeeID:           beeID,
+		Tier:            tier,
+		PinnedProfileID: pinnedProfile,
+		SystemPrompt:    BuildSystemPrompt(role),
+		MaxTurns:        spec.MaxTurns,
+		RunBudget:       spec.RunBudget,
+		ConcludeBudget:  spec.ConcludeBudget,
+		ContextWindow:   sr.router.WindowForTier(tier, pinnedProfile),
+		Completer:       sr.router,
+		Tools:           tools,
+		TranscriptPath:  filepath.Join(workDir, ".bees", beeID, "transcript.jsonl"),
+		IsFinalText:     LooksLikeFinalJSON,
+		Inbox:           sr.inboxFor(beeID, ch.ID),
+		OnToolCall:      calls.record,
+		OnTurnComplete: func(turn int, trace []runtime.TraceEvent) {
+			if !sr.features.Observer || sr.observer == nil || turn%4 != 0 {
+				return
+			}
+			cp := append([]runtime.TraceEvent(nil), trace...)
+			// Tracked like a bee: an inspection still in flight at shutdown
+			// spends tokens that belong to this run.
+			sr.goRun(func() {
+				dec := sr.observer.Inspect(beeCtx, ch.ID, beeID, cp)
+				switch dec.Action {
+				case "steer":
+					sr.logf("[observer] steer chal=%s bee=%s reason=%q", ch.ID, beeID, clip(dec.Reason, 160))
+					sess.Steer(dec.Guidance)
+				case "ask":
+					// The bee is going in circles a second time. It is asked for in the
+					// room, under its own name, so another bee or the operator can
+					// answer; the answer reaches it before its next step. It is told
+					// to work on something else meanwhile, and stopped if it loops again.
+					sr.askRoomFor(beeCtx, ch.ID, beeID, role, dec.Reason)
+					sr.logf("[observer] help asked chal=%s bee=%s reason=%q", ch.ID, beeID, clip(dec.Reason, 160))
+					sess.Steer(dec.Guidance)
+				case "kill":
+					sr.logf("[observer] kill chal=%s bee=%s reason=%q", ch.ID, beeID, clip(dec.Reason, 160))
+					beeCancel()
+				}
+			})
+		},
+	})
+
+	beforeDead, _ := sr.board.CountDeadEnds(ctx, ch.ID)
+	boardView, _ := sr.board.RenderCompactBoard(ctx, ch.ID, time.Now())
+	readAtStart := board.RecordsInBoardText(boardView)
+	angleLabel := angle
+	if angleLabel == "" {
+		angleLabel = "primary"
+	}
+	prompt := fmt.Sprintf("%s\n\n### MISSION (%s)\n%s\nWORKSPACE: %s (shared by every bee on this challenge; earlier downloads and wordlist.txt are there)\nFind leads go only into the final JSON.",
+		boardView, angleLabel, mission, workDir)
+	sr.logf("[bee] start chal=%s bee=%s role=%s tier=%s profile=%s signal=%s mission=%q",
+		ch.ID, beeID, role, tier, orDefault(pinnedProfile, "any"), orDefault(claimed, "none"), clip(mission, 160))
+
+	// The run is written down before the bee leaves, with the mission and the
+	// signal it took, and what the board told it. These rows outlive the lease,
+	// which is released when the bee ends.
+	if err := sr.board.StartBeeRun(context.Background(), board.BeeRun{
+		ID: beeID, ChallengeID: ch.ID, Role: string(role), Tier: tier, ProfileID: pinnedProfile,
+		StartedAt: started.Unix(), StartedNS: started.UnixNano(), Mission: mission, Claimed: claimed,
+	}); err != nil {
+		sr.logf("[bee] could not write the run of %s: %v", beeID, err)
+	}
+	if len(readAtStart) > 0 {
+		_ = sr.board.RecordBeeReads(context.Background(), beeID, readAtStart)
+	}
+	res, runErr = sess.Run(beeCtx, prompt)
+	tokens, _ := sr.board.BeeTokenTotal(context.Background(), beeID)
+	solved, flag, proven, written := false, "", "", 0
+	if runErr == nil && res.FinalText != "" {
+		solved, flag, proven, written = applyBeeOutput(context.Background(), sr.board, sr.validator, ch, beeID, res.FinalText, time.Now(), sr.features.DeadEnds, sr.logf)
+		if solved {
+			sr.markSolved(ch, beeID, flag, proven, stepsOf(sess, 12))
+		}
+	}
+	elapsed := time.Since(started)
+	sr.logf("[bee] end chal=%s bee=%s role=%s turns=%d reason=%s nudges=%d tokens=%d elapsed=%s solved=%v err=%v",
+		ch.ID, beeID, role, res.Turns, res.TerminatedBy, res.Nudges, tokens, elapsed.Round(time.Millisecond), solved, clip(errText(runErr), 200))
+	// A report that puts nothing on the board after hardly any run time is the
+	// sign of a bee that cannot work: the next one on this challenge waits.
+	sr.noteBeeEnd(ch.ID, !solved && runErr == nil && written == 0 && elapsed < spec.RunBudget/10, emptyBeePause)
+
+	if role == RoleScout {
+		sr.afterScout(ch, beeID, workDir)
+	}
+	if solved {
+		return
+	}
+	if claimed != "" {
+		// The challenge itself was cancelled (solved, parked, SIGTERM): the bee
+		// was stopped, not finished, so the signal keeps its strength. A bee that
+		// ended because no model was available did not get to try either.
+		if ctx.Err() == nil && !errors.Is(runErr, llm.ErrExhausted) {
+			afterDead, _ := sr.board.CountDeadEnds(context.Background(), ch.ID)
+			if afterDead > beforeDead {
+				_ = sr.board.ResolveSignal(context.Background(), claimed, ch.ID)
+			} else {
+				_ = sr.board.DecaySignalPheromone(context.Background(), claimed, 0.4)
+			}
+		}
+		_ = sr.board.ReleaseLease(context.Background(), claimed, angle)
+	}
+}
+
+// afterScout leaves two things behind for the bees that follow: the contextual
+// wordlist in the shared workspace, and the sibling playbook if one exists.
+func (sr *SwarmRunner) afterScout(ch board.Challenge, beeID, workDir string) {
+	ctx := context.Background()
+	fresh, err := sr.board.GetChallenge(ctx, ch.ID)
+	if err != nil {
+		return
+	}
+	if !sr.hasSignalTitle(ctx, ch.ID, "contextual wordlist") {
+		words := evolution.WordlistForChallenge(fresh.Title, fresh.TargetEndpoints, []int{2026, 2027})
+		if len(words) == 0 {
+			return
+		}
+		path := filepath.Join(workDir, "wordlist.txt")
+		if err := os.WriteFile(path, []byte(strings.Join(words, "\n")+"\n"), 0o644); err != nil {
+			return
+		}
+		payload, _ := json.Marshal(map[string]any{"path": path, "entries": len(words)})
+		_, _ = sr.board.EmitSignal(ctx, board.Signal{
+			ChallengeID: ch.ID, Kind: board.SigCredential, Title: "contextual wordlist",
+			PayloadJSON: string(payload), PheromoneBase: 3, CreatorBee: beeID, CreatedAt: time.Now(),
+		})
+	}
+	if mem, err := evolution.FindSiblingPlaybook(ctx, sr.board, fresh.Title); err == nil && mem != nil {
+		if !sr.hasSignalTitle(ctx, ch.ID, "sibling playbook") {
+			_, _ = sr.board.EmitSignal(ctx, board.Signal{
+				ChallengeID: ch.ID, Kind: board.SigVulnLead, Title: "sibling playbook " + mem.FamilyTag,
+				PayloadJSON: clip(mem.WinningChain, 1500), PheromoneBase: 6, CreatorBee: beeID, CreatedAt: time.Now(),
+			})
+		}
+	}
+}
+
+func (sr *SwarmRunner) hasSignalTitle(ctx context.Context, challengeID, prefix string) bool {
+	sigs, err := sr.board.ActiveSignals(ctx, challengeID, time.Now(), 0)
+	if err != nil {
+		return true
+	}
+	for _, s := range sigs {
+		if strings.HasPrefix(s.Title, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+type submitFlagTool struct {
+	v          *validator.Validator
+	chal       string
+	onAccepted func(flag, artifactID string)
+}
+
+func (t submitFlagTool) Def() llm.ToolDef {
+	return llm.ToolDef{
+		Name:        "submit_flag",
+		Description: "Submit a flag only when it appeared verbatim in a tool artifact. Call it as soon as a flag shows up.",
+		Parameters: map[string]any{"type": "object", "properties": map[string]any{
+			"flag":        map[string]any{"type": "string"},
+			"artifact_id": map[string]any{"type": "string"},
+		}, "required": []string{"flag", "artifact_id"}},
+	}
+}
+func (t submitFlagTool) IsReadOnly() bool { return false }
+func (t submitFlagTool) Execute(ctx context.Context, args string) (string, error) {
+	var in struct {
+		Flag       string `json:"flag"`
+		ArtifactID string `json:"artifact_id"`
+	}
+	if err := json.Unmarshal([]byte(args), &in); err != nil {
+		return "", err
+	}
+	submitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ok, proven, reason, err := t.v.VerifyAndSubmitArtifact(submitCtx, t.chal, in.Flag, in.ArtifactID)
+	if err != nil {
+		return reason + ": " + err.Error(), nil
+	}
+	if ok {
+		if t.onAccepted != nil {
+			t.onAccepted(in.Flag, proven)
+		}
+		return "accepted", nil
+	}
+	return reason, nil
+}
+
+// signalLeaseTTL covers the longest bee budget, so a lease never expires
+// under a bee that is still working on its signal.
+const signalLeaseTTL = 16 * time.Minute
+
+func safeDirName(id string) string {
+	out := make([]rune, 0, len(id))
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-', r == '.':
+			out = append(out, r)
+		default:
+			out = append(out, '_')
+		}
+		if len(out) >= 64 {
+			break
+		}
+	}
+	name := string(out)
+	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, ".") {
+		return "chal_" + name
+	}
+	return name
+}
+
+// extractJSON returns the report object in a bee's final answer. Models wrap
+// it in a code fence or in a sentence, and some write another pair of braces
+// after it; the span from the first brace to the last does not parse then. So
+// the whole span is tried first, and then the last complete object in the text.
+func extractJSON(s string) string {
+	start, end := strings.IndexByte(s, '{'), strings.LastIndexByte(s, '}')
+	if start < 0 || end <= start {
+		return ""
+	}
+	span := s[start : end+1]
+	if json.Valid([]byte(span)) {
+		return span
+	}
+	return lastJSONObject(s)
+}
+
+// lastJSONObject is the last object in the text that is complete and valid on
+// its own, counted brace by brace and outside of strings. The walk is bounded:
+// a text made of nothing but unmatched braces would otherwise cost a time
+// quadratic in its length.
+func lastJSONObject(s string) string {
+	var last string
+	lastClose := strings.LastIndexByte(s, '}')
+	budget := 8*len(s) + 1024
+	for i := 0; i <= lastClose; i++ {
+		if s[i] != '{' {
+			continue
+		}
+		depth, inString, escaped := 0, false, false
+	scan:
+		for j := i; j <= lastClose; j++ {
+			if budget--; budget <= 0 {
+				return last
+			}
+			c := s[j]
+			switch {
+			case escaped:
+				escaped = false
+			case inString && c == '\\':
+				escaped = true
+			case c == '"':
+				inString = !inString
+			case inString:
+			case c == '{':
+				depth++
+			case c == '}':
+				depth--
+				if depth == 0 {
+					if obj := s[i : j+1]; json.Valid([]byte(obj)) {
+						last = obj
+					}
+					i = j // go on after this object
+					break scan
+				}
+			}
+		}
+	}
+	return last
+}
+
+func clip(s string, n int) string {
+	if s == "" {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func orDefault(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
+}

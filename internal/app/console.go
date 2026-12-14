@@ -1,0 +1,31 @@
+package app
+
+import "github.com/llsforset/HiveStrike/internal/console"
+
+// The management page. It is part of the engine and served by it, on the
+// loopback interface of its own host and nowhere else.
+//
+// ctf mode, the default, opens no listener for it: the engine does exactly
+// what it did before the page existed. ui mode serves it beside the swarm.
+
+// consoleState is what the page reads of the running engine besides the
+// blackboard.
+type consoleState struct {
+	app *App
+}
+
+func (s consoleState) Counts() (active, done int) {
+	st := s.app.Runner().Stats()
+	return st.Active, st.Done
+}
+
+func (s consoleState) Mode() string { return s.app.mode }
+
+func (s consoleState) QueenState() (paused bool, note string) {
+	return s.app.Queen().Paused(), ""
+}
+
+// Running is the ids of the bees the engine has at work now.
+func (s consoleState) Running() []string { return s.app.Runner().RunningBeeIDs() }
+
+var _ console.EngineState = consoleState{}

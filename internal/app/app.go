@@ -1,0 +1,950 @@
+// Package app wires the engine together and owns its life cycle: the start-up
+// checks, the sync and tick loop, the shutdown order and the run report. The
+// main package only parses flags.
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/llsforset/HiveStrike/internal/arena"
+	"github.com/llsforset/HiveStrike/internal/arsenal"
+	"github.com/llsforset/HiveStrike/internal/bees"
+	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/HiveStrike/internal/console"
+	"github.com/llsforset/HiveStrike/internal/firewall"
+	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/HiveStrike/internal/mcp"
+	"github.com/llsforset/HiveStrike/internal/observer"
+	"github.com/llsforset/HiveStrike/internal/queen"
+	"github.com/llsforset/HiveStrike/internal/rtk"
+	"github.com/llsforset/HiveStrike/internal/runtime"
+	"github.com/llsforset/HiveStrike/internal/scripted"
+	"github.com/llsforset/HiveStrike/internal/testbed"
+	"github.com/llsforset/HiveStrike/internal/validator"
+)
+
+// Options are the switches that have no place in the YAML.
+type Options struct {
+	Config *config.Config
+	// ConfigPath is where the YAML came from. The file holds the arena token
+	// and is closed to model-driven commands.
+	ConfigPath string
+	// CatalogPath points at the offline exact-match catalog. Missing file: no
+	// arsenal_lookup tool.
+	CatalogPath string
+	// Local runs against the built-in testbed instead of a platform.
+	Local bool
+	// Scripted runs on the built-in scripted model. It needs Local.
+	Scripted bool
+	// Duration ends the run by itself. Zero falls back to daily_run_duration.
+	Duration time.Duration
+	// TickInterval overrides the config. Tests shrink it.
+	TickInterval time.Duration
+	// ReportPath is where the run report is written at the end.
+	ReportPath string
+	// UntilSolved stops the run as soon as every synced challenge is solved.
+	UntilSolved bool
+	// Console serves the management page beside the swarm. Without it the
+	// engine opens no listener at all, which is what a competition run needs.
+	Console bool
+	// ConsoleAddr is where the management page listens. The interface is
+	// always the loopback one; only the port of this address is read.
+	ConsoleAddr string
+	Logf        func(format string, args ...any)
+}
+
+const (
+	shutdownGrace = 10 * time.Second
+	summaryEvery  = 60 * time.Second
+	guardQueueLen = 256
+)
+
+type guardEvent struct{ kind, detail string }
+
+type App struct {
+	cfg   *config.Config
+	opts  Options
+	logf  func(format string, args ...any)
+	mode  string
+	start time.Time
+
+	board    *board.Board
+	scope    *firewall.Scope
+	proxy    *firewall.ScopeProxy
+	socks    *firewall.SOCKS5Proxy
+	mcpMgr   *mcp.Manager
+	arena    arena.Client
+	ledger   *arena.FlagLedger
+	router   *llm.Router
+	filter   *rtk.Filter
+	observer *observer.Observer
+	queen    *queen.Queen
+	spawner  *bees.SwarmRunner
+	gateway  *scripted.Gateway
+	testbed  *testbed.Testbed
+	// console is the management page; nil unless the engine runs in ui mode.
+	console *console.Console
+
+	// warnings are legal but costly; leaks are the ones that hand the arena
+	// token to the bees. Both are written while the engine is wired and read
+	// under mu.
+	warnings []string
+	leaks    []string
+
+	guard      chan guardEvent
+	guardDrops atomic.Int64
+	guardWG    sync.WaitGroup
+	guardStop  chan struct{}
+
+	counts *arena.CountingClient
+	floor  board.LedgerFloor
+
+	mu          sync.Mutex
+	lastSync    time.Time
+	syncs       int
+	syncErrors  int
+	known       int
+	lastSummary time.Time
+	report      *Report
+	finished    bool
+}
+
+// tokenRecorder writes usage under a context of its own: a bee that is
+// cancelled while a completion is in flight still spent those tokens, and the
+// reason-tier quota is driven by this ledger.
+type tokenRecorder struct{ b *board.Board }
+
+func (r tokenRecorder) RecordTokens(ctx context.Context, chalID, beeID, modelID, tier string, pTok, cTok int, cost float64) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_ = r.b.RecordTokenUsage(wctx, board.TokenUsageEntry{
+		ChallengeID: chalID, BeeID: beeID, ModelID: modelID, Tier: tier,
+		PromptTokens: pTok, CompletionTokens: cTok, CostUSD: cost,
+	})
+}
+
+// Wire builds the engine. Anything that cannot work is refused here, at
+// start-up, rather than discovered hours into a run.
+func Wire(opts Options) (*App, error) {
+	if opts.Config == nil {
+		return nil, errors.New("no configuration")
+	}
+	cfg := opts.Config
+	logf := opts.Logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	if opts.Scripted && !opts.Local {
+		return nil, errors.New("-scripted solves the built-in testbed: pass -local as well")
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	if !opts.Scripted && len(cfg.Models) == 0 {
+		return nil, errors.New("no model profile configured: add one under `models:` in the YAML (see config.example.yaml), or rehearse with -local -scripted")
+	}
+	a := &App{
+		cfg: cfg, opts: opts, logf: logf, start: time.Now(),
+		guard: make(chan guardEvent, guardQueueLen), guardStop: make(chan struct{}),
+	}
+	for _, w := range cfg.Warnings() {
+		// A scripted run has no gateway and no platform of its own.
+		if opts.Scripted && !strings.Contains(w, "arena_base_url") {
+			continue
+		}
+		if opts.Local && strings.Contains(w, "arena_base_url") {
+			continue
+		}
+		a.warnings = append(a.warnings, w)
+		logf("[hivestrike] WARNING: %s", w)
+	}
+	a.mode = "arena"
+	switch {
+	case opts.Scripted:
+		a.mode = "local testbed, scripted model"
+	case opts.Local:
+		a.mode = "local testbed"
+	}
+
+	// Model-driven subprocesses drop to the bee user before anything is built
+	// on top of them: the command guard relaxes only when the drop really works.
+	runtime.InitExecDrop(cfg.BeeUser, nil)
+	firewall.SetCredentialIsolation(runtime.DropActive())
+
+	for _, dir := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "artifacts"), filepath.Join(cfg.DataDir, "workspaces")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	dbPath := filepath.Join(cfg.DataDir, "hivestrike.db")
+	b, err := board.Open(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	a.board = b
+	// Taken before anything writes: it is the line between this run and the
+	// runs that share the blackboard.
+	if a.floor, err = b.LedgerFloor(context.Background()); err != nil {
+		return nil, err
+	}
+	fail := func(err error) (*App, error) {
+		a.close()
+		return nil, err
+	}
+
+	scope, err := firewall.NewScope(nil, nil)
+	if err != nil {
+		return fail(err)
+	}
+	a.scope = scope
+	scope.ProtectPaths(dbPath, dbPath+"-wal", dbPath+"-shm", opts.ConfigPath)
+
+	a.arena = arena.NewHTTPClient(cfg.ArenaBaseURL, cfg.ArenaToken)
+	if opts.Local {
+		tb := testbed.New(logf)
+		if err := tb.Start(context.Background()); err != nil {
+			return fail(fmt.Errorf("start local testbed: %w", err))
+		}
+		a.testbed = tb
+		a.arena = tb
+	} else if cfg.ArenaBaseURL == "" {
+		a.arena = nil
+	}
+	scope.DenyHosts(a.credentialHosts())
+
+	proxy, err := firewall.StartScopeProxy(cfg.ProxyListenAddr, scope)
+	if err != nil {
+		return fail(fmt.Errorf("start scope proxy on %s: %w", cfg.ProxyListenAddr, err))
+	}
+	a.proxy = proxy
+	socks, err := firewall.StartSOCKS5("127.0.0.1:0", scope)
+	if err != nil {
+		return fail(err)
+	}
+	a.socks = socks
+	if err := rtk.SetFlagPattern(cfg.FlagRegex); err != nil {
+		return fail(fmt.Errorf("flag_regex: %w", err))
+	}
+	// What the board keeps of a bee's tool calls is shown on pages, so a flag
+	// is taken out of it there by the same pattern that finds one.
+	board.SetFlagRedactor(func(text string) string {
+		for _, flag := range rtk.ExtractCandidateFlags(text) {
+			text = strings.ReplaceAll(text, flag, "[flag]")
+		}
+		return text
+	})
+
+	if a.arena != nil {
+		a.counts = arena.NewCountingClient(a.arena)
+		a.arena = a.counts
+	}
+	a.ledger = arena.NewFlagLedger(b, a.arena)
+	if err := a.ledger.Recover(context.Background()); err != nil {
+		logf("[arena] could not recover unfinished flag submissions: %v", err)
+	}
+
+	var profiles []config.ModelProfile
+	if opts.Scripted {
+		tracks := map[string]string{}
+		for _, tg := range a.testbed.Challenges() {
+			tracks[tg.ID] = tg.Track
+		}
+		a.gateway = scripted.New(tracks)
+		a.gateway.SetLogf(logf)
+		if profiles, err = a.gateway.Profiles(); err != nil {
+			return fail(fmt.Errorf("start scripted model: %w", err))
+		}
+	} else {
+		profiles = cfg.Models
+	}
+	a.router = llm.NewRouter(profiles, tokenRecorder{b: b})
+	a.filter = rtk.NewFilter(b, filepath.Join(cfg.DataDir, "artifacts"), 16000)
+	a.observer = observer.New(a.router, b)
+	val := validator.New(b, a.ledger)
+
+	specs := mcpSpecs(cfg.MCPDir)
+	if len(specs) == 0 {
+		logf("[mcp] no servers under %s: the deferred MCP tools are not offered", cfg.MCPDir)
+	} else {
+		names := make([]string, 0, len(specs))
+		for name := range specs {
+			names = append(names, name)
+		}
+		logf("[mcp] servers: %s", strings.Join(names, ", "))
+	}
+	a.mcpMgr = mcp.NewManager(specs)
+
+	var extraTools []runtime.Tool
+	if catalogPath := opts.CatalogPath; catalogPath != "" {
+		if cat, err := arsenal.LoadCatalog(catalogPath); err != nil {
+			logf("[arsenal] catalog not loaded (%v): no arsenal_lookup tool", err)
+		} else {
+			extraTools = append(extraTools, cat.LookupTool())
+		}
+	}
+
+	a.spawner = bees.NewSwarmRunner(
+		b, a.router, a.filter, a.observer, val, extraTools, a.mcpMgr, scope,
+		filepath.Join(cfg.DataDir, "workspaces"),
+		"http://"+proxy.Addr(), "socks5://"+socks.Addr(), cfg.MaxBeesPerChallenge,
+	)
+	a.spawner.SetFeatures(cfg.Features)
+	a.spawner.SetAutoSubmit(cfg.AutoSubmit())
+	a.spawner.SetLogf(logf)
+	// The management page shows the last lines of the engine's log. It is
+	// built over the board after the board is open, and every later line of
+	// the engine is written to it too.
+	if opts.Console {
+		a.console = console.New(a.board, consoleState{app: a})
+		a.console.SetOperator(&operator{app: a})
+		c := a.console
+		a.logf = func(format string, args ...any) {
+			logf(format, args...)
+			c.Logf(format, args...)
+		}
+		a.spawner.SetLogf(a.logf)
+	}
+
+	a.sealFile(opts.ConfigPath, a.cfg.TokenInFile)
+	a.sealCredentials(dbPath, dbPath+"-wal", dbPath+"-shm")
+
+	a.queen = queen.New(b, a.arena, a.spawner, queen.QueenConfig{
+		MaxConcurrentChallenges: cfg.MaxConcurrentChallenges,
+		MaxScoutConcurrency:     cfg.MaxScoutConcurrency,
+		ReasonBudgetRatio:       cfg.ReasonTokenBudgetRatio,
+		DisableFastPath:         !cfg.Features.FastPath,
+		// A plan names no more bees than the swarm would run on one challenge.
+		MaxBeesPerChallenge: cfg.MaxBeesPerChallenge,
+	})
+	// The queen asks a model how to divide the work of a swarm stage. When no
+	// profile answers, or the answer is not usable, it divides by rule.
+	a.queen.SetPlanner(queen.NewModelPlanner(a.router))
+	a.queen.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
+	// While no profile can take a request the queen holds the ladder: bees
+	// spawned into an outage would only burn every challenge's active budget.
+	a.queen.SetHealthProbe(a.router.Available)
+
+	a.guardWG.Add(1)
+	go a.writeGuardEvents()
+	scope.OnDeny(func(kind, host, detail string) {
+		if host != "" {
+			detail = host + ": " + detail
+		}
+		a.logf("[guard] refused %s: %s", kind, detail)
+		select {
+		case a.guard <- guardEvent{kind: kind, detail: detail}:
+		default:
+			// Never block a tool call on the audit table.
+			a.guardDrops.Add(1)
+		}
+	})
+
+	isolation := "none (engine and bees share a user)"
+	if runtime.DropActive() {
+		isolation = "subprocesses run as " + cfg.BeeUser
+	}
+	logf("[hivestrike] mode=%s | data=%s | proxy=%s | socks=%s | privilege separation: %s",
+		a.mode, cfg.DataDir, proxy.Addr(), socks.Addr(), isolation)
+	logf("[hivestrike] models: %s", describeModels(profiles))
+	if denied := a.credentialHosts(); len(denied) > 0 {
+		logf("[hivestrike] hosts closed to the bees: %s", strings.Join(denied, ", "))
+	}
+	return a, nil
+}
+
+// sealCredentials proves that the user the bees run as cannot read the files
+// that hold the arena token: the configuration and the blackboard. A file that
+// is bind-mounted into the container keeps the permissions of its host, which
+// are usually 0644.
+func (a *App) sealCredentials(paths ...string) {
+	if !runtime.DropActive() {
+		return
+	}
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		a.sealFile(path, true)
+	}
+}
+
+// sealFile is sealCredentials for one file. sensitive says whether it holds
+// the token: the blackboard always does, the configuration only when the
+// token was written into it.
+func (a *App) sealFile(path string, sensitive bool) {
+	if !runtime.DropActive() || path == "" || !beeCanRead(path) {
+		return
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		a.logf("[hivestrike] %s is readable by %s and its permissions cannot be changed: %v", path, a.cfg.BeeUser, err)
+	}
+	if !beeCanRead(path) {
+		a.logf("[hivestrike] %s was readable by %s; permissions tightened to 0600", path, a.cfg.BeeUser)
+		return
+	}
+	if !sensitive {
+		a.logf("[hivestrike] %s is readable by the %s user and holds no token", path, a.cfg.BeeUser)
+		return
+	}
+	warning := fmt.Sprintf("%s is readable by the %s user: any bee can read the arena token. Give the file mode 0600, or leave arena_token out of it and pass ARENA_TOKEN in the environment", path, a.cfg.BeeUser)
+	a.mu.Lock()
+	a.warnings = append(a.warnings, warning)
+	a.leaks = append(a.leaks, warning)
+	a.mu.Unlock()
+	a.logf("[hivestrike] WARNING: %s", warning)
+}
+
+// CredentialLeaks lists the files that hold the arena token and stayed
+// readable by the bees. -check refuses to pass while there is one.
+func (a *App) CredentialLeaks() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.leaks...)
+}
+
+// beeCanRead asks the bee user itself, through the same privilege prefix every
+// bee subprocess goes through.
+func beeCanRead(path string) bool {
+	argv := runtime.ExecWrap([]string{"test", "-r", path})
+	return exec.Command(argv[0], argv[1:]...).Run() == nil
+}
+
+// endpointHosts names the host of every target a platform hands out. The
+// documented form is a URL, but a bare host:port, an address or a name must
+// work as well: a form that is not understood would leave its challenge
+// unreachable, because the fence refuses every command that names the target.
+func endpointHosts(endpoints []string) []string {
+	var hosts []string
+	for _, ep := range endpoints {
+		ep = strings.TrimSpace(ep)
+		if u, err := url.Parse(ep); err == nil && u.Hostname() != "" {
+			hosts = append(hosts, u.Hostname())
+			continue
+		}
+		if host, _, err := net.SplitHostPort(ep); err == nil {
+			hosts = append(hosts, host)
+			continue
+		}
+		if ep != "" && !strings.ContainsAny(ep, "/ ") && !strings.Contains(ep, "://") {
+			hosts = append(hosts, ep)
+		}
+	}
+	return hosts
+}
+
+// credentialHosts are the hosts a bee must never touch: the platform itself
+// and every model endpoint. Traffic there is out of scope by definition and
+// would carry the engine's own credentials if any leaked. Each host is named
+// once, however many profiles share it.
+func (a *App) credentialHosts() []string {
+	hosts, seen := []string{}, map[string]bool{}
+	add := func(raw string) {
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.Hostname() != "" && !seen[u.Hostname()] {
+			seen[u.Hostname()] = true
+			hosts = append(hosts, u.Hostname())
+		}
+	}
+	if !a.opts.Local {
+		add(a.cfg.ArenaBaseURL)
+	}
+	add(a.cfg.LLMGatewayURL)
+	for _, p := range a.cfg.Models {
+		add(p.BaseURL)
+	}
+	return hosts
+}
+
+func describeModels(profiles []config.ModelProfile) string {
+	byTier := map[string][]string{}
+	for _, p := range profiles {
+		byTier[p.Tier] = append(byTier[p.Tier], p.ID)
+	}
+	var parts []string
+	for _, tier := range []string{"fast", "code", "reason"} {
+		if ids := byTier[tier]; len(ids) > 0 {
+			parts = append(parts, tier+"="+strings.Join(ids, "+"))
+		} else {
+			parts = append(parts, tier+"=none")
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// mcpSpecs lists the servers under dir: one sub-directory holding server.py.
+func mcpSpecs(dir string) map[string]mcp.ServerSpec {
+	if dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var specs map[string]mcp.ServerSpec
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		script := filepath.Join(dir, e.Name(), "server.py")
+		if _, err := os.Stat(script); err != nil {
+			continue
+		}
+		if specs == nil {
+			specs = map[string]mcp.ServerSpec{}
+		}
+		specs[e.Name()] = mcp.ServerSpec{Command: "python3", Args: []string{"-u", script}}
+	}
+	return specs
+}
+
+func (a *App) writeGuardEvents() {
+	defer a.guardWG.Done()
+	write := func(ev guardEvent) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := a.board.RecordGuardEvent(ctx, ev.kind, "", ev.detail); err != nil {
+			a.logf("[guard] could not record a refusal: %v", err)
+		}
+	}
+	for {
+		select {
+		case ev := <-a.guard:
+			write(ev)
+		case <-a.guardStop:
+			for {
+				select {
+				case ev := <-a.guard:
+					write(ev)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+// Board, Scope, Queen, Runner, Router and Testbed expose the wired parts to
+// tests and to the run report.
+func (a *App) Board() *board.Board       { return a.board }
+func (a *App) Scope() *firewall.Scope    { return a.scope }
+func (a *App) Queen() *queen.Queen       { return a.queen }
+func (a *App) Runner() *bees.SwarmRunner { return a.spawner }
+func (a *App) Router() *llm.Router       { return a.router }
+func (a *App) Testbed() *testbed.Testbed { return a.testbed }
+func (a *App) Arena() arena.Client       { return a.arena }
+func (a *App) Mode() string              { return a.mode }
+func (a *App) Warnings() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.warnings...)
+}
+
+// SyncChallenges pulls the challenge list into the board and the scope. A
+// challenge that comes back unchanged keeps its runtime state: no status
+// writes, no version bump, so running bees are not interrupted.
+func (a *App) SyncChallenges(ctx context.Context) error {
+	a.mu.Lock()
+	a.syncs++
+	a.mu.Unlock()
+	if a.arena == nil {
+		return nil
+	}
+	chals, err := a.arena.ListChallenges(ctx)
+	if err != nil {
+		a.mu.Lock()
+		a.syncErrors++
+		a.mu.Unlock()
+		return err
+	}
+	before, _ := a.board.ListChallenges(ctx)
+	known := map[string]bool{}
+	for _, existing := range before {
+		known[existing.ID] = true
+	}
+	fresh := 0
+	for _, c := range chals {
+		hosts := endpointHosts(c.TargetEndpoints)
+		if err := a.scope.Add(hosts, c.AllowedCIDRs); err != nil {
+			a.logf("[scope] %s: %v", c.ID, err)
+		}
+		if !known[c.ID] {
+			fresh++
+			// What the engine understood from the platform, for the day the
+			// real endpoints are wired up.
+			a.logf("[arena] new challenge %s %q | points=%d hint_cost=%d | targets=%s | cidrs=%s",
+				c.ID, c.Title, c.BasePoints, c.HintCost, strings.Join(c.TargetEndpoints, " "), strings.Join(c.AllowedCIDRs, " "))
+			if len(hosts) == 0 && len(c.AllowedCIDRs) == 0 && len(c.TargetEndpoints) > 0 {
+				a.logf("[arena] WARNING: %s: no host could be read from its targets %q; the fence will refuse every command that names them",
+					c.ID, c.TargetEndpoints)
+			}
+		}
+		if err := a.board.UpsertChallenge(ctx, c); err != nil {
+			a.logf("[arena] could not store %s: %v", c.ID, err)
+		}
+	}
+	a.mu.Lock()
+	changed := len(chals) != a.known
+	a.known = len(chals)
+	a.mu.Unlock()
+	if changed {
+		a.logf("[arena] %d challenges on the board (%d new)", len(chals), fresh)
+	}
+	return nil
+}
+
+// Tick syncs when due and runs one round of queen decisions. delta is the time
+// since the previous tick; the queen credits it only to challenges with
+// running bees.
+func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) error {
+	a.mu.Lock()
+	due := now.Sub(a.lastSync) >= a.cfg.ArenaSyncInterval
+	if due {
+		a.lastSync = now
+	}
+	summaryDue := now.Sub(a.lastSummary) >= summaryEvery
+	if summaryDue {
+		a.lastSummary = now
+	}
+	a.mu.Unlock()
+	if due {
+		if err := a.SyncChallenges(ctx); err != nil {
+			a.logf("[arena] sync failed: %v", err)
+		}
+	}
+	err := a.queen.Tick(ctx, now, delta)
+	if summaryDue {
+		a.logf("[run] %s", a.summary())
+	}
+	return err
+}
+
+// allSolved reports whether the board holds at least one challenge and none of
+// them is still open.
+func (a *App) allSolved(ctx context.Context) bool {
+	chals, err := a.board.ListChallenges(ctx)
+	if err != nil || len(chals) == 0 {
+		return false
+	}
+	for _, c := range chals {
+		if c.Status != board.StatusSolved {
+			return false
+		}
+	}
+	return true
+}
+
+// defaultConsoleAddr is where the management page listens unless another port
+// is named.
+const defaultConsoleAddr = "127.0.0.1:8080"
+
+// ConsoleAddr is the address the management page is served on, or "" when the
+// engine runs without one. The interface is the loopback one whatever the
+// configured address names, so the page is never reachable from another host.
+func (a *App) ConsoleAddr() string {
+	if a.console == nil {
+		return ""
+	}
+	// Only the port is kept. A host named in the address is not listened on.
+	_, port, err := net.SplitHostPort(a.opts.ConsoleAddr)
+	if err != nil || port == "" {
+		port = "8080"
+	}
+	return net.JoinHostPort("127.0.0.1", port)
+}
+
+// serveConsole starts the management page and returns once it is listening.
+// It is the only listener the engine opens for a page, and it fails the run
+// when the port is taken: an operator who asked for the page must be told at
+// once, not find an empty one.
+func (a *App) serveConsole(ctx context.Context) error {
+	if a.console == nil {
+		return nil
+	}
+	ln, err := net.Listen("tcp", a.ConsoleAddr())
+	if err != nil {
+		return fmt.Errorf("management page on %s: %w", a.ConsoleAddr(), err)
+	}
+	srv := &http.Server{Handler: a.console.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdown)
+	}()
+	go func() { _ = srv.Serve(ln) }()
+	a.logf("[hivestrike] management page on http://%s (loopback only)", ln.Addr())
+	return nil
+}
+
+func (a *App) summary() string {
+	chals, _ := a.board.ListChallenges(context.Background())
+	counts := map[board.ChallengeStatus]int{}
+	solved := 0
+	for _, c := range chals {
+		counts[c.Status]++
+		if c.Status == board.StatusSolved {
+			solved++
+		}
+	}
+	total, _, _ := a.board.TokenTotalsAfter(context.Background(), a.floor.Token)
+	stats := a.spawner.Stats()
+	state := "running"
+	if a.queen.Paused() {
+		state = "held (" + a.queen.WhyHeld() + ")"
+	}
+	return fmt.Sprintf("%s | %d challenges, %d solved | scouting=%d blitz=%d swarm=%d parked=%d | bees active=%d done=%d panics=%d | tokens=%d",
+		state, len(chals), solved, counts[board.StatusScouting], counts[board.StatusBlitz], counts[board.StatusSwarm],
+		counts[board.StatusParked], stats.Active, stats.Done, stats.Panics, total.Tokens)
+}
+
+// Run is the main loop until ctx ends or the duration runs out. It always ends
+// with a clean stop and a report.
+func (a *App) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	duration := a.opts.Duration
+	if duration <= 0 {
+		duration = a.cfg.DailyRunDuration
+	}
+	if duration > 0 {
+		logf := a.logf
+		timer := time.AfterFunc(duration, func() {
+			logf("[hivestrike] run duration %s reached", duration)
+			cancel()
+		})
+		defer timer.Stop()
+		a.logf("[hivestrike] run duration %s", duration)
+	} else {
+		a.logf("[hivestrike] no run duration: stopping on SIGTERM")
+	}
+	// The management page, when the engine runs with one, is up before the
+	// first decision: the operator watches the run from its first tick.
+	if err := a.serveConsole(runCtx); err != nil {
+		_ = a.Finish()
+		return err
+	}
+	interval := a.opts.TickInterval
+	if interval <= 0 {
+		interval = a.cfg.TickInterval
+	}
+
+	// The first sync happens before the first tick, so the very first decision
+	// already sees the challenge list.
+	a.mu.Lock()
+	a.lastSync = time.Now()
+	a.lastSummary = time.Now()
+	a.mu.Unlock()
+	if err := a.SyncChallenges(runCtx); err != nil {
+		a.logf("[arena] first sync failed, retrying every %s: %v", a.cfg.ArenaSyncInterval, err)
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	last := time.Now()
+	for {
+		now := time.Now()
+		delta := now.Sub(last)
+		last = now
+		if err := a.Tick(runCtx, now, delta); err != nil {
+			a.logf("[queen] tick error: %v", err)
+		}
+		if a.opts.UntilSolved && a.allSolved(runCtx) {
+			a.logf("[hivestrike] stopping: every challenge on the board is solved")
+			return a.Finish()
+		}
+		select {
+		case <-runCtx.Done():
+			if ctx.Err() == nil {
+				a.logf("[hivestrike] stopping: run duration reached")
+			} else {
+				a.logf("[hivestrike] stopping: %v", ctx.Err())
+			}
+			return a.Finish()
+		case <-ticker.C:
+		}
+	}
+}
+
+// Finish drains the engine in order and writes the report: stop the bees, wait
+// for their last writes, send flags still waiting, take the report while the
+// board is open, then close everything down to the database.
+func (a *App) Finish() error {
+	a.mu.Lock()
+	if a.finished {
+		a.mu.Unlock()
+		return nil
+	}
+	a.finished = true
+	a.mu.Unlock()
+
+	grace, cancelGrace := context.WithTimeout(context.Background(), shutdownGrace)
+	a.spawner.CancelAll()
+	if err := a.spawner.WaitIdle(grace); err != nil {
+		a.logf("[hivestrike] bees were still running after %s; continuing the shutdown", shutdownGrace)
+	}
+	cancelGrace()
+
+	// A flag found in the last seconds must not stay in the ledger.
+	flush, cancelFlush := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = a.ledger.RetryPending(flush, 32)
+	cancelFlush()
+
+	report := a.Report()
+	a.mu.Lock()
+	a.report = report
+	a.mu.Unlock()
+	a.close()
+	a.logf("[hivestrike] stopped: %s", report.headline())
+	if a.opts.ReportPath != "" {
+		if err := a.WriteReport(a.opts.ReportPath); err != nil {
+			a.logf("[hivestrike] could not write the report: %v", err)
+		} else {
+			a.logf("[hivestrike] report written to %s", a.opts.ReportPath)
+		}
+	}
+	return nil
+}
+
+// Shutdown is Finish under an older name, for callers that have a context.
+func (a *App) Shutdown(context.Context) error { return a.Finish() }
+
+// close releases everything Wire built, in reverse order. It is safe to call
+// twice.
+func (a *App) close() {
+	a.mu.Lock()
+	closed := a.guardStop == nil
+	a.mu.Unlock()
+	if closed {
+		return
+	}
+	a.spawner.CancelAll()
+	close(a.guardStop)
+	a.guardWG.Wait()
+	a.mu.Lock()
+	a.guardStop = nil
+	a.mu.Unlock()
+	if a.mcpMgr != nil {
+		a.mcpMgr.Close()
+	}
+	if a.socks != nil {
+		_ = a.socks.Close()
+	}
+	if a.proxy != nil {
+		_ = a.proxy.Close()
+	}
+	if a.gateway != nil {
+		_ = a.gateway.Close()
+	}
+	if a.testbed != nil {
+		a.testbed.Close()
+	}
+	if a.board != nil {
+		_, _ = a.board.DB().ExecContext(context.Background(), `PRAGMA wal_checkpoint(TRUNCATE);`)
+		_ = a.board.Close()
+	}
+}
+
+// LastReport is the report taken when the run finished, or nil before that.
+// It stays readable after the board is closed.
+func (a *App) LastReport() *Report {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.report
+}
+
+// Report builds a report from the live board. After a run has finished use
+// LastReport: the board is closed by then.
+func (a *App) Report() *Report {
+	if a.board == nil {
+		return nil
+	}
+	r := &Report{
+		Mode:      a.mode,
+		StartedAt: a.start,
+		EndedAt:   time.Now(),
+	}
+	if a.opts.Duration > 0 {
+		r.Duration = a.opts.Duration.String()
+	} else {
+		r.Duration = a.cfg.DailyRunDuration.String()
+	}
+	if runtime.DropActive() {
+		r.PrivilegeSeparation = "subprocesses run as " + a.cfg.BeeUser
+	} else {
+		r.PrivilegeSeparation = "none"
+	}
+	r.AutoSubmit = a.cfg.AutoSubmit()
+	r.QueenPaused = a.queen.Paused()
+	for _, p := range a.router.Profiles() {
+		r.Models = append(r.Models, p.ID)
+	}
+
+	ctx := context.Background()
+	chals, _ := a.board.ListChallenges(ctx)
+	stats := a.spawner.Stats()
+	for _, c := range chals {
+		tok, _ := a.board.ChallengeTokensAfter(ctx, c.ID, a.floor.Token)
+		cr := ChallengeReport{
+			ID: c.ID, Title: c.Title, Track: string(c.Track), Difficulty: string(c.Difficulty),
+			Status: string(c.Status), Points: c.BasePoints, ActiveSec: c.ActiveElapsedSec,
+			Bees: stats.LaunchedByChallenge[c.ID], Tokens: tok.Tokens, Cost: tok.CostUSD,
+			HintUnlocked: c.HintUnlocked,
+		}
+		if c.FlagSubmitted != "" {
+			cr.Flag = maskFlag(c.FlagSubmitted)
+		}
+		if facts, err := a.board.ListFacts(ctx, c.ID, 500); err == nil {
+			cr.Facts = len(facts)
+		}
+		if dead, err := a.board.CountDeadEnds(ctx, c.ID); err == nil {
+			cr.DeadEnds = int(dead)
+		}
+		r.Challenges = append(r.Challenges, cr)
+		if c.Status == board.StatusSolved {
+			r.Solved++
+		}
+	}
+	r.Runner = stats
+	r.Tokens, r.ByTier, _ = a.board.TokenTotalsAfter(ctx, a.floor.Token)
+	r.Guard, _ = a.board.GuardEventCounts(ctx, a.floor.GuardEvent)
+	r.GuardDropped = int(a.guardDrops.Load())
+	r.ObserverSteers, r.ObserverKills = a.observer.Stats()
+	r.ObserverAsks = a.observer.Asks()
+	r.Board, _ = a.board.Counts(ctx)
+	if a.counts != nil {
+		r.Flags.Accepted, r.Flags.Refused, r.Flags.Failed = a.counts.Stats()
+	}
+	// Flags on the ledger that no run got through yet deserve a look.
+	for _, status := range []string{"pending", "submitting"} {
+		n, _ := a.board.CountFlagLedger(ctx, status)
+		r.Flags.Waiting += int(n)
+	}
+	a.mu.Lock()
+	r.Warnings = append(r.Warnings, a.warnings...)
+	r.Syncs, r.SyncErrors = a.syncs, a.syncErrors
+	a.mu.Unlock()
+	return r
+}
+
+// maskFlag keeps a report printable: enough to recognise a flag, not enough to
+// copy one.
+func maskFlag(flag string) string {
+	r := []rune(flag)
+	if len(r) <= 10 {
+		return flag
+	}
+	return string(r[:12]) + "…"
+}

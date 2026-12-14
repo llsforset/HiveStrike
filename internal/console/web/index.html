@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>HiveStrike 控制台</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2 28.1 9v14L16 30 3.9 23V9z' fill='%23f0a500'/%3E%3C/svg%3E">
+</head>
+<body>
+<div class="shell">
+
+  <aside class="sidebar" id="sidebar">
+    <a class="brand" href="#overview" title="HiveStrike">
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2 28.1 9v14L16 30 3.9 23V9z"/><path class="brand-mark-in" d="M16 9.2 22.1 12.7v7L16 23.2 9.9 19.7v-7z"/></svg>
+      <span class="brand-name">HiveStrike</span>
+    </a>
+
+    <nav class="nav" id="nav" aria-label="主导航">
+      <p class="nav-label">蜂群</p>
+      <a class="nav-item" href="#overview" data-view="overview">
+        <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="2.5" width="6" height="6" rx="1.5"/><rect x="11.5" y="2.5" width="6" height="6" rx="1.5"/><rect x="2.5" y="11.5" width="6" height="6" rx="1.5"/><rect x="11.5" y="11.5" width="6" height="6" rx="1.5"/></svg>
+        <span class="nav-text">总览</span>
+        <span class="nav-badge" id="nav-active" hidden></span>
+      </a>
+      <a class="nav-item" href="#challenges" data-view="challenges">
+        <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5 17 6.5v7L10 17.5 3 13.5v-7z"/></svg>
+        <span class="nav-text">题目</span>
+        <span class="nav-badge" id="nav-unsolved" hidden></span>
+      </a>
+      <a class="nav-item" href="#graph" data-view="graph">
+        <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="4.5" cy="5" r="2.2"/><circle cx="15.5" cy="5" r="2.2"/><circle cx="10" cy="15" r="2.2"/><path d="M6.6 5.9 8.6 13.2M13.4 5.9 11.4 13.2M6.7 5H13.3"/></svg>
+        <span class="nav-text">线索图</span>
+      </a>
+      <a class="nav-item" href="#rooms" data-view="rooms">
+        <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4.5h14v8.5H8.5L5 16v-3H3z"/></svg>
+        <span class="nav-text">讨论室</span>
+        <span class="nav-badge nav-badge-help" id="nav-help" hidden></span>
+      </a>
+
+      <p class="nav-label">运行</p>
+      <a class="nav-item" href="#logs" data-view="logs">
+        <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h8"/></svg>
+        <span class="nav-text">日志</span>
+      </a>
+      <a class="nav-item" href="#settings" data-view="settings">
+        <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.6"/><path d="M10 2.8v2.4M10 14.8v2.4M2.8 10h2.4M14.8 10h2.4M4.9 4.9l1.7 1.7M13.4 13.4l1.7 1.7M15.1 4.9l-1.7 1.7M6.6 13.4l-1.7 1.7"/></svg>
+        <span class="nav-text">运行设置</span>
+      </a>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="engine" id="engine-chip">
+        <i class="engine-dot" id="engine-dot"></i>
+        <span id="engine-word">引擎状态未知</span>
+      </div>
+      <button class="side-btn" id="theme-btn" type="button" title="切换明暗">
+        <svg class="nav-icon icon-sun" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3.4"/><path d="M10 2.2v2.3M10 15.5v2.3M2.2 10h2.3M15.5 10h2.3M4.5 4.5l1.6 1.6M13.9 13.9l1.6 1.6M15.5 4.5l-1.6 1.6M6.1 13.9l-1.6 1.6"/></svg>
+        <svg class="nav-icon icon-moon" viewBox="0 0 20 20" aria-hidden="true"><path d="M15.6 12.2A6 6 0 0 1 7.8 4.4a6.3 6.3 0 1 0 7.8 7.8z"/></svg>
+        <span class="nav-text" id="theme-word">深色</span>
+      </button>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <button class="top-btn" id="menu-btn" type="button" title="收起侧栏" aria-label="收起或展开侧栏">
+        <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4.5h14v11H3z M8 4.5v11"/></svg>
+      </button>
+      <span class="top-sep"></span>
+      <div class="crumb" id="crumb">总览</div>
+      <div class="top-right">
+        <span class="top-note" id="poll-note">正在连接引擎…</span>
+        <button class="top-btn" id="pause-btn" type="button" hidden>暂停蜂后</button>
+      </div>
+    </header>
+
+    <main class="content" id="content">
+      <section class="view" id="view-overview" hidden></section>
+      <section class="view" id="view-challenges" hidden></section>
+      <section class="view" id="view-graph" hidden></section>
+      <section class="view" id="view-rooms" hidden></section>
+      <section class="view" id="view-logs" hidden></section>
+      <section class="view" id="view-settings" hidden></section>
+    </main>
+  </div>
+</div>
+<div class="tip" id="tip" role="tooltip" hidden></div>
+<div class="toast" id="toast" role="status" hidden></div>
+<script src="/pages.js"></script>
+<script src="/graph.js"></script>
+<script src="/detail.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

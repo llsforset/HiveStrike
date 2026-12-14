@@ -1,0 +1,271 @@
+package firewall
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"time"
+)
+
+// DenialFunc receives every refusal of the command or network fence.
+// kind is one of cmd_guard, http_deny, socks_deny.
+type DenialFunc func(kind, host, detail string)
+
+type Scope struct {
+	mu        sync.RWMutex
+	hosts     map[string]struct{}
+	denyHosts map[string]struct{}
+	cidrs     []*net.IPNet
+	denyCIDRs []*net.IPNet
+	protected []string
+	onDeny    DenialFunc
+
+	dnsMu    sync.Mutex
+	dnsCache map[string]dnsEntry
+}
+
+type dnsEntry struct {
+	ips []net.IP
+	at  time.Time
+}
+
+func NewScope(allowedHosts []string, allowedCIDRs []string) (*Scope, error) {
+	s := &Scope{
+		hosts:     make(map[string]struct{}),
+		denyHosts: make(map[string]struct{}),
+		dnsCache:  make(map[string]dnsEntry),
+	}
+	if err := s.Add(allowedHosts, allowedCIDRs); err != nil {
+		return nil, err
+	}
+	// Hard denials win over any allow entry: link-local (cloud metadata),
+	// IPv6 link-local, and the Alibaba Cloud metadata address.
+	for _, cidr := range []string{"169.254.0.0/16", "fe80::/10", "100.100.100.200/32"} {
+		_, ipnet, err := net.ParseCIDR(cidr)
+		if err != nil {
+			return nil, err
+		}
+		s.denyCIDRs = append(s.denyCIDRs, ipnet)
+	}
+	return s, nil
+}
+
+func (s *Scope) DenyHosts(hosts []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, h := range hosts {
+		h = normalizeHost(h)
+		if h != "" {
+			s.denyHosts[h] = struct{}{}
+		}
+	}
+}
+
+// OnDeny installs the audit sink for refusals. Call it once at wiring time.
+func (s *Scope) OnDeny(fn DenialFunc) {
+	s.mu.Lock()
+	s.onDeny = fn
+	s.mu.Unlock()
+}
+
+func (s *Scope) report(kind, host, detail string) {
+	s.mu.RLock()
+	fn := s.onDeny
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(kind, host, detail)
+	}
+}
+
+// ProtectPaths lists file paths that model-driven commands and tools must not
+// read, such as the blackboard database and the engine configuration.
+func (s *Scope) ProtectPaths(paths ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range paths {
+		if p = strings.TrimSpace(p); p != "" {
+			s.protected = append(s.protected, p)
+		}
+	}
+}
+
+func (s *Scope) ProtectedPaths() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]string(nil), s.protected...)
+}
+
+func (s *Scope) Add(hosts []string, cidrs []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, h := range hosts {
+		h = normalizeHost(h)
+		if h != "" {
+			s.hosts[h] = struct{}{}
+		}
+	}
+	for _, c := range cidrs {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		if !strings.Contains(c, "/") {
+			if ip := net.ParseIP(c); ip != nil {
+				if ip.To4() != nil {
+					c += "/32"
+				} else {
+					c += "/128"
+				}
+			}
+		}
+		_, ipnet, err := net.ParseCIDR(c)
+		if err != nil {
+			return fmt.Errorf("invalid cidr %q: %w", c, err)
+		}
+		s.cidrs = append(s.cidrs, ipnet)
+	}
+	return nil
+}
+
+func (s *Scope) AllowHostPort(hostport string) bool {
+	return s.AllowDial(splitHostPort(hostport), nil)
+}
+
+// AllowDial decides on the IPs a name resolved to. Any denied IP rejects the
+// whole name, so a whitelisted host that resolves into 169.254.169.254 is refused.
+// A name that is neither denied nor listed is resolved first: the decision is
+// made on the addresses, never on the spelling.
+func (s *Scope) AllowDial(host string, ips []net.IP) bool {
+	host, ips = s.prepare(host, ips)
+	allowed := s.allowDialLocked(host, ips)
+	if !allowed {
+		s.report("scope_dial", host, joinIPs(ips))
+	}
+	return allowed
+}
+
+// Allows is AllowDial without the audit sink; the command fence files its own event.
+func (s *Scope) Allows(host string, ips []net.IP) bool {
+	host, ips = s.prepare(host, ips)
+	return s.allowDialLocked(host, ips)
+}
+
+func (s *Scope) prepare(host string, ips []net.IP) (string, []net.IP) {
+	host = normalizeHost(splitHostPort(host))
+	if len(ips) > 0 || host == "" || net.ParseIP(host) != nil {
+		return host, ips
+	}
+	s.mu.RLock()
+	_, denied := s.denyHosts[host]
+	_, listed := s.hosts[host]
+	s.mu.RUnlock()
+	if denied || listed {
+		return host, nil
+	}
+	return host, s.Resolve(host)
+}
+
+func (s *Scope) allowDialLocked(host string, ips []net.IP) bool {
+	if host == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if host == "localhost" {
+		return true
+	}
+	if _, ok := s.denyHosts[host]; ok {
+		return false
+	}
+	for _, ip := range ips {
+		if s.ipDeniedLocked(ip) {
+			return false
+		}
+	}
+	if _, ok := s.hosts[host]; ok {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return s.cidrAllowedLocked(ip)
+	}
+	for _, ip := range ips {
+		if s.cidrAllowedLocked(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// Resolve returns the addresses of a name through a short-lived cache. A failure
+// yields nil, which every caller treats as not allowed.
+func (s *Scope) Resolve(host string) []net.IP {
+	host = normalizeHost(host)
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}
+	}
+	s.dnsMu.Lock()
+	if e, ok := s.dnsCache[host]; ok && time.Since(e.at) < 10*time.Second {
+		s.dnsMu.Unlock()
+		return e.ips
+	}
+	s.dnsMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		ips = append(ips, a.IP)
+	}
+	if err != nil || len(ips) == 0 {
+		ips = nil
+	}
+	s.dnsMu.Lock()
+	if len(s.dnsCache) > 4096 {
+		s.dnsCache = make(map[string]dnsEntry)
+	}
+	s.dnsCache[host] = dnsEntry{ips: ips, at: time.Now()}
+	s.dnsMu.Unlock()
+	return ips
+}
+
+func (s *Scope) ipDeniedLocked(ip net.IP) bool {
+	for _, n := range s.denyCIDRs {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Scope) cidrAllowedLocked(ip net.IP) bool {
+	if s.ipDeniedLocked(ip) {
+		return false
+	}
+	for _, n := range s.cidrs {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeHost(host string) string {
+	return strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+}
+
+func splitHostPort(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	return host
+}
+
+func joinIPs(ips []net.IP) string {
+	parts := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		parts = append(parts, ip.String())
+	}
+	return strings.Join(parts, ",")
+}

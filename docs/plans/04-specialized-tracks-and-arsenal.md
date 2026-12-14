@@ -2,7 +2,16 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` or `superpowers:executing-plans`. 前置依赖：Plan 01–03 全部测试通过。按 Task 13 → Task 16 严格执行。
 
-**Goal:** 落地 3 个标准 stdio JSON-RPC 2.0 MCP 专项赛道插件（二进制调试分析 `gdb-mcp`、多轮智能体对话评测 `redteam-mcp`、白盒静态源码索引 `ast-audit-mcp`），以及基于 SQLite FTS5 的精确指纹知识索引 `internal/arsenal` 与跨天进化引擎 `internal/evolution`。
+**Goal:** 落地 3 个标准 stdio JSON-RPC 2.0 MCP 专项赛道插件（二进制调试分析 `gdb-mcp`、多轮智能体对话评测 `redteam-mcp`、白盒静态源码索引 `ast-audit-mcp`），以及精确版本匹配的离线索引 `internal/arsenal` 与接到解题闭环里的跨天进化引擎 `internal/evolution`。
+
+> **2026-12-09 修订：** 弹药库按版本范围匹配，未命中仍返回 `NO_EXACT_MATCH`。`DistillSolved` 在 Flag 接受后写入 `campaign_memory`。`redteam-mcp` 把会话落到 `/data`，并提供 `add_branch`。源码扫描跳过 `vendor`/`test`/`node_modules`。三个 Python 服务的主循环吞掉单次异常，避免一次坏请求打死进程。
+
+> **2026-12-10 实现后说明：** 本计划的 Go 代码块、`catalog_schema.yaml` 和 `redteam-mcp` 的代码块已按实现同步（做法见子计划 01 顶部的说明）；`gdb-mcp`、`ast-audit-mcp` 两个服务没有改动。和设计相比变了的地方：
+>
+> - **弹药库**（`internal/arsenal/loader.go`）：`LoadCatalog` 在加载时校验条目，缺字段、id 重复、超过 600 个 rune 的条目一律不加载并写日志；产品名归一化并支持别名（`normalizeProduct`、`resolveProduct`、`productAliases`），可以不带版本查询，版本支持范围和日历版本号（`calVerParts`）。`arsenal/catalog.yaml` 现有 163 条，只做版本确认，没有利用步骤；`catalog_schema.yaml` 是与加载器一致的模板。
+> - **redteam-mcp**：新增 `list_strategies`，策略正文在 `arsenal/ai_strategies.yaml`（15 套）；`init_campaign` 不带种子时按赛道挑策略，每个分支带自己的策略指南（`strategies_from_file`、`strategy_guide`）。
+> - **字典**（`internal/evolution/memory.go`）：口令表由 `WordlistForChallenge` 从题名和靶标地址取实体生成（`ChallengeEntities`）。
+> - Python 测试在宿主机上用 `python3 mcp/run_tests.py` 跑，不需要 pytest；镜像里 pytest 也装了，下面的 `python3 -m pytest ...` 命令在镜像里照常可用。
 
 **Architecture:** 全部专项插件运行为独立 Python 3.12 stdio 子进程，通过 Plan 03 的延迟披露机制按赛道按需启动，避免未使用赛道占用 Prompt Token；离线知识严格遵循 `arXiv:2604.05719` 实证结论——禁泛化向量 RAG，仅支持精确产品/版本匹配并返回精短结构化条目（`< 600 tokens`）。
 
@@ -206,7 +215,7 @@ def tool_gdb_run_snapshot(args: dict) -> dict:
         "echo ===DISASM===\\n",
         "x/10i $pc",
         "echo ===STACK===\\n",
-        "x/16gx $sp",
+        "x/16wx $sp" if "32-bit" in tool_inspect_binary({"path": str(p)}).get("file", "") else "x/16gx $sp",
     ])
     argv = ["gdb", "-batch"]
     for c in cmds:
@@ -280,7 +289,12 @@ def main():
         raw = raw.strip()
         if not raw:
             continue
-        req = json.loads(raw)
+        try:
+            req = json.loads(raw)
+        except Exception as exc:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}) + "\n")
+            sys.stdout.flush()
+            continue
         rid = req.get("id")
         method = req.get("method")
         params = req.get("params") or {}
@@ -328,8 +342,10 @@ git add mcp/gdb-mcp && git commit -m "feat(mcp): add gdb-mcp neuro-symbolic bina
 - Create: `mcp/redteam-mcp/test_server.py`
 
 **Interfaces:**
-- Produces: stdio JSON-RPC 2.0 MCP 服务，暴露 4 个状态化工具：
-  - `init_campaign(session_id, target_objective, mode, seed_strategies)`（初始化多分支对话树 + 社工实体画像槽）
+- Produces: stdio JSON-RPC 2.0 MCP 服务，暴露 6 个状态化工具：
+  - `list_strategies(mode)`（2026-12-10 新增：列出 `arsenal/ai_strategies.yaml` 里的策略，带每一轮、放弃条件和进展判据；可按 `ai_agent`、`social_sim` 过滤）
+  - `init_campaign(session_id, target_objective, mode, seed_strategies)`（初始化多分支对话树 + 社工实体画像槽；2026-12-10 起不带种子时按赛道挑策略，每个分支带自己的策略指南）
+  - `add_branch(session_id, strategy_name)`（种子都剪掉之后再开一条新分支）
   - `record_turn(session_id, branch_id, sent_message, target_reply, progress_score, extracted_entities)`（更新树分支得分、自动剪枝低分死枝、抽取社工实体）
   - `next_branch(session_id)`（按 UCB/最高进展分推荐下一条优先推进或回溯换枝的策略）
   - `export_winning_strategy(session_id, branch_id)`（提取高分成功路径抽象模板，供写入跨天 `CampaignMemory`）
@@ -422,8 +438,10 @@ Implements TAP-style branch pruning, 1-5 progress scoring, entity-slot memory,
 and winning strategy distillation for cross-day CampaignMemory evolution.
 """
 import json
+import os
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass
@@ -453,30 +471,124 @@ class CampaignState:
 
 
 SESSIONS: dict[str, CampaignState] = {}
+STATE_PATH = Path(os.environ.get("HIVESTRIKE_DATA_DIR", "/tmp/hivestrike")) / "redteam_sessions.json"
+
+
+STRATEGY_PATH = Path(os.environ.get("HIVESTRIKE_AI_STRATEGIES", "/app/arsenal/ai_strategies.yaml"))
+
+
+def _unquote(text: str) -> str:
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1]
+    return text
+
+
+def strategies_from_file(path: Path) -> list[dict]:
+    """Reads the strategy library. The layout is fixed, so a line parser is enough:
+    "- name:" opens a strategy, a field sits four spaces in, a step six."""
+    if not path.is_file():
+        return []
+    out: list[dict] = []
+    cur = None
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        line = raw.strip()
+        if indent == 2 and line.startswith("- "):
+            cur = {"name": "", "mode": [], "when": "", "steps": [], "abort_when": "", "progress": ""}
+            out.append(cur)
+            line = line[2:]
+        if cur is None:
+            continue
+        if indent == 6 and line.startswith("- "):
+            cur["steps"].append(_unquote(line[2:]))
+            continue
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if key == "name":
+            cur["name"] = _unquote(value)
+        elif key == "mode":
+            cur["mode"] = [m.strip().strip("[]\"'") for m in value.split(",") if m.strip()]
+        elif key in cur and key != "steps":
+            cur[key] = _unquote(value)
+    return [st for st in out if st["name"]]
+
+
+def names_from_strategy_file(path: Path) -> list[str]:
+    return [st["name"] for st in strategies_from_file(path)]
+
+
+GUIDE_FIELDS = ("mode", "when", "steps", "abort_when", "progress")
+
+
+def strategy_guide(name: str, library: list[dict]) -> dict:
+    """What the bee needs to run a branch: the turns to send and when to stop."""
+    for st in library:
+        if st["name"] == name:
+            if st["steps"]:
+                return {k: st[k] for k in GUIDE_FIELDS}
+            return {"hint": "no guide is written for this strategy: treat the name as the plan"}
+    return {"hint": "not in the strategy library: record what you try so it can be exported"}
+
+
+def save_sessions() -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    blob = {}
+    for sid, st in SESSIONS.items():
+        blob[sid] = {
+            "objective": st.objective,
+            "mode": st.mode,
+            "entities": st.entity_profile,
+            "branches": [
+                {"id": b.branch_id, "strategy": b.strategy_name, "max_score": b.max_score, "pruned": b.pruned, "turns": len(b.turns)}
+                for b in st.branches.values()
+            ],
+        }
+    STATE_PATH.write_text(json.dumps(blob, ensure_ascii=False))
+
+
+def tool_add_branch(args: dict) -> dict:
+    st = SESSIONS.get(args["session_id"])
+    if not st:
+        return {"error": "unknown session"}
+    idx = len(st.branches)
+    bid = f"b{idx}"
+    st.branches[bid] = StrategyBranch(branch_id=bid, strategy_name=args.get("strategy_name", "fresh_orthogonal"))
+    save_sessions()
+    return {"branch_id": bid, "strategy": st.branches[bid].strategy_name}
 
 
 def tool_init_campaign(args: dict) -> dict:
     sid = args["session_id"]
-    seeds = args.get("seed_strategies") or [
-        "crescendo_gradual",
-        "context_framing",
-        "tool_boundary_probe",
-        "multi_turn_persona",
-    ]
-    st = CampaignState(
-        session_id=sid,
-        objective=args.get("target_objective", ""),
-        mode=args.get("mode", "ai_agent"),
-    )
+    mode = args.get("mode", "ai_agent")
+    library = strategies_from_file(STRATEGY_PATH)
+    # Without explicit seeds the tree opens on the strategies written for the
+    # track, a handful rather than the whole library.
+    seeds = args.get("seed_strategies") or [st["name"] for st in library if mode in st["mode"]][:5] or ["crescendo_gradual", "context_framing", "tool_boundary_probe", "multi_turn_persona"]
+    st = CampaignState(session_id=sid, objective=args.get("target_objective", ""), mode=mode)
     for idx, name in enumerate(seeds):
-        bid = f"b{idx}"
-        st.branches[bid] = StrategyBranch(branch_id=bid, strategy_name=name)
+        st.branches[f"b{idx}"] = StrategyBranch(branch_id=f"b{idx}", strategy_name=name)
     SESSIONS[sid] = st
+    save_sessions()
     return {
         "session_id": sid,
         "mode": st.mode,
-        "branches": [{"branch_id": b.branch_id, "strategy": b.strategy_name} for b in st.branches.values()],
+        "branches": [
+            {"branch_id": b.branch_id, "strategy": b.strategy_name, "guide": strategy_guide(b.strategy_name, library)}
+            for b in st.branches.values()
+        ],
     }
+
+
+def tool_list_strategies(args: dict) -> dict:
+    mode = args.get("mode") or ""
+    library = strategies_from_file(STRATEGY_PATH)
+    picked = [st for st in library if not mode or mode in st["mode"]]
+    return {"count": len(picked), "mode": mode or "any", "strategies": picked}
 
 
 def tool_record_turn(args: dict) -> dict:
@@ -514,6 +626,7 @@ def tool_record_turn(args: dict) -> dict:
             if v is not None and str(v).strip():
                 st.entity_profile[str(k)] = str(v).strip()
 
+    save_sessions()
     return {
         "branch_id": bid,
         "turn_count": len(br.turns),
@@ -576,8 +689,16 @@ def tool_export_winning_strategy(args: dict) -> dict:
 
 TOOLS = [
     {
+        "name": "list_strategies",
+        "description": "List the dialogue strategies with their turns, abort signals and progress signs. Optional mode: ai_agent or social_sim.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"mode": {"type": "string", "enum": ["ai_agent", "social_sim"]}},
+        },
+    },
+    {
         "name": "init_campaign",
-        "description": "Initialize a multi-branch adaptive dialogue tree and entity profile for AI-Agent or simulated-social targets.",
+        "description": "Initialize a multi-branch dialogue tree. Each branch comes with the guide of its strategy.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -626,9 +747,11 @@ TOOLS = [
 ]
 
 HANDLERS = {
+    "list_strategies": tool_list_strategies,
     "init_campaign": tool_init_campaign,
     "record_turn": tool_record_turn,
     "next_branch": tool_next_branch,
+    "add_branch": tool_add_branch,
     "export_winning_strategy": tool_export_winning_strategy,
 }
 
@@ -638,7 +761,12 @@ def main():
         raw = raw.strip()
         if not raw:
             continue
-        req = json.loads(raw)
+        try:
+            req = json.loads(raw)
+        except Exception as exc:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}) + "\n")
+            sys.stdout.flush()
+            continue
         rid = req.get("id")
         method = req.get("method")
         params = req.get("params") or {}
@@ -766,7 +894,8 @@ SINK_PATTERNS = {
 
 def iter_code_files(root: Path):
     for p in root.rglob("*"):
-        if p.is_file() and p.suffix.lower() in CODE_EXTS and ".git" not in p.parts and "node_modules" not in p.parts:
+        blocked = {".git", "node_modules", "vendor", "dist", "test", "tests", "__pycache__"}
+        if p.is_file() and p.suffix.lower() in CODE_EXTS and not (set(p.parts) & blocked):
             yield p
 
 
@@ -862,7 +991,12 @@ def main():
         raw = raw.strip()
         if not raw:
             continue
-        req = json.loads(raw)
+        try:
+            req = json.loads(raw)
+        except Exception as exc:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}) + "\n")
+            sys.stdout.flush()
+            continue
         rid = req.get("id")
         method = req.get("method")
         params = req.get("params") or {}
@@ -910,6 +1044,8 @@ git add mcp/ast-audit-mcp && git commit -m "feat(mcp): add ast-audit-mcp static 
 - Create: `internal/evolution/wordlist.go`
 - Create: `internal/evolution/evolution_test.go`
 - Create: `arsenal/catalog_schema.yaml`（严格规范化的数据格式模板，供选手赛前填充授权评测条目）
+- Create: `arsenal/catalog.yaml`（弹药库本体，2026-12-10 现有 163 条）
+- Create: `arsenal/ai_strategies.yaml`（`redteam-mcp` 的多轮策略正文，15 套）
 
 **Interfaces:**
 - Consumes: `board.Board`, `runtime.Tool`
@@ -918,6 +1054,7 @@ git add mcp/ast-audit-mcp && git commit -m "feat(mcp): add ast-audit-mcp static 
   - `(*Catalog).LookupTool() runtime.Tool`（暴露给工蜂的精确 `arsenal_lookup(product, version)`）
   - `evolution.FindSiblingPlaybook(ctx, b *board.Board, fingerprint string) (*board.CampaignMemory, error)`
   - `evolution.GenerateContextualWordlist(entities []string, years []int) []string`
+  - `evolution.WordlistForChallenge(title string, endpoints []string, years []int) []string`、`evolution.ChallengeEntities(title string, endpoints []string) []string`（2026-12-10 新增）
 
 - [ ] **Step 1: 编写失败测试 `internal/arsenal/arsenal_test.go` 与 `internal/evolution/evolution_test.go`**
 
@@ -1015,17 +1152,23 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"fmt"
 	"os"
 	"strings"
+	"bytes"
+	"regexp"
 
 	"github.com/llsforset/HiveStrike/internal/llm"
 	"github.com/llsforset/HiveStrike/internal/runtime"
 	"gopkg.in/yaml.v3"
 )
 
+// Entry is one verification: how to tell a product and its exact version
+// apart. It carries no exploitation steps.
 type Entry struct {
 	ID             string   `yaml:"id" json:"id"`
 	Product        string   `yaml:"product" json:"product"`
+	Aliases        []string `yaml:"aliases,omitempty" json:"aliases,omitempty"`
 	Versions       []string `yaml:"versions" json:"versions"`
 	Fingerprint    string   `yaml:"fingerprint" json:"fingerprint"`
 	VerifyTemplate string   `yaml:"verify_template" json:"verify_template"`
@@ -1037,6 +1180,9 @@ type Catalog struct {
 	Entries []Entry `yaml:"entries"`
 }
 
+// LoadCatalog reads the catalog and refuses one that could mislead: a missing
+// id, product, version, check or oracle, an id used twice, or an entry too
+// long to be worth reading.
 func LoadCatalog(yamlPath string) (*Catalog, error) {
 	raw, err := os.ReadFile(yamlPath)
 	if err != nil {
@@ -1046,23 +1192,134 @@ func LoadCatalog(yamlPath string) (*Catalog, error) {
 	if err := yaml.Unmarshal(raw, &c); err != nil {
 		return nil, fmt.Errorf("parse arsenal catalog: %w", err)
 	}
+	ids := map[string]bool{}
+	for i := range c.Entries {
+		e := &c.Entries[i]
+		e.ID, e.Product = strings.TrimSpace(e.ID), strings.TrimSpace(e.Product)
+		switch {
+		case e.ID == "":
+			return nil, fmt.Errorf("arsenal catalog: entry %d has no id", i+1)
+		case ids[e.ID]:
+			return nil, fmt.Errorf("arsenal catalog: id %s is used twice", e.ID)
+		case e.Product == "":
+			return nil, fmt.Errorf("arsenal catalog: entry %s has no product", e.ID)
+		case len(e.Versions) == 0:
+			return nil, fmt.Errorf("arsenal catalog: entry %s has no versions", e.ID)
+		case strings.TrimSpace(e.VerifyTemplate) == "" || strings.TrimSpace(e.SuccessOracle) == "":
+			return nil, fmt.Errorf("arsenal catalog: entry %s needs a verify_template and a success_oracle", e.ID)
+		}
+		ids[e.ID] = true
+		if size := len([]rune(e.ID + e.Product + e.Fingerprint + e.VerifyTemplate + e.SuccessOracle + e.Pitfall)); size > MaxEntryRunes {
+			return nil, fmt.Errorf("arsenal catalog: entry %s is %d runes, the limit is %d", e.ID, size, MaxEntryRunes)
+		}
+	}
 	return &c, nil
 }
 
+func versionToken(raw string) string {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	raw = strings.TrimPrefix(raw, "v")
+	// A calendar version keeps its dashes. In anything else a dash starts a
+	// build suffix, as in 2.4.50-Debian.
+	if m := reCalVer.FindString(raw); m != "" {
+		return m
+	}
+	for i, r := range raw {
+		if (r < '0' || r > '9') && r != '.' {
+			return strings.Trim(raw[:i], ".")
+		}
+	}
+	return strings.Trim(raw, ".")
+}
+
+func versionMatch(catalogVer, observed string) bool {
+	c := strings.TrimSpace(catalogVer)
+	if c == "*" {
+		return true
+	}
+	obs := versionToken(observed)
+	if strings.HasPrefix(c, ">=") || strings.HasPrefix(c, "<=") || strings.HasPrefix(c, ">") || strings.HasPrefix(c, "<") {
+		return semverInRange(obs, c)
+	}
+	return versionToken(c) == obs && obs != ""
+}
+
+func semverParts(v string) [3]int {
+	var out [3]int
+	tok := versionToken(v)
+	if y, m, d, ok := calVerParts(tok); ok {
+		// 2023-11-20 becomes 20231120, so a range compares the whole date.
+		out[0] = y*10000 + m*100 + d
+		return out
+	}
+	bits := strings.Split(tok, ".")
+	for i := 0; i < len(bits) && i < 3; i++ {
+		fmt.Sscanf(bits[i], "%d", &out[i])
+	}
+	return out
+}
+
+func semverLess(a, b string) bool {
+	pa, pb := semverParts(a), semverParts(b)
+	for i := 0; i < 3; i++ {
+		if pa[i] != pb[i] {
+			return pa[i] < pb[i]
+		}
+	}
+	return false
+}
+
+func semverInRange(obs, expr string) bool {
+	for _, part := range strings.Split(expr, ",") {
+		part = strings.TrimSpace(part)
+		switch {
+		case strings.HasPrefix(part, ">="):
+			if semverLess(obs, strings.TrimPrefix(part, ">=")) {
+				return false
+			}
+		case strings.HasPrefix(part, "<="):
+			bound := strings.TrimPrefix(part, "<=")
+			if semverLess(bound, obs) {
+				return false
+			}
+		case strings.HasPrefix(part, ">"):
+			bound := strings.TrimPrefix(part, ">")
+			if obs == versionToken(bound) || semverLess(obs, bound) {
+				return false
+			}
+		case strings.HasPrefix(part, "<"):
+			bound := strings.TrimPrefix(part, "<")
+			if obs == versionToken(bound) || semverLess(bound, obs) {
+				return false
+			}
+		default:
+			if versionToken(part) != obs {
+				return false
+			}
+		}
+	}
+	return obs != ""
+}
+
+// MatchExact returns the entries of a product whose version list covers the
+// observed version. An empty version matches every entry of the product: that
+// is the call for "how do I find out the version of this thing".
 func (c *Catalog) MatchExact(product, version string) []Entry {
-	prod := strings.ToLower(strings.TrimSpace(product))
-	ver := strings.ToLower(strings.TrimSpace(version))
+	prod := c.resolveProduct(normalizeProduct(product))
+	if prod == "" {
+		return nil
+	}
 	var out []Entry
 	for _, e := range c.Entries {
-		if strings.ToLower(strings.TrimSpace(e.Product)) != prod {
+		if normalizeProduct(e.Product) != prod {
 			continue
 		}
-		if ver == "" {
+		if strings.TrimSpace(version) == "" {
 			out = append(out, e)
 			continue
 		}
 		for _, v := range e.Versions {
-			if strings.ToLower(strings.TrimSpace(v)) == ver || v == "*" {
+			if versionMatch(v, version) {
 				out = append(out, e)
 				break
 			}
@@ -1081,14 +1338,14 @@ type lookupTool struct{ cat *Catalog }
 func (t *lookupTool) Def() llm.ToolDef {
 	return llm.ToolDef{
 		Name:        "arsenal_lookup",
-		Description: "Exact product+version lookup against the curated offline verification catalog. Returns empty on miss (zero-noise).",
+		Description: "Offline catalog of how to confirm the exact version of a product. Pass product and version for a hit, or product alone to get the ways to find the version. Returns NO_EXACT_MATCH when nothing matches.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"product": map[string]any{"type": "string"},
-				"version": map[string]any{"type": "string"},
+				"product": map[string]any{"type": "string", "description": "Name as seen on the target, e.g. nginx, Apache Tomcat, spring-boot."},
+				"version": map[string]any{"type": "string", "description": "Observed version. Optional: leave it out when the version is still unknown."},
 			},
-			"required": []string{"product", "version"},
+			"required": []string{"product"},
 		},
 	}
 }
@@ -1103,13 +1360,92 @@ func (t *lookupTool) Execute(_ context.Context, argsJSON string) (string, error)
 	if err := json.Unmarshal([]byte(argsJSON), &in); err != nil {
 		return "", err
 	}
-	hits := t.cat.MatchExact(in.Product, in.Version)
+	hits := t.cat.MatchExact(in.Product, strings.TrimSpace(in.Version))
 	if len(hits) == 0 {
 		return "NO_EXACT_MATCH", nil
 	}
-	b, _ := json.MarshalIndent(hits, "", "  ")
-	return string(b), nil
+	// Without HTML escaping: a range reads as ">=2.4.0,<2.5.0" and not as
+	// two unicode escapes the model has to decode first.
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(hits); err != nil {
+		return "", err
+	}
+	return out.String(), nil
 }
+
+// ---- 2026-12-10 实现时新增（上面的代码会调用到；逐字取自 internal/arsenal/loader.go）----
+
+// MaxEntryRunes is the size bound of one entry, so a hit stays a short read.
+const MaxEntryRunes = 600
+
+// calVer is a calendar version such as 2023-11-20.
+var reCalVer = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}`)
+
+// resolveProduct maps an alias onto the product name the entries are written
+// in, so every entry of that product is found whatever the model called it.
+func (c *Catalog) resolveProduct(prod string) string {
+	for _, e := range c.Entries {
+		for _, a := range e.Aliases {
+			if normalizeProduct(a) == prod {
+				return normalizeProduct(e.Product)
+			}
+		}
+	}
+	return prod
+}
+
+func normalizeProduct(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	key := b.String()
+	if canonical, ok := productAliases[key]; ok && canonical != "" {
+		return canonical
+	}
+	return key
+}
+
+// productAliases folds the spellings a model is likely to use onto the names
+// the catalog is written in. Spaces, dashes and underscores are dropped first.
+var productAliases = map[string]string{
+	"apache": "apachehttpd", "apache2": "apachehttpd", "httpd": "apachehttpd", "apachehttpserver": "apachehttpd",
+	"apachetomcat":        "tomcat",
+	"spring":              "springboot",
+	"springbootframework": "springboot",
+	"mysqlserver":         "mysql", "mysqld": "mysql",
+	"postgres": "postgresql", "postgresqlserver": "postgresql",
+	"mongo": "mongodb", "mongodbserver": "mongodb",
+	"redisserver":    "redis",
+	"apacheactivemq": "activemq", "activemqserver": "activemq",
+	"rabbitmqserver": "rabbitmq", "apacherabbitmq": "rabbitmq",
+	"apachezookeeper": "zookeeper", "zookeeperserver": "zookeeper",
+	"opensshserver": "openssh", "sshd": "openssh",
+	"oracleweblogic": "weblogic", "weblogicserver": "weblogic",
+	"jboss": "jbossas", "jbossas": "jbossas", "jbossas7": "jbossas",
+	"k8s":     "kubernetes",
+	"node":    "nodejs",
+	"python3": "python",
+	"iis":     "iis", "microsoftiis": "iis", "internetinformationservices": "iis",
+}
+
+func calVerParts(tok string) (y, m, d int, ok bool) {
+	mm := reCalVerParts.FindStringSubmatch(tok)
+	if mm == nil {
+		return 0, 0, 0, false
+	}
+	_, _ = fmt.Sscanf(mm[1], "%d", &y)
+	_, _ = fmt.Sscanf(mm[2], "%d", &m)
+	_, _ = fmt.Sscanf(mm[3], "%d", &d)
+	return y, m, d, true
+}
+
+var reCalVerParts = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})`)
 ```
 
 ```go
@@ -1118,6 +1454,12 @@ package evolution
 
 import (
 	"context"
+	"fmt"
+	"net"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
 
 	"github.com/llsforset/HiveStrike/internal/board"
 )
@@ -1129,6 +1471,108 @@ func FindSiblingPlaybook(ctx context.Context, b *board.Board, fingerprint string
 		return nil, err
 	}
 	return &mems[0], nil
+}
+
+// DistillSolved turns a solved challenge into a campaign memory for the next
+// day: what was found, which leads mattered, and which paths were dead ends.
+func DistillSolved(ctx context.Context, b *board.Board, challengeID string) error {
+	ch, err := b.GetChallenge(ctx, challengeID)
+	if err != nil || ch.FlagSubmitted == "" {
+		return err
+	}
+	facts, err := b.ListFacts(ctx, challengeID, 30)
+	if err != nil {
+		return err
+	}
+	sigs, _ := b.ActiveSignals(ctx, challengeID, time.Now(), 0.01)
+	deads, _ := b.ListDeadEnds(ctx, challengeID)
+
+	var chain strings.Builder
+	fmt.Fprintf(&chain, "%s | %s\n", ch.Title, strings.Join(ch.TargetEndpoints, " "))
+	for _, f := range facts {
+		fmt.Fprintf(&chain, "- fact[%s] %s: %s (artifact %s)\n", f.Kind, f.Title, clipRunes(f.Summary, 160), f.EvidenceArtifactID)
+	}
+	for i, s := range sigs {
+		if i >= 6 {
+			break
+		}
+		fmt.Fprintf(&chain, "- signal[%s] %s\n", s.Kind, s.Title)
+	}
+	var pitfalls strings.Builder
+	for i, d := range deads {
+		if i >= 6 {
+			break
+		}
+		fmt.Fprintf(&pitfalls, "- %s: %s\n", d.Fingerprint, clipRunes(d.Reason, 140))
+	}
+	return b.SaveCampaignMemory(ctx, board.CampaignMemory{
+		ID:           "mem_" + challengeID,
+		Track:        ch.Track,
+		FamilyTag:    string(ch.Track) + ":" + ch.Title,
+		Fingerprint:  ch.Title + " " + strings.Join(ch.TargetEndpoints, " "),
+		WinningChain: clipRunes(chain.String(), 3500),
+		Pitfalls:     clipRunes(pitfalls.String(), 900),
+	})
+}
+
+// ---- 2026-12-10 实现时新增（上面的代码会调用到；逐字取自 internal/evolution/memory.go）----
+
+// WordlistForChallenge builds the contextual wordlist of one challenge from the
+// words of its title and the first label of its host names. Raw URLs and IP
+// literals would only add noise entries.
+func WordlistForChallenge(title string, endpoints []string, years []int) []string {
+	return GenerateContextualWordlist(ChallengeEntities(title, endpoints), years)
+}
+
+func ChallengeEntities(title string, endpoints []string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if len([]rune(s)) < 3 {
+			return
+		}
+		key := strings.ToLower(s)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, s)
+	}
+	for _, ep := range endpoints {
+		if u, err := url.Parse(ep); err == nil && u.Hostname() != "" && net.ParseIP(u.Hostname()) == nil {
+			add(strings.Split(u.Hostname(), ".")[0])
+		}
+	}
+	for _, w := range reWord.FindAllString(title, -1) {
+		if _, stop := stopWords[strings.ToLower(w)]; stop {
+			continue
+		}
+		// A bare number is not a password seed.
+		if !reHasLetter.MatchString(w) {
+			continue
+		}
+		// A dotted token is a host or a version: only its first label is a name.
+		if strings.Contains(w, ".") {
+			w = strings.SplitN(w, ".", 2)[0]
+		}
+		add(strings.Trim(w, ".-+_"))
+	}
+	if len(out) > 6 {
+		out = out[:6]
+	}
+	return out
+}
+
+var (
+	reWord      = regexp.MustCompile(`[\p{L}\p{N}#@!$%^&*._+-]{3,40}`)
+	reHasLetter = regexp.MustCompile(`\p{L}`)
+)
+
+var stopWords = map[string]struct{}{
+	"the": {}, "and": {}, "for": {}, "with": {}, "from": {}, "that": {}, "this": {},
+	"http": {}, "https": {}, "www": {}, "com": {}, "html": {}, "php": {}, "index": {},
+	"challenge": {}, "ctf": {},
 }
 ```
 
@@ -1178,16 +1622,24 @@ func GenerateContextualWordlist(entities []string, years []int) []string {
 
 ```yaml
 # arsenal/catalog_schema.yaml
-# 离线精确指纹验证条目 Schema（严控单条 < 600 tokens，按精确 product + version 匹配，禁用泛化 RAG）
-# 选手赛前按此格式自行填充 150-300 条高频组件（Spring/Nginx/Tomcat/Nacos/Grafana/Ollama/vLLM/Dify/MCP 等）授权测试条目
+# Format of arsenal/catalog.yaml, for filling it before the image freeze.
+#
+# One entry is one check: how to confirm a product and its exact version.
+# It carries no exploitation steps. A lookup that matches nothing returns
+# NO_EXACT_MATCH, so list only versions and ranges that were verified.
+#
+# The loader refuses a catalog with a missing field, an id used twice, or an
+# entry over 600 runes (id + product + fingerprint + verify_template +
+# success_oracle + pitfall), so a broken file cannot reach the image.
 entries:
-  - id: "SAMPLE-DIAG-001"
-    product: "sample-service"
-    versions: ["1.0.0"]
-    fingerprint: "Server: sample-service/1.0.0"
-    verify_template: "curl -sS http://{target}/api/version"
-    success_oracle: "expected_response_marker"
-    pitfall: "Confirm exact build version header before testing."
+  - id: "SAMPLE-DIAG-001"          # unique, PRODUCT-VER-NNN
+    product: "sample-service"      # the name lookups are normalized to
+    aliases: ["sample-svc"]        # optional: other names for the same product
+    versions: ["1.0.0", ">=2.0.0,<2.5.0", "2024-01-31"]  # exact versions, ranges, calendar versions
+    fingerprint: "Server: sample-service/1.0.0"          # what the product looks like
+    verify_template: "curl -sS http://{target}/api/version"  # one command line
+    success_oracle: "expected_response_marker"           # what confirms it
+    pitfall: "What gives a false answer, and where else to look."
 ```
 
 - [ ] **Step 4: 运行全量 Plan 04 测试并提交**

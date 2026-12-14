@@ -1,0 +1,25 @@
+.git
+.idea
+.vscode
+.DS_Store
+# Competition state never reaches a build: blackboard, flags, transcripts.
+data/
+bin/
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+**/__pycache__/
+**/.pytest_cache/
+.venv/
+venv/
+docs/
+# Only the blobs the Dockerfile copies leave the host. Their SHA256 is pinned there.
+third_party/*
+!third_party/jadx-1.5.7.zip
+!third_party/openjdk-21-jre-headless_arm64.deb
+!third_party/openjdk-21-jre-headless_amd64.deb
+!third_party/chrome-headless-shell-linux-arm64.zip
+!third_party/chrome-linux-arm64.zip
+!third_party/chrome-headless-shell-linux64.zip
+!third_party/chrome-linux64.zip

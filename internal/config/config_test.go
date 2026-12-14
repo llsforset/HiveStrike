@@ -1,0 +1,208 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestLoadFromEnvAndDefaults(t *testing.T) {
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("LLM_GATEWAY_URL", "http://127.0.0.1:9000/v1")
+	t.Setenv("ARENA_BASE_URL", "http://127.0.0.1:8080")
+	t.Setenv("HIVESTRIKE_MAX_CONCURRENT_CHALLENGES", "4")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.MaxConcurrentChallenges != 4 {
+		t.Fatalf("want 4, got %d", cfg.MaxConcurrentChallenges)
+	}
+	if cfg.MaxBeesPerChallenge != 3 {
+		t.Fatalf("want default 3 bees per challenge, got %d", cfg.MaxBeesPerChallenge)
+	}
+	if cfg.ProxyListenAddr == "" {
+		t.Fatalf("expected non-empty default ProxyListenAddr")
+	}
+	// Loading has no side effects: the data directory is created when the
+	// engine is wired, after the command line had its say.
+	if _, err := os.Stat(cfg.DataDir); !os.IsNotExist(err) {
+		t.Fatalf("Load must not create the data directory, stat err=%v", err)
+	}
+	if cfg.LLMGatewayURL != "http://127.0.0.1:9000/v1" {
+		t.Fatalf("gateway url not loaded: %q", cfg.LLMGatewayURL)
+	}
+	if cfg.MaxScoutConcurrency != 6 {
+		t.Fatalf("want default 6 scouts, got %d", cfg.MaxScoutConcurrency)
+	}
+	if cfg.FlagRegex == "" {
+		t.Fatalf("expected default flag regex")
+	}
+}
+
+func TestLoadExampleYAMLDuration(t *testing.T) {
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	cfg, err := Load("../../config.example.yaml")
+	if err != nil {
+		t.Fatalf("Load example: %v", err)
+	}
+	if cfg.DailyRunDuration != 8*time.Hour {
+		t.Fatalf("duration = %s", cfg.DailyRunDuration)
+	}
+	if cfg.MaxScoutConcurrency != 6 {
+		t.Fatalf("scouts = %d", cfg.MaxScoutConcurrency)
+	}
+	if !cfg.Features.RTK || !cfg.Features.FastPath {
+		t.Fatalf("example features should stay enabled: %+v", cfg.Features)
+	}
+}
+
+func TestDisableFeaturesFromEnv(t *testing.T) {
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("HIVESTRIKE_DISABLE", "rtk,fastpath")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Features.RTK || cfg.Features.FastPath {
+		t.Fatalf("expected rtk and fastpath disabled: %+v", cfg.Features)
+	}
+	if !cfg.Features.Observer || !cfg.Features.DeadEnds || !cfg.Features.Arsenal {
+		t.Fatalf("other features should stay on: %+v", cfg.Features)
+	}
+}
+
+func TestDefaultsCoverTheNewFields(t *testing.T) {
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BeeUser != "bee" || cfg.MCPDir != "/app/mcp" || cfg.ArenaSyncInterval != 30*time.Second || cfg.TickInterval != 5*time.Second {
+		t.Fatalf("defaults: bee=%q mcp=%q sync=%s tick=%s", cfg.BeeUser, cfg.MCPDir, cfg.ArenaSyncInterval, cfg.TickInterval)
+	}
+	if !cfg.AutoSubmit() {
+		t.Fatal("the capture path is on by default")
+	}
+	t.Setenv("HIVESTRIKE_NO_AUTOSUBMIT", "1")
+	off, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off.AutoSubmit() {
+		t.Fatal("HIVESTRIKE_NO_AUTOSUBMIT must turn the capture path off")
+	}
+}
+
+func TestValidateAndWarnings(t *testing.T) {
+	cfg := &Config{}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("no profile is valid for a scripted run: %v", err)
+	}
+	warnings := cfg.Warnings()
+	if len(warnings) == 0 || !strings.Contains(strings.Join(warnings, "\n"), "no model profile") {
+		t.Fatalf("a missing model must be warned about: %v", warnings)
+	}
+
+	cfg = &Config{ArenaBaseURL: "http://arena:8080", Models: []ModelProfile{
+		{ID: "fast", Tier: "fast", Model: "m", BaseURL: "http://gw:9000/v1", ContextWindow: 32000, InputCostPer1M: 1, OutputCostPer1M: 2,
+			MaxTokens: 8192, ThinkingType: "disabled"},
+		{ID: "fast", Tier: "code", Model: "m"},
+	}}
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "id fast is used twice") {
+		t.Fatalf("a duplicated id must be refused, got %v", err)
+	}
+	cfg.Models[1].ID = "code"
+	cfg.Models[1].Tier = "later"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), `tier later, want fast, code or reason`) {
+		t.Fatalf("an unknown tier must be refused, got %v", err)
+	}
+	cfg.Models[1].Tier = "code"
+	on := true
+	cfg.Models[1].EnableThinking, cfg.Models[1].ThinkingType = &on, "enabled"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "both thinking_type and enable_thinking") {
+		t.Fatalf("two thinking switches must be refused, got %v", err)
+	}
+	cfg.Models[1].EnableThinking, cfg.Models[1].ThinkingType = nil, ""
+	cfg.Models[1].Tier = "code"
+	cfg.Models[1].Model = ""
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "code has no model") {
+		t.Fatalf("a profile without a model must be refused, got %v", err)
+	}
+	cfg.Models[1].Model = "m2"
+	cfg.Models[1].APIKeyEnv = "HIVESTRIKE_TEST_KEY_UNSET"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a missing key is a warning and not a refusal: %v", err)
+	}
+	joined := strings.Join(cfg.Warnings(), "\n")
+	for _, want := range []string{"HIVESTRIKE_TEST_KEY_UNSET is empty", "code: no price configured"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("warning %q missing from %v", want, cfg.Warnings())
+		}
+	}
+	for _, w := range cfg.Warnings() {
+		if strings.Contains(w, "profile fast:") {
+			t.Fatalf("the complete profile must produce no warning, got %q", w)
+		}
+	}
+	if !strings.Contains(joined, "code: no context_window") {
+		t.Fatalf("a missing window must be warned about: %v", cfg.Warnings())
+	}
+}
+
+// Reasoning counts as output on most gateways, and many think unless told not
+// to. A profile that may think needs room for it, or its answers are cut off.
+func TestThinkingProfileNeedsRoomForItsReasoning(t *testing.T) {
+	off, on := false, true
+	for _, tc := range []struct {
+		name    string
+		profile ModelProfile
+		warned  bool
+	}{
+		{"thinking on, 32768", ModelProfile{ThinkingType: "enabled", MaxTokens: 32768}, false},
+		{"thinking on, 4096", ModelProfile{ThinkingType: "enabled", MaxTokens: 4096}, true},
+		{"switch unset, max_tokens unset", ModelProfile{}, true},
+		{"switch unset, 8192", ModelProfile{MaxTokens: 8192}, false},
+		{"thinking_type disabled, max_tokens unset", ModelProfile{ThinkingType: "disabled"}, false},
+		{"enable_thinking false, max_tokens unset", ModelProfile{EnableThinking: &off}, false},
+		{"enable_thinking true, 2048", ModelProfile{EnableThinking: &on, MaxTokens: 2048}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{ArenaBaseURL: "http://arena:8080", Models: []ModelProfile{tc.profile}}
+			var warned bool
+			for _, w := range cfg.Warnings() {
+				if strings.Contains(w, "thinking is not switched off") {
+					warned = true
+				}
+			}
+			if warned != tc.warned {
+				t.Fatalf("warned=%v, want %v: %v", warned, tc.warned, cfg.Warnings())
+			}
+		})
+	}
+}
+
+// Whether the token sits in the file decides who must be kept away from it.
+func TestTokenInFileKnowsWhereTheTokenCameFrom(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	t.Setenv("ARENA_TOKEN", "")
+	if err := os.WriteFile(path, []byte("arena_token: from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil || cfg.ArenaToken != "from-file" || !cfg.TokenInFile {
+		t.Fatalf("a token in the YAML is in the file: token=%q in_file=%v err=%v", cfg.ArenaToken, cfg.TokenInFile, err)
+	}
+	t.Setenv("ARENA_TOKEN", "from-env")
+	if err := os.WriteFile(path, []byte("data_dir: /tmp/hivestrike\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path)
+	if err != nil || cfg.ArenaToken != "from-env" || cfg.TokenInFile {
+		t.Fatalf("a token from the environment is not in the file: token=%q in_file=%v err=%v", cfg.ArenaToken, cfg.TokenInFile, err)
+	}
+}

@@ -5,28 +5,37 @@
 
 **Goal:** 从 0 到 1 构建一套 100% Clean-Room 原创、单容器离线运行、适配国内模型网关、覆盖 7 大赛道的自主攻防安全智能体系统 **HiveStrike**，目标冲击「阿里 Agent 攻防挑战赛」冠军（35 万）+ 最佳原创奖（15 万）。
 
-**Architecture:** 采用**双层有界蜂群（Dual-Tier Bounded Stigmergic Swarm）**：宏观层由纯确定性 Go 引擎「战役蜂后 Queen」控制跨题队列、先易后难、经济升级阶梯（0/3/10/18/30 分钟）、提示宝箱 ROI 决策与旗舰配额；微观单题层由嵌入式 SQLite WAL 双向信息素黑板（正向吸引 `Signal` 指数衰变 + 负向排斥 `DeadEnd` 屏蔽死路）驱动 6 类按需工蜂自组织涌现协作；外围由旁路监督 `Observer`、原文实证门禁 `Validator`、命令行语义降噪 `RTK Filter` 与三层防 DQ/防反杀围栏构成国产模型增强外骨骼。
+**Architecture:** 采用**双层有界蜂群（Dual-Tier Bounded Stigmergic Swarm）**：宏观层由纯确定性 Go 引擎「战役蜂后 Queen」控制跨题队列、开赛快筛、先易后难、经济升级阶梯（按**活跃执行秒**计 0/3/10/18/30 分钟，隔夜停机不计入）、提示宝箱 ROI、终局解冻与旗舰配额；微观单题层由嵌入式 SQLite WAL 双向信息素黑板（正向吸引 `Signal` 指数衰变 + CAS 租约 + 失败降权 + 负向排斥 `DeadEnd`）驱动最多 `MaxBeesPerChallenge` 只工蜂并行；外围由旁路监督 `Observer`、原文实证门禁 `Validator`、命令行语义降噪 `RTK Filter`、流式三档模型路由与三层防 DQ/防反杀围栏构成国产模型增强外骨骼。
+
+> **2026-12-09 修订锁：** 下文与子计划 `01`–`05` 若与本节第 6 节冲突，**以第 6 节和已修订的代码契约为准**。实现时禁止回退到「整行 Upsert 覆盖运行时状态 / `challenge_id=global` / 单题单蜂死磕 `sigs[0]` / 用隔夜挂钟判 30 分钟 / 子进程继承全部环境变量」。
+
+> **2026-12-10 实现增补：** 代码已按 01–05 落地，落地时新增或收紧的契约记在第 6.8 节。第 1 节第 3 条里 `/proc/*/environ` 一项，在启用权限分离后改由文件权限保证，见 6.2。子计划正文的代码块已在 2026-12-10 按实现同步过（做法和核对记录见 `docs/STATUS.md`），之后仍然以代码和第 6 节为准；每个子计划顶部列出了本计划和设计不一样的地方。镜像里实际装了什么见 `docs/STATUS.md`。
 
 **Tech Stack:**
 - 控制面与蜂群内核：`Go 1.24+`（本机验证 `go1.26.3`，`CGO_ENABLED=0` 静态单二进制）
 - 嵌入式黑板与精准弹药索引：`modernc.org/sqlite`（纯 Go，开启 `WAL` + `FTS5` + `busy_timeout=5000`）
-- 专项赛道武器插件：`Python 3.12`（Docker 固定 `python:3.12-slim-bookworm`，标准 `stdio` JSON-RPC MCP）
-- 离线工具链：`nmap`、`httpx`、`ffuf`、`katana`、`sqlmap`、`playwright`、`gdb+pwndbg`、`pwntools`、`angr`、`z3-solver`、`ghidra-headless`、`tree-sitter`、`semgrep`、`chisel`、`ligolo-ng`、`impacket`、`netexec`
+- 专项赛道武器插件：`Python 3.12`（Docker 固定 `python:3.12-slim-trixie`，标准 `stdio` JSON-RPC MCP）
+- 离线工具链（必须在 `docker build` 固化，见 Plan 05 的固定版本与校验和）：`nmap`、`httpx`、`ffuf`、`katana`、`sqlmap`、`playwright`+Chromium、`gdb`、`pwntools`、`angr`、`z3-solver`、`ROPgadget`/`ropper`、`rizin`、`tree-sitter`、`semgrep`（离线规则包）、`jadx`、`chisel`、`ligolo-ng`、`impacket`、`netexec`、`proxychains4`、`socat`、`openssh-client`。完整 Ghidra 默认不进镜像（体积与启动成本过高），反编译走 `rizin`。这一栏是计划清单；镜像里实际装了哪些、哪些没装成，以 `docs/STATUS.md` 为准。
 
 ---
 
 ## 1. Global Constraints（全局不可违背红线，隐式适用于全部 18 个 Task）
 
-1. **单容器零外置服务**：禁止依赖外部 PostgreSQL / Redis / Qdrant。所有持久状态存储在 `/data/hivestrike.db`（SQLite WAL）与 `/data/artifacts/`，收到 `SIGTERM` 后 15 秒内优雅落盘并支持次日重启恢复。
+1. **单容器零外置服务**：禁止依赖外部 PostgreSQL / Redis / Qdrant。所有持久状态存储在 `/data/hivestrike.db`（SQLite WAL）与 `/data/artifacts/`，收到 `SIGTERM` 后先取消工蜂、最多再等 8 秒，然后 `wal_checkpoint(TRUNCATE)`，**15 秒内**落盘并支持次日重启恢复。父上下文已取消时禁止再发起 `Conclude` LLM 调用。
 2. **零公网假设**：容器运行期无外网，仅可访问 `ARENA_BASE_URL`、`LLM_GATEWAY_URL` 及当前题目分配的 `allowed_cidrs` / `allowed_hosts`。所有二进制、Python 包、Chromium、PoC 弹药库、字典必须在 `docker build` 阶段固化。
 3. **防 DQ 红线（三层硬围栏）**：
-   - 网络层：所有工蜂子进程强制走内置 `ScopeProxy`（`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`），非白名单目标一律 `403 Forbidden`（Fail-Closed）。
-   - 命令层：`Firewall.CheckCommand` 对所有角色（无一例外）拦截越界扫描平台网段、破坏容器自身及绕过代理的命令。
-   - 反注入层：所有外部回显（HTTP/终端/目标 AI 客服/社工对话）必须包裹每次随机生成的 `<untrusted_output nonce="...">...</untrusted_output>`。
-4. **仅限获准国内模型 + 三档经济路由**：所有模型调用统一经 `LLM_GATEWAY_URL`，划分 `Tier-Fast`（高速低价）、`Tier-Code`（代码与工具）、`Tier-Reason`（旗舰推理，配额严控）。Easy 队列非空时禁止消耗 `Tier-Reason`。
-5. **Verbatim Flag 实证门禁**：绝不信任模型口头宣称拿到 Flag。只有当候选 Flag **逐字出现在真实工具输出或 Artifact 原始文件中**，才允许进入 `FlagLedger` 调用平台提交接口。
-6. **禁止传统泛化 CVE RAG**：严禁引入海量 NVD 文本或 Embedding 向量检索。离线知识仅通过 `arsenal_lookup(product, version)` 精确匹配可执行最小 PoC（单条 `< 600 tokens`），未命中返回空。
-7. **无人工阻塞**：禁止任何等待人类审批而阻塞超时的工具（如 `ask_operator`）；仅预留决赛官方“人工消息注入”异步入口，写入黑板最高权重 `Hint`。
+   - 网络层：内置 Fail-Closed HTTP 代理 **和** SOCKS5 代理。放行判定发生在 **DNS 解析之后的 IP** 上；硬拒绝（平台主机、模型网关主机、`169.254.169.254/32`、链路本地）优先于白名单。`Bash` 只注入代理变量，不继承主进程环境。
+   - 命令层：`Firewall.CheckCommand(cmd, scope)` 对所有角色拦截灾难命令、清代理、显式写出的越界主机/IP、以及 `/8` `/16` 大网段扫描。这是进程内围栏，不能替代解析后 IP 校验。
+   - 反注入层：所有外部回显（HTTP/终端/MCP/目标 AI 客服/社工对话）必须包裹每次随机生成的 `<untrusted_output nonce="...">...</untrusted_output>`。
+   - 凭据层：子进程环境与 `read_file` 都不可读 `ARENA_TOKEN`、模型 API Key、`/app/config.yaml`、`/data/hivestrike.db`。`/proc/*/environ` 分两种情况：子进程与引擎同用户时由命令围栏拒绝；引擎为 root 且降权生效时，引擎自己的 environ 靠文件权限已读不到，命令放行，因为读靶标进程的环境是取 Flag 的正当手段（见 6.2、6.8）。
+4. **仅限获准国内模型 + 三档经济路由**：所有模型调用统一经 `LLM_GATEWAY_URL`（profile 未填 `base_url` 时用它），划分 `Tier-Fast`、`Tier-Code`、`Tier-Reason`。Easy 或尚未定级（`unknown`）队列非空时禁止消耗 `Tier-Reason`。调用必须走 SSE 流式，带单 chunk 空闲超时；**已收到首个内容/工具增量后禁止重放**。同档候选全部熔断时才允许 `reason → code → fast` 降级，禁止反向升档。
+5. **Verbatim Flag 实证门禁**：绝不信任模型口头宣称拿到 Flag。只有当候选 Flag **逐字出现在该题 Artifact 原始文件中**，才允许进入 `FlagLedger`。`pending` 提交必须可重试。Flag 正则来自配置 `FLAG_REGEX`，禁止在代码里写死单一前缀。
+6. **禁止传统泛化 CVE RAG**：严禁引入海量 NVD 文本或 Embedding 向量检索。离线知识仅通过 `arsenal_lookup(product, version)` 做产品归一化 + 精确版本/范围匹配，返回可执行最小验证条目（单条 `< 600 tokens`），未命中返回 `NO_EXACT_MATCH`。
+7. **无人工阻塞**：禁止任何等待人类审批而阻塞超时的工具（如 `ask_operator`）；仅预留决赛官方“人工消息注入”异步入口，写入黑板最高权重 `Hint`，并立即解除该题 `parked`。
+8. **题目运行时状态列级更新**：平台同步只能更新题面元数据（标题、描述、入口、CIDR、分值、提示标价）。`track` / `difficulty` / `status` / `hint_unlocked` / `active_elapsed_sec` / `flag_submitted` 只能由对应的列级函数修改。禁止用整行 `Upsert` 回写工蜂手里的旧快照。
+9. **时间口径**：升级阶梯、开箱、挂起使用 `active_elapsed_sec`（仅在该题有工蜂运行的 Tick 上累加）。信息素半衰期仍按信号 `created_at` 的挂钟衰减。隔夜停机不得把未解题一次性打进 `parked`。
+10. **蜂群调度不变量**：开赛对待定级题走独立快筛通道（不占解题并发名额）。解题阶段单题最多 `MaxBeesPerChallenge` 只蜂，每只必须 `ClaimSignalLease` 不同信号；无进展退出时对该信号 `pheromone_base *= 0.4` 或在证伪时 `ResolveSignal`。全员挂起且仍有 `parked` 题时进入终局解冻，而不是空转。
+11. **证据归属**：MCP/Bash/后台任务产出的 Artifact 的 `challenge_id` 必须是真实题目 ID。禁止 `global` 占位。Validator 拒绝跨题 Artifact。
 
 ---
 
@@ -34,7 +43,7 @@
 
 | 编号 | 历史冠军 / 顶会实证灵感 | 解决的核心痛点 | 落地的精确模块与代码不变量 | 所在子计划 |
 |---|---|---|---|---|
-| I-01 | **sapper-v2**（2026.10 腾讯赛线上第 1） | 10 亿 Token 打赢 45 亿：先易后难、升级阶梯、旗舰账本、零策略 Watchdog、三层石碑、Flag 账本 | `Queen` 0/3/10/18/30m 阶梯；`Fact` 的 `title/summary/artifact_path` 三层列；`FlagLedger` 先落盘后提交；`Watchdog` 零策略保活 | `01`, `03` |
+| I-01 | **sapper-v2**（2026.10 腾讯赛线上第 1） | 10 亿 Token 打赢 45 亿：先易后难、升级阶梯、旗舰账本、零策略 Watchdog、三层石碑、Flag 账本 | `Queen` 按 `active_elapsed_sec` 走 0/3/10/18/30m 阶梯；`Fact` 三层列；`FlagLedger` 先落盘后提交并重试 `pending`；`Watchdog` 只在非 0 退出时拉起 | `01`, `03`, `05` |
 | I-02 | **Cairn**（2026.04 腾讯赛唯一 54/54 AK） | 简单题走规划多跳太慢；Worker 直接写图易写脏；通识 Skill 锁死上限 | `Blitz` 突击蜂一杆进洞直通 + 超时自动进 `Conclude` 写 Fact；引擎统一代写黑板；Prompt 极简反冗余 | `02`, `03` |
 | I-03 | **BreachWeave**（2026.04 腾讯赛总冠军） | 上下文腐败、语义原地打转、模型幻觉早退、单一模型盲区 | `RTK` 命令行语义压缩去噪 70%+；独立旁路 `Observer`；`Validator` 外置结束条件；20m 攻坚异构双模型竞争 | `02`, `03` |
 | I-04 | **Pentest-Swarm-AI + 生物蚁群** | 流水线僵化无法动态反哺；过期线索污染探索焦点 | `Signal` 表含 `pheromone_base` 与 `half_life_sec`，按 \(W(t)=W_0 \cdot 2^{-\Delta t / H}\) 实时衰减排序 | `01`, `03` |
@@ -55,7 +64,8 @@
 /Users/lensen/Desktop/project/HiveStrike/
 ├── go.mod                              # Module: github.com/llsforset/HiveStrike, Go 1.24+
 ├── Makefile                            # build / test / docker / bench 一键命令
-├── Dockerfile                          # 单容器全离线镜像 (Go 单二进制 + 全赛道工具 + 预编译弹药库)
+├── config.example.yaml                 # 镜像内默认配置；密钥只走环境变量
+├── Dockerfile                          # 单容器全离线镜像 (Go 单二进制 + 固定版本工具链 + 校验和)
 ├── entrypoint.sh                       # 零策略 Watchdog 入口 + SIGTERM 信号转发
 ├── cmd/hivestrike/main.go              # CLI 入口：初始化板子/围栏/路由/蜂后/事件循环
 ├── internal/
@@ -66,11 +76,12 @@
 │   │   ├── board.go                    # CRUD、信息素衰变公式、CAS 租约、三层投影缓存
 │   │   └── board_test.go               # 并发 CAS、半衰期衰变、DeadEnd、跨天恢复单测
 │   ├── firewall/
-│   │   ├── scope.go                    # CIDR/Host/URL 白名单解析器
-│   │   ├── proxy.go                    # 本地 Fail-Closed HTTP/CONNECT 出口代理
-│   │   ├── cmdguard.go                 # 命令级红线黑名单（全角色强制）
+│   │   ├── scope.go                    # 白名单 + 硬拒绝；判定解析后的 IP
+│   │   ├── proxy.go                    # Fail-Closed HTTP/CONNECT，拨号前复检 IP
+│   │   ├── socks.go                    # 本地 SOCKS5 CONNECT，与 HTTP 代理共用 Scope
+│   │   ├── cmdguard.go                 # 命令级红线 + 字面量主机/大网段扫描拦截
 │   │   ├── nonce.go                    # UntrustedOutputBoundary 随机 nonce 封装
-│   │   └── firewall_test.go            # 越界拦截与 nonce 防逃逸单测
+│   │   └── firewall_test.go            # 越界、DNS 重绑定、nonce、大网段扫描单测
 │   ├── llm/
 │   │   ├── types.go                    # Message / ToolCall / Tier / ThinkingSpec
 │   │   ├── router.go                   # 三档路由 + 流预提交安全窗重试 + 429/402 区分 + 熔断
@@ -85,9 +96,10 @@
 │   │   ├── parsers.go                  # nmap / ffuf / httpx / sqlmap / gdb / html 降噪解析器
 │   │   └── rtk_test.go                 # 压缩率 >= 65% 与关键信息零丢失单测
 │   ├── runtime/
-│   │   ├── tool.go                     # Tool 接口 + Bash(Setpgid) + Read/Write/Artifact 工具
-│   │   ├── loop.go                     # 极简 ReAct 循环：只读并发/写独占/steer/Conclude 双阶段/JSONL 续跑
-│   │   └── loop_test.go                # 流并发、steer 纠偏、timeout->Conclude、断点续跑单测
+│   │   ├── tool.go                     # Bash(最小环境+输出上限) + Read(路径牢笼) + Write
+│   │   ├── bg.go                       # 挑战级托管后台进程：bg_start / bg_logs / bg_stop
+│   │   ├── loop.go                     # ReAct：压缩历史、Steer 前置、父取消不 Conclude、JSONL 修复
+│   │   └── loop_test.go                # steer、timeout->Conclude、父取消立即停、断点续跑单测
 │   ├── observer/
 │   │   ├── observer.go                 # 每 4 轮异步轨迹巡检：语义循环/偏航/反注入/早退 -> steer/kill
 │   │   └── observer_test.go            # 注入死循环轨迹验证自动 steer 与 2 次升级 kill
@@ -197,4 +209,158 @@ const (
 | **Plan 04** | `docs/plans/04-specialized-tracks-and-arsenal.md` | W3–W4 (12.22–01.04) | Task 13–16 | `gdb-mcp` + `redteam-mcp` + `ast-audit-mcp` + 精确 PoC FTS5 弹药库 + 跨天进化与动态年份字典全绿 |
 | **Plan 05** | `docs/plans/05-offline-docker-and-bench-flywheel.md` | W5 (01.05–01.10) | Task 17–18 | 单容器全离线镜像构建通过 + 7 赛道离线靶场 8 小时国产模型压测 + 消融实验报告产出 |
 
-> **关键时间节点提醒**：`2027.01.11` 开放官方调试后，仅需把官方接入手册的 5 个 HTTP 端点填入 `internal/arena/client.go` 的 `HTTPArenaClient`，其余 98% 代码零改动；`2027.01.15` 冻结冠军镜像。
+> **关键时间节点提醒**：`2027.01.11` 开放官方调试后，只改 `internal/arena/client.go` 的 `HTTPClient` 路径与 JSON 字段，并对照手册核对 Flag 正则与白名单字段。其余蜂群、围栏、黑板不要为对接平台重写。`2027.01.15` 冻结冠军镜像。
+
+---
+
+## 6. 修订契约（2026-12-09 制定，2026-12-10、2026-12-11 增补；子计划代码必须与此一致）
+
+这些函数名是跨计划接口。子计划里的旧代码块已经按此改写；若实现时发现残留旧写法，改代码，不要改回旧写法。代码已经落地：与代码不一致的地方以代码为准，并回来改这一节。
+
+### 6.1 黑板
+
+- `UpsertChallenge`：插入新题；冲突时**只更新** `title/description/target_endpoints_json/allowed_cidrs_json/base_points/hint_cost`。
+- 运行时列单独写：`SetStatus`、`SetClassification`、`MarkSolved`、`MarkHintUnlocked`、`AddActiveElapsed`、`SetActiveElapsed`、`AddBudgetBonus`、`DecaySignalPheromone`。
+- `challenges` 增加 `active_elapsed_sec`、`budget_bonus_sec`。阶梯用前者，终局加时用后者。
+- `GetChallenge` 按主键查询，禁止 `ListChallenges` 后线性扫描。
+- `RenderCompactBoard` 必须包含截断后的题面 `description`（上限 4000 个 rune）和最多 3 条同族 `CampaignMemory`。缓存键是 `board_version + now.Unix()/60`。
+- `campaign_memory_fts` 使用 `tokenize='trigram'`。`Open` 若因分词器失败，降级到 `unicode61` 并重放 schema 一次。`sanitizeFTSQuery` 保留 Unicode 字母和数字。
+- `Open` 维持 `SetMaxOpenConns(1)`。禁止在未 `Close` 完 `Rows` 时嵌套查询。
+- `guard_events` 表记录围栏的每一次拒收（`kind` 取 `cmd_guard`、`scope_dial`、`socks_deny`，另有 `challenge_id`、`detail`），由装配层挂在 `Scope.OnDeny` 上的落库 sink 写入，运行报告按 `kind` 计数。`token_ledger` 按 `bee_id` 建索引。
+
+### 6.2 围栏
+
+- `(*Scope).DenyHosts` 记录平台主机与网关主机。`AllowDial(host string, ips []net.IP) bool`：任一 IP 落在硬拒绝网段则拒绝，包括主机名在白名单但解析到 `169.254.169.254` 的情况。
+- HTTP 代理的 `DialContext` 先解析再 `AllowDial`，然后拨号到**已判定的 IP**。
+- `StartSOCKS5(listenAddr, scope)` 与 HTTP 代理并存。Bash 同时设置 `ALL_PROXY=socks5://...` 与 `HTTP(S)_PROXY`。
+- `CheckCommand(cmd string, scope *Scope) error`。无主机字面量的本地命令放行；命令里出现的主机/IP 必须被 scope 允许；前缀长度 `<=16` 的 IPv4 CIDR 拒绝。
+- 命令里的主机名只在明确的上下文里当作主机：URL 的 authority、`host:` 头、网络工具或 `--url`/`--host` 一类开关后面、`user@host`，以及后缀在已知顶级域名表里的点分词。`exploit.py`、`scipy.io`、`req.id` 不是主机。Plan 01 代码块里那条 `reDNSName` 把任何带点的词都当主机，会让 `python3 exploit.py` 被拒，不要照抄；实现见 `internal/firewall/cmdguard.go`。
+- 清代理的规则必须真的能匹配：`\b` 不会落在 `-` 前面，`\b--noproxy\b` 永远匹配不到。实现见 `proxyStripPatterns`。
+- 平台主机、模型网关主机和每个 `base_url` 的主机名都进 `DenyHosts`。它们对蜂是硬拒绝，不是「不在白名单」。
+- `/proc` 与 `environ` 同时出现时默认拒绝（同用户下能读到引擎的令牌和密钥）。引擎为 root 且降权确实生效时，装配层调用 `firewall.SetCredentialIsolation(true)`，这条规则关闭：引擎的 environ 靠文件权限已经读不到，而读靶标进程的环境是取 Flag 的正当手段。
+- 进程内围栏挡不住自写 socket。方案不假装它是完整网络命名空间。命令字面量扫描 + 代理解析后复检是本仓库要落地的两层。
+
+### 6.3 模型路由
+
+- `ModelProfile` 增加 `Family`（如 `deepseek`/`qwen`/`glm`/`kimi`）。`BaseURL` 为空时用 `LLM_GATEWAY_URL`。
+- 请求带 `"stream": true`。响应不是 `text/event-stream` 时按一次性 JSON 解析，保证现有单测网关仍可用。
+- SSE 读循环的空闲超时 45 秒。已经收到 content 或 tool-call 增量后，错误标记 `Committed=true`，路由器不得重试该次请求。
+- 思考字段 `reasoning_content` 只记入响应，**不写回**后续 messages。
+- 每个 profile 用 `MaxConcurrency` 信号量。未配置则默认 2。
+- `PinnedProfileID` 非空时只调用该 profile。未钉住时，同档全部在冷却中才继续 `reason→code→fast`，禁止升档。
+- 思考开关有两种写法，网关只认其中一种，profile 只发送自己配置的那一个：`thinking_type`（发 `thinking.type`，DeepSeek、智谱）和 `enable_thinking`（百炼）。两个都不填就不发，用网关默认。通义 `qwen4`、`qwen3.8` 系列默认开思考，快速档要显式写 `enable_thinking: false`。两个同时填是配置错误，`Validate` 拒绝，因为不知道网关会听哪一个。
+- 一次调用的总时长上限是 10 分钟（`maxCallTime`）。挂死的流由 45 秒的空闲超时更早拦住，跑飞的蜂由它自己的预算拦住。原来的 180 秒会把推理档的长思考从中间切断。
+- `Complete` 把最后一个错误一并包进 `ErrExhausted`，调用方用 `LostAnswer(err)` 判断这次调用是不是「丢了回答」：流在提交之后断开，或者连接根本没带上任何东西。额度用尽、请求本身无效、服务端报错都不算。
+- `stream_usage` 只在网关接受 OpenAI 的 `stream_options` 时打开（百炼需要它才返回用量）。流里 `usage` 为 `null` 的块被忽略；`prompt_tokens > 0` 的用量块才覆盖估算值。
+
+### 6.4 执行内核
+
+- Bash 环境只保留 `PATH/HOME/LANG/LC_ALL/TERM/TZ/TMPDIR/PLAYWRIGHT_BROWSERS_PATH` 和代理变量（`ScopedEnv`）。`HOME` 指向该蜂的工作目录；回环地址走 `NO_PROXY` 绕过代理，隧道和监听器都在回环上。
+- 标准输出使用 4MB 上限缓冲，超出部分截断并注明。
+- `read_file` 的路径必须落在该蜂 `workDir` 或本题 `artifacts` 目录。拒绝 `config.yaml`、数据库文件、`/proc`。
+- 提供 `write_file`，以及挑战级 `bg_start` / `bg_logs` / `bg_stop`。后台进程挂在题目取消函数上，题目结束或 `SIGTERM` 时按进程组杀掉。
+- 每轮调用模型**之前**先把 `steerQ` 拼进一条 user 消息。
+- 估算上下文（含工具定义）超过窗口 70% 时，把旧消息折叠成一条摘要（工具结果压成 `artifact_id` 引用和一行摘要，上一次的摘要带入），保留 system、任务和最近 4 轮完整消息。一轮是一条 assistant 消息加回答它的全部 tool 结果；4 轮不足 8 条消息时保留 8 条。尾部不以失去请求的 tool 结果开头，网关会以 400 拒绝这样的历史。
+- 丢了回答的请求由执行内核重发：`complete` 隔 2 秒、4 秒再发同一请求，连续最多 2 次；路由器自己仍然不重放已提交的流。回答完整之前不执行任何东西，所以重发没有副作用。真实网关跑一整天，断流和空连接是常态，不重发就等于每次都折掉一只蜂。
+- `finish_reason` 为 `length` 的回答被 `max_tokens` 截断了：其中的工具调用一个都不执行，逐个以 `[TRUNCATED]` 作为 tool 结果回填（没有工具调用时作为 user 消息），告诉模型少说。思考 token 在多数网关计入 `max_tokens`，所以被截的通常是思考型模型。连续截断最多这样处理 2 次，之后按普通回答对待。
+- 加载 JSONL 时，若最后一条 assistant 带有尚未回答的 `tool_calls`，补一条占位 tool 结果再追加 `[RESUMED]`。
+- 每只蜂的对话逐条写到 `<工作目录>/.bees/<蜂 id>/transcript.jsonl`，目录由内核创建。之前没有任何地方创建这个目录，打开文件失败又被静默忽略，所以对话记录从来没有写出来过；赛后排查一只蜂为什么没做出来，靠的就是它。
+- `Run` 只有在蜂自己的预算超时且父 `ctx` 仍存活时进入 `Conclude`。父取消（已解题、`SIGTERM`、Observer kill）立即返回。
+- 权限分离：引擎是 root、`bee_user`（默认 `bee`）存在且系统里有 `setpriv` 时，模型能操纵的子进程（bash 工具、后台进程、MCP 服务）一律经 `setpriv --reuid --regid --clear-groups` 降为该用户；缺任何一条就保持引擎自己的用户，并在启动日志和报告里写明 `privilege separation: none`。装配层据此调用 `firewall.SetCredentialIsolation`，并把 `config.yaml`、数据库及其 WAL/SHM 改成仅引擎用户可读（`bee` 读得到就再收一次权限）。 是否读得到由 `bee` 用户自己回答（经同一个降权前缀执行 `test -r`）。挂载进容器的文件保持宿主机权限，通常是 0644，收不了权限时就告警；令牌写在 `config.yaml` 里而 `bee` 仍读得到时，`-check` 以 2 退出。令牌可以改走环境变量 `ARENA_TOKEN`：子进程的环境是白名单，拿不到它。
+
+### 6.5 蜂后与工蜂
+
+- `Queen.Tick(ctx, now, delta)`。`delta` 只加到**当前有工蜂在跑**的题目的 `active_elapsed_sec`。`DecideStage` 读取这个累计值，不读取 `now-first_started_at`。
+- 快筛：未定级的题使用独立名额 `MaxScoutConcurrency`（默认 6），`Scout` 预算 120 秒，不占用 `MaxConcurrentChallenges`。
+- `DecideStage` 只在「未定级，并且（从未开始，或 `active_elapsed_sec` < `ScoutWindow` 的 3 分钟）」时派侦察蜂。定级一经写入，下一拍就离开快筛通道，不再把窗口剩余的时间耗在重复侦察上。满 3 分钟仍然没有定级时，`Tick` 用 `InferTrack` 从题面推断赛道、难度记 `medium`，阶梯照常推进。`Track`、`Difficulty` 的空字符串和显式的 `unknown` 算同一回事。
+- `Tick` 对一道题做决定之前，如果它当前没有工蜂在跑，就重新 `GetChallenge` 读一次这一行。`ListChallenges` 的快照可能早于刚结束的侦察蜂写下的报告，不重读就会在同一拍里再派一只侦察蜂。
+- 没有任何模型档位可用时（`SetHealthProbe` 返回 false），`Tick` 不升级阶梯、不给任何题累计时间，直到有档位恢复；这段时间不计入题目的活跃预算。
+- 一只蜂几乎没跑（不到预算的十分之一）就以空报告结束时，这道题的下一只蜂等 15 秒再派；连续如此每次翻倍，最多 120 秒。有产出的蜂、解出题的蜂、或跑满时间的蜂把这个计数清零。不设这一条，一个立刻回空报告的模型会每拍被重派一次，只烧 token，黑板上什么也不多。
+- `ActionScout`/`ActionBlitz` 每题 1 只。`ActionSwarm` 可到 `MaxBeesPerChallenge`，每只 `ClaimSignalLease` 不同信号。租约失败就试下一条。退出时未解题且没写对应 `DeadEnd`，则 `DecaySignalPheromone(id, 0.4)`；写了则 `ResolveSignal`。
+- `ActionDualHetero` 的角色来自 `SelectRoleForSignal` / 赛道，不写死 `RoleExploit`。两个 profile 的 `Family` 必须不同；同信号用 `angle_a/angle_b`，存在第二条高权信号时第二路改打第二条。
+- 开箱成功：`MarkHintUnlocked` + `SetActiveElapsed(18*60)` + `SetStatus(swarm)`，不要改写 `first_started_at` 来伪造时间。
+- `parked` 不是终态。人工 Hint 到达时 `SetStatus(swarm)`。若没有任何可跑的非挂起题，按 `base_points` 解冻一道 `parked` 题，`AddBudgetBonus(20*60)`，进入终局。
+- `ApplyBeeOutput` 用 `SetClassification` / `MarkSolved`，禁止拿循环开始时的 `Challenge` 副本整行写回。
+- 解题成功后调用 `evolution.DistillSolved` 写入 `campaign_memory`。Scout 定级后调用 `FindSiblingPlaybook`，把命中的打法写进后续 mission。
+- Scout 结束时（`afterScout`）用 `evolution.WordlistForChallenge(题名, 靶标地址, 年份)` 生成口令表，写到该题工作目录 `wordlist.txt`，并作为 `Signal` 发出。实体由 `ChallengeEntities` 从题名和靶标地址里取；`GenerateContextualWordlist` 仍是底层的那一个函数。
+- MCP 工具在 `launchBee` 内按 `ch.ID` 构造，并复用 Bash 的 `onFlags`。禁止 `DeferredTools(..., "global")`。
+
+### 6.6 Flag、RTK、监督器
+
+- `FlagLedger.RetryPending` 由 Queen 每 Tick 调用，每拍最多 16 条，一条 Flag 最多由后台重试 8 次。失败的 Flag 等 20 秒才再发：不加这个间隔，平台抖动一分钟就会把当时所有 Flag 的重试额度用光。用完 8 次的行保持 `pending` 留在盘上，不写成永久的 `rejected`；工蜂再次拿到同一面 Flag 时照常提交，下一次进程启动时 `Recover` 给它新的额度。停在 `submitting` 超过 60 秒的行视为进程已死，由重试接管。
+- 平台对一面 Flag 的回答分两类。200 且 `accepted=false`，以及 4xx（401、403、408、425、429 除外），是平台对这面 Flag 的裁决：账本记 `rejected`，不再重试，因为每重试一次就是多交一次错 Flag。限流、服务端错误、鉴权问题和连接失败不是裁决：Flag 留在 `pending` 等重试。请求失败时，错误信息带上状态码和平台返回的正文，联调那天靠它定位。
+- 工蜂工具集包含 `submit_flag(flag, artifact_id)`，门禁失败时把原因返回给模型，而不是只在结束时提交一次。
+- `FLAG_REGEX` 来自配置，默认 `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`。
+- HTML 降噪保留注释、表单、`href`、`script src`、隐藏字段；删除 `style`、`svg`、data-URI。截断按 rune，不按字节。非文本输出替换成摘要，但 Flag 扫描仍针对原始字节。
+- `Observer.Inspect` 看窗口内最高频归一化命令，连续 4 步里同一模式出现不少于 3 次即记 strike。`OnTurnComplete` 里异步调用，不阻塞工具循环。一条 strike 的后果是三步（2026-12-11）：转向，在讨论室里替这只蜂求助，终止；见 6.9。
+- 消融开关 `rtk` 关掉的只是语义降噪（`Filter.WithoutCompression`）：原始输出照常落盘、照常扫描 Flag、照常包 `untrusted_output`，模型读到的是截断到上限的原文。门禁是对着落盘原件验证的，把这些一起关掉等于让任何 Flag 都无法被接受。每个消融开关单独关掉时，脚本彩排都必须仍然 7 题全解。
+
+### 6.7 装配与评测
+
+- `SyncChallenges` 只走 `UpsertChallenge` 的元数据语义，并把新入口加入 scope。它不重置 `status`。题面没变的题不写库、不升版本号。
+- 靶标地址有三种写法，都要读得出主机（`endpointHosts`）：完整 URL（`http://10.0.0.5:8080/`）、`host:port`、裸 IP 或域名。读不出主机的题整道不可达，所以每道新题打一行 `[arena] new challenge <id> ... | targets=... | cidrs=...`，一个主机都没读出来时再打一条 WARNING。
+- 命令行旗标：`-config`、`-data`、`-catalog`、`-mcp-dir`、`-local`、`-scripted`、`-tick`、`-duration`、`-report`、`-check`、`-until-solved`。`-mcp-dir` 覆盖 YAML 里的 `mcp_dir`，`-data` 覆盖 `data_dir`。环境变量 `HIVESTRIKE_DISABLE=rtk,observer,...` 关掉单个消融开关，不必改 YAML；2026-12-11 新增 `-mode`（`ctf` 默认 / `ui`）和 `-ui-listen`，见 6.9。
+- `-check` 装配一遍就退出，不调模型：装配出错（模型一个都没配、profile 的 id 重复或 tier 不存在、`-scripted` 不带 `-local` 等）以 2 退出；装配成功但 `CredentialLeaks()` 非空（平台令牌或数据库是 `bee` 用户读得到的）也以 2 退出。
+- `Shutdown` 顺序：取消全部题目上下文并等待最多 10 秒 → 把还在账本上等待的 Flag 再发一轮 → 取报告 → 关 MCP → 关代理与 SOCKS → `wal_checkpoint(TRUNCATE)` → 关库。`Finish` 与 `Shutdown` 是同一件事，重复调用无副作用。
+- 装配、主循环、收尾和报告都在 `internal/app`：`app.Wire(Options)` 造出整台引擎，`Run` 跑主循环（首次同步先于第一拍），`Finish` 收尾并留下 `LastReport()`。`cmd/hivestrike` 只解析旗标，方便不起进程就测整台引擎。
+- `entrypoint.sh`：子进程退出码 0 时看门狗退出；2 是配置错误（同一份文件重启也还是错），不重启，以 2 退出；其余非 0 才 2 秒后拉起。`SIGTERM` 只转发并等待。模型一个都没配、profile 的 id 重复或 tier 不存在，都以 2 退出。
+- 宿主机取回的离线包（JRE、jadx、Chromium）每种架构一份，放在单独的 `blobs` 阶段里，用 `RUN --mount=type=bind` 挂进消费它的那一步。直接 `COPY` 进运行镜像再删除，删除只发生在后一层，另一种架构的包会作为死数据留在镜像里（实测 0.8GB）。Chromium 的目录名以 Playwright 自己的注册表为准（驱动包的 `lib/coreBundle.js`）：`linux-x64` 是 `chrome-linux64`，`linux-arm64` 是 `chrome-linux-arm64`。
+- 镜像构建阶段下载固定版本工具并校验 SHA256；Python 包按锁文件 `requirements.txt` 安装（`pip --require-hashes`，逐包固定版本并列出该版本全部文件的哈希），换一天、换架构重建得到的都是测过的那一套。`make requirements` 用 `tools/freeze_requirements.py` 重新生成锁文件：它读镜像里 `pip freeze` 的结果，向 PyPI 取每个版本全部文件的哈希，所以一份锁文件两个架构共用；改完读一遍 diff 再重建。运行阶段无包管理器网络。默认 `/app/config.yaml` 由 `config.example.yaml` 拷入，权限 0600。镜像内建两个无登录 shell 的系统用户：`bee`（uid 1001）给模型操纵的子进程，`target`（uid 1002）给本地靶标。镜像里不留任何 setuid/setgid 位。
+- 构造镜像的最后一步是彩排：以 root 运行 `hivestrike -local -scripted -until-solved`，用内置脚本模型打内置的 7 个靶标。报告必须写明 7 题全解、7 面 Flag 被接受、子进程以 `bee` 运行，否则构建失败。彩排不需要模型密钥。
+- `bench` 记录分赛道通关率、RTK 压缩率、Observer 纠偏次数、DeadEnd 复用次数、门禁拒收次数、`Tier-Reason` 占比。消融开关为配置项：`rtk`、`observer`、`fastpath`、`deadends`、`arsenal`，而不是四套分叉代码。
+
+### 6.8 2026-12-10 实现增补（落地时新增，均有测试）
+
+整体架构不变。以下是实现阶段确定有益才加的内容，以及它们解决的问题。
+
+- **消融开关的回归。** `TestScriptedRehearsalWithEachSwitchOff` 把 `rtk`、`observer`、`fastpath`、`deadends`、`arsenal` 逐个关掉各彩排一遍，要求 7 题全解。它查出过一个问题：关掉 `rtk` 时连落盘和 Flag 扫描一起被关了，7 题一题解不出，蜂还每拍重派。
+- **本地靶场与脚本模型。** `internal/testbed` 内置 7 个赛道的靶标（Python 标准库，`go:embed`），同时充当 `arena.Client` 的替身；`internal/scripted` 是一个进程内的 OpenAI 兼容服务，靠真实的工具调用（经围栏的 bash、RTK 落盘、门禁）把这些靶标解掉。`hivestrike -local -scripted -until-solved` 和 `go test ./internal/app` 用它们把「同步 → 侦察 → 定级 → 阶梯 → 解题 → 门禁 → 平台接受 → 重启续跑」整条链路跑一遍，不需要模型密钥。靶标的 Flag 经 stdin 传入，不出现在 `ps` 里；`source_audit` 的 Flag 按题意放在靶标自己的环境变量里。 `-local` 不带 `-data` 时，每次彩排新建一个数据目录，从空黑板开始；固定目录会让第二次彩排读到上一次已全部解出的黑板，一只蜂不派也报成功。要在一块黑板上续跑就显式给 `-data`。
+- **运行报告。** `-report x.md` 或 `x.json` 在收尾时写出：逐题状态、活跃秒数、工蜂数、token、Flag，分档 token 与费用，Flag 的接受/拒绝/未送达/等待，围栏按类别的拒收数，Observer 的纠偏与击杀，按角色的工蜂启动数与 panic 数，黑板计数，同步次数与失败数，配置警告。一次运行的 token 和费用按账本行号起算（`LedgerFloor`），不按时间戳：账本是秒级分辨率，按时间会把上一次运行最后一秒的调用算进来。
+- **配置。** `config.Load` 不创建任何文件或目录；`Validate` 拒绝无法路由的 profile（没有 id 或 model、id 重复、tier 不存在）；`Warnings` 列出合法但会丢分的情况（密钥环境变量为空、没有 `base_url`、没有价格、没有上下文窗口）。新增 `bee_user`、`mcp_dir`、`auto_submit_flags`、`arena_sync_interval`、`tick_interval`，以及 `ModelProfile` 的 `enable_thinking`、`stream_usage`（两个思考开关互斥，见 6.3）；`features` 下的五个消融开关也可以用环境变量关。环境变量 `HIVESTRIKE_CONFIG`、`HIVESTRIKE_NO_AUTOSUBMIT`、`HIVESTRIKE_DISABLE`。没有显式关掉思考、并且 `max_tokens` 小于 8192 或没设的 profile 会被警告：现在的国产旗舰多数默认思考，4096 的默认上限会把回答截在思考里。`config.example.yaml` 里四家模型的档位由测试逐块解析校验。
+- **工蜂生命周期。** `SwarmRunner` 记录按角色、按题目的启动数、完成数、panic 数和在飞数；`WaitIdle` 等所有工蜂和后台 goroutine 把最后几行写完，`CancelAll` 用于收尾。每只工蜂的启动、结束、拒收都有一行结构化日志。
+- **最终报告的读取。** 蜂的最终报告取回答里第一个 `{` 到最后一个 `}` 之间的文本；整段不是合法 JSON 时，取文本里最后一个自身完整的对象。代码围栏、前后夹的说明、报告后面再多一对花括号，都不至于让一份报告读不出来。
+- **弹药库。** `LoadCatalog` 在加载时校验（缺 id、产品、版本范围、核对方法或 oracle 的条目，重复 id，超过 600 个 rune 的条目，一律拒绝加载并写日志），产品名归一化并支持别名，可以不带版本查询，日历版本号（`2024.12.1` 一类）按年月日比较。条目只做版本确认，不含利用步骤。
+- **redteam-mcp。** `list_strategies`、`init_campaign`、`next_branch` 读取 `arsenal/ai_strategies.yaml` 里的多轮策略正文（适用时机、步骤、放弃条件、进展判据）。
+
+- **靶标与工蜂的不同用户。** 见 6.4 的权限分离。
+
+### 6.9 2026-12-11 实现增补：蜂后的模型编排、记录之间的关系、讨论室、管理页面（落地时新增，均有测试）
+
+整体架构不变。以下是 2026-12-11 这一轮加的内容，以及每一条要守住的东西。
+
+**蜂后的模型编排**（`internal/queen/plan.go`）
+
+- 阶梯决定**什么时候**给一道题加蜂，模型决定**派谁去**。`Queen` 持有一个 `Planner`；`ModelPlanner.Plan(ctx, PlanRequest)` 把题目、事实、线索、死路、已有的蜂和上一份计划交给模型，要它按赛道给出分工。没有可用模型时退回 `RulePlan`（按权重顺序取线索，角色由赛道决定），阶梯照常走。
+- 计划逐行校验（`planFromAnswer`）：角色必须在 `planRoles` 里，`signal_id` 必须是这道题上存在的线索，数量不得超过 `MaxBees`。任何一行不合格，整份计划作废，退回规则计划，原因写进计划（`source: rule`）。模型不决定围栏、预算、档位和并发，这些仍由阶梯和配置决定。
+- 一份计划连同它的角色存进 `plans` / `plan_roles`，由 `SavePlan` 写入，`LatestPlan(challengeID)` 取最新一份。蜂群阶段不会每一拍都重新计划：上一份计划还不到 `PlanMinInterval`（45 秒）、或者这道题还有蜂在跑时，沿用已有的一份（要派的蜂里还没出发的那些照派）；过了这个间隔且没有蜂在跑时才重新计划，并把上一份交给模型作参考。计划写进这道题的讨论室（`tellRoom`，一条 `plan` 消息）；房间拒收重复的话就不留第二行，计划本身照存。
+- 蜂后把每个角色写进 `launchBee` 的 `mission`，图上和题目详情里看到的是蜂后的原话。
+
+**记录之间的关系**（`internal/board/links.go`，表 `links`）
+
+- 表 `links(src_kind, src_id, dst_kind, dst_id, kind, challenge_id, evidence, created_at)`，`kind` 取 `based_on`（后者由前者长出来）和 `replies`（一条消息回答另一条）。`(src, dst, kind)` 唯一。
+- 关系只记蜂自己写明的：最终报告里的 `based_on`（`AddLinkRefs`）和房间消息的 `based_on` / `reply_to`（`PostMessage` 里写）。引擎**不按相似度推断任何关系**，不存在的记录 id 被丢掉并告诉蜂。
+- `bee_runs`、`bee_reads`、`bee_calls` 三张表随蜂的运行写入（`StartBeeRun`、`EndBeeRun`、`RecordBeeReads`、`BeeReads`、`SaveBeeCalls`、`BeeCallsOf`、`BeeRunsOf`）。**认领关系不靠 `signal_leases`**：租约在蜂结束时被 `ReleaseLease` 清掉，所以「哪只蜂认领了哪条线索」记在 `bee_runs.claimed` 里。
+- `Graph(ctx)` 把这些行算成线索图：卡片是 `"<kind>:<id>"`（`target`、`bee`、`fact`、`signal`、`dead`、`flag`、`chat`），线的种类是 `launched`、`wrote`、`observer`、`evidence`、`claimed`、`read`、`captured`、`based_on`、`replies`。「目标 → 工蜂」只画第一只蜂，后来的蜂是读了记录才出发的，画的是 `read` 线。两张卡片之间有多条关系时只画最强的一条。
+- **工蜂读得到关系**：`RenderCompactBoard` 里有一节「HOW THE RECORDS ARE LINKED」，把这道题的每一条关系写成 `fact … --(based_on)--> signal …`。`RecordsInBoardText` 从这段文本里读出蜂出发时看到了哪些记录，写进 `bee_reads`。黑板的一行或一条关系变了，缓存的视图作废。
+- `chat_read` 和房间的收件箱消息里，消息 `based_on` 的记录以标题出现（`RecordLabel`）。
+
+**讨论室**（`internal/board/chat.go`、`internal/bees/chat.go`）
+
+- 每道题一个房间（频道名 = 题目 id），加一个全场房 `global`（`GlobalChannel`）。表 `chat_messages` 按频道有 `seq` 和 `dedup_key`；**同一个房间里同样的话只留一条**，谁发的都一样（`DedupKey`，`ErrDuplicateMessage`）。`help_requests` 的状态是 `open` / `answered` / `closed`。
+- 蜂的工具：`chat_send(kind: finding | help | note | reply)` 和 `chat_read`。房间不收 Flag：带 Flag 的消息被拒，并让它去 `submit_flag`。
+- **不是每件事都说**：一只蜂一次运行最多发 `maxNotes`（4）条 finding / note，超出的那一条被拒，并告诉它把内容放进最终报告；求助和回答不计。这样一只话多的蜂不会刷屏，阶段性的发现仍说得出来。
+- **全场房只收通用提示**：`chat_send` 带 `channel: "global"` 时只接受 `kind: note`，且不得带 `reply_to` 和 `based_on`。finding、求助、回答都属于某一道题，留在那道题的房间里。全场房的消息不关联任何记录。
+- **实时送达**：每次调模型之前，收件箱（`inboxFor` → `UnreadFor`）把这道题的房间和全场房间里这只蜂还没读到的消息交给它（`MarkBeeRead`），回答它自己求助的那条排在最前。蜂不打断手头的调用，读一遍就算读过。
+- **绕圈时求助**：`Observer.Inspect` 对绕圈的蜂分三步（`askStrike = 2`、`killStrike = 3`）：第一次 `steer`；第二次 `ask`，由运行器以这只蜂的名义在房间里发一条求助（`askRoomFor`，带它反复做的那个调用），并告诉它换个方向等回答；第三次 `kill`，并把这条路记成死路。蜂不再重复自己时它的 strike 清零。报告里 `observer_asks` 记求助的次数。
+
+**管理页面**（`internal/console`，页面文件在 `internal/console/web`）
+
+- `-mode ctf`（默认）：不开任何监听，引擎的行为和没有这个页面时一样，比赛用它。`-mode ui`：在**回环地址**上提供管理页面（`-ui-listen`，默认 `127.0.0.1:8080`；配置的主机一律改成 `127.0.0.1`）。端口被占用时整次运行失败。
+- `console.New(board, state)`、`Console.SetOperator(Operator)`、`Console.Handler()`。引擎用 `App.serveConsole` 在回环地址上启动它（`App.ConsoleAddr()` 给出实际地址）；`Console.Serve(ctx, addr)` 是包里自带的另一种启动方式，内容相同，引擎没有用它。只读接口只有 `Console.reads()` 里登记的八个：`/api/overview`、`/api/challenges`、`/api/challenges/{id}`、`/api/graph`、`/api/rooms`、`/api/rooms/{channel}`、`/api/help`、`/api/logs`；处理函数从这张表登记，测试 `TestEveryReadOfThePageIsUnderTheGate` 也逐项读这张表，所以以后新增的读接口自动受检。操作接口：`POST /api/control/{hold | release | hint | redispatch | say}`。
+- **Flag 不出引擎**：视图里没有 Flag 字段；页面读到的**任何**文字在出去之前都过 `quiet`，包括日志行（日志里「某面 Flag 被拒」那一行原本写着 Flag 原文，2026-12-11 修复：日志接口不过门）。`quiet` 分三步，各补另外两步管不到的情形：① 黑板登记过的 Flag（`SubmittedFlags`，任何形状，每秒最多读一次，长的在前）；② 默认形状的 Flag（`rePageFlag`）；③ 引擎配置的形状（`flag_regex`，经 `board.RedactFlags`，和黑板保存工具调用时用的是同一道门）。第 ③ 步管的是「Flag 刚被拒、黑板还没登记」和「比赛把 Flag 配成了别的形状」两种情形。线索图里没有 Flag 的内容，只有「平台已接受」这个事实。**不出引擎自己存的文件的路径**：原件只给 id、哈希和大小。线索的 payload 和工蜂工具调用的结果是工蜂在靶场上读到的东西，页面上原样显示（只把 Flag 换掉）；靶标上的路径是侦察结果，不当作要隐藏的内容。
+- 来自题目、模型或别的 agent 的文字，在页面上只用 `textContent` 放；JSON 里的 `<` 一律写成 `\u003c`。页面不带构建步骤、没有外部依赖，脚本和样式由引擎用 `go:embed` 提供；CSP 是 `default-src 'self'`，没有任何东西从别的源加载。
+- **跨站不能操作引擎**（`fromTheConsole`）：控制请求必须是 `application/json`；`Origin` 和 `Sec-Fetch-Site` 存在时必须是同源；预检请求永远不许可可。控制台只监听回环地址。
+- `Operator` 的五个操作：`Hold` / `Release`（运营者的暂停，和网关的暂停是两个原因，`Queen.WhyHeld` 说明当前是哪一个）、`Hint(challengeID, text)`（写进题目的房间并作为一条 `human_hint` 线索落板，重复的话被拒）、`Redispatch(challengeID)`（停掉这道题的蜂，下一拍重新决定；已解出的题被拒）、`Say(text)`（只写进全场房，不落线索）。
+- 页面：总览、题目、线索图、讨论室、日志、运行设置；题目详情里有线索图、工蜂（每一次工具调用和它的回合号，被围栏拒收的标 `✕ 被围栏拒收`，没跑完被取消的标 `■ 没有跑完，被取消`）、记录、讨论室、计划（分工，标明是「模型制定」还是「规则制定」；以及记录之间的关系）。中文界面，深浅色可跟随系统或手动选。
+- **窄屏（900px 及以下）**：版式只有一列，内容占满整行；两栏的版式并成一栏，线索图右侧的详情卡挪到图的下面。侧栏平时不占位置，点左上角的按钮才展开成一层浮在内容上，后面垫一层遮罩：点遮罩只收起浮层，不会点到遮罩下面的按钮；选了一页也收起。宽屏的按钮照旧是收起/展开成图标条。
+- **蜂后定计划后每条线索各派一只蜂，同一面 Flag 更容易被两只蜂同时拿到。** 引擎的 Flag 账本只把其中一次交给平台，另一次在引擎内部被拒（日志 `[flag] refused … reason="arena rejected flag"`），不会多提交一次。脚本彩排里每次运行有 0 到 3 条这样的日志，报告里仍是「7 面被接受、0 面被拒」。

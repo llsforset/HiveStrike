@@ -1,0 +1,128 @@
+package observer
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/HiveStrike/internal/runtime"
+)
+
+func openBoard(t *testing.T) *board.Board {
+	t.Helper()
+	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	_ = b.UpsertChallenge(context.Background(), board.Challenge{ID: "c01", Title: "t"})
+	return b
+}
+
+func sameCall(n int) []runtime.TraceEvent {
+	trace := make([]runtime.TraceEvent, 0, n)
+	for i := 0; i < n; i++ {
+		trace = append(trace, runtime.TraceEvent{Turn: i + 1, ToolName: "bash", Arguments: `{"command":"curl -s http://10.0.1.5/status"}`, Summary: "200 OK"})
+	}
+	return trace
+}
+
+// A looping bee is dealt with in three steps: told to change course, then
+// asked for in the room, then stopped, with its loop on the board as a dead end.
+// Nothing is on the board until the bee is stopped: a bee that was asked for
+// may still get an answer.
+func TestALoopingBeeIsSteeredAskedForAndStopped(t *testing.T) {
+	ctx := context.Background()
+	b := openBoard(t)
+	obs := New(nil, b)
+	trace := sameCall(4)
+
+	d := obs.Inspect(ctx, "c01", "blitz-1", trace)
+	if d.Action != "steer" {
+		t.Fatalf("the first strike must steer, got %+v", d)
+	}
+	d = obs.Inspect(ctx, "c01", "blitz-1", trace)
+	if d.Action != "ask" || !strings.Contains(d.Guidance, "help request was posted") {
+		t.Fatalf("the second strike must ask the room, got %+v", d)
+	}
+	if dead, _ := b.ListDeadEnds(ctx, "c01"); len(dead) != 0 {
+		t.Fatalf("nothing is on the board before the bee is stopped: %+v", dead)
+	}
+	d = obs.Inspect(ctx, "c01", "blitz-1", trace)
+	if d.Action != "kill" {
+		t.Fatalf("the third strike must stop the bee, got %+v", d)
+	}
+	deads, _ := b.ListDeadEnds(ctx, "c01")
+	if len(deads) != 1 {
+		t.Fatalf("a stopped bee leaves its loop on the board as a dead end, got %+v", deads)
+	}
+	steers, kills := obs.Stats()
+	if steers != 1 || kills != 1 || obs.Asks() != 1 {
+		t.Fatalf("stats = steers %d kills %d asks %d", steers, kills, obs.Asks())
+	}
+}
+
+// A bee that changed course after a steer starts again from the first step:
+// the strike it was given does not count against it later.
+func TestAStoppedStrikeDoesNotCountAgainstTheBee(t *testing.T) {
+	obs := New(nil, openBoard(t))
+	trace := sameCall(4)
+	if d := obs.Inspect(context.Background(), "c01", "b", trace); d.Action != "steer" {
+		t.Fatalf("the first strike must steer, got %+v", d)
+	}
+	// The model said the bee is fine: its strike is forgotten.
+	if d := obs.Inspect(context.Background(), "c01", "b", []runtime.TraceEvent{}); d.Action != "ok" {
+		t.Fatalf("a bee that is not looping is left alone, got %+v", d)
+	}
+	if d := obs.Inspect(context.Background(), "c01", "b", trace); d.Action != "steer" {
+		t.Fatalf("a loop seen later is a first strike again, got %+v", d)
+	}
+}
+
+// Reading a source file in chunks is the main activity of the audit track.
+// It used to be treated as a loop: steer, then kill, then a DeadEnd on the file.
+func TestPagingThroughAFileIsNotALoop(t *testing.T) {
+	ctx := context.Background()
+	obs := New(nil, openBoard(t))
+	var trace []runtime.TraceEvent
+	for i := 0; i < 8; i++ {
+		trace = append(trace, runtime.TraceEvent{
+			Turn: i + 1, ToolName: "read_file",
+			Arguments: fmt.Sprintf(`{"path":"app/controllers/user.py","start_line":%d}`, i*200+1),
+			Summary:   "def update_user ...",
+		})
+	}
+	for i := 0; i < 3; i++ {
+		if d := obs.Inspect(ctx, "c01", "neuro_sym_a", trace); d.Action != "ok" {
+			t.Fatalf("paging read_file must stay ok, got %+v", d)
+		}
+	}
+}
+
+// Checking three or four ids by hand is ordinary work. Six or more of the same
+// call with only the number changed is the loop worth stopping.
+func TestShortManualEnumerationIsAllowedLongOneIsStopped(t *testing.T) {
+	ctx := context.Background()
+	obs := New(nil, openBoard(t))
+	build := func(n int) []runtime.TraceEvent {
+		var trace []runtime.TraceEvent
+		for i := 0; i < n; i++ {
+			trace = append(trace, runtime.TraceEvent{
+				Turn: i + 1, ToolName: "bash",
+				Arguments: fmt.Sprintf(`{"command":"curl -s http://10.0.1.5/item?id=%d"}`, i+1),
+				Summary:   "404 Not Found",
+			})
+		}
+		return trace
+	}
+	if d := obs.Inspect(ctx, "c01", "blitz-1", build(4)); d.Action != "ok" {
+		t.Fatalf("four varied probes are not a loop, got %+v", d)
+	}
+	d := obs.Inspect(ctx, "c01", "blitz-1", build(6))
+	if d.Action != "steer" || !strings.Contains(d.Reason, "manual enumeration") {
+		t.Fatalf("six varied probes should steer, got %+v", d)
+	}
+}

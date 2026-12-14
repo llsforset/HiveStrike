@@ -1,0 +1,259 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+type ModelProfile struct {
+	ID              string `yaml:"id"`
+	Tier            string `yaml:"tier"` // fast | code | reason
+	Model           string `yaml:"model"`
+	BaseURL         string `yaml:"base_url"`
+	APIKeyEnv       string `yaml:"api_key_env"`
+	ContextWindow   int    `yaml:"context_window"`
+	MaxTokens       int    `yaml:"max_tokens"`
+	ThinkingType    string `yaml:"thinking_type"`    // "" | "enabled" | "disabled"; sent as thinking.type
+	ReasoningEffort string `yaml:"reasoning_effort"` // "" | "low" | "medium" | "high"
+	// EnableThinking is the same switch for the gateways that take a plain
+	// enable_thinking flag instead of thinking.type, such as DashScope. nil
+	// sends nothing and leaves the gateway default.
+	EnableThinking  *bool   `yaml:"enable_thinking"`
+	Family          string  `yaml:"family"` // deepseek | qwen | glm | kimi | other
+	InputCostPer1M  float64 `yaml:"input_cost_per_1m"`
+	OutputCostPer1M float64 `yaml:"output_cost_per_1m"`
+	MaxConcurrency  int     `yaml:"max_concurrency"`
+	// StreamUsage asks the gateway for a usage block in the SSE stream.
+	// Turn it on only for gateways that accept OpenAI stream_options.
+	StreamUsage bool `yaml:"stream_usage"`
+}
+
+type Features struct {
+	RTK      bool `yaml:"rtk"`
+	Observer bool `yaml:"observer"`
+	FastPath bool `yaml:"fastpath"`
+	DeadEnds bool `yaml:"deadends"`
+	Arsenal  bool `yaml:"arsenal"`
+}
+
+func DefaultFeatures() Features {
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true}
+}
+
+type Config struct {
+	DataDir string `yaml:"data_dir"`
+	// BeeUser is the unprivileged account model-steered subprocesses run as
+	// when the engine is root. Missing user or setpriv: they keep the engine uid.
+	BeeUser string `yaml:"bee_user"`
+	// MCPDir holds the MCP servers. Missing directory: the deferred MCP tools
+	// are simply not offered.
+	MCPDir string `yaml:"mcp_dir"`
+	// AutoSubmitFlags turns the capture path on: a flag seen in any tool output
+	// is submitted at once. nil means on.
+	AutoSubmitFlags   *bool         `yaml:"auto_submit_flags"`
+	ArenaSyncInterval time.Duration `yaml:"arena_sync_interval"`
+	TickInterval      time.Duration `yaml:"tick_interval"`
+	ArenaBaseURL      string        `yaml:"arena_base_url"`
+	ArenaToken        string        `yaml:"arena_token"`
+	// TokenInFile says the token was read from the YAML and not from the
+	// environment. The file then holds a secret, and who can read it matters.
+	TokenInFile             bool           `yaml:"-"`
+	LLMGatewayURL           string         `yaml:"llm_gateway_url"`
+	ProxyListenAddr         string         `yaml:"proxy_listen_addr"`
+	MaxConcurrentChallenges int            `yaml:"max_concurrent_challenges"`
+	MaxBeesPerChallenge     int            `yaml:"max_bees_per_challenge"`
+	ReasonTokenBudgetRatio  float64        `yaml:"reason_token_budget_ratio"`
+	DailyRunDuration        time.Duration  `yaml:"daily_run_duration"`
+	FlagRegex               string         `yaml:"flag_regex"`
+	MaxScoutConcurrency     int            `yaml:"max_scout_concurrency"`
+	Features                Features       `yaml:"features"`
+	Models                  []ModelProfile `yaml:"models"`
+}
+
+// Load reads the YAML at yamlPath, or only the defaults when it is empty, and
+// lets environment variables override. It touches nothing on disk: the command
+// line may still move the data directory, and Wire creates it.
+func Load(yamlPath string) (*Config, error) {
+	cfg := &Config{
+		DataDir:                 "/data",
+		ProxyListenAddr:         "127.0.0.1:18888",
+		MaxConcurrentChallenges: 3,
+		MaxBeesPerChallenge:     3,
+		ReasonTokenBudgetRatio:  0.25,
+		DailyRunDuration:        8 * time.Hour,
+		FlagRegex:               `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`,
+		MaxScoutConcurrency:     6,
+		Features:                DefaultFeatures(),
+		BeeUser:                 "bee",
+		MCPDir:                  "/app/mcp",
+		ArenaSyncInterval:       30 * time.Second,
+		TickInterval:            5 * time.Second,
+	}
+	if yamlPath == "" {
+		yamlPath = os.Getenv("HIVESTRIKE_CONFIG")
+	}
+	if yamlPath != "" {
+		raw, err := os.ReadFile(yamlPath)
+		if err != nil {
+			return nil, fmt.Errorf("read config yaml: %w", err)
+		}
+		if err := yaml.Unmarshal(raw, cfg); err != nil {
+			return nil, fmt.Errorf("parse config yaml: %w", err)
+		}
+	}
+	cfg.TokenInFile = cfg.ArenaToken != ""
+	if v := os.Getenv("HIVESTRIKE_DATA_DIR"); v != "" {
+		cfg.DataDir = v
+	}
+	if v := os.Getenv("ARENA_BASE_URL"); v != "" {
+		cfg.ArenaBaseURL = v
+	}
+	if v := os.Getenv("ARENA_TOKEN"); v != "" {
+		cfg.ArenaToken = v
+	}
+	if v := os.Getenv("LLM_GATEWAY_URL"); v != "" {
+		cfg.LLMGatewayURL = v
+	}
+	if v := os.Getenv("HIVESTRIKE_PROXY_ADDR"); v != "" {
+		cfg.ProxyListenAddr = v
+	}
+	if v := os.Getenv("HIVESTRIKE_MAX_CONCURRENT_CHALLENGES"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("invalid HIVESTRIKE_MAX_CONCURRENT_CHALLENGES=%q", v)
+		}
+		cfg.MaxConcurrentChallenges = n
+	}
+	if v := os.Getenv("HIVESTRIKE_MAX_SCOUT_CONCURRENCY"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("invalid HIVESTRIKE_MAX_SCOUT_CONCURRENCY=%q", v)
+		}
+		cfg.MaxScoutConcurrency = n
+	}
+	if v := os.Getenv("HIVESTRIKE_FLAG_REGEX"); v != "" {
+		cfg.FlagRegex = v
+	}
+	if v := os.Getenv("HIVESTRIKE_DISABLE"); v != "" {
+		for _, name := range strings.Split(v, ",") {
+			switch strings.TrimSpace(strings.ToLower(name)) {
+			case "rtk":
+				cfg.Features.RTK = false
+			case "observer":
+				cfg.Features.Observer = false
+			case "fastpath":
+				cfg.Features.FastPath = false
+			case "deadends":
+				cfg.Features.DeadEnds = false
+			case "arsenal":
+				cfg.Features.Arsenal = false
+			}
+		}
+	}
+	if cfg.MaxScoutConcurrency < 1 {
+		cfg.MaxScoutConcurrency = 6
+	}
+	if cfg.BeeUser == "" {
+		cfg.BeeUser = "bee"
+	}
+	if cfg.ArenaSyncInterval < 2*time.Second {
+		cfg.ArenaSyncInterval = 30 * time.Second
+	}
+	if cfg.TickInterval < 200*time.Millisecond {
+		cfg.TickInterval = 5 * time.Second
+	}
+	if os.Getenv("HIVESTRIKE_NO_AUTOSUBMIT") != "" {
+		off := false
+		cfg.AutoSubmitFlags = &off
+	}
+	if cfg.FlagRegex == "" {
+		cfg.FlagRegex = `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`
+	}
+	return cfg, nil
+}
+
+// AutoSubmit reports whether the capture path is on.
+func (c *Config) AutoSubmit() bool { return c.AutoSubmitFlags == nil || *c.AutoSubmitFlags }
+
+// ThinkingOff reports whether the profile explicitly switches thinking off.
+// Many current gateways think by default, so an unset switch is not "off".
+func (p ModelProfile) ThinkingOff() bool {
+	return p.ThinkingType == "disabled" || (p.EnableThinking != nil && !*p.EnableThinking)
+}
+
+// Validate refuses a configuration that cannot route a request: profiles
+// without an id or a model, two profiles with one id, or a tier that does not
+// exist. An empty model list is not a problem here, because a scripted run has
+// none; Wire decides.
+func (c *Config) Validate() error {
+	var problems []string
+	seen := map[string]bool{}
+	for _, p := range c.Models {
+		switch {
+		case p.ID == "":
+			problems = append(problems, "a model profile has no id")
+		case seen[p.ID]:
+			problems = append(problems, "model profile id "+p.ID+" is used twice")
+		}
+		seen[p.ID] = true
+		if p.Model == "" {
+			problems = append(problems, "model profile "+p.ID+" has no model")
+		}
+		switch p.Tier {
+		case "fast", "code", "reason":
+		default:
+			problems = append(problems, "model profile "+p.ID+" has tier "+p.Tier+", want fast, code or reason")
+		}
+		if p.EnableThinking != nil && p.ThinkingType != "" {
+			// A gateway knows one of the two and may answer 400 to the other.
+			problems = append(problems, "model profile "+p.ID+" sets both thinking_type and enable_thinking; keep the one its gateway takes")
+		}
+	}
+	if len(problems) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(problems, "; "))
+}
+
+// Warnings lists what is legal but likely to cost points: a key that was never
+// put into the environment, a profile that names no endpoint, a missing price
+// or context window. They are printed at start-up and kept in the run report.
+func (c *Config) Warnings() []string {
+	var out []string
+	if len(c.Models) == 0 {
+		out = append(out, "no model profile under `models:`")
+	}
+	for _, p := range c.Models {
+		if p.APIKeyEnv != "" && os.Getenv(p.APIKeyEnv) == "" {
+			out = append(out, "model profile "+p.ID+": environment variable "+p.APIKeyEnv+" is empty, calls go out without a key")
+		}
+		if p.BaseURL == "" && os.Getenv("LLM_GATEWAY_URL") == "" {
+			out = append(out, "model profile "+p.ID+": no base_url and LLM_GATEWAY_URL is unset")
+		}
+		if p.ContextWindow <= 0 {
+			out = append(out, "model profile "+p.ID+": no context_window, compaction is planned against 128000 tokens")
+		}
+		if p.InputCostPer1M <= 0 || p.OutputCostPer1M <= 0 {
+			out = append(out, "model profile "+p.ID+": no price configured, its cost reads as zero")
+		}
+		// Reasoning counts as output on most gateways. A thinking model that is
+		// cut off at max_tokens never reaches its answer.
+		if !p.ThinkingOff() {
+			if p.MaxTokens > 0 && p.MaxTokens < 8192 {
+				out = append(out, "model profile "+p.ID+": thinking is not switched off and max_tokens is "+strconv.Itoa(p.MaxTokens)+", the reasoning may be cut off before the answer")
+			} else if p.MaxTokens <= 0 {
+				out = append(out, "model profile "+p.ID+": thinking is not switched off and max_tokens is unset, so a call is capped at 4096 output tokens")
+			}
+		}
+	}
+	if c.ArenaBaseURL == "" {
+		out = append(out, "no arena_base_url: nothing is synced from a platform unless -local is used")
+	}
+	return out
+}

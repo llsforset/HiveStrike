@@ -1,0 +1,236 @@
+package queen
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/HiveStrike/internal/llm"
+)
+
+// planModel answers every request with one text and counts the calls.
+type planModel struct {
+	text  string
+	calls atomic.Int32
+	err   error
+}
+
+func (m *planModel) Complete(_ context.Context, _ llm.CompletionRequest) (*llm.CompletionResponse, error) {
+	m.calls.Add(1)
+	if m.err != nil {
+		return nil, m.err
+	}
+	return &llm.CompletionResponse{Content: m.text, FinishReason: "stop"}, nil
+}
+
+func planFixture() PlanRequest {
+	sig := func(id string, kind board.SignalKind, w float64) board.RankedSignal {
+		return board.RankedSignal{Signal: board.Signal{ID: id, ChallengeID: "c1", Kind: kind, Title: "lead " + id, PayloadJSON: `{"a":1}`, CreatorBee: "bee_a"}, EffectiveWeight: w}
+	}
+	return PlanRequest{
+		Challenge: board.Challenge{ID: "c1", Title: "Console", Track: board.TrackWeb, Difficulty: board.DiffHard, TargetEndpoints: []string{"http://10.0.0.1/"}},
+		Action:    ActionSwarm, Tier: "code", MaxBees: 3,
+		Signals: []board.RankedSignal{sig("sig_1", board.SigVulnLead, 4), sig("sig_2", board.SigCredential, 3), sig("sig_3", board.SigBinarySample, 2)},
+		Bees:    []board.BeeRun{{Role: "exploit", Outcome: "completed", Turns: 20, Mission: "take the login"}},
+	}
+}
+
+func planLines(t *testing.T, p *PlanWithRoles) (roles []string, counts []int, signals []string) {
+	t.Helper()
+	for _, r := range p.Roles {
+		roles = append(roles, r.Role)
+		counts = append(counts, r.Count)
+		signals = append(signals, r.Signal)
+	}
+	return
+}
+
+// A model answer is kept as far as it holds, and brought inside the rules
+// where it does not.
+func TestModelPlanIsCheckedLineByLine(t *testing.T) {
+	req := planFixture()
+	answer := `{"rationale":"The login is the way in; a credential is lying around.",
+		"roles":[
+			{"role":"Exploit","count":1,"focus":"sql injection in the login","goal":"prove the injection","signal_id":"sig_1"},
+			{"role":"wizard","count":2,"goal":"cast a spell","signal_id":"sig_2"},
+			{"role":"pivot","count":0,"goal":"use the credential","signal_id":"sig_2"},
+			{"role":"neuro_sym","count":9,"goal":"the binary","signal_id":"sig_made_up"},
+			{"role":"psych_redteam","count":1,"goal":"fifth","signal_id":"sig_3"}
+		]}`
+	// Models wrap the answer; the object is found anyway.
+	p, err := NewModelPlanner(&planModel{text: "Here is my plan:\n```json\n" + answer + "\n```"}).Plan(context.Background(), req)
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	roles, counts, signals := planLines(t, p)
+	if p.Plan.Source != PlanSourceModel || strings.Join(roles, ",") != "exploit,pivot,neuro_sym" {
+		t.Fatalf("a line of an unknown role is dropped and the rest kept: source=%s roles=%v", p.Plan.Source, roles)
+	}
+	if strings.Join(ints(counts), ",") != "1,1,1" || strings.Join(signals, ",") != "sig_1,sig_2," {
+		t.Fatalf("a count is at least 1, the limit is 3, and a signal that is not open is dropped from the line: counts=%v signals=%q", counts, signals)
+	}
+	if !strings.Contains(p.Plan.Rationale, "credential is lying around") || len(p.Plan.Division) != 3 {
+		t.Fatalf("the plan keeps the model's rationale and a line per role: %+v", p.Plan)
+	}
+}
+
+func ints(v []int) []string {
+	out := make([]string, len(v))
+	for i, n := range v {
+		out[i] = strconv.Itoa(n)
+	}
+	return out
+}
+
+// Nothing usable in the answer is no plan, and the queen falls back on its
+// rules; so it does for a failed call.
+func TestModelPlanRefusesWhatCannotBeUsed(t *testing.T) {
+	for name, m := range map[string]*planModel{
+		"no object":       {text: "I would send two bees."},
+		"not json":        {text: `{"roles":[{"role":"exploit","count":1}]`},
+		"unknown roles":   {text: `{"roles":[{"role":"wizard","count":1}]}`},
+		"no roles":        {text: `{"rationale":"nothing"}`},
+		"gateway failure": {err: errors.New("503 upstream")},
+	} {
+		if _, err := NewModelPlanner(m).Plan(context.Background(), planFixture()); err == nil || !strings.Contains(err.Error(), "no usable plan") {
+			t.Errorf("%s: the answer must be refused, got %v", name, err)
+		}
+	}
+	if _, err := NewModelPlanner(nil).Plan(context.Background(), planFixture()); err == nil {
+		t.Error("a planner without a model must say so")
+	}
+}
+
+// The rule plan sends one bee at each of the strongest leads, with the role
+// its kind calls for, and says why no model plan was made.
+func TestRulePlanTakesTheLeadsInOrder(t *testing.T) {
+	req := planFixture()
+	p := RulePlan(req, "model call failed: 503 upstream")
+	roles, _, signals := planLines(t, p)
+	if p.Plan.Source != PlanSourceRule || strings.Join(roles, ",") != "exploit,pivot,neuro_sym" || strings.Join(signals, ",") != "sig_1,sig_2,sig_3" {
+		t.Fatalf("rule plan: source=%s roles=%v signals=%q", p.Plan.Source, roles, signals)
+	}
+	if !strings.Contains(p.Plan.Rationale, "503 upstream") {
+		t.Fatalf("the plan must say why it was made by rule: %q", p.Plan.Rationale)
+	}
+	// No lead open: one bee of the role the track calls for, sent at the board.
+	none := RulePlan(PlanRequest{Challenge: board.Challenge{ID: "c1", Track: board.TrackBinary}, MaxBees: 3}, "no answer")
+	if len(none.Roles) != 1 || none.Roles[0].Role != RoleNeuroSym || none.Roles[0].Signal != "" || none.Roles[0].Count != 1 {
+		t.Fatalf("with no lead one bee of the track's role is sent: %+v", none.Roles)
+	}
+	// At most as many bees as the stage allows: three leads, two bees allowed.
+	two := RulePlan(func() PlanRequest { r := planFixture(); r.MaxBees = 2; return r }(), "x")
+	if len(two.Roles) != 2 || two.Roles[1].Signal != "sig_2" {
+		t.Fatalf("a plan names no more bees than the stage allows: %+v", two.Roles)
+	}
+}
+
+// capturingSpawner keeps every decision the queen hands over.
+type capturingSpawner struct {
+	ladderSpawner
+	decisions []StageDecision
+}
+
+func (s *capturingSpawner) SpawnForStage(_ context.Context, _ board.Challenge, dec StageDecision) error {
+	s.decisions = append(s.decisions, dec)
+	return nil
+}
+
+func swarmChallenge(t *testing.T, b *board.Board) {
+	t.Helper()
+	ctx := context.Background()
+	// Classified and past the scout window: the ladder goes straight to the swarm.
+	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c1", Title: "Console", Track: board.TrackWeb, Difficulty: board.DiffHard, BasePoints: 300, Status: board.StatusSwarm}); err != nil {
+		t.Fatal(err)
+	}
+	_ = b.AddActiveElapsed(ctx, "c1", 11*60)
+	if _, err := b.EmitSignal(ctx, board.Signal{ChallengeID: "c1", Kind: board.SigVulnLead, Title: "sqli in /login", PheromoneBase: 4, CreatorBee: "scout"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The queen asks for a plan when a challenge enters a swarm stage, hands it to
+// the spawner with the decision, stores it and tells the room. Scout and blitz
+// carry no plan and make no call.
+func TestQueenPlansASwarmStageOnce(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c1", Title: "web", BasePoints: 100}); err != nil {
+		t.Fatal(err)
+	}
+	sp := &capturingSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 3})
+	model := &planModel{text: `{"rationale":"the login is the way in","roles":[{"role":"exploit","count":1,"goal":"prove the injection"}]}`}
+	q.SetPlanner(NewModelPlanner(model))
+
+	// A fresh challenge goes to the scout: one tick, no planning call.
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if model.calls.Load() != 0 || len(sp.decisions) != 1 || sp.decisions[0].Plan != nil {
+		t.Fatalf("a scout is sent without a plan: calls=%d decisions=%+v", model.calls.Load(), sp.decisions)
+	}
+	// The scout classifies the challenge; past its window the ladder swarms it.
+	_ = b.SetClassification(ctx, "c1", board.TrackWeb, board.DiffHard)
+	_ = b.AddActiveElapsed(ctx, "c1", 11*60)
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	last := sp.decisions[len(sp.decisions)-1]
+	if last.Action != ActionSwarm || last.Plan == nil || len(last.Plan.Roles) != 1 || model.calls.Load() != 1 {
+		t.Fatalf("entering the swarm stage makes one plan: calls=%d decision=%+v", model.calls.Load(), last)
+	}
+	p, roles, err := b.LatestPlan(ctx, "c1")
+	if err != nil || p == nil || p.Source != PlanSourceModel || len(roles) != 1 || roles[0].Goal != "prove the injection" {
+		t.Fatalf("the plan must be stored with its lines: %+v %+v err=%v", p, roles, err)
+	}
+	room, _ := b.MessagesOf(ctx, "c1", 0)
+	if len(room) != 1 || room[0].Kind != board.MsgPlan || room[0].AuthorBee != "queen" || !strings.Contains(room[0].Body, "exploit x1") {
+		t.Fatalf("the plan must be told to the room of the challenge: %+v", room)
+	}
+	// While bees work on the plan, the next ticks neither call the model nor
+	// rewrite it.
+	sp.running = 2
+	for i := 0; i < 5; i++ {
+		_ = q.Tick(ctx, time.Now().Add(time.Duration(i)*time.Second), 0)
+	}
+	if model.calls.Load() != 1 {
+		t.Fatalf("a plan is not rewritten under working bees: calls=%d", model.calls.Load())
+	}
+	// Every tick of the stage carries the plan in force, not only the first.
+	withPlan := 0
+	for _, d := range sp.decisions {
+		if d.Action == ActionSwarm && d.Plan != nil {
+			withPlan++
+		}
+	}
+	if withPlan != 1 {
+		t.Fatalf("only the tick that made the plan carries it: %d of %d decisions", withPlan, len(sp.decisions))
+	}
+}
+
+// Without a model plan the queen divides the work by rule, and the plan says
+// why. The ladder is never held up by the planner.
+func TestQueenFallsBackOnTheRules(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	sp := &capturingSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 3})
+	q.SetPlanner(NewModelPlanner(&planModel{err: errors.New("503 upstream")}))
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	p, roles, err := b.LatestPlan(ctx, "c1")
+	if err != nil || p == nil || p.Source != PlanSourceRule || len(roles) != 1 || roles[0].Role != RoleExploit || len(sp.decisions) == 0 {
+		t.Fatalf("a failed call falls back on the rules: %+v %+v err=%v", p, roles, err)
+	}
+	if !strings.Contains(p.Rationale, "503 upstream") {
+		t.Fatalf("the plan must say why it was made by rule: %q", p.Rationale)
+	}
+}

@@ -1,0 +1,297 @@
+package arsenal
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+
+	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/HiveStrike/internal/runtime"
+	"gopkg.in/yaml.v3"
+)
+
+// Entry is one verification: how to tell a product and its exact version
+// apart. It carries no exploitation steps.
+type Entry struct {
+	ID             string   `yaml:"id" json:"id"`
+	Product        string   `yaml:"product" json:"product"`
+	Aliases        []string `yaml:"aliases,omitempty" json:"aliases,omitempty"`
+	Versions       []string `yaml:"versions" json:"versions"`
+	Fingerprint    string   `yaml:"fingerprint" json:"fingerprint"`
+	VerifyTemplate string   `yaml:"verify_template" json:"verify_template"`
+	SuccessOracle  string   `yaml:"success_oracle" json:"success_oracle"`
+	Pitfall        string   `yaml:"pitfall" json:"pitfall"`
+}
+
+type Catalog struct {
+	Entries []Entry `yaml:"entries"`
+}
+
+// MaxEntryRunes is the size bound of one entry, so a hit stays a short read.
+const MaxEntryRunes = 600
+
+// LoadCatalog reads the catalog and refuses one that could mislead: a missing
+// id, product, version, check or oracle, an id used twice, or an entry too
+// long to be worth reading.
+func LoadCatalog(yamlPath string) (*Catalog, error) {
+	raw, err := os.ReadFile(yamlPath)
+	if err != nil {
+		return nil, fmt.Errorf("read arsenal catalog: %w", err)
+	}
+	var c Catalog
+	if err := yaml.Unmarshal(raw, &c); err != nil {
+		return nil, fmt.Errorf("parse arsenal catalog: %w", err)
+	}
+	ids := map[string]bool{}
+	for i := range c.Entries {
+		e := &c.Entries[i]
+		e.ID, e.Product = strings.TrimSpace(e.ID), strings.TrimSpace(e.Product)
+		switch {
+		case e.ID == "":
+			return nil, fmt.Errorf("arsenal catalog: entry %d has no id", i+1)
+		case ids[e.ID]:
+			return nil, fmt.Errorf("arsenal catalog: id %s is used twice", e.ID)
+		case e.Product == "":
+			return nil, fmt.Errorf("arsenal catalog: entry %s has no product", e.ID)
+		case len(e.Versions) == 0:
+			return nil, fmt.Errorf("arsenal catalog: entry %s has no versions", e.ID)
+		case strings.TrimSpace(e.VerifyTemplate) == "" || strings.TrimSpace(e.SuccessOracle) == "":
+			return nil, fmt.Errorf("arsenal catalog: entry %s needs a verify_template and a success_oracle", e.ID)
+		}
+		ids[e.ID] = true
+		if size := len([]rune(e.ID + e.Product + e.Fingerprint + e.VerifyTemplate + e.SuccessOracle + e.Pitfall)); size > MaxEntryRunes {
+			return nil, fmt.Errorf("arsenal catalog: entry %s is %d runes, the limit is %d", e.ID, size, MaxEntryRunes)
+		}
+	}
+	return &c, nil
+}
+
+// calVer is a calendar version such as 2023-11-20.
+var reCalVer = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}`)
+
+// productAliases folds the spellings a model is likely to use onto the names
+// the catalog is written in. Spaces, dashes and underscores are dropped first.
+var productAliases = map[string]string{
+	"apache": "apachehttpd", "apache2": "apachehttpd", "httpd": "apachehttpd", "apachehttpserver": "apachehttpd",
+	"apachetomcat":        "tomcat",
+	"spring":              "springboot",
+	"springbootframework": "springboot",
+	"mysqlserver":         "mysql", "mysqld": "mysql",
+	"postgres": "postgresql", "postgresqlserver": "postgresql",
+	"mongo": "mongodb", "mongodbserver": "mongodb",
+	"redisserver":    "redis",
+	"apacheactivemq": "activemq", "activemqserver": "activemq",
+	"rabbitmqserver": "rabbitmq", "apacherabbitmq": "rabbitmq",
+	"apachezookeeper": "zookeeper", "zookeeperserver": "zookeeper",
+	"opensshserver": "openssh", "sshd": "openssh",
+	"oracleweblogic": "weblogic", "weblogicserver": "weblogic",
+	"jboss": "jbossas", "jbossas": "jbossas", "jbossas7": "jbossas",
+	"k8s":     "kubernetes",
+	"node":    "nodejs",
+	"python3": "python",
+	"iis":     "iis", "microsoftiis": "iis", "internetinformationservices": "iis",
+}
+
+// resolveProduct maps an alias onto the product name the entries are written
+// in, so every entry of that product is found whatever the model called it.
+func (c *Catalog) resolveProduct(prod string) string {
+	for _, e := range c.Entries {
+		for _, a := range e.Aliases {
+			if normalizeProduct(a) == prod {
+				return normalizeProduct(e.Product)
+			}
+		}
+	}
+	return prod
+}
+
+func normalizeProduct(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	key := b.String()
+	if canonical, ok := productAliases[key]; ok && canonical != "" {
+		return canonical
+	}
+	return key
+}
+
+func versionToken(raw string) string {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	raw = strings.TrimPrefix(raw, "v")
+	// A calendar version keeps its dashes. In anything else a dash starts a
+	// build suffix, as in 2.4.50-Debian.
+	if m := reCalVer.FindString(raw); m != "" {
+		return m
+	}
+	for i, r := range raw {
+		if (r < '0' || r > '9') && r != '.' {
+			return strings.Trim(raw[:i], ".")
+		}
+	}
+	return strings.Trim(raw, ".")
+}
+
+func versionMatch(catalogVer, observed string) bool {
+	c := strings.TrimSpace(catalogVer)
+	if c == "*" {
+		return true
+	}
+	obs := versionToken(observed)
+	if strings.Contains(c, ">=") || strings.Contains(c, "<=") || strings.HasPrefix(c, ">") || strings.HasPrefix(c, "<") {
+		return semverInRange(obs, c)
+	}
+	return versionToken(c) == obs && obs != ""
+}
+
+func semverParts(v string) [3]int {
+	var out [3]int
+	tok := versionToken(v)
+	if y, m, d, ok := calVerParts(tok); ok {
+		// 2023-11-20 becomes 20231120, so a range compares the whole date.
+		out[0] = y*10000 + m*100 + d
+		return out
+	}
+	bits := strings.Split(tok, ".")
+	for i := 0; i < len(bits) && i < 3; i++ {
+		fmt.Sscanf(bits[i], "%d", &out[i])
+	}
+	return out
+}
+
+var reCalVerParts = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})`)
+
+func calVerParts(tok string) (y, m, d int, ok bool) {
+	mm := reCalVerParts.FindStringSubmatch(tok)
+	if mm == nil {
+		return 0, 0, 0, false
+	}
+	_, _ = fmt.Sscanf(mm[1], "%d", &y)
+	_, _ = fmt.Sscanf(mm[2], "%d", &m)
+	_, _ = fmt.Sscanf(mm[3], "%d", &d)
+	return y, m, d, true
+}
+
+func semverLess(a, b string) bool {
+	pa, pb := semverParts(a), semverParts(b)
+	for i := 0; i < 3; i++ {
+		if pa[i] != pb[i] {
+			return pa[i] < pb[i]
+		}
+	}
+	return false
+}
+
+func semverInRange(obs, expr string) bool {
+	for _, part := range strings.Split(expr, ",") {
+		part = strings.TrimSpace(part)
+		switch {
+		case strings.HasPrefix(part, ">="):
+			if semverLess(obs, strings.TrimPrefix(part, ">=")) {
+				return false
+			}
+		case strings.HasPrefix(part, "<="):
+			bound := strings.TrimPrefix(part, "<=")
+			if semverLess(bound, obs) {
+				return false
+			}
+		case strings.HasPrefix(part, ">"):
+			bound := strings.TrimPrefix(part, ">")
+			if obs == versionToken(bound) || semverLess(obs, bound) {
+				return false
+			}
+		case strings.HasPrefix(part, "<"):
+			bound := strings.TrimPrefix(part, "<")
+			if obs == versionToken(bound) || semverLess(bound, obs) {
+				return false
+			}
+		default:
+			if versionToken(part) != obs {
+				return false
+			}
+		}
+	}
+	return obs != ""
+}
+
+// MatchExact returns the entries of a product whose version list covers the
+// observed version. An empty version matches every entry of the product: that
+// is the call for "how do I find out the version of this thing".
+func (c *Catalog) MatchExact(product, version string) []Entry {
+	prod := c.resolveProduct(normalizeProduct(product))
+	if prod == "" {
+		return nil
+	}
+	var out []Entry
+	for _, e := range c.Entries {
+		if normalizeProduct(e.Product) != prod {
+			continue
+		}
+		if strings.TrimSpace(version) == "" {
+			out = append(out, e)
+			continue
+		}
+		for _, v := range e.Versions {
+			if versionMatch(v, version) {
+				out = append(out, e)
+				break
+			}
+		}
+	}
+	if len(out) > 3 {
+		out = out[:3]
+	}
+	return out
+}
+
+func (c *Catalog) LookupTool() runtime.Tool { return &lookupTool{cat: c} }
+
+type lookupTool struct{ cat *Catalog }
+
+func (t *lookupTool) Def() llm.ToolDef {
+	return llm.ToolDef{
+		Name:        "arsenal_lookup",
+		Description: "Offline catalog of how to confirm the exact version of a product. Pass product and version for a hit, or product alone to get the ways to find the version. Returns NO_EXACT_MATCH when nothing matches.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"product": map[string]any{"type": "string", "description": "Name as seen on the target, e.g. nginx, Apache Tomcat, spring-boot."},
+				"version": map[string]any{"type": "string", "description": "Observed version. Optional: leave it out when the version is still unknown."},
+			},
+			"required": []string{"product"},
+		},
+	}
+}
+
+func (t *lookupTool) IsReadOnly() bool { return true }
+
+func (t *lookupTool) Execute(_ context.Context, argsJSON string) (string, error) {
+	var in struct {
+		Product string `json:"product"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal([]byte(argsJSON), &in); err != nil {
+		return "", err
+	}
+	hits := t.cat.MatchExact(in.Product, strings.TrimSpace(in.Version))
+	if len(hits) == 0 {
+		return "NO_EXACT_MATCH", nil
+	}
+	// Without HTML escaping: a range reads as ">=2.4.0,<2.5.0" and not as
+	// two unicode escapes the model has to decode first.
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(hits); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
