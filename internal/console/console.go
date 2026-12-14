@@ -40,6 +40,9 @@ type Console struct {
 	// operator is the engine's hand on the swarm. Nil means the console can
 	// only show.
 	operator Operator
+	// ranges is the engine's view of the range it fights on. Nil means the
+	// page is told there is none.
+	ranges RangeReader
 
 	logMu  sync.Mutex
 	log    []LogLine
@@ -105,6 +108,7 @@ type readRoute struct {
 func (c *Console) reads() []readRoute {
 	return []readRoute{
 		{"GET /api/overview", c.apiOverview},
+		{"GET /api/range", c.apiRange},
 		{"GET /api/challenges", c.apiChallenges},
 		{"GET /api/challenges/{id}", c.apiChallenge},
 		{"GET /api/graph", c.apiGraph},
@@ -131,7 +135,7 @@ func (c *Console) Handler() http.Handler {
 	})
 	// Each file is named, so nothing else in the binary is reachable through
 	// the console. The pages are separate files so each can be read on its own.
-	for _, name := range []string{"app.js", "pages.js", "graph.js", "detail.js"} {
+	for _, name := range []string{"app.js", "pages.js", "graph.js", "detail.js", "range.js"} {
 		mux.HandleFunc("GET /"+name, func(w http.ResponseWriter, r *http.Request) {
 			http.ServeFileFS(w, r, web, "web/"+name)
 		})

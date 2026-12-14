@@ -50,6 +50,10 @@ type Queen struct {
 	// queen decides by its own rule on the challenge's points; otherwise the
 	// gate decides, and no hint is read when it says no.
 	hintGate func(challengeID string) bool
+	// resetter closes the target of a challenge so that it is started again,
+	// for a challenge the ladder is about to park. Nil means the range starts
+	// no targets: nothing is ever reset.
+	resetter func(ctx context.Context, challengeID string) (bool, error)
 
 	mu      sync.Mutex
 	seenOps map[string]struct{}
@@ -104,6 +108,20 @@ func (q *Queen) SetSpawnGate(fn func(ctx context.Context, challengeID string) er
 // be without one. Without a gate the queen weighs the hint against the
 // challenge's points, as it always did.
 func (q *Queen) SetHintGate(fn func(challengeID string) bool) { q.hintGate = fn }
+
+// SetResetter gives the queen the way to reset the target of a challenge:
+// close it, so that the next bee sent at the challenge starts it afresh. It
+// answers whether a reset was made. It is asked for a challenge the ladder
+// is about to park, before any hint is read: a reset costs no score, and a
+// hint may.
+func (q *Queen) SetResetter(fn func(ctx context.Context, challengeID string) (bool, error)) {
+	q.resetter = fn
+}
+
+// afterResetActive is the active time a challenge is given again after its
+// target was reset: what it had when it left scouting. The bees then have a
+// whole stage on the new target before the ladder parks it again.
+const afterResetActive = 3 * time.Minute
 
 // GatedHints reports whether the queen asks a gate before a hint is read.
 // It is true for a range whose hints cost a share the range does not name.
@@ -339,6 +357,21 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			// sent at the challenge as the board holds it now.
 			if fresh, err := q.board.GetChallenge(ctx, c.ID); err == nil {
 				c = *fresh
+			}
+		}
+		if dec.Action == ActionPark {
+			// One thing is tried before the challenge is given up on, and
+			// before a hint is read: its target, which earlier bees may have
+			// left in a state that nothing can be done with, is started again.
+			if q.resetter != nil {
+				if reset, err := q.resetter(ctx, c.ID); err != nil {
+					log.Printf("[queen] %s could not have its target reset: %v", c.ID, err)
+				} else if reset {
+					_ = q.board.SetActiveElapsed(ctx, c.ID, int64(afterResetActive.Seconds()))
+					_ = q.board.SetStatus(ctx, c.ID, board.StatusSwarm)
+					dec = StageDecision{Action: ActionSwarm, Tier: "code", Note: "target reset, trying again"}
+					log.Printf("[queen] %s had its target reset; it is tried again", c.ID)
+				}
 			}
 		}
 		if dec.Action == ActionPark {

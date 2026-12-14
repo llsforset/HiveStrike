@@ -1,7 +1,15 @@
 /* 总览、题目列表、日志、运行设置四个页面。app.js 提供小工具和状态。 */
 window.makeBasePages = function (k) {
   "use strict";
-  const { state, $, el, svgEl, num, compact, clock, howLong, ROLE, STATUS, DIFF, TRACK, TIER } = k;
+  const { state, $, el, svgEl, num, compact, clock, howLong, ROLE, STATUS, DIFF, TRACK, TIER, rangePage } = k;
+
+  // 靶场上的一道题：几面 Flag 拿了几面，目标开着没有。靶场不数 Flag 的题不显示计数。
+  function flagCount(c) {
+    if (!c.flags) return "";
+    return c.flags_taken + " / " + c.flags + " 面";
+  }
+  // 题目的目标在靶场上的状态；只有还在排队的题值得单独说一声。
+  const TARGET_WORD = { waiting: "目标排队中", pending: "目标启动中", stop_pending: "目标关闭中" };
 
   // ------------------------------------------------------------ 构件
   function chip(text, cls) { return el("span", "chip" + (cls ? " " + cls : ""), text); }
@@ -82,6 +90,9 @@ window.makeBasePages = function (k) {
     kpis.appendChild(tile("已用 token", compact(o.tokens), "推理档 " + compact(o.tokens_by_tier.reason) + " · 代码档 " + compact(o.tokens_by_tier.code)));
     kpis.appendChild(tile("蜂后", o.queen === "paused" ? "已暂停" : "在调度", o.queen === "paused" ? "不再派蜂，在飞的蜂跑完为止" : "每一步都有阶段判断"));
     root.appendChild(kpis);
+
+    // 靶场：只有靶场自己开关目标时才有这一张卡。其余的靶场没有可读的进度。
+    if (state.range && state.range.lifecycle) root.appendChild(rangePage.rangeCard(o, state.range));
 
     const two = el("div", "grid two");
     // 按状态的题目数：排行横条，一种颜色。
@@ -166,11 +177,12 @@ window.makeBasePages = function (k) {
         a.href = "#challenge/" + encodeURIComponent(c.id);
         const words = el("div", "mini-words");
         words.appendChild(el("div", "title", c.title || c.id));
-        words.appendChild(el("div", "sub", (TRACK[c.track] || c.track) + " · " + (DIFF[c.difficulty] || c.difficulty) + " · " + c.points + " 分"));
+        words.appendChild(el("div", "sub", (TRACK[c.track] || c.track) + " · " + (DIFF[c.difficulty] || c.difficulty) + " · " + c.points + " 分" + (flagCount(c) ? " · " + flagCount(c) : "")));
         a.appendChild(words);
         a.appendChild(statusChip(c.status));
-        // 已解出的题不再计时，读数留给还在进行的题。
-        a.appendChild(el("span", "mini-time", c.solved ? "" : c.active_sec ? howLong(c.active_sec) : "未开始"));
+        // 已解出的题不再计时，读数留给还在进行的题；在排队的题说它在排队。
+        const queued = TARGET_WORD[c.range_state] && c.status !== "solved";
+        a.appendChild(el("span", "mini-time", queued ? TARGET_WORD[c.range_state] : c.solved ? "" : c.active_sec ? howLong(c.active_sec) : "未开始"));
         chalList.appendChild(a);
       }
       chals.appendChild(chalList);
@@ -212,6 +224,14 @@ window.makeBasePages = function (k) {
         words.appendChild(el("div", "sub", c.id + " · " + (TRACK[c.track] || c.track) + " · " + (DIFF[c.difficulty] || c.difficulty) + (entry ? " · " + entry : "")));
         a.appendChild(words);
         a.appendChild(statusChip(c.status));
+        // 多面 Flag 的题：状态只说拿到过一面，这里说拿到了几面。目标在排队的题也标出来。
+        if (flagCount(c) || (TARGET_WORD[c.range_state] && c.status !== "solved")) {
+          // 标记放在题目那一格里、副标题的下面，行还是四列。
+          const marks = el("div", "row-marks");
+          if (flagCount(c)) marks.appendChild(el("span", "chip chip-ink", flagCount(c)));
+          if (TARGET_WORD[c.range_state] && c.status !== "solved") marks.appendChild(el("span", "chip", TARGET_WORD[c.range_state]));
+          words.appendChild(marks);
+        }
         a.appendChild(el("div", "tokens", c.solved ? "已解出" : c.active_sec ? "已投入 " + howLong(c.active_sec) : "未开始"));
         a.appendChild(el("div", "tokens", c.points + " 分"));
         list.appendChild(a);
@@ -293,6 +313,7 @@ window.makeBasePages = function (k) {
     row("工蜂", o ? o.bees_active + " 只在飞，已结束 " + o.bees_done + " 只" : "—");
     row("token", o ? num(o.tokens) + "（推理档 " + num(o.tokens_by_tier.reason) + " · 代码档 " + num(o.tokens_by_tier.code) + " · 快速档 " + num(o.tokens_by_tier.fast) + "）" : "—");
     row("这一页", o && o.can_control ? "可以操作引擎：暂停蜂后、发提示、重新派蜂" : "只能查看");
+    rangePage.intoSettings(dl, row);
     readCard.appendChild(dl);
     root.appendChild(readCard);
   }

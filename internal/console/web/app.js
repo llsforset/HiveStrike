@@ -76,6 +76,7 @@
     room: "global",           // 讨论室页里的房间
     tab: "graph",             // 题目详情的标签页
     overview: null,
+    range: null,             // 靶场的读数；没有靶场的引擎是一条空读数
     challenges: [],
     detail: null,
     graph: null,
@@ -126,9 +127,11 @@
       if (v === "overview") {
         state.overview = await getJSON("/api/overview");
         state.challenges = await getJSON("/api/challenges");
+        state.range = await getJSON("/api/range");
       } else if (v === "challenges") {
         state.challenges = await getJSON("/api/challenges");
         state.overview = await getJSON("/api/overview");
+        state.range = await getJSON("/api/range");
       } else if (v === "graph") {
         state.graph = await getJSON("/api/graph");
         state.challenges = await getJSON("/api/challenges");
@@ -140,9 +143,11 @@
         state.logs = await getJSON("/api/logs");
       } else if (v === "settings") {
         state.overview = await getJSON("/api/overview");
+        state.range = await getJSON("/api/range");
       } else if (v === "challenge" && state.challenge) {
         state.detail = await getJSON("/api/challenges/" + encodeURIComponent(state.challenge));
         state.overview = await getJSON("/api/overview");
+        state.range = await getJSON("/api/range");
       }
       if (seq !== pollSeq) return;
       setOnline(true);
@@ -293,7 +298,8 @@
   // 语法检查，这里只把它们接起来。
   const shared = { state, $, el, svgEl, num, compact, clock, howLong, flat, command, getJSON, postJSON, go, schedule, paint,
     ROLE, TIER, STATUS, DIFF, TRACK, FACT_KIND, SIG_KIND, NODE, EDGE, MSG_KIND, OUTCOME, HELP };
-  const base = window.makeBasePages(shared);
+  const rangePage = window.makeRangePage(shared);
+  const base = window.makeBasePages(Object.assign({}, shared, { rangePage }));
   const graphPage = window.makeGraphPage(shared);
   const detail = window.makeDetailPages(Object.assign({}, shared, { graphPage }));
   paintOverview = base.overview;

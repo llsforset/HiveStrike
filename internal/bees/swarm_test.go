@@ -93,7 +93,7 @@ func TestDeadEndSwitchSkipsWrite(t *testing.T) {
 		t.Fatalf("upsert: %v", err)
 	}
 	payload := `{"dead_ends":[{"fingerprint":"web:xss:/x","reason":"no reflection"}]}`
-	applyBeeOutput(ctx, b, nil, ch, "bee", payload, time.Now(), false, nil)
+	applyBeeOutput(ctx, b, nil, ch, "bee", payload, time.Now(), false, true, nil)
 	deads, _ := b.ListDeadEnds(ctx, "c03")
 	if len(deads) != 0 {
 		t.Fatalf("dead ends should stay empty when the switch is off: %+v", deads)
@@ -174,7 +174,7 @@ func TestReportLinksItsRecordsToWhatTheyGrewOutOf(t *testing.T) {
 		"dead_ends": [{"fingerprint":"web:xss:/login","reason":"no reflection","based_on":["` + base + `"]}],
 		"flags": []
 	}`
-	applyBeeOutput(ctx, b, nil, ch, "exploit-1", report, time.Now(), true, nil)
+	applyBeeOutput(ctx, b, nil, ch, "exploit-1", report, time.Now(), true, true, nil)
 
 	links, err := b.ListLinks(ctx, "c09")
 	if err != nil {

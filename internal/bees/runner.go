@@ -55,14 +55,21 @@ type BeeOutput struct {
 }
 
 func ApplyBeeOutput(ctx context.Context, b *board.Board, val *validator.Validator, ch board.Challenge, beeID, rawText string, now time.Time) (bool, error) {
-	solved, _, _, _ := applyBeeOutput(ctx, b, val, ch, beeID, rawText, now, true, nil)
+	solved, _, _, _ := applyBeeOutput(ctx, b, val, ch, beeID, rawText, now, true, true, nil)
 	return solved, nil
 }
 
 // applyBeeOutput is the one writer of bee results: classification, facts,
 // signals and dead ends land on the board only through the contract JSON.
 // The last result is how many rows the report put on the board.
-func applyBeeOutput(ctx context.Context, b *board.Board, val *validator.Validator, ch board.Challenge, beeID, rawText string, now time.Time, recordDeadEnds bool, logf func(format string, args ...any)) (solved bool, flag, artifactID string, written int) {
+//
+// markSolved says whether an accepted flag of the report may write the
+// challenge solved. A challenge with flags still to take must not be closed
+// by one of them: the caller that knows the range passes false for it, and
+// records the flag itself while the challenge stays open. The flag is
+// submitted either way; what the caller decides is whether this ends the
+// challenge.
+func applyBeeOutput(ctx context.Context, b *board.Board, val *validator.Validator, ch board.Challenge, beeID, rawText string, now time.Time, recordDeadEnds, markSolved bool, logf func(format string, args ...any)) (solved bool, flag, artifactID string, written int) {
 	jsonStr := extractJSON(rawText)
 	if jsonStr == "" {
 		return false, "", "", 0
@@ -124,6 +131,10 @@ func applyBeeOutput(ctx context.Context, b *board.Board, val *validator.Validato
 	for _, fl := range out.Flags {
 		ok, proven, _, err := val.VerifyAndSubmitArtifact(ctx, ch.ID, fl.Flag, fl.ArtifactID)
 		if err == nil && ok {
+			if !markSolved {
+				// Taken, but the challenge holds more flags: it stays open.
+				return false, fl.Flag, proven, written
+			}
 			// Column-level write, never a whole-row upsert of the stale copy.
 			_ = b.MarkSolved(ctx, ch.ID, fl.Flag)
 			return true, fl.Flag, proven, written
@@ -990,8 +1001,13 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	tokens, _ := sr.board.BeeTokenTotal(context.Background(), beeID)
 	solved, flag, proven, written := false, "", "", 0
 	if runErr == nil && res.FinalText != "" {
-		solved, flag, proven, written = applyBeeOutput(context.Background(), sr.board, sr.validator, ch, beeID, res.FinalText, time.Now(), sr.features.DeadEnds, sr.logf)
-		if solved {
+		// A flag of the report goes to the range whatever the range counts.
+		// Whether it ends the challenge is for markSolved to decide, with the
+		// range's word: so the report alone never writes the challenge solved
+		// while the challenge holds flags to take.
+		outstanding := sr.flagsOutstanding != nil && sr.flagsOutstanding(ch.ID)
+		solved, flag, proven, written = applyBeeOutput(context.Background(), sr.board, sr.validator, ch, beeID, res.FinalText, time.Now(), sr.features.DeadEnds, !outstanding, sr.logf)
+		if flag != "" {
 			sr.markSolved(ch, beeID, flag, proven, stepsOf(sess, 12))
 		}
 	}

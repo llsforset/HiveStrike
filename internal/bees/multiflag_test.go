@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/llsforset/HiveStrike/internal/arena"
 	"github.com/llsforset/HiveStrike/internal/board"
@@ -51,6 +52,10 @@ func solvedChallenge(t *testing.T) (sr *SwarmRunner, b *board.Board, take func(b
 	// take submits a flag of the challenge through the verbatim gate, with an
 	// artifact that holds it, as a bee's command output would. It answers the
 	// artifact that proved the flag.
+	// reportRoot is where a test writes what a report's flag is proven by.
+	// It is the directory the runner was given.
+	reportRoots[sr] = root
+	t.Cleanup(func() { delete(reportRoots, sr) })
 	take = func(bee, flag string) string {
 		out := filepath.Join(root, bee+".out")
 		if err := os.WriteFile(out, []byte("found "+flag+"\n"), 0o644); err != nil {
@@ -68,6 +73,10 @@ func solvedChallenge(t *testing.T) (sr *SwarmRunner, b *board.Board, take func(b
 	}
 	return sr, b, take
 }
+
+// reportRoots is the directory each runner under test was given, so a test
+// can write an artifact beside the ones the runner keeps.
+var reportRoots = map[*SwarmRunner]string{}
 
 // ledgerFlags is what the ledger holds for the challenge, by status.
 func ledgerFlags(t *testing.T, b *board.Board) map[string][]string {
@@ -192,5 +201,76 @@ func TestTheRunnerSaysWhetherTheCapturePathIsOn(t *testing.T) {
 	sr.SetAutoSubmit(false)
 	if sr.CapturePath() {
 		t.Fatal("the capture path is off after it was turned off")
+	}
+}
+
+// reportWithAFlag is what a bee's last answer looks like when it puts a flag
+// in its report: the contract JSON, with a flag proven by an artifact.
+func reportWithAFlag(t *testing.T, b *board.Board, root, flag string) string {
+	t.Helper()
+	ctx := context.Background()
+	out := filepath.Join(root, "report.out")
+	if err := os.WriteFile(out, []byte("the flag is "+flag+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	artID, err := b.AddArtifact(ctx, board.Artifact{ChallengeID: "c01", Kind: "command_output", FilePath: out, SHA256: "x", SizeBytes: 30})
+	if err != nil {
+		t.Fatalf("add artifact: %v", err)
+	}
+	return `{"flags":[{"flag":"` + flag + `","artifact_id":"` + artID + `"}]}`
+}
+
+// statusOf is the status the board holds for the challenge.
+func statusOf(t *testing.T, b *board.Board) board.ChallengeStatus {
+	t.Helper()
+	ch, err := b.GetChallenge(context.Background(), "c01")
+	if err != nil {
+		t.Fatalf("get challenge: %v", err)
+	}
+	return ch.Status
+}
+
+// A flag in a bee's report is one path to a solved challenge, and the one
+// the bees take when they do not hand a flag in through submit_flag. On a
+// range whose challenge holds more flags, that flag is taken and the
+// challenge stays open: the report alone must not end it.
+func TestAFlagInABeesReportDoesNotEndAChallengeWithFlagsOutstanding(t *testing.T) {
+	sr, b, _ := solvedChallenge(t)
+	sr.SetFlagsOutstanding(func(string) bool { return true })
+	report := reportWithAFlag(t, b, reportRoots[sr], "flag{in_a_report_1}")
+	// The runner passes false while the challenge holds flags to take.
+	mark := !sr.flagsOutstanding("c01")
+	solved, flag, proven, _ := applyBeeOutput(context.Background(), b, sr.validator, board.Challenge{ID: "c01"}, "bee-1", report, time.Now(), true, mark, sr.logf)
+	if solved {
+		t.Fatalf("a report alone must not say the challenge is solved while flags are outstanding")
+	}
+	if flag != "flag{in_a_report_1}" || proven == "" {
+		t.Fatalf("the report's flag is proven and handed back, got flag=%q proven=%q", flag, proven)
+	}
+	if got := statusOf(t, b); got != board.StatusSwarm {
+		t.Fatalf("a challenge with flags outstanding must stay open after a flag in a report, status=%s ledger=%v", got, ledgerFlags(t, b))
+	}
+	// The runner's closing step is what records it, and leaves the challenge open.
+	sr.markSolved(board.Challenge{ID: "c01"}, "bee-1", flag, proven, "from the report")
+	if got := statusOf(t, b); got != board.StatusSwarm {
+		t.Fatalf("the challenge stays open while flags are outstanding, status=%s", got)
+	}
+	if got := ledgerFlags(t, b)["accepted"]; len(got) != 1 || got[0] != "flag{in_a_report_1}" {
+		t.Fatalf("the flag was submitted once and accepted, ledger=%v", ledgerFlags(t, b))
+	}
+}
+
+// With no flag left to take, a flag in a report ends the challenge as it
+// always did: the entry point the plans name still writes solved itself.
+func TestAFlagInABeesReportEndsAChallengeWithNoFlagOutstanding(t *testing.T) {
+	sr, b, _ := solvedChallenge(t)
+	sr.SetFlagsOutstanding(func(string) bool { return false })
+	report := reportWithAFlag(t, b, reportRoots[sr], "flag{in_a_report_2}")
+	mark := !sr.flagsOutstanding("c01")
+	if solved, _, _, _ := applyBeeOutput(context.Background(), b, sr.validator, board.Challenge{ID: "c01"}, "bee-1", report, time.Now(), true, mark, sr.logf); !solved {
+		t.Fatalf("the report solves the challenge when nothing is outstanding")
+	}
+	if got := statusOf(t, b); got != board.StatusSolved {
+		t.Fatalf("with no flag outstanding a flag in a report solves the challenge, status=%s", got)
 	}
 }

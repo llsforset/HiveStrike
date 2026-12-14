@@ -49,8 +49,14 @@ type Coordinator struct {
 	// Logf receives a line for every lifecycle call. Nil means the standard
 	// logger.
 	Logf func(format string, args ...any)
+	// MaxResets is how many times the target of one challenge may be closed
+	// and started again after the bees left it worse than they found it. Zero
+	// means never (see Reset).
+	MaxResets int
 
 	mu sync.Mutex
+	// resets is how many times each challenge's target was reset.
+	resets map[string]int
 	// started is the set of challenges whose target the coordinator started
 	// and has not released.
 	started map[string]bool
@@ -79,6 +85,7 @@ func NewCoordinator(rng Range, b *board.Board) *Coordinator {
 		rng: rng, board: b,
 		started: map[string]bool{}, want: map[string]bool{}, nextTry: map[string]time.Time{},
 		lastErr: map[string]error{}, pendingStop: map[string]bool{}, info: map[string]ChallengeInfo{},
+		resets: map[string]int{},
 	}
 }
 
@@ -125,6 +132,19 @@ func (c *Coordinator) Progress(challengeID string) (ChallengeInfo, bool) {
 	defer c.mu.Unlock()
 	ci, ok := c.info[challengeID]
 	return ci, ok
+}
+
+// Listed is everything the last Sync read, by challenge id. Nothing is asked of
+// the range: it is what the page counts a range's progress from, and what a
+// test reads.
+func (c *Coordinator) Listed() map[string]ChallengeInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]ChallengeInfo, len(c.info))
+	for id, ci := range c.info {
+		out[id] = ci
+	}
+	return out
 }
 
 // Outstanding reports whether a challenge still holds flags that were not
@@ -482,6 +502,42 @@ func (c *Coordinator) Started() (started, wanted []string) {
 	sort.Strings(started)
 	sort.Strings(wanted)
 	return started, wanted
+}
+
+// ResetsLeft is how many more times the target of a challenge may be reset.
+func (c *Coordinator) ResetsLeft(challengeID string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return max(0, c.MaxResets-c.resets[challengeID])
+}
+
+// Reset closes the target of a challenge so that it is started again from
+// its beginning: it is for a challenge whose bees left the target worse than
+// they found it, and that is about to be given up on. The next bee sent at
+// the challenge starts it afresh.
+//
+// It answers whether a reset was made. False, and no error, when there is
+// nothing to reset: the challenge holds no target, or it has had every
+// reset it is allowed (MaxResets). A close that failed answers its error and
+// does not count: the target is still held, and the reset is tried again.
+//
+// Only a target this engine holds is reset. A target the range runs on its
+// own, by an earlier run, is left to it.
+func (c *Coordinator) Reset(ctx context.Context, id string) (bool, error) {
+	c.mu.Lock()
+	if !c.lifecycle() || !c.started[id] || c.resets[id] >= c.MaxResets {
+		c.mu.Unlock()
+		return false, nil
+	}
+	c.mu.Unlock()
+	if err := c.Release(ctx, id); err != nil {
+		return false, err
+	}
+	c.mu.Lock()
+	c.resets[id]++
+	c.mu.Unlock()
+	c.logf("[range] reset %s: its target is closed and will be started again (%d of %d)", id, c.resets[id], c.MaxResets)
+	return true, nil
 }
 
 // Flush makes the starts and stops that waited for their next attempt, and

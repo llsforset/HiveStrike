@@ -162,3 +162,14 @@ func (s *stubRange) counters() (starts, stops, lists int) {
 }
 
 var _ Range = (*stubRange)(nil)
+
+// calls is how many times a challenge's target was started and stopped.
+func (s *stubRange) calls(id string) (starts, stops int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.chals[id]
+	if c == nil {
+		return 0, 0
+	}
+	return c.startsN, c.stopsN
+}

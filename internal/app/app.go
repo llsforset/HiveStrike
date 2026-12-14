@@ -185,13 +185,6 @@ func Wire(opts Options) (*App, error) {
 		a.warnings = append(a.warnings, w)
 		logf("[hivestrike] WARNING: %s", w)
 	}
-	a.mode = "arena"
-	switch {
-	case opts.Scripted:
-		a.mode = "local testbed, scripted model"
-	case opts.Local:
-		a.mode = "local testbed"
-	}
 
 	// Model-driven subprocesses drop to the bee user before anything is built
 	// on top of them: the command guard relaxes only when the drop really works.
@@ -262,6 +255,21 @@ func Wire(opts Options) (*App, error) {
 			}
 		}
 	}
+	// The mode says what the engine fights on and with which model, in the
+	// log, the report and the page. A rehearsal that named another range
+	// fights on that range, with the built-in targets behind it: the mode
+	// names the range, and not the testbed alone.
+	a.mode = "arena"
+	switch {
+	case opts.Scripted || opts.Local:
+		a.mode = "local testbed"
+		if rng != nil && rng != a.testbed {
+			a.mode += " + " + a.rangeName() + " range"
+		}
+		if opts.Scripted {
+			a.mode += ", scripted model"
+		}
+	}
 	scope.DenyHosts(a.credentialHosts())
 
 	proxy, err := firewall.StartScopeProxy(cfg.ProxyListenAddr, scope)
@@ -297,6 +305,16 @@ func Wire(opts Options) (*App, error) {
 		a.coord = arena.NewCoordinator(rng, b)
 		a.coord.SetHosts = func(id string, hosts []string) { scope.SetChallengeHosts(id, hosts) }
 		a.coord.Logf = logf
+		// A target the bees left unusable is closed and started again, at
+		// most this many times per challenge. The setting is named for the
+		// TSecBench range, the one range today whose targets are started by
+		// the engine; it holds for any range with a lifecycle.
+		a.coord.MaxResets = cfg.TSecBench.ResetsPerChallenge
+		if a.coord.MaxResets > 0 {
+			logf("[hivestrike] a challenge's target is reset at most %d times after its bees leave it unusable", a.coord.MaxResets)
+		} else {
+			logf("[hivestrike] a challenge's target is never reset (tsecbench.resets_per_challenge is 0)")
+		}
 	}
 	a.ledger = arena.NewFlagLedger(b, a.arena)
 	if err := a.ledger.Recover(context.Background()); err != nil {
@@ -375,6 +393,7 @@ func Wire(opts Options) (*App, error) {
 	// the engine is written to it too.
 	if opts.Console {
 		a.console = console.New(a.board, consoleState{app: a})
+		a.console.SetRange(consoleState{app: a})
 		a.console.SetOperator(&operator{app: a})
 		c := a.console
 		a.logf = func(format string, args ...any) {
@@ -418,6 +437,10 @@ func Wire(opts Options) (*App, error) {
 		// A hint on this range costs score by a share the range does not
 		// name until the hint is read. The queen asks before it reads one.
 		a.queen.SetHintGate(a.hintGate(cfg))
+	}
+	if a.coord != nil {
+		// Before a challenge is parked, its target may be started again.
+		a.queen.SetResetter(a.coord.Reset)
 	}
 	// While no profile can take a request the queen holds the ladder: bees
 	// spawned into an outage would only burn every challenge's active budget.
@@ -776,19 +799,31 @@ func (a *App) syncThroughCoordinator(ctx context.Context) error {
 // list, and a flag the range took in an earlier run is not forgotten after
 // a restart. A challenge the range does not list has nothing left to take.
 func (a *App) flagsOutstanding(id string) bool {
-	ci, listed := a.coord.Progress(id)
-	if !listed || ci.Completed {
-		return false
+	taken, total, listed, complete := a.flagProgress(id)
+	return listed && !complete && taken < total
+}
+
+// flagProgress is what the engine holds about the flags of one challenge: how
+// many were taken, how many it has, whether the range lists it, and whether the
+// range says it is complete. It is the one count of taken flags, for the
+// queen's closing of a challenge, for the page and for the hint gate.
+func (a *App) flagProgress(id string) (taken, total int, listed, complete bool) {
+	if a.coord == nil {
+		return 0, 1, false, false
 	}
-	taken := ci.FlagsAccepted
+	ci, listed := a.coord.Progress(id)
+	if !listed {
+		return 0, 1, false, false
+	}
+	taken = ci.FlagsAccepted
 	if n, err := a.board.AcceptedFlagCount(context.Background(), id); err == nil && n > taken {
 		taken = n
 	}
-	total := ci.FlagCount
+	total = ci.FlagCount
 	if total <= 0 {
 		total = 1
 	}
-	return taken < total
+	return taken, total, true, ci.Completed
 }
 
 // Tick syncs when due and runs one round of queen decisions. delta is the time

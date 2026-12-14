@@ -29,8 +29,20 @@ type challengeView struct {
 	ActiveSec int64 `json:"active_sec"`
 	// Solved says whether a flag of the challenge was accepted; it does not
 	// say which.
-	Solved       bool  `json:"solved"`
-	FirstStarted int64 `json:"first_started_at"`
+	Solved bool `json:"solved"`
+	// Flags is how many flags the challenge has and FlagsTaken how many were
+	// accepted. They are left out when the range does not count flags for
+	// the challenge: the page then shows no count beside the status.
+	// Flags is left out when the range does not count flags for the
+	// challenge, and the page shows no count. FlagsTaken is always there, 0
+	// included: the page reads a number where it reads Flags.
+	Flags      int `json:"flags,omitempty"`
+	FlagsTaken int `json:"flags_taken"`
+	// RangeState is what the range says about the challenge's target
+	// (available, pending, stop_pending, waiting, stopped); left out when the
+	// range holds no target for it.
+	RangeState   string `json:"range_state,omitempty"`
+	FirstStarted int64  `json:"first_started_at"`
 }
 
 func viewOf(c board.Challenge) challengeView {
@@ -39,6 +51,22 @@ func viewOf(c board.Challenge) challengeView {
 		Points: c.BasePoints, Endpoints: c.TargetEndpoints, Description: c.Description,
 		ActiveSec: c.ActiveElapsedSec, Solved: c.Status == board.StatusSolved, FirstStarted: c.FirstStartedAt,
 	}
+}
+
+// viewWithRange is a challenge as the page shows it, with what the range holds
+// of its flags: how many were taken of how many. A challenge the range does
+// not count flags for shows none, and is read as solved or not by its status.
+func (c *Console) viewWithRange(ctx context.Context, ch board.Challenge) challengeView {
+	v := viewOf(ch)
+	if c.ranges == nil {
+		return v
+	}
+	taken, total, listed := c.ranges.FlagProgress(ctx, ch.ID)
+	if listed && total > 0 {
+		v.Flags, v.FlagsTaken = total, taken
+	}
+	v.RangeState = c.ranges.TargetState(ctx, ch.ID)
+	return v
 }
 
 type overviewView struct {
@@ -127,7 +155,7 @@ func (c *Console) apiChallenges(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]challengeView, 0, len(challenges))
 	for _, ch := range challenges {
-		out = append(out, viewOf(ch))
+		out = append(out, c.viewWithRange(r.Context(), ch))
 	}
 	writeJSON(w, out)
 }
@@ -423,7 +451,7 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 	}
 	// Every list is there, empty or not: a page reads d.bees.length before it
 	// looks at what is in it.
-	d := &challengeDetailView{Challenge: viewOf(*ch), Facts: []factView{}, Signals: []signalView{}, DeadEnds: []deadView{},
+	d := &challengeDetailView{Challenge: c.viewWithRange(ctx, *ch), Facts: []factView{}, Signals: []signalView{}, DeadEnds: []deadView{},
 		Bees: []beeView{}, Room: []messageView{}, Links: []board.Link{}, Artifacts: []artifactView{}}
 	running := c.running(ctx)
 	facts, err := c.board.ListFacts(ctx, id, 200)

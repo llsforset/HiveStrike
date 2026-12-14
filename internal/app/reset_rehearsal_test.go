@@ -1,0 +1,170 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/HiveStrike/internal/config"
+)
+
+// A challenge the bees cannot solve, on a range that starts its targets:
+// before the queen gives it up it has its target reset, as many times as the
+// configuration allows, and then it is parked. The whole engine does this:
+// the queen asks, the coordinator closes and the range answers, and the next
+// bee sent at the challenge starts a new target.
+
+// wornOut brings a challenge to the line where the ladder parks it.
+func wornOut(t *testing.T, app *App, id string) {
+	t.Helper()
+	if err := app.Board().SetActiveElapsed(context.Background(), id, int64((31 * time.Minute).Seconds())); err != nil {
+		t.Fatalf("set the active time of %s: %v", id, err)
+	}
+}
+
+// A challenge that refuses every flag has its target reset as often as the
+// configuration allows, a close and a new start each time, and is parked
+// only after the last of them.
+func TestAChallengeTheBeesCannotSolveHasItsTargetResetThenIsParked(t *testing.T) {
+	rng := newRehearsalTSecBench(nil, 3)
+	rng.stubborn["web-01"] = true
+	cfg := testConfig(t)
+	cfg.TSecBench = config.TSecBenchSettings{Hints: config.HintsNever, ResetsPerChallenge: 2}
+	// The engine writes its log from its own goroutines, so the lines the
+	// test counts are kept under a lock. Only the engine's own lines come
+	// this way (the coordinator's, the runner's); the queen writes to the
+	// standard log.
+	var logMu sync.Mutex
+	var lines []string
+	withLines := func(fn func([]string)) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		fn(append([]string(nil), lines...))
+	}
+	app, err := Wire(Options{
+		Config: cfg, Local: true, Scripted: true, Range: rng,
+		TickInterval: 250 * time.Millisecond, CatalogPath: "../../arsenal/catalog.yaml",
+		Logf: func(format string, args ...any) {
+			line := fmt.Sprintf(format, args...)
+			t.Log(line)
+			logMu.Lock()
+			lines = append(lines, line)
+			logMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("wire: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- app.Run(ctx) }()
+	// A challenge that was parked is unfrozen by the endgame once every other
+	// challenge is done, and that unfreezing is written on the board: a budget
+	// bonus. It is the mark that the challenge has been parked, and the
+	// moment from which no reset may be made for it any more: the resets are
+	// what the queen tries before it parks a challenge.
+	endgame := func() bool {
+		ch, err := app.Board().GetChallenge(context.Background(), "web-01")
+		return err == nil && ch.BudgetBonusSec > 0
+	}
+	saw := func() string {
+		ch, _ := app.Board().GetChallenge(context.Background(), "web-01")
+		starts, stops := rng.callsFor("web-01")
+		_, _, wrong, _ := rng.counters()
+		return "status=" + string(ch.Status) + " active=" + fmt.Sprint(time.Duration(ch.ActiveElapsedSec)*time.Second) +
+			" starts=" + fmt.Sprint(starts) + " stops=" + fmt.Sprint(stops) + " wrong=" + fmt.Sprint(wrong)
+	}
+	// The challenge's budget runs out while the others are being solved. The
+	// run ends when every challenge is solved or parked, and the queen does
+	// not park this one before it has used its resets.
+	for i := 0; i < 400 && !endgame(); i++ {
+		if ch, err := app.Board().GetChallenge(context.Background(), "web-01"); err == nil && ch.Status != board.StatusPending {
+			wornOut(t, app, "web-01")
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("the run ended before web-01 was parked: %v; %s", err, saw())
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	if !endgame() {
+		t.Fatalf("web-01 was not parked, so the endgame never unfroze it: %s", saw())
+	}
+	// The queen reset its target before it parked it, and not after.
+	// Every reset the configuration allows was made before the challenge was
+	// parked, and none after it: the resets are what stands between a
+	// challenge and its parking.
+	resetLines := 0
+	withLines(func(ls []string) {
+		for _, l := range ls {
+			if strings.Contains(l, "[range] reset web-01") {
+				resetLines++
+			}
+		}
+	})
+	if resetLines != 2 {
+		t.Fatalf("the target of web-01 is reset exactly as often as configured before the challenge is parked: %d resets in the log", resetLines)
+	}
+	starts, stops := rng.callsFor("web-01")
+	// The first start is the challenge's own; each reset is one close and one
+	// start after it.
+	if stops != 2 || starts != 3 {
+		t.Fatalf("two resets are two closes and two new starts: starts=%d stops=%d", starts, stops)
+	}
+	if resets := app.coord.ResetsLeft("web-01"); resets != 0 {
+		t.Fatalf("every reset allowed was used: %d left", resets)
+	}
+	if rng.hintsRead("web-01") != 0 {
+		t.Fatalf("no hint was read for a challenge whose target can be reset")
+	}
+}
+
+// A challenge that cannot be solved is parked with no reset at all when the
+// configuration allows none.
+func TestNoTargetIsResetWhenTheConfigurationAllowsNone(t *testing.T) {
+	rng := newRehearsalTSecBench(nil, 3)
+	rng.stubborn["web-01"] = true
+	cfg := testConfig(t)
+	cfg.TSecBench = config.TSecBenchSettings{Hints: config.HintsNever, ResetsPerChallenge: 0}
+	app, err := Wire(Options{
+		Config: cfg, Local: true, Scripted: true, Range: rng,
+		TickInterval: 250 * time.Millisecond, CatalogPath: "../../arsenal/catalog.yaml",
+		Logf: func(format string, args ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("wire: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- app.Run(ctx) }()
+	deadline := time.Now().Add(120 * time.Second)
+	for {
+		ch, err := app.Board().GetChallenge(context.Background(), "web-01")
+		// The endgame's unfreezing marks that the challenge was parked.
+		if err == nil && ch.BudgetBonusSec > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("web-01 was not parked in time")
+		}
+		if err == nil && ch.Status != board.StatusPending {
+			wornOut(t, app, "web-01")
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("the run ended before web-01 was parked: %v", err)
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	if starts, stops := rng.callsFor("web-01"); stops != 0 {
+		t.Fatalf("no reset is allowed, so the target was closed by none: starts=%d stops=%d", starts, stops)
+	}
+}

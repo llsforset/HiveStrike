@@ -52,6 +52,10 @@ window.makeDetailPages = function (k) {
     meta.appendChild(el("span", "chip", TRACK[c.track] || c.track || "未分类"));
     meta.appendChild(el("span", "chip", "难度 " + (DIFF[c.difficulty] || c.difficulty || "未定级")));
     meta.appendChild(el("span", "chip", c.points + " 分"));
+    // 多面 Flag 的题：拿到了几面。目标在靶场上排队时说一声，免得像蜂后没派蜂。
+    if (c.flags) meta.appendChild(el("span", "chip chip-ink", c.flags_taken + " / " + c.flags + " 面 Flag"));
+    if (c.range_state === "waiting" && c.status !== "solved") meta.appendChild(el("span", "chip", "目标排队中：靶场的槽位满了，一有空槽就开"));
+    if (c.range_state === "pending") meta.appendChild(el("span", "chip", "目标启动中"));
     if (c.active_sec) meta.appendChild(el("span", "chip chip-ink", "已投入 " + howLong(c.active_sec)));
     words.appendChild(meta);
     if (c.description) words.appendChild(el("p", "desc", c.description));

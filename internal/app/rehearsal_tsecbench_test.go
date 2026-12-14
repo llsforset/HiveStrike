@@ -46,17 +46,29 @@ type rehearsalTSecBench struct {
 	failStop int
 	// over makes every call answer invalid_state.
 	over bool
+	// lists is how many times the range was asked for its list.
+	lists int
+	// stubborn holds challenges that refuse every flag, right or wrong: no
+	// bee solves them, and the ladder comes to park them.
+	stubborn map[string]bool
 }
 
 func newRehearsalTSecBench(tb *testbed.Testbed, maxStarts int) *rehearsalTSecBench {
 	return &rehearsalTSecBench{
 		tb: tb, maxStarts: maxStarts,
 		accepted: map[string]int{}, started: map[string]bool{},
-		starts: map[string]int{}, stops: map[string]int{}, hintFor: map[string]int{},
+		starts: map[string]int{}, stops: map[string]int{}, hintFor: map[string]int{}, stubborn: map[string]bool{},
 	}
 }
 
 var _ arena.Range = (*rehearsalTSecBench)(nil)
+var _ arena.Penalises = (*rehearsalTSecBench)(nil)
+
+// WrongSubmissionsCost is the TSecBench platform's rule, and so the stand-in's:
+// a wrong or repeated flag is written as costing score. The engine then
+// submits nothing on sight, and the rehearsal runs with the capture path off,
+// as a scoring run on the platform does.
+func (r *rehearsalTSecBench) WrongSubmissionsCost() bool { return true }
 
 func (r *rehearsalTSecBench) Capabilities() arena.Capabilities {
 	return arena.Capabilities{HasLifecycle: true, MultiFlag: true, HasHints: true, MaxStarted: r.maxStarts, Timed: true}
@@ -84,6 +96,7 @@ func (r *rehearsalTSecBench) flagsOf(id string) int {
 func (r *rehearsalTSecBench) List(context.Context) ([]arena.ChallengeInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.lists++
 	if r.over {
 		return nil, arena.ErrTaskOver
 	}
@@ -159,7 +172,7 @@ func (r *rehearsalTSecBench) Submit(_ context.Context, id, flag string) (arena.V
 	if !ok {
 		return arena.Verdict{Code: arena.VerdictRefused, Note: "challenge_not_found"}, nil
 	}
-	if flag != tg.Flag {
+	if flag != tg.Flag || r.stubborn[id] {
 		r.wrong++
 		return arena.Verdict{Code: arena.VerdictRefused, Note: "correct=false"}, nil
 	}
@@ -273,4 +286,25 @@ func (r *rehearsalTSecBench) atMostStarted(n int) (held int, over bool) {
 		}
 	}
 	return held, held > n
+}
+
+// listCount is how many times the range was asked for its list.
+func (r *rehearsalTSecBench) listCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lists
+}
+
+// callsFor is how many times one challenge's target was started and stopped.
+func (r *rehearsalTSecBench) callsFor(id string) (starts, stops int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.starts[id], r.stops[id]
+}
+
+// hintsRead is how many times the hint of one challenge was read.
+func (r *rehearsalTSecBench) hintsRead(id string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.hintFor[id]
 }
