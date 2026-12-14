@@ -54,6 +54,7 @@ const detail = { challenge: { id: "web-01", title: "BookHub", status: "swarm", e
   plan: { id: "plan_1", source: "model", at: 100, rationale: "two ways in", roles: [
     { role: "exploit", count: 1, focus: "the login form: cross-site scripting", goal: "prove that the error parameter runs script" },
     { role: "pivot", count: 1, focus: "the credential", goal: "reach the internal host", signal_id: "sig_1" },
+    { role: "exploit", count: 1, focus: "check a conclusion", goal: "CHECK THE CONCLUSION fact_9 (the login form can be injected — a quote breaks it). Report whether it holds." },
   ] } };
 state.detail = detail;
 // el is the one of app.js: an element with a class and a text placed by
@@ -84,7 +85,7 @@ const texts = [];
 (function walk(n) { if (!n || typeof n !== "object") return; if (n.text) texts.push(n.text); for (const c of n.children) walk(c); })(root);
 const page = texts.join("\n");
 // With autonomy on, a line that names no lead sends its bee to choose one.
-for (const w of ["the login form: cross-site scripting：prove that the error parameter runs script", "自己挑线索", "the credential：reach the internal host", "线索 sig_1"]) {
+for (const w of ["the login form: cross-site scripting：prove that the error parameter runs script", "自己挑线索", "the credential：reach the internal host", "线索 sig_1", "check a conclusion：CHECK THE CONCLUSION fact_9", "核实结论"]) {
   if (page.indexOf(w) < 0) { console.log("not on the page: " + w + "\nthe page:\n" + page); process.exit(1); }
 }
 if (page.indexOf("读板子") >= 0) { console.log("with autonomy on no line says the bee reads the board:\n" + page); process.exit(1); }
@@ -106,6 +107,8 @@ func TestALineOfAPlanSaysWhetherItsBeeChoosesItsLead(t *testing.T) {
 	off = strings.Replace(off, `const want`, `const wantOff`, 1)
 	offScript := strings.Replace(off, "// With autonomy on, a line that names no lead sends its bee to choose one.", "// With autonomy off, a line that names no lead is sent as it was.", 1)
 	offScript = strings.Replace(offScript, `"自己挑线索"`, `"读板子"`, 1)
+	// A line that sends a bee to check a conclusion says so with the switch off too.
+	offScript = strings.Replace(offScript, `"读板子", "线索 sig_1"`, `"读板子", "线索 sig_1", "核实结论"`, 1)
 	offScript = strings.Replace(offScript, `if (page.indexOf("读板子") >= 0) { console.log("with autonomy on no line says the bee reads the board:\n" + page); process.exit(1); }`, `if (page.indexOf("自己挑线索") >= 0) { console.log("with autonomy off no line says the bee chooses its lead:\n" + page); process.exit(1); }`, 1)
 	for name, script := range map[string]string{"on": planPageScript, "off": offScript} {
 		if err := runPageScript(t, node, script, "chooses its lead"); err != nil {

@@ -472,8 +472,8 @@ func Wire(opts Options) (*App, error) {
 	a.queen.SetAutonomy(cfg.Features.Autonomy)
 	// A bee may ask the queen for another bee; the queen answers in the room.
 	a.queen.SetRequestBees(cfg.Features.RequestBees)
-	// A bee may ask the queen for another bee; the queen answers in the room.
-	a.queen.SetRequestBees(cfg.Features.RequestBees)
+	// A conclusion no other bee checked may be checked by a bee of its own.
+	a.queen.SetVerification(cfg.Features.Verification)
 	a.queen.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
 	if a.coord != nil {
 		// No bee is sent at a challenge before its target is started. The

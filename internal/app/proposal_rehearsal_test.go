@@ -22,6 +22,7 @@ func TestARehearsalSolvesEveryChallengeWithTheSwitchesOfTheProposalOnAndOff(t *t
 			c.Features.Rebuttals = false
 			c.Features.Autonomy = false
 			c.Features.RequestBees = false
+			c.Features.Verification = false
 		}},
 	}
 	for _, c := range cases {

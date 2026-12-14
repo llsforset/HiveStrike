@@ -373,3 +373,32 @@ func TestABeeOnALeadOthersWorkIsToldTheirApproaches(t *testing.T) {
 		t.Fatalf("the bee is told who is on the lead it took and how: %q", answer)
 	}
 }
+
+// A bee sent to check a conclusion is not sent in a direction to choose a
+// lead in: it holds no lead when it leaves, and it is not asked to take one.
+// Its mission names the conclusion and says how to report what it finds.
+func TestABeeSentToCheckAConclusionIsNotAskedToChooseALead(t *testing.T) {
+	w := newChoosingFixture(t, func(w *choosingFixture) (string, map[string]any) {
+		// The scripted bee would choose a lead if it were asked to.
+		return "claim_lead", map[string]any{"signal_id": w.strong}
+	}, emptyReport)
+	plan := &queen.PlanWithRoles{Plan: board.Plan{ID: "plan_c1_3", Challenge: "c1"}, Roles: []board.PlanRole{
+		{Role: "exploit", Count: 1, Focus: "check a conclusion", Goal: `CHECK THE CONCLUSION fact_1 (the login form can be injected — a quote breaks it). Report whether it holds.`},
+	}}
+	w.sendPlan(t, plan)
+	runs, _ := w.b.BeeRunsOf(context.Background(), "c1")
+	if len(runs) != 1 {
+		t.Fatalf("one bee, one run: %+v", runs)
+	}
+	prompt := w.firstPrompt()
+	if strings.Contains(prompt, "The plan names no lead: choose the one you work on.") {
+		t.Fatalf("a bee sent to check a conclusion is not asked to choose a lead: %q", runs[0].Mission)
+	}
+	if !strings.Contains(prompt, "CHECK THE CONCLUSION fact_1") {
+		t.Fatalf("the mission names the conclusion to check: %q", runs[0].Mission)
+	}
+	// It checks a conclusion and works no lead: none is held for it.
+	if runs[0].Claimed != "" {
+		t.Fatalf("a bee sent to check a conclusion holds no lead: %+v", runs[0])
+	}
+}

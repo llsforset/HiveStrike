@@ -61,7 +61,7 @@
   const STATUS = { pending: "未开始", scouting: "侦察中", blitz: "突击中", swarm: "蜂群中", parked: "已挂起", solved: "已解出" };
   const DIFF = { unknown: "未定级", easy: "简单", medium: "中等", hard: "困难" };
   const TRACK = { unknown: "未分类", web: "Web", source_audit: "源码审计", binary_pwn: "二进制", social_sim: "社会工程", ai_agent: "AI 智能体", intranet: "内网", full_chain: "全链路" };
-  const FACT_KIND = { service: "服务", endpoint: "端点", cred: "凭据", vuln: "漏洞", loot: "战利品", origin: "起点", note: "备注", config: "配置" };
+  const FACT_KIND = { service: "服务", endpoint: "端点", cred: "凭据", vuln: "漏洞", loot: "战利品", origin: "起点", note: "备注", config: "配置", verification: "核实" };
   const SIG_KIND = { attack_surface: "攻击面", vuln_lead: "漏洞线索", credential: "凭据", shell_session: "会话", internal_net: "内网", binary_sample: "二进制样本", source_repo: "源码仓库", ai_agent_target: "AI 目标", human_hint: "人工提示" };
   const NODE = { target: "目标", bee: "工蜂", fact: "事实", signal: "线索", dead: "死路", flag: "Flag", chat: "讨论" };
   const EDGE = { launched: "打这道题时第一个出发", wrote: "写下", observer: "Observer 以它的名义记下", evidence: "它的工具调用产出了这条记录的证据", read: "出发时读到了", claimed: "认领", captured: "拿到 Flag", based_on: "基于", replies: "回答" };

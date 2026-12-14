@@ -900,11 +900,14 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 				claimed, named = preferSignal, true
 			}
 		}
-		if claimed == "" && preferSignal == "" && role != "" && sr.features.Autonomy {
+		// A line that sends a bee to check a conclusion names its own work:
+		// the bee checks the conclusion and reports, and works no lead.
+		checking := role != "" && checkingConclusion(mission)
+		if claimed == "" && preferSignal == "" && role != "" && sr.features.Autonomy && !checking {
 			choosing = true
 			mission = sr.directionMission(mission)
 		}
-		if claimed == "" && !choosing {
+		if claimed == "" && !choosing && !checking {
 			var ok bool
 			if sig, ok = sr.claimNext(ctx, ch, angle, beeID, signalLeaseTTL); ok {
 				claimed = sig.ID
@@ -926,7 +929,7 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 				mission = fmt.Sprintf("Claimed signal [%s]: %s payload=%s", sig.ID, sig.Title, clip(sig.PayloadJSON, 600))
 			}
 			mission += sr.failedApproachesNote(ctx, claimed)
-		} else if !choosing {
+		} else if !choosing && !checking {
 			if role == "" {
 				role = SelectRoleForSignal(ch, board.Signal{})
 			}

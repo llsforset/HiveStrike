@@ -71,7 +71,14 @@ type Queen struct {
 	// requestBees says the queen reads the requests of bees for other bees
 	// and answers them.
 	requestBees bool
+	// verification says the queen sends a bee to check a conclusion no other
+	// bee checked.
+	verification bool
 }
+
+// SetVerification says whether the queen sends a bee to check what another
+// bee concluded.
+func (q *Queen) SetVerification(on bool) { q.verification = on }
 
 // SetAutonomy says whether plans name directions instead of leads. It is
 // what the model is asked for, and what the rule plan writes; the bees take
@@ -470,6 +477,9 @@ func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecisio
 	// sends a bee for a request when the challenge has room for one. A plan
 	// that already names the asked role answers the request as it stands.
 	plan = withRequestedBees(plan, req)
+	if q.verification {
+		plan = withVerification(plan, req)
+	}
 	if err := q.board.SavePlan(ctx, plan.Plan, plan.Roles); err != nil {
 		log.Printf("[queen] plan for %s was not stored: %v", c.ID, err)
 	}
@@ -529,6 +539,13 @@ func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDec
 	}
 	if q.requestBees {
 		req.Requests, _ = q.board.OpenBeeRequests(ctx, c.ID)
+	}
+	if q.verification {
+		if unchecked, err := q.board.UnverifiedConclusions(ctx, c.ID); err == nil && len(unchecked) > maxUnchecked {
+			req.Unverified = unchecked[:maxUnchecked]
+		} else {
+			req.Unverified = unchecked
+		}
 	}
 	req.Facts, _ = q.board.ListFacts(ctx, c.ID, 40)
 	req.Signals, _ = q.board.ActiveSignals(ctx, c.ID, time.Now(), 0.05)

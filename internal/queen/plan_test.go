@@ -514,3 +514,80 @@ func TestARequestThePlanHasNoRoomForIsAnsweredWithANo(t *testing.T) {
 	}
 	t.Fatalf("the queen answers the request even when it sends nobody: %+v", room)
 }
+
+// The queen may send a bee to check what another bee concluded. A
+// conclusion no other bee checked is put to the queen with the plan, and a
+// plan made by rule sends a bee to check the oldest one when the challenge
+// has room for it.
+func TestTheQueenSendsABeeToCheckAnUncheckedConclusion(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	sp := &capturingSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 3})
+	q.SetPlanner(NewModelPlanner(&planModel{err: errors.New("503 upstream")}))
+	q.SetVerification(true)
+	art, err := b.AddArtifact(ctx, board.Artifact{ChallengeID: "c1", Kind: "command_output", FilePath: t.TempDir() + "/a.log", SHA256: "00", SizeBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := b.AddFact(ctx, board.Fact{ChallengeID: "c1", Kind: "vuln", Title: "the login form can be injected", Summary: "a quote breaks it", EvidenceArtifactID: art, CreatorBee: "bee_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	_, roles, err := b.LatestPlan(ctx, "c1")
+	if err != nil || len(roles) != 2 {
+		t.Fatalf("one line for the open lead and one for the check: %v %+v", err, roles)
+	}
+	check := roles[1]
+	if check.Role != RoleExploit || check.Signal != "" || !strings.Contains(check.Goal, claim) || !strings.Contains(check.Goal, "the login form can be injected") {
+		t.Fatalf("the line sends a bee to check the conclusion, naming it: %+v", check)
+	}
+	if !strings.Contains(check.Goal, "verification") {
+		t.Fatalf("the line says how the bee reports what it found: %+v", check)
+	}
+	// With the switch off the queen sends nobody to check.
+	b2 := openQueenBoard(t)
+	swarmChallenge(t, b2)
+	if _, err := b2.AddFact(ctx, board.Fact{ChallengeID: "c1", Kind: "vuln", Title: "a claim", Summary: "s", EvidenceArtifactID: art, CreatorBee: "bee_a"}); err != nil {
+		t.Fatal(err)
+	}
+	q2 := New(b2, nil, &capturingSpawner{}, QueenConfig{MaxBeesPerChallenge: 3})
+	q2.SetPlanner(NewModelPlanner(&planModel{err: errors.New("503 upstream")}))
+	if err := q2.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, roles, _ := b2.LatestPlan(ctx, "c1"); len(roles) != 1 {
+		t.Fatalf("with the switch off no bee is sent to check: %+v", roles)
+	}
+}
+
+// A model plan is told of the unchecked conclusions.
+func TestAModelPlanIsToldOfUncheckedConclusions(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	sp := &capturingSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 3})
+	planner := NewModelPlanner(&planModel{text: `{"rationale":"one way","roles":[{"role":"exploit","count":1,"goal":"prove the injection"}]}`})
+	q.SetPlanner(planner)
+	q.SetVerification(true)
+	art, err := b.AddArtifact(ctx, board.Artifact{ChallengeID: "c1", Kind: "command_output", FilePath: t.TempDir() + "/a.log", SHA256: "00", SizeBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := b.AddFact(ctx, board.Fact{Kind: "vuln", ChallengeID: "c1", Title: "the login form can be injected", Summary: "a quote breaks it", EvidenceArtifactID: art, CreatorBee: "bee_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	prompt := planner.lastPrompt()
+	if !strings.Contains(prompt, "UNCHECKED CONCLUSIONS") || !strings.Contains(prompt, claim) || !strings.Contains(prompt, "the login form can be injected") {
+		t.Fatalf("the question tells the model of the unchecked conclusion: %q", prompt)
+	}
+}

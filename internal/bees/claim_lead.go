@@ -134,3 +134,11 @@ func (t *claimLeadTool) workingNow(ctx context.Context) string {
 	working, _ := cutSection(text, "### BEES WORKING NOW")
 	return working
 }
+
+// checkingConclusion says whether a mission sends the bee to check a
+// conclusion of another bee. Such a line is made by the queen for the
+// conclusion and names no lead: the bee checks the conclusion and reports,
+// and does not choose a lead instead.
+func checkingConclusion(mission string) bool {
+	return strings.Contains(mission, "CHECK THE CONCLUSION ")
+}

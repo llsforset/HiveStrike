@@ -62,6 +62,9 @@ type PlanRequest struct {
 	// Requests are the requests of bees for another bee that the queen has
 	// not answered yet, oldest first.
 	Requests []board.BeeRequest
+	// Unverified are the conclusions of the challenge that no other bee
+	// checked yet, oldest first, at most three.
+	Unverified []board.Fact
 }
 
 // PlanWithRoles is a plan with its lines.
@@ -211,6 +214,12 @@ func planUserPrompt(req PlanRequest) string {
 		sb.WriteString("\nPrevious plan and how it stands:\n")
 		for _, r := range req.Previous.Roles {
 			fmt.Fprintf(&sb, "- %s x%d at %s: %s\n", r.Role, r.Count, orEmpty(r.Signal, "any lead"), r.Goal)
+		}
+	}
+	if len(req.Unverified) > 0 {
+		sb.WriteString("\nUNCHECKED CONCLUSIONS (a bee says it found these and shows evidence; no other bee checked them. Send a bee to check one when the work rests on it):\n")
+		for _, u := range req.Unverified {
+			fmt.Fprintf(&sb, "- [%s] %s — %s (by %s)\n", u.ID, u.Title, u.Summary, u.CreatorBee)
 		}
 	}
 	if len(req.Requests) > 0 {
@@ -502,3 +511,43 @@ func requestedRole(ask board.BeeRequest, req PlanRequest) string {
 	}
 	return roleForChallenge(req.Challenge)
 }
+
+// maxUnchecked is how many unchecked conclusions are put to the queen.
+const maxUnchecked = 3
+
+// withVerification adds to a plan a bee to check the oldest conclusion no
+// other bee checked, when the challenge has room for one and the plan sends
+// no bee to check it already. The line names the conclusion and says how the
+// bee reports what it finds.
+func withVerification(plan *PlanWithRoles, req PlanRequest) *PlanWithRoles {
+	if len(req.Unverified) == 0 {
+		return plan
+	}
+	for _, r := range plan.Roles {
+		if strings.Contains(r.Goal, checkGoalPrefix) {
+			return plan
+		}
+	}
+	maxBees := req.MaxBees
+	if maxBees <= 0 || maxBees > PlanMaxBees {
+		maxBees = PlanMaxBees
+	}
+	named := 0
+	for _, r := range plan.Roles {
+		named += r.Count
+	}
+	if named >= maxBees {
+		return plan
+	}
+	claim := req.Unverified[0]
+	role := roleForChallenge(req.Challenge)
+	line := board.PlanRole{Role: role, Count: 1, Focus: "check a conclusion",
+		Goal: fmt.Sprintf("%s%s (%s — %s). Do what the bee did again from its evidence and report whether it holds, as a fact of kind %q that rests on the conclusion (based_on).", checkGoalPrefix, claim.ID, clipRunes(claim.Title, 160), clipRunes(claim.Summary, 300), board.FactKindVerification)}
+	out := &PlanWithRoles{Plan: plan.Plan, Roles: append(append([]board.PlanRole(nil), plan.Roles...), line)}
+	out.Plan.Division = append(append([]string(nil), plan.Plan.Division...), fmt.Sprintf("%s x1: %s", role, line.Goal))
+	return out
+}
+
+// checkGoalPrefix starts the goal of a line that sends a bee to check a
+// conclusion, and is how such a line is told apart.
+const checkGoalPrefix = "CHECK THE CONCLUSION "

@@ -389,9 +389,12 @@ window.makeDetailPages = function (k) {
       line.appendChild(el("span", "who", (ROLE[r.role] || r.role) + " × " + r.count));
       line.appendChild(el("span", "goal", (r.focus ? r.focus + "：" : "") + (r.goal || "")));
       // 最后一格说这只蜂去哪：一条线索的编号，或者由它自己挑。蜂后给出方向、不点线索时，工蜂自己选一条线索（claim_lead），没有合适的就自己开一条。
-      const chooses = !r.signal_id && state.overview && state.overview.switches && state.overview.switches.autonomy;
-      const where = el("span", "n" + (r.signal_id ? " at-sig" : ""), r.signal_id ? "线索 " + r.signal_id : chooses ? "自己挑线索" : "读板子");
+      // 核实另一只蜂结论的那条线（目标以 CHECK THE CONCLUSION 开头）：工蜂去核实，不在线索上工作。
+      const checking = !r.signal_id && (r.goal || "").indexOf("CHECK THE CONCLUSION ") === 0;
+      const chooses = !r.signal_id && !checking && state.overview && state.overview.switches && state.overview.switches.autonomy;
+      const where = el("span", "n" + (r.signal_id ? " at-sig" : ""), r.signal_id ? "线索 " + r.signal_id : checking ? "核实结论" : chooses ? "自己挑线索" : "读板子");
       if (r.signal_id) where.title = "派往线索 " + r.signal_id;
+      else if (checking) where.title = "蜂后派这只蜂去核实另一只蜂的结论，它不在线索上工作";
       else if (chooses) where.title = "蜂后给了方向，工蜂自己选一条线索，或者自己开一条";
       line.appendChild(where);
       rows.appendChild(line);

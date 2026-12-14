@@ -62,10 +62,14 @@ type Features struct {
 	// a reason; the queen decides on its next tick and answers in the room.
 	// Without it the bee has no tool to ask with.
 	RequestBees bool `yaml:"requestbees"`
+	// Verification makes the queen send a bee to check a conclusion that no
+	// other bee checked, when the challenge has room for one. Without it
+	// conclusions are checked only by the bees that build on them.
+	Verification bool `yaml:"verification"`
 }
 
 func DefaultFeatures() Features {
-	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true}
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true, Verification: true}
 }
 
 type Config struct {
@@ -219,6 +223,8 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.Autonomy = false
 			case "requestbees":
 				cfg.Features.RequestBees = false
+			case "verification":
+				cfg.Features.Verification = false
 			}
 		}
 	}
