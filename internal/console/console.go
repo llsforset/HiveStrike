@@ -67,6 +67,9 @@ type EngineState interface {
 	QueenState() (paused bool, note string)
 	// Running is the ids of the bees the engine has at work now.
 	Running() []string
+	// Switches is what features the swarm runs with, each by the name
+	// HIVESTRIKE_DISABLE knows and whether it is on.
+	Switches() map[string]bool
 }
 
 // New builds a console over a blackboard. The board is read; nothing is

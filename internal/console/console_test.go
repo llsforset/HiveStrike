@@ -21,6 +21,7 @@ func (fakeState) Counts() (active, done int) { return 2, 5 }
 func (fakeState) Mode() string               { return "local testbed" }
 func (fakeState) QueenState() (bool, string) { return false, "" }
 func (fakeState) Running() []string          { return nil }
+func (fakeState) Switches() map[string]bool  { return map[string]bool{"rtk": true} }
 
 // startConsole serves the console on a loopback port for the test and
 // returns its base URL.

@@ -269,3 +269,49 @@ func deadID(t *testing.T, b *Board, chal string) string {
 	}
 	return deads[0].ID
 }
+
+// The graph of a lead says how it was tried: a card of a lead that three bees
+// were sent at is known from the graph as one that was, and not only from the
+// page of its challenge. The counts are on the card and nothing of what a bee
+// said: words stay on the page of the challenge, behind its own gate.
+func TestTheGraphSaysHowALeadWasTried(t *testing.T) {
+	b, _, ids := openKnowledgeBoard(t)
+	ctx := context.Background()
+	lead := ids[2]
+	for i, approach := range []string{"union injection", "blind injection"} {
+		id, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: lead, BeeID: "bee_b", Approach: approach, StartedAt: time.Now()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := b.CloseAttempt(ctx, id, OutcomeFailed, "the WAF blocks it"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	g, err := b.Graph(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range g.Nodes {
+		if n.ID != node(NodeSignal, lead) {
+			continue
+		}
+		var d struct {
+			Tried *struct {
+				Tries  int  `json:"tries"`
+				Open   int  `json:"open"`
+				Failed int  `json:"failed"`
+				Worked bool `json:"worked"`
+			} `json:"tried"`
+		}
+		if err := json.Unmarshal(n.Detail, &d); err != nil || d.Tried == nil {
+			t.Fatalf("a lead that was tried says so on its card: %v %s", err, n.Detail)
+		}
+		if d.Tried.Tries != 2 || d.Tried.Open != 1 || d.Tried.Failed != 1 || d.Tried.Worked {
+			t.Fatalf("how the lead was tried: %+v", d.Tried)
+		}
+		return
+	}
+	t.Fatalf("the lead %s is a card of the graph", lead)
+}

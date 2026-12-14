@@ -1,0 +1,153 @@
+package bees
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/HiveStrike/internal/config"
+)
+
+// A bee may rebut before it ends. What it disputes is in its final report,
+// and reaches the room as an answer to the message it disputes, under the
+// bee's own name. The bee that wrote the disputed message is handed it
+// before its next step. A rebuttal is not one of the notes a bee is limited
+// to: the limit is there to keep a bee from talking all through its work, and
+// this is its last word.
+
+// postSaid puts one message of another bee in the room of the lead fixture,
+// and returns its id.
+func (f *leadFixture) postSaid(t *testing.T, beeID, kind, body string) string {
+	t.Helper()
+	author := &chatSendTool{board: f.b, challenge: "c1", beeID: beeID, role: "scout"}
+	if out := call(t, author, map[string]any{"kind": kind, "body": body}); !strings.Contains(out, "posted as") {
+		t.Fatalf("the message must be posted, got %q", out)
+	}
+	msgs, _ := f.b.MessagesOf(context.Background(), "c1", 0)
+	return msgs[len(msgs)-1].ID
+}
+
+// A rebuttal in a bee's report reaches the room as an answer to the message
+// it disputes, under the bee's own name, and the bee that wrote that message
+// is handed it first.
+func TestARebuttalInAReportAnswersTheMessageItDisputes(t *testing.T) {
+	f := newLeadFixture(t, func(string) string {
+		return `{"facts":[],"signals":[],"dead_ends":[],"flags":[]}`
+	})
+	ctx := context.Background()
+	disputed := f.postSaid(t, "bee_author", "finding", "The upload form accepts a web shell.")
+	text := `{"facts":[],"signals":[],"dead_ends":[],"flags":[],"rebuttals":[{"to":"` + disputed + `","body":"It does not: the server strips the extension."}]}`
+	f.sr.postRebuttals(ctx, f.ch, "bee_rebutting", "exploit", text)
+	msgs, _ := f.b.MessagesOf(ctx, "c1", 0)
+	if len(msgs) != 2 {
+		t.Fatalf("the rebuttal is a second message of the room: %+v", msgs)
+	}
+	r := msgs[1]
+	if r.Kind != board.MsgReply || r.ReplyTo != disputed || r.AuthorBee != "bee_rebutting" || !strings.Contains(r.Body, "the server strips the extension") {
+		t.Fatalf("the rebuttal answers the disputed message under the rebutting bee's name: %+v", r)
+	}
+	inbox := f.sr.inboxFor("bee_author", "c1")
+	if out := inbox(); !strings.Contains(out, "YOUR MESSAGE") || !strings.Contains(out, "the server strips the extension") {
+		t.Fatalf("the author of the disputed message is handed the rebuttal first, got:\n%s", out)
+	}
+}
+
+// A rebuttal is not one of the notes a bee is limited to: the tool refuses a
+// fifth note, and the bee may still rebut in its report.
+func TestARebuttalIsNotOneOfTheNotesABeeIsLimitedTo(t *testing.T) {
+	said := new(int)
+	f := newLeadFixture(t, func(string) string {
+		return `{"facts":[],"signals":[],"dead_ends":[],"flags":[]}`
+	})
+	disputed := f.postSaid(t, "bee_author", "finding", "The login form has no injection.")
+	talkative := &chatSendTool{board: f.b, challenge: "c1", beeID: "bee_full", role: "exploit", said: said}
+	for i := 0; i < maxNotes; i++ {
+		call(t, talkative, map[string]any{"kind": "note", "body": fmt.Sprintf("Working note %d of the run.", i)})
+	}
+	if out := call(t, talkative, map[string]any{"kind": "finding", "body": "One more finding, past the limit."}); !strings.Contains(out, "already said") {
+		t.Fatalf("a note past the limit is refused, got %q", out)
+	}
+	text := `{"facts":[],"signals":[],"dead_ends":[],"flags":[],"rebuttals":[{"to":"` + disputed + `","body":"It has one in the username field."}]}`
+	f.sr.postRebuttals(context.Background(), f.ch, "bee_full", "exploit", text)
+	msgs, _ := f.b.MessagesOf(context.Background(), "c1", 0)
+	var found bool
+	for _, m := range msgs {
+		if m.Kind == board.MsgReply && m.AuthorBee == "bee_full" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("a bee that used its notes may still rebut in its report: %+v", msgs)
+	}
+}
+
+// A rebuttal that carries a flag is not posted: the room never carries one.
+// Neither is one that names no message of this challenge's room.
+func TestARebuttalCarriesNoFlagAndNamesAMessageOfTheRoom(t *testing.T) {
+	f := newLeadFixture(t, func(string) string {
+		return `{"facts":[],"signals":[],"dead_ends":[],"flags":[]}`
+	})
+	ctx := context.Background()
+	disputed := f.postSaid(t, "bee_author", "finding", "The upload form accepts a web shell.")
+	if _, _, err := f.b.PostMessage(ctx, board.ChatMessage{Channel: board.GlobalChannel, AuthorBee: "bee_far", Kind: board.MsgNote, Body: "a tip for every challenge"}); err != nil {
+		t.Fatal(err)
+	}
+	text := `{"facts":[],"signals":[],"dead_ends":[],"flags":[],"rebuttals":[` +
+		`{"to":"` + disputed + `","body":"wrong, the flag is flag{never_posted_in_a_rebuttal_5c}"},` +
+		`{"to":"msg_made_up","body":"this names no message"},` +
+		`{"to":"","body":"this names nothing"},` +
+		`{"to":"` + disputed + `","body":"wrong, the extension is stripped, tried on upload.php"}]}`
+	f.sr.postRebuttals(ctx, f.ch, "bee_rebutting", "exploit", text)
+	msgs, _ := f.b.MessagesOf(ctx, "c1", 0)
+	if len(msgs) != 2 {
+		t.Fatalf("of four rebuttals one is posted: %+v", msgs)
+	}
+	if msgs[1].Kind != board.MsgReply || !strings.Contains(msgs[1].Body, "the extension is stripped") {
+		t.Fatalf("the one that is posted is the one that names a message of the room and carries no flag: %+v", msgs[1])
+	}
+}
+
+// With the rebuttal switch off a rebuttal in a report is not posted, as it
+// was before.
+func TestWithTheRebuttalSwitchOffARebuttalIsNotPosted(t *testing.T) {
+	f := newLeadFixture(t, func(string) string {
+		return `{"facts":[],"signals":[],"dead_ends":[],"flags":[]}`
+	})
+	features := config.DefaultFeatures()
+	features.Rebuttals = false
+	f.sr.SetFeatures(features)
+	disputed := f.postSaid(t, "bee_author", "finding", "The upload form accepts a web shell.")
+	text := `{"facts":[],"signals":[],"dead_ends":[],"flags":[],"rebuttals":[{"to":"` + disputed + `","body":"It does not."}]}`
+	f.sr.postRebuttals(context.Background(), f.ch, "bee_rebutting", "exploit", text)
+	msgs, _ := f.b.MessagesOf(context.Background(), "c1", 0)
+	if len(msgs) != 1 {
+		t.Fatalf("with the switch off no rebuttal reaches the room: %+v", msgs)
+	}
+}
+
+// How many notes a bee may post is the configuration's to set: a runner told
+// two refuses the third.
+func TestHowManyNotesABeeMayPostIsSettable(t *testing.T) {
+	_, b, _ := roomRunner(t, "")
+	// The room's tool as the runner gives it to a bee.
+	sr := &SwarmRunner{board: b, maxNotes: 2}
+	var send *chatSendTool
+	for _, tool := range sr.sharedTools(board.Challenge{ID: "c1"}, "bee_a", RoleExploit) {
+		if s, ok := tool.(*chatSendTool); ok {
+			send = s
+		}
+	}
+	if send == nil {
+		t.Fatal("the room's tool was not given to the bee")
+	}
+	for i := 0; i < 2; i++ {
+		if out := call(t, send, map[string]any{"kind": "note", "body": fmt.Sprintf("Note number %d.", i)}); !strings.Contains(out, "posted as") {
+			t.Fatalf("note %d must be posted, got %q", i, out)
+		}
+	}
+	if out := call(t, send, map[string]any{"kind": "note", "body": "Note number 2."}); !strings.Contains(out, "already said 2 things") {
+		t.Fatalf("a note past the set limit is refused, got %q", out)
+	}
+}

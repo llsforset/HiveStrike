@@ -426,6 +426,7 @@ func Wire(opts Options) (*App, error) {
 		"http://"+proxy.Addr(), "socks5://"+socks.Addr(), cfg.MaxBeesPerChallenge,
 	)
 	a.spawner.SetFeatures(cfg.Features)
+	a.spawner.SetMaxNotes(cfg.MaxNotes)
 	// On a range where a wrong submission costs score, the capture path is
 	// off unless the YAML chose otherwise: only the flags a bee hands in are
 	// sent there. The log says so, because a run that sends nothing on its

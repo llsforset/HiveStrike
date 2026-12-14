@@ -226,3 +226,35 @@ func TestTokenInFileKnowsWhereTheTokenCameFrom(t *testing.T) {
 		t.Fatalf("a token from the environment is not in the file: token=%q in_file=%v err=%v", cfg.ArenaToken, cfg.TokenInFile, err)
 	}
 }
+
+// How many notes a bee may post in one run is the YAML's to set. Left out, or
+// written below one, it is the default; and the rebuttal switch is named in
+// HIVESTRIKE_DISABLE like the others.
+func TestHowManyNotesABeeMayPostIsReadFromTheYAML(t *testing.T) {
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("max_notes: 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil || cfg.MaxNotes != 2 || !cfg.Features.Rebuttals {
+		t.Fatalf("max_notes is read from the YAML and rebuttals are on: notes=%d rebuttals=%v err=%v", cfg.MaxNotes, cfg.Features.Rebuttals, err)
+	}
+	for _, text := range []string{"max_notes: 0\n", "max_notes: -3\n", ""} {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err = Load(path)
+		if err != nil || cfg.MaxNotes != DefaultMaxNotes {
+			t.Fatalf("%q: the limit falls back to the default, got %d (%v)", text, cfg.MaxNotes, err)
+		}
+	}
+	t.Setenv("HIVESTRIKE_DISABLE", "rebuttals")
+	if err := os.WriteFile(path, []byte("max_notes: 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path)
+	if err != nil || cfg.Features.Rebuttals || !cfg.Features.ClaimOrder {
+		t.Fatalf("rebuttals are switched off by name and the others stay on: %+v %v", cfg.Features, err)
+	}
+}

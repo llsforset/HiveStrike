@@ -91,6 +91,9 @@ type overviewView struct {
 	// CanControl says whether the page can act on the engine. A console over a
 	// board alone can only show, and its page shows no controls.
 	CanControl bool `json:"can_control"`
+	// Switches is what features the swarm runs with, by the name
+	// HIVESTRIKE_DISABLE knows. Empty for a console over a board alone.
+	Switches map[string]bool `json:"switches"`
 }
 
 func (c *Console) apiOverview(w http.ResponseWriter, r *http.Request) {
@@ -144,6 +147,12 @@ func (c *Console) apiOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	v.CanControl = c.operator != nil
+	v.Switches = map[string]bool{}
+	if c.state != nil {
+		for name, on := range c.state.Switches() {
+			v.Switches[name] = on
+		}
+	}
 	writeJSON(w, v)
 }
 
@@ -310,6 +319,24 @@ type signalView struct {
 	At       int64   `json:"at"`
 	// HeldBy is the bee that holds the lease of the lead, if one does.
 	HeldBy string `json:"held_by,omitempty"`
+	// Tries is how the lead was tried. It is left out when it never was.
+	Tries *triesView `json:"tries,omitempty"`
+}
+
+// triesView is how a lead was tried, as the page shows it.
+type triesView struct {
+	// Tries is how many bees were sent at the lead; Open of them are on it now.
+	Tries int `json:"tries"`
+	Open  int `json:"open"`
+	// Failed is how many came to nothing; Worked says whether one got further
+	// along the lead.
+	Failed int  `json:"failed"`
+	Worked bool `json:"worked"`
+	// Ways are the approaches that failed on the lead, which are not sent
+	// again.
+	Ways []string `json:"failed_ways"`
+	// LastSaid is what the bee that ended last said of how it went.
+	LastSaid string `json:"last_said"`
 }
 
 // factView is a fact of the board as the page shows it.
@@ -475,11 +502,23 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 	}
 	for _, s := range sigs {
 		payload, _ := c.quietPayload(s.PayloadJSON)
-		d.Signals = append(d.Signals, signalView{
+		sv := signalView{
 			ID: s.ID, Kind: string(s.Kind), Title: c.quiet(s.Title), Payload: payload,
 			Weight: s.EffectiveWeight, Resolved: s.Resolved, Creator: s.CreatorBee, Artifact: s.EvidenceArtifactID,
 			At: s.CreatedAt.Unix(), HeldBy: holders[s.ID],
-		})
+		}
+		// How the lead was tried, when it was. What was said of how it went
+		// was written by a bee, so a flag is taken out of it.
+		if h, err := c.board.SignalHistory(ctx, s.ID); err != nil {
+			return nil, err
+		} else if h.Tries > 0 {
+			tv := &triesView{Tries: h.Tries, Open: h.Open, Failed: h.Failed, Worked: h.Worked, Ways: []string{}, LastSaid: c.quiet(h.LastNote)}
+			for _, way := range h.FailedApproaches {
+				tv.Ways = append(tv.Ways, c.quiet(way))
+			}
+			sv.Tries = tv
+		}
+		d.Signals = append(d.Signals, sv)
 	}
 	deads, err := c.board.ListDeadEnds(ctx, id)
 	if err != nil {

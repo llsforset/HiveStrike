@@ -1,0 +1,124 @@
+package console
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/llsforset/HiveStrike/internal/board"
+)
+
+// A lead on the page says how it was tried: by how many bees, whether one is
+// on it now, whether one got somewhere, which ways failed on it and what the
+// last bee said of how it went. What was said there was written by bees, so
+// a flag is taken out of it as out of everything else the page shows.
+func TestALeadOnThePageSaysHowItWasTried(t *testing.T) {
+	b := storyBoard(t)
+	ctx := context.Background()
+	// The open lead of the story, and what was tried on it.
+	var open string
+	sigs, err := b.SignalsOf(ctx, "web-01", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sigs {
+		if !s.Resolved {
+			open = s.ID
+		}
+	}
+	if open == "" {
+		t.Fatal("the story has an open lead")
+	}
+	first, err := b.OpenAttempt(ctx, board.Attempt{
+		ChallengeID: "web-01", SignalID: open, BeeID: "web-01_exploit_1", Role: "exploit", Approach: "union injection",
+		StartedAt: time.Unix(1_700_000_020, 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CloseAttempt(ctx, first, board.OutcomeFailed, "the WAF blocks it; the flag flag{never_shown_in_the_console} is no help"); err != nil {
+		t.Fatal(err)
+	}
+	// A second bee is on the lead now, in another way.
+	if _, err := b.OpenAttempt(ctx, board.Attempt{
+		ChallengeID: "web-01", SignalID: open, BeeID: "web-01_exploit_2", Role: "exploit", Approach: "blind injection",
+		StartedAt: time.Unix(1_700_000_030, 0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	base := startConsole(t, b)
+	resp, body := get(t, base+"/api/challenges/web-01")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	if strings.Contains(body, "flag{never_shown_in_the_console}") {
+		t.Fatalf("a flag in what a bee said of a lead must not leave the engine: %s", body)
+	}
+	var d struct {
+		Signals []struct {
+			ID       string `json:"id"`
+			Resolved bool   `json:"resolved"`
+			Tries    *struct {
+				Tries    int      `json:"tries"`
+				Open     int      `json:"open"`
+				Failed   int      `json:"failed"`
+				Worked   bool     `json:"worked"`
+				Ways     []string `json:"failed_ways"`
+				LastSaid string   `json:"last_said"`
+			} `json:"tries"`
+		} `json:"signals"`
+	}
+	if err := json.Unmarshal([]byte(body), &d); err != nil {
+		t.Fatalf("the detail must be JSON: %v", err)
+	}
+	for _, s := range d.Signals {
+		if s.ID != open {
+			continue
+		}
+		if s.Tries == nil {
+			t.Fatalf("a lead that was tried says how on the page: %s", body)
+		}
+		if s.Tries.Tries != 2 || s.Tries.Open != 1 || s.Tries.Failed != 1 || s.Tries.Worked || len(s.Tries.Ways) != 1 || s.Tries.Ways[0] != "union injection" {
+			t.Fatalf("how the lead was tried: %+v", s.Tries)
+		}
+		if !strings.Contains(s.Tries.LastSaid, "the WAF blocks it") || !strings.Contains(s.Tries.LastSaid, "[flag]") {
+			t.Fatalf("what the last bee said reaches the page with the flag taken out: %q", s.Tries.LastSaid)
+		}
+		return
+	}
+	t.Fatalf("the open lead %s is on the page", open)
+}
+
+// The page shows the switches of the swarm as the engine has them, each by the
+// name HIVESTRIKE_DISABLE knows, so that an operator sees which are on in the
+// run they are looking at.
+func TestTheOverviewShowsTheSwitchesOfTheSwarm(t *testing.T) {
+	c := New(storyBoard(t), switchState{on: map[string]bool{"boardread": true, "claimorder": true, "rebuttals": false}})
+	_, body := get(t, startConsoleWith(t, c)+"/api/overview")
+	var v struct {
+		Switches map[string]bool `json:"switches"`
+	}
+	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		t.Fatalf("the overview must be JSON: %v %s", err, body)
+	}
+	if len(v.Switches) != 3 || !v.Switches["boardread"] || !v.Switches["claimorder"] || v.Switches["rebuttals"] {
+		t.Fatalf("the overview says which switches are on: %v %s", v.Switches, body)
+	}
+	// A console over a board alone knows no switches: it says none, and the
+	// list is there for a page to read.
+	_, body = get(t, startConsoleWith(t, New(storyBoard(t), nil))+"/api/overview")
+	if !strings.Contains(body, `"switches":{}`) {
+		t.Fatalf("a console over a board alone shows no switches: %s", body)
+	}
+}
+
+// switchState is an engine whose switches the test sets.
+type switchState struct {
+	fakeState
+	on map[string]bool
+}
+
+func (s switchState) Switches() map[string]bool { return s.on }

@@ -261,6 +261,9 @@ window.makeDetailPages = function (k) {
       const words = el("div");
       words.appendChild(el("div", "r-title", r.title || r.fingerprint || r.id));
       words.appendChild(el("div", "r-sub", r.summary || r.reason || payloadLine(r.payload)));
+      // 这条线索被试过的情况：几次、几只在上面、哪些做法失败过、上一只蜂说了什么。
+      // 都是蜂写下的字，只经 textContent 放进来。
+      if (kind === "signal" && r.tries) words.appendChild(triesLine(r.tries));
       row.appendChild(words);
       const side = el("div", "r-side");
       if (kind === "signal" && r.held_by) side.appendChild(el("span", "holder", "由 " + ROLE[r.held_by.split("_")[1]] + " 持有"));
@@ -271,6 +274,20 @@ window.makeDetailPages = function (k) {
     }
     card.appendChild(box);
     root.appendChild(card);
+  }
+
+  // 一条线索被试过的情况，排成一行。没说过的部分不占位置。
+  function triesLine(t) {
+    const parts = [];
+    let head = "试过 " + t.tries + " 次";
+    if (t.open > 0) head += "，" + t.open + " 只在上面";
+    parts.push(head + (t.worked ? "，有一条走通了" : ""));
+    if (t.failed_ways && t.failed_ways.length) parts.push("失败过的做法：" + t.failed_ways.join("；"));
+    if (t.last_said) parts.push("上一只蜂说：" + t.last_said);
+    // 一行放不下时行尾省略，全文放在悬停提示里，同样是文字。
+    const line = el("div", "r-sub r-tries", parts.join(" · "));
+    line.title = parts.join(" · ");
+    return line;
   }
 
   // 一条线索的 payload 是给工蜂读的数据，页面上只排成一行：字段和值。值是一个

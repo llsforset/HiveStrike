@@ -29,3 +29,14 @@ func (s consoleState) QueenState() (paused bool, note string) {
 func (s consoleState) Running() []string { return s.app.Runner().RunningBeeIDs() }
 
 var _ console.EngineState = consoleState{}
+
+// Switches is what features the swarm runs with, by the name
+// HIVESTRIKE_DISABLE knows. A switch that was switched off at start-up is
+// off for the whole run.
+func (s consoleState) Switches() map[string]bool {
+	f := s.app.Runner().Features()
+	return map[string]bool{
+		"rtk": f.RTK, "observer": f.Observer, "fastpath": f.FastPath, "deadends": f.DeadEnds, "arsenal": f.Arsenal,
+		"boardread": f.BoardRead, "claimorder": f.ClaimOrder, "rebuttals": f.Rebuttals,
+	}
+}

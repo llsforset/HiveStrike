@@ -69,8 +69,32 @@ func rehearseOnRange(t *testing.T, rng *rehearsalTSecBench, change func(*config.
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
-	// Give the coordinator a moment to close what it released, then stop.
-	time.Sleep(time.Second)
+	// The range says a challenge is complete the moment it takes its last
+	// flag; the board is written a moment later, by the same call. The run is
+	// stopped when the board says so too: a report is made from the board, and
+	// one made in between counts a challenge it has solved.
+	settled := time.Now().Add(10 * time.Second)
+	for {
+		chals, _ := app.Board().ListChallenges(context.Background())
+		solved, states := 0, []string{}
+		for _, c := range chals {
+			states = append(states, c.ID+":"+string(c.Status))
+			if c.Status == board.StatusSolved {
+				solved++
+			}
+		}
+		if solved == total {
+			break
+		}
+		if time.Now().After(settled) {
+			t.Fatalf("the range completed every challenge, but the board counts %d of %d solved 10s later: %s", solved, total, strings.Join(states, " "))
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("the run ended on its own before the board knew every challenge was solved: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 	res := &rehearsal{app: app, chals: map[string]board.Challenge{}, facts: map[string][]board.Fact{}, plans: map[string]*queen.PlanWithRoles{}}
 	chals, _ := app.Board().ListChallenges(context.Background())
 	for _, c := range chals {

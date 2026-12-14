@@ -41,9 +41,11 @@ window.makeGraphPage = function (k) {
       case "fact":
         return { kind: "事实 · " + (FACT_KIND[d.kind] || d.kind || "其他"),
                  sub: flat(d.summary, 200) + (when ? "  ·  " + when : ""), tip: (d.summary || "") + "\n证据原件 " + (d.artifact || "无") };
-      case "signal":
+      case "signal": {
+        const tried = d.tried ? "  ·  " + triedText(d.tried) : "";
         return { kind: "线索 · " + (SIG_KIND[d.kind] || d.kind || "其他"),
-                 sub: (d.creator ? "由 " + shortBee(d.creator) + " 写下" : "") + (when ? "  ·  " + when : ""), tip: n.label + "\n证据原件 " + (d.artifact || "无") };
+                 sub: (d.creator ? "由 " + shortBee(d.creator) + " 写下" : "") + (when ? "  ·  " + when : "") + tried, tip: n.label + "\n证据原件 " + (d.artifact || "无") + (tried ? "\n" + triedText(d.tried) : "") };
+      }
       case "dead":
         return { kind: "✕ 死路", sub: flat(d.summary, 200), tip: d.summary || "" };
       case "flag":
@@ -52,6 +54,15 @@ window.makeGraphPage = function (k) {
         return { kind: "讨论 · " + (MSG_KIND[d.kind] || d.kind || ""), sub: flat(d.body, 200), tip: (d.author || "") + "：" + (d.body || "") };
     }
     return { kind: NODE[n.kind] || n.kind, sub: "", tip: "" };
+  }
+
+  // 一条线索被试过几次，说成一句。都是引擎自己的计数，没有蜂写下的字。
+  function triedText(t) {
+    const parts = ["试过 " + t.tries + " 次"];
+    if (t.open) parts.push(t.open + " 只在上面");
+    if (t.failed) parts.push(t.failed + " 次没成");
+    if (t.worked) parts.push("有一条走通了");
+    return parts.join("，");
   }
 
   // ------------------------------------------------------------ 布局
@@ -309,6 +320,7 @@ window.makeGraphPage = function (k) {
       row("证据原件", d.artifact);
       row("写下的蜂", d.creator);
       if (n.kind === "signal") row("线索种类", SIG_KIND[d.kind] || d.kind);
+      if (n.kind === "signal" && d.tried) row("被试过", triedText(d.tried));
     }
     if (n.kind === "dead") {
       panel.appendChild(el("p", "panel-text", d.summary || ""));

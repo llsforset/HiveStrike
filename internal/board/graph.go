@@ -230,9 +230,14 @@ func (b *Board) Graph(ctx context.Context) (*Graph, error) {
 		at := when(r.chal, artifactOr(r.artifact, artifactNS, r.created*1e9))
 		add(NodeFact, r.id, r.chal, r.label, at, graphRecordDetail{Kind: r.kind, Summary: r.summary, Artifact: r.artifact, Creator: r.creator})
 	}
+	// How each lead was tried, read once for every lead.
+	tried, err := b.triedOf(ctx)
+	if err != nil {
+		return nil, err
+	}
 	for _, r := range signals {
 		at := when(r.chal, artifactOr(r.artifact, artifactNS, r.created*1e9))
-		add(NodeSignal, r.id, r.chal, r.label, at, graphRecordDetail{Kind: r.kind, Artifact: r.artifact, Creator: r.creator})
+		add(NodeSignal, r.id, r.chal, r.label, at, graphRecordDetail{Kind: r.kind, Artifact: r.artifact, Creator: r.creator, Tried: tried[r.id]})
 	}
 	for _, r := range deads {
 		add(NodeDead, r.id, r.chal, r.label, when(r.chal, r.created*1e9), graphRecordDetail{Summary: r.summary, Creator: r.creator})
@@ -466,6 +471,51 @@ type graphRecordDetail struct {
 	Summary  string `json:"summary,omitempty"`
 	Artifact string `json:"artifact,omitempty"`
 	Creator  string `json:"creator,omitempty"`
+	// Tried says how a lead was tried, when it was: counts and nothing of
+	// what a bee said, which stays on the page of the challenge.
+	Tried *graphTried `json:"tried,omitempty"`
+}
+
+// graphTried is how a lead was tried, as the graph of the board tells it.
+type graphTried struct {
+	Tries  int  `json:"tries"`
+	Open   int  `json:"open"`
+	Failed int  `json:"failed"`
+	Worked bool `json:"worked"`
+}
+
+// triedOf is how each lead of the board was tried, by signal id. A lead that
+// was never tried is not in it. The rows are one per outcome of a lead, so
+// each count is added to what the lead already has.
+func (b *Board) triedOf(ctx context.Context) (map[string]*graphTried, error) {
+	rows, err := b.db.QueryContext(ctx, `SELECT signal_id, outcome, COUNT(*) FROM signal_attempts GROUP BY signal_id, outcome`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]*graphTried{}
+	for rows.Next() {
+		var signal, outcome string
+		var n int
+		if err := rows.Scan(&signal, &outcome, &n); err != nil {
+			return nil, err
+		}
+		t := out[signal]
+		if t == nil {
+			t = &graphTried{}
+			out[signal] = t
+		}
+		t.Tries += n
+		switch outcome {
+		case OutcomeOpen:
+			t.Open += n
+		case OutcomeFailed:
+			t.Failed += n
+		case OutcomeProgress:
+			t.Worked = true
+		}
+	}
+	return out, rows.Err()
 }
 
 // graphChatDetail is what the card of a message carries.

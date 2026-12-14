@@ -18,6 +18,7 @@ func TestARehearsalSolvesEveryChallengeWithTheSwitchesOfTheProposalOnAndOff(t *t
 		{"off", func(c *config.Config) {
 			c.Features.BoardRead = false
 			c.Features.ClaimOrder = false
+			c.Features.Rebuttals = false
 		}},
 	}
 	for _, c := range cases {

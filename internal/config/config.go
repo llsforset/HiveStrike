@@ -49,10 +49,13 @@ type Features struct {
 	// way that failed on a lead is named in the bee's mission, not to be sent
 	// again. Without it the leads are taken by pheromone alone.
 	ClaimOrder bool `yaml:"claimorder"`
+	// Rebuttals lets a bee rebut, in its final report, what another bee said
+	// in the room. Without it the rebuttals of a report are not posted.
+	Rebuttals bool `yaml:"rebuttals"`
 }
 
 func DefaultFeatures() Features {
-	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true}
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true}
 }
 
 type Config struct {
@@ -93,17 +96,20 @@ type Config struct {
 	Manual    ManualSettings    `yaml:"manual"`
 	// TokenInFile says a token was read from the YAML and not from the
 	// environment. The file then holds a secret, and who can read it matters.
-	TokenInFile             bool           `yaml:"-"`
-	LLMGatewayURL           string         `yaml:"llm_gateway_url"`
-	ProxyListenAddr         string         `yaml:"proxy_listen_addr"`
-	MaxConcurrentChallenges int            `yaml:"max_concurrent_challenges"`
-	MaxBeesPerChallenge     int            `yaml:"max_bees_per_challenge"`
-	ReasonTokenBudgetRatio  float64        `yaml:"reason_token_budget_ratio"`
-	DailyRunDuration        time.Duration  `yaml:"daily_run_duration"`
-	FlagRegex               string         `yaml:"flag_regex"`
-	MaxScoutConcurrency     int            `yaml:"max_scout_concurrency"`
-	Features                Features       `yaml:"features"`
-	Models                  []ModelProfile `yaml:"models"`
+	TokenInFile             bool          `yaml:"-"`
+	LLMGatewayURL           string        `yaml:"llm_gateway_url"`
+	ProxyListenAddr         string        `yaml:"proxy_listen_addr"`
+	MaxConcurrentChallenges int           `yaml:"max_concurrent_challenges"`
+	MaxBeesPerChallenge     int           `yaml:"max_bees_per_challenge"`
+	ReasonTokenBudgetRatio  float64       `yaml:"reason_token_budget_ratio"`
+	DailyRunDuration        time.Duration `yaml:"daily_run_duration"`
+	FlagRegex               string        `yaml:"flag_regex"`
+	MaxScoutConcurrency     int           `yaml:"max_scout_concurrency"`
+	Features                Features      `yaml:"features"`
+	// MaxNotes is how many findings and notes a bee may post in the rooms in
+	// one run. A help request, an answer and a rebuttal are not counted.
+	MaxNotes int            `yaml:"max_notes"`
+	Models   []ModelProfile `yaml:"models"`
 }
 
 // Load reads the YAML at yamlPath, or only the defaults when it is empty, and
@@ -197,11 +203,16 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.BoardRead = false
 			case "claimorder":
 				cfg.Features.ClaimOrder = false
+			case "rebuttals":
+				cfg.Features.Rebuttals = false
 			}
 		}
 	}
 	if cfg.MaxScoutConcurrency < 1 {
 		cfg.MaxScoutConcurrency = 6
+	}
+	if cfg.MaxNotes < 1 {
+		cfg.MaxNotes = DefaultMaxNotes
 	}
 	if cfg.BeeUser == "" {
 		cfg.BeeUser = "bee"

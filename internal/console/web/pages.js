@@ -313,6 +313,14 @@ window.makeBasePages = function (k) {
     row("工蜂", o ? o.bees_active + " 只在飞，已结束 " + o.bees_done + " 只" : "—");
     row("token", o ? num(o.tokens) + "（推理档 " + num(o.tokens_by_tier.reason) + " · 代码档 " + num(o.tokens_by_tier.code) + " · 快速档 " + num(o.tokens_by_tier.fast) + "）" : "—");
     row("这一页", o && o.can_control ? "可以操作引擎：暂停蜂后、发提示、重新派蜂" : "只能查看");
+    // 蜂群带着哪些开关在跑。名字和 HIVESTRIKE_DISABLE 里的一样，关着的写明。
+    const switches = o && o.switches ? Object.keys(o.switches) : [];
+    if (switches.length) {
+      switches.sort();
+      const on = switches.filter((k) => o.switches[k]);
+      const off = switches.filter((k) => !o.switches[k]);
+      row("开关", (on.length ? "开：" + on.join("、") : "没有开着的") + (off.length ? "；关：" + off.join("、") : ""));
+    }
     rangePage.intoSettings(dl, row);
     readCard.appendChild(dl);
     root.appendChild(readCard);

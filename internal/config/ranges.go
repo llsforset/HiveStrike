@@ -38,6 +38,11 @@ const DefaultTaskDeadline = 6 * time.Hour
 // their own. Five minutes is far beyond any healthy tick.
 const DefaultStuckAfter = 5 * time.Minute
 
+// DefaultMaxNotes is how many findings and notes a bee may post in the rooms
+// in one run, unless the YAML says otherwise. A help request, an answer and a
+// rebuttal are not counted.
+const DefaultMaxNotes = 4
+
 // DefaultFlagRegex is the shape of a flag where nothing else is said. The
 // TSecBench document does not say what its flags look like; a run on that
 // range is told to confirm the shape until one is chosen.

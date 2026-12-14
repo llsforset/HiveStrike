@@ -230,7 +230,10 @@ type SwarmRunner struct {
 	features   config.Features
 	maxBees    int
 	autoSubmit bool
-	logf       func(format string, args ...any)
+	// maxNotes is how many findings and notes a bee may post in one run; 0 is
+	// the default.
+	maxNotes int
+	logf     func(format string, args ...any)
 
 	// flagsOutstanding says, for a challenge, whether it still holds flags
 	// that were not captured. Nil means the range has one flag per
@@ -293,6 +296,13 @@ func NewSwarmRunner(b *board.Board, router *llm.Router, filter *rtk.Filter, obs 
 }
 
 func (sr *SwarmRunner) SetFeatures(f config.Features) { sr.features = f }
+
+// Features is what the swarm runs with, as it was told.
+func (sr *SwarmRunner) Features() config.Features { return sr.features }
+
+// SetMaxNotes says how many findings and notes a bee may post in the rooms in
+// one run. A help request, an answer and a rebuttal are not counted.
+func (sr *SwarmRunner) SetMaxNotes(n int) { sr.maxNotes = n }
 
 // SetLogf redirects the bee life cycle lines.
 func (sr *SwarmRunner) SetLogf(fn func(format string, args ...any)) {
@@ -1083,6 +1093,11 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		if flag != "" {
 			sr.markSolved(ch, beeID, flag, proven, stepsOf(sess, 12))
 		}
+	}
+	// What the bee disputes of what was said in the room is in its report too,
+	// and is posted as its last word, whatever else the report put on the board.
+	if runErr == nil && res.FinalText != "" {
+		sr.postRebuttals(context.Background(), ch, beeID, string(role), res.FinalText)
 	}
 	elapsed := time.Since(started)
 	sr.logf("[bee] end chal=%s bee=%s role=%s turns=%d reason=%s nudges=%d tokens=%d elapsed=%s solved=%v err=%v",
