@@ -68,12 +68,20 @@ type Config struct {
 	// TaskDeadline is how long a scoring task lasts. It bounds the time a
 	// challenge may take, so that a hosted run reaches every challenge.
 	TaskDeadline time.Duration `yaml:"task_deadline"`
+	// StuckAfter is how long one tick of the engine may take before the
+	// engine is given up and the process ended, so that the watchdog
+	// restarts it. Zero (written as 0s) or a negative value switches the
+	// watch off; left out, it is five minutes.
+	StuckAfter time.Duration `yaml:"stuck_after"`
 	// BenchmarkBaseURL and BenchmarkToken are what the TSecBench platform
 	// issued for a scoring task, under the names it issued them in.
-	BenchmarkBaseURL string            `yaml:"benchmark_base_url"`
-	BenchmarkToken   string            `yaml:"benchmark_token"`
-	TSecBench        TSecBenchSettings `yaml:"tsecbench"`
-	Manual           ManualSettings    `yaml:"manual"`
+	BenchmarkBaseURL string `yaml:"benchmark_base_url"`
+	BenchmarkToken   string `yaml:"benchmark_token"`
+	// BeeLimits is what one command of the model may take (memory,
+	// processes, file size, processor time); see BeeLimitSettings.
+	BeeLimits BeeLimitSettings  `yaml:"bee_limits"`
+	TSecBench TSecBenchSettings `yaml:"tsecbench"`
+	Manual    ManualSettings    `yaml:"manual"`
 	// TokenInFile says a token was read from the YAML and not from the
 	// environment. The file then holds a secret, and who can read it matters.
 	TokenInFile             bool           `yaml:"-"`
@@ -101,6 +109,8 @@ func Load(yamlPath string) (*Config, error) {
 		ReasonTokenBudgetRatio:  0.25,
 		DailyRunDuration:        8 * time.Hour,
 		TaskDeadline:            DefaultTaskDeadline,
+		StuckAfter:              DefaultStuckAfter,
+		BeeLimits:               DefaultBeeLimits(),
 		TSecBench:               TSecBenchSettings{Hints: HintsLastResort, ResetsPerChallenge: 2},
 		FlagRegex:               DefaultFlagRegex,
 		MaxScoutConcurrency:     6,

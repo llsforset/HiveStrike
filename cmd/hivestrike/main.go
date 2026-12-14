@@ -46,6 +46,7 @@ func main() {
 	mode := flag.String("mode", "ctf", "ctf: no listener (a competition run); ui: serve the management page")
 	uiListen := flag.String("ui-listen", "127.0.0.1:8080", "port of the management page in -mode ui (the interface is always the loopback one)")
 	target := flag.String("target", "", "which range to fight: tsecbench, alictf, manual or local (default: target from the YAML)")
+	stuck := flag.Duration("stuck", 0, "give the engine up when one tick takes this long (default: stuck_after from the YAML, 5m)")
 	flag.Parse()
 	if *mode != "ctf" && *mode != "ui" {
 		log.Printf("hivestrike: -mode must be ctf or ui, not %q", *mode)
@@ -106,7 +107,7 @@ func main() {
 	engine, err := app.Wire(app.Options{
 		Config: cfg, ConfigPath: *cfgPath, CatalogPath: *catalogPath,
 		Local: *local, Scripted: *scripted, TickInterval: *tick, ReportPath: *reportPath, UntilSolved: *untilSolved,
-		Console: *mode == "ui", ConsoleAddr: *uiListen,
+		Console: *mode == "ui", ConsoleAddr: *uiListen, StuckAfter: *stuck,
 		Logf: log.Printf,
 	})
 	if err != nil {

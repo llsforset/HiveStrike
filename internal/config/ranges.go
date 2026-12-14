@@ -32,6 +32,12 @@ var KnownTargets = []string{TargetTSecBench, TargetAliCTF, TargetManual, TargetL
 // otherwise. The TSecBench platform gives a task six hours.
 const DefaultTaskDeadline = 6 * time.Hour
 
+// DefaultStuckAfter is how long one tick may take before the engine is given
+// up, unless the YAML says otherwise. A healthy tick is short: it reads the
+// board and asks the range, whose calls are each bounded by a timeout of
+// their own. Five minutes is far beyond any healthy tick.
+const DefaultStuckAfter = 5 * time.Minute
+
 // DefaultFlagRegex is the shape of a flag where nothing else is said. The
 // TSecBench document does not say what its flags look like; a run on that
 // range is told to confirm the shape until one is chosen.
@@ -85,6 +91,11 @@ func (c *Config) validateRange() error {
 	}
 	if c.TaskDeadline < 0 {
 		problems = append(problems, "task_deadline must not be negative")
+	}
+	// stuck_after is not checked here: zero and a negative value switch the
+	// watch off, which is the operator's choice and not a mistake to refuse.
+	if err := c.BeeLimits.validate(); err != nil {
+		problems = append(problems, err.Error())
 	}
 	switch c.TSecBench.Hints {
 	case "", HintsNever, HintsLastResort:

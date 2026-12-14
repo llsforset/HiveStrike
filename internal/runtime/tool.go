@@ -88,7 +88,7 @@ func (b *BashTool) Execute(ctx context.Context, argsJSON string) (string, error)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	argv := ExecWrap([]string{"/bin/bash", "-c", in.Command})
+	argv := ExecWrapCommand([]string{"/bin/bash", "-c", in.Command})
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = b.workDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -173,6 +173,11 @@ func ScopedEnv(home, proxyURL, socksURL string) []string {
 	// Loopback bypasses the egress proxy: it is where tunnels and local listeners
 	// live, and it cannot leave the container.
 	env = append(env, "NO_PROXY=localhost,127.0.0.1,::1", "no_proxy=localhost,127.0.0.1,::1")
+	// The mark of the run tells the next engine which processes this one
+	// left behind.
+	if id := runMarkValue(); id != "" {
+		env = append(env, ChildEnvMark+"="+id)
+	}
 	return env
 }
 

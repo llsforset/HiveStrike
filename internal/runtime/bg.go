@@ -126,7 +126,7 @@ func (b *bgStart) Execute(ctx context.Context, args string) (string, error) {
 	if err := firewall.CheckCommand(in.Command, b.r.scope); err != nil {
 		return err.Error(), nil
 	}
-	argv := ExecWrap([]string{"/bin/bash", "-c", in.Command})
+	argv := ExecWrapCommand([]string{"/bin/bash", "-c", in.Command})
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = b.r.dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

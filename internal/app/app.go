@@ -67,7 +67,17 @@ type Options struct {
 	// Range is a range built by the caller, in place of the one the
 	// configuration names. It is for a test that brings its own.
 	Range arena.Range
-	Logf  func(format string, args ...any)
+	// StuckAfter overrides stuck_after from the configuration: how long one
+	// tick may take before the engine is given up. Negative switches the
+	// watch off; zero is the configuration's.
+	StuckAfter time.Duration
+	// Exit ends the process when the engine is found hung. Nil is os.Exit;
+	// a test hands something that does not end it.
+	Exit func(code int)
+	// ProcRoot is where the process table is read when the children of an
+	// earlier run are looked for. Empty is /proc; a test brings its own.
+	ProcRoot string
+	Logf     func(format string, args ...any)
 }
 
 const (
@@ -186,10 +196,49 @@ func Wire(opts Options) (*App, error) {
 		logf("[hivestrike] WARNING: %s", w)
 	}
 
+	// The children of an earlier run are ended before this one starts any:
+	// an engine that was restarted after a hang, or killed outright, leaves its
+	// bash tools, its background listeners and its MCP servers running, each in
+	// a process group of its own and none of them stopped by anybody. Every
+	// child carries the mark of the run that started it; the ones that carry
+	// another mark are ended here.
+	runID := fmt.Sprintf("%d-%d", a.start.Unix(), os.Getpid())
+	runtime.MarkRun(runID)
+	ended, err := runtime.KillLeftovers(opts.ProcRoot, runID)
+	if err != nil {
+		logf("[hivestrike] children of an earlier run were not looked for: %v", err)
+	} else if ended > 0 {
+		logf("[hivestrike] ended %d processes left by an earlier run", ended)
+	}
 	// Model-driven subprocesses drop to the bee user before anything is built
 	// on top of them: the command guard relaxes only when the drop really works.
 	runtime.InitExecDrop(cfg.BeeUser, nil)
 	firewall.SetCredentialIsolation(runtime.DropActive())
+
+	// Every command the model steers is started under limits, so that one bad
+	// command ends by itself and not the engine with it. The count of
+	// processes is a limit on a user and not on a command: it is set only
+	// where the bees have a user of their own. Where they share the engine's,
+	// it would take in every other process of that user, the engine's own
+	// included, and no command could be started at all.
+	// A configuration built without the defaults (a test, a library caller)
+	// names nothing: it gets what the YAML would have given it.
+	cfgLimits := cfg.BeeLimits
+	if cfgLimits.IsZero() {
+		cfgLimits = config.DefaultBeeLimits()
+	}
+	limits := runtime.Limits{
+		MemoryKB: cfgLimits.MemoryMB << 10,
+		FileKB:   cfgLimits.FileMB << 10,
+		CPUSec:   cfgLimits.CPUSec,
+	}
+	if runtime.DropActive() {
+		limits.Processes = cfgLimits.Processes
+		logf("[hivestrike] a command of the bees may take: %s", limits)
+	} else {
+		logf("[hivestrike] a command of the bees may take: %s; no limit on the count of processes, the bees share the engine's user", limits)
+	}
+	runtime.SetLimits(limits)
 
 	for _, dir := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "artifacts"), filepath.Join(cfg.DataDir, "workspaces")} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -980,13 +1029,26 @@ func (a *App) Run(ctx context.Context) error {
 		interval = a.cfg.TickInterval
 	}
 
+	// The engine watches its own work from a goroutine of its own: the loop
+	// that would notice a hang is the one that is hung. It watches from the
+	// first sync, which can hang like any tick.
+	stuckAfter := a.opts.StuckAfter
+	if stuckAfter == 0 {
+		stuckAfter = a.cfg.StuckAfter
+	}
+	var watch tickWatch
+	go a.watchTicks(runCtx, &watch, stuckAfter)
+
 	// The first sync happens before the first tick, so the very first decision
 	// already sees the challenge list.
 	a.mu.Lock()
 	a.lastSync = time.Now()
 	a.lastSummary = time.Now()
 	a.mu.Unlock()
-	if err := a.SyncChallenges(runCtx); err != nil {
+	watch.begin(time.Now())
+	firstSyncErr := a.SyncChallenges(runCtx)
+	watch.end()
+	if err := firstSyncErr; err != nil {
 		a.logf("[arena] first sync failed, retrying every %s: %v", a.cfg.ArenaSyncInterval, err)
 	}
 
@@ -997,7 +1059,10 @@ func (a *App) Run(ctx context.Context) error {
 		now := time.Now()
 		delta := now.Sub(last)
 		last = now
-		if err := a.Tick(runCtx, now, delta); err != nil {
+		watch.begin(now)
+		err := a.Tick(runCtx, now, delta)
+		watch.end()
+		if err != nil {
 			a.logf("[queen] tick error: %v", err)
 		}
 		if a.opts.UntilSolved && a.allSolved(runCtx) {
@@ -1081,7 +1146,13 @@ func (a *App) close() {
 	if closed {
 		return
 	}
-	a.spawner.CancelAll()
+	// This also runs when the engine could not be built: whatever made Wire
+	// fail calls it with the rest still missing. A part that was never built
+	// has nothing to close, and nothing here may fail, or the reason Wire
+	// failed is lost behind a panic.
+	if a.spawner != nil {
+		a.spawner.CancelAll()
+	}
 	close(a.guardStop)
 	a.guardWG.Wait()
 	a.mu.Lock()
