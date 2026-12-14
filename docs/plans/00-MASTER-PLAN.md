@@ -364,3 +364,33 @@ const (
 - 页面：总览、题目、线索图、讨论室、日志、运行设置；题目详情里有线索图、工蜂（每一次工具调用和它的回合号，被围栏拒收的标 `✕ 被围栏拒收`，没跑完被取消的标 `■ 没有跑完，被取消`）、记录、讨论室、计划（分工，标明是「模型制定」还是「规则制定」；以及记录之间的关系）。中文界面，深浅色可跟随系统或手动选。
 - **窄屏（900px 及以下）**：版式只有一列，内容占满整行；两栏的版式并成一栏，线索图右侧的详情卡挪到图的下面。侧栏平时不占位置，点左上角的按钮才展开成一层浮在内容上，后面垫一层遮罩：点遮罩只收起浮层，不会点到遮罩下面的按钮；选了一页也收起。宽屏的按钮照旧是收起/展开成图标条。
 - **蜂后定计划后每条线索各派一只蜂，同一面 Flag 更容易被两只蜂同时拿到。** 引擎的 Flag 账本只把其中一次交给平台，另一次在引擎内部被拒（日志 `[flag] refused … reason="arena rejected flag"`），不会多提交一次。脚本彩排里每次运行有 0 到 3 条这样的日志，报告里仍是「7 面被接受、0 面被拒」。
+
+### 6.10 2026-12-12 实现增补：靶场层——一个引擎，多个靶场（落地时新增，均有测试）
+
+整体架构不变。此前引擎只认一个平台（`arena.Client`）；现在引擎（蜂后、工蜂、黑板、围栏）写一次，靶场之间的差别都在 `Range` 后面。新接一个靶场是写一个实现它的包，再在 `app.Wire` 里加一行。
+
+**靶场接口**（`internal/arena/range.go`）
+
+- `Range` 是靶场交给引擎的东西：`List`（题目和进度，靶场说了算）、`StartChallenge` / `StopChallenge`（都是幂等的）、`Submit`（交一面 Flag，回答 `Verdict`）、`UnlockHint`、`PollOperatorMessages`、`Capabilities()`。没有对应端点的靶场对后两个回答 `ErrUnsupported`。
+- `Verdict.Code` 取 `accepted` / `refused` / `duplicate` / `retry`。`refused` 是靶场对这面 Flag 的裁决，账本记下后**永不再发**（错交被当作扣分）；`duplicate` 等同于 `accepted`（靶场已经收过这面 Flag，题目不能因为自己的 Flag 交了两次而留着）；`retry` 是靶场没有给出回答，Flag 留在账本上等下一次。
+- `Capabilities` 说明靶场有什么：`HasLifecycle`（靶标要启动和关闭）、`MultiFlag`（一题多 Flag，是否完成由靶场说）、`HasHints`、`HasMessages`、`MaxStarted`（同时运行的靶标上限）、`Timed`（计分任务有截止时间）。没有生命周期的靶场，列表里带着地址，引擎从不启动或关闭任何东西。
+- 另有两个可选接口：`Hinted`（`HintCost` 说一面提示扣多少分，**不取**提示）和 `Penalises`（`WrongSubmissionsCost` 说错交是否扣分）。实现了 `Penalises` 的靶场，协调器不会一看到 Flag 就提交。
+- 靶场用五个错误说明回答的性质：`ErrUnsupported`（没有这个端点）、`ErrRangeDown`（没打通，或者超时、5xx、503 `resource_unavailable`——这不是对所问之事的裁决，可以再试）、`ErrTaskOver`（计分任务已结束，之后每次调用都是 `invalid_state`）、`ErrNoTask`（靶场不认识这个任务：令牌缺失或错误，`-check` 据此拒绝）、`ErrQueueFull`（靶场的靶标位已满，等有位置再试）。
+- `ChallengeInfo` 是靶场对一道题所知道的：标识和进度。它**不携带**引擎自己的列（状态、赛道、时钟）。其中的 `Difficulty` 是靶场自己的评级（`easy` / `medium` / `hard`），作为题目在黑板上的**起始**难度，见 6.11；工蜂后来查明的从不被它覆盖。TSecBench 的 HTTP 客户端不从平台的回答里解码难度（有测试守着），它的题目在没有蜂定级之前是未定级的。
+
+**协调器**（`internal/arena/coordinator.go`）
+
+- 协调器坐在引擎和会启动靶标的靶场之间，**只有它**发出靶场的生命周期调用，所以引擎里没有两个部件会把同一个靶标启动两次，也不会让运行中的靶标多于靶场允许的数目。
+- `Sync` 读靶场的列表并纠正协调器对「什么在运行」的认识。列表是靶场说了算的：重启后的进程靠它找回自己留下的靶标而不再多启动，一次丢了回答的启动也靠它被发现。列表经 `store` 落到黑板上：只写元数据（`UpsertChallenge` 的语义），运行时的列不碰，没变的题不写、不升版本号。新题的靶场评级在这里成为它的起始难度（`rangeDifficulty`）。
+- `EnsureStarted` 回答一道题的靶标地址，没在运行就先启动。靶场所有位置都占着时回答 `ErrQueueFull`，题目等着；协调器记着这道题想要靶标，等有位置时由 `Flush` 启动。引擎每拍调用一次 `Flush`，把等待中的启动和关闭再做一遍。
+- `Release` / `ReleaseAll` 关闭靶标并交还位置。靶场以后可能把同一个地址给别的题，所以**一个地址只在一次启动和它的关闭之间属于一道题**：启动时交给围栏（`SetHosts`），关闭时收回。
+- `Reset` 是给「蜂把靶标弄坏了、又快要放弃」的题用的：关掉靶标，下一只蜂来时从头启动。它回答是否真的重置了。没有靶标、或者已经用完允许的次数（`MaxResets`，配置 `tsecbench.resets_per_challenge`）时不做任何事；关闭失败不计数，下次再试。只重置**本引擎持有的**靶标，靶场自己运行的（比如上一次运行留下的）不动。`ResetsLeft` 说还剩几次。蜂后经 `Queen.SetResetter` 在把题挂起之前调用它。
+- `Outstanding` 说一道题是否还有没拿到的 Flag：靶场对它的进度这样说、并且没有说它已完成。不数 Flag 的靶场按一题一面读。
+
+**装配与配置**
+
+- `config.target` 选择靶场：`tsecbench`、`alictf`、`manual`，或者 `local`（内置靶场；`-local` 与它相同）。`-target` 旗标覆盖它。
+- `task_deadline`（默认 6 小时）：`Capabilities.Timed` 的靶场，计分任务到时截止，之后靶场不再接受回答。平台的文档没有说任务是什么时候创建的，所以引擎从**自己启动**的时刻起算。
+- `tsecbench.hints` 取 `never` 或 `last_resort`（默认）。`last_resort` 是一条规则（`internal/app/hint.go` 的 `lastResort`），四条都要满足才读一次提示：① 任务已过去三分之二（`hintLateShare`）；② 这道题一面 Flag 都没拿到；③ 这道题没取过提示，也没有完成（靶场或黑板上都没有说它完成）；④ 任务里**另有**别的题被解出——这说明蜂能解这个任务的题，问题在这道题；一道都没解出时，提示多半不是缺的那样东西。没有截止时间的任务永远到不了「最后手段」。蜂后经 `Queen.SetHintGate` 在读提示之前问这个问题。
+- `stuck_after`（默认 5 分钟）和 `-stuck` 旗标：一拍卡了这么久，引擎认为自己挂住了并退出，交给 `entrypoint.sh` 重启。启动失败时，清理代码不再吞掉真正的原因（`ef4555f`）。
+- **尚未实现**：`manual` 靶场（渗透测试）。`config.Manual` 的两个键 `scope_file`、`report_file` 和类型已经在配置里，配置校验也会要求 `scope_file`（`-target manual -check` 没有它时以 2 退出，提示 `target manual needs manual.scope_file`）。但还没有实现 `Range` 的包，`internal/app` 里也没有装配它。
