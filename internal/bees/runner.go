@@ -3,7 +3,6 @@ package bees
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -127,6 +126,15 @@ func applyBeeOutput(ctx context.Context, b *board.Board, val *validator.Validato
 				linkReport(ctx, b, logf, ch.ID, board.RecDead, id, d.BasedOn)
 			}
 		}
+	}
+	if val == nil {
+		// No validator is wired (a runner built without one): no flag of the
+		// report can be checked, so none is sent. The bee is closed down as any
+		// other, which it was not when this was a panic the bee recovered from.
+		if len(out.Flags) > 0 && logf != nil {
+			logf("[bee] %s reported %d flag(s) and no validator is wired; none is checked or sent", beeID, len(out.Flags))
+		}
+		return false, "", "", written
 	}
 	for _, fl := range out.Flags {
 		ok, proven, _, err := val.VerifyAndSubmitArtifact(ctx, ch.ID, fl.Flag, fl.ArtifactID)
@@ -742,6 +750,45 @@ func (sr *SwarmRunner) markSolved(ch board.Challenge, beeID, flag, artifactID, s
 	sr.logf("[flag] accepted chal=%s bee=%s", ch.ID, beeID)
 }
 
+// closeAttempt writes how a bee's try at a lead went. A bee that solved the
+// challenge got somewhere; one that was stopped, or that never reached a
+// model, did not get to try; one that wrote a dead end found the lead to be
+// nothing; and anything else is a try that came to nothing.
+func (sr *SwarmRunner) closeAttempt(challengeID, attemptID string, leftAt time.Time, solved, stopped, madeDeadEnd bool) {
+	if attemptID == "" {
+		return
+	}
+	outcome, note := board.OutcomeFailed, ""
+	switch {
+	case solved:
+		outcome, note = board.OutcomeProgress, "the flag was found along this lead"
+	case stopped:
+		outcome = board.OutcomeTimeout
+	case madeDeadEnd:
+		// What this bee said of the dead end it wrote, in its own words.
+		ctx := context.Background()
+		deads, _ := sr.board.DeadEndsSince(ctx, challengeID, leftAt.Unix()-1)
+		for i, d := range deads {
+			if i == 3 {
+				break
+			}
+			if i > 0 {
+				note += "; "
+			}
+			note += d.Reason
+		}
+	}
+	if err := sr.board.CloseAttempt(context.Background(), attemptID, outcome, note); err != nil {
+		sr.logf("[bee] attempt %s was not closed: %v", attemptID, err)
+	}
+}
+
+// planGoalApproach is what a bee meant to do with its lead, for the record of
+// the attempt: the goal its mission named, else what the lead says.
+func planGoalApproach(mission string, role BeeRole) string {
+	return string(role) + ": " + clip(firstLine(mission), 200)
+}
+
 func stepsOf(sess *runtime.Session, n int) string {
 	if sess == nil {
 		return ""
@@ -774,18 +821,38 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	sr.mu.Unlock()
 	started := time.Now()
 	// res and runErr are named so the deferred functions can read how the run
-	// ended, whatever way it ends.
+	// ended, whatever way it ends. The same goes for what the bee came to
+	// hold: the lead, the attempt written on it, and whether the challenge was
+	// solved along it. The deferred function settles the lead with them.
 	var res runtime.RunResult
 	var runErr error
+	var claimed string
+	var attemptID string
+	var beforeDead int64
+	var solved bool
 	defer func() {
 		// One broken bee must never take the engine down: the watchdog would
 		// restart it into the same state and hit the same fault again.
+		panicked := false
 		if r := recover(); r != nil {
+			panicked = true
 			sr.mu.Lock()
 			sr.panics++
 			sr.mu.Unlock()
 			sr.logf("[bee] panic recovered chal=%s bee=%s: %v", ch.ID, beeID, r)
 		}
+		// The lead is settled here, so that it is settled however the bee
+		// leaves, and before the bee counts as ended: whoever waits for the
+		// last bee finds the board in order. A fault in it must not keep the
+		// bee from counting as ended, which would wait for ever.
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					sr.logf("[bee] the lead of %s was not settled: %v", beeID, r)
+				}
+			}()
+			sr.settleLead(ch, claimed, angle, attemptID, started, beforeDead, solved, panicked || ctx.Err() != nil, runErr)
+		}()
 		sr.mu.Lock()
 		if sr.running[ch.ID] > 0 {
 			sr.running[ch.ID]--
@@ -807,7 +874,8 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	// A named signal is claimed and never assumed, because a bee of an earlier
 	// plan may still hold it. The mission keeps what the bee was sent for and
 	// says which signal it holds.
-	claimed, named := "", false
+	claimed = ""
+	named := false
 	var sig board.RankedSignal
 	if role != RoleScout && role != RoleBlitz {
 		if preferSignal != "" {
@@ -844,6 +912,15 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 				mission = "No free signal. Read the board and open a new lead, or record a DeadEnd."
 			}
 		}
+	}
+	// The claim is written down as an attempt on the lead: who, with what in
+	// mind, and from when. It is closed with how it went when the bee ends.
+	if claimed != "" {
+		approach := planGoalApproach(mission, role)
+		attemptID, _ = sr.board.OpenAttempt(context.Background(), board.Attempt{
+			ChallengeID: ch.ID, SignalID: claimed, BeeID: beeID, Role: string(role), Approach: approach,
+			StartedAt: started,
+		})
 	}
 	// The role decides the budget, so the lease must cover it from here on.
 	spec, ok := RoleRegistry[role]
@@ -894,13 +971,8 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	tools = append(tools, submitFlagTool{v: sr.validator, chal: ch.ID, onAccepted: func(flag, artifactID string) {
 		sr.markSolved(ch, beeID, flag, artifactID, stepsOf(sess, 12))
 	}})
-	// The room of this challenge: speak when there is something to say, and
-	// read it when the inbox is not enough.
-	notes := new(int)
-	tools = append(tools,
-		&chatSendTool{board: sr.board, challenge: ch.ID, beeID: beeID, role: string(role), logf: sr.logf, said: notes},
-		&chatReadTool{board: sr.board, challenge: ch.ID, beeID: beeID},
-	)
+	// The room of this challenge, and the board as it is now.
+	tools = append(tools, sr.sharedTools(ch, beeID, role)...)
 
 	beeCtx, beeCancel := context.WithCancel(ctx)
 	defer beeCancel()
@@ -973,7 +1045,7 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		},
 	})
 
-	beforeDead, _ := sr.board.CountDeadEnds(ctx, ch.ID)
+	beforeDead, _ = sr.board.CountDeadEnds(ctx, ch.ID)
 	boardView, _ := sr.board.RenderCompactBoard(ctx, ch.ID, time.Now())
 	readAtStart := board.RecordsInBoardText(boardView)
 	angleLabel := angle
@@ -1020,23 +1092,6 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 
 	if role == RoleScout {
 		sr.afterScout(ch, beeID, workDir)
-	}
-	if solved {
-		return
-	}
-	if claimed != "" {
-		// The challenge itself was cancelled (solved, parked, SIGTERM): the bee
-		// was stopped, not finished, so the signal keeps its strength. A bee that
-		// ended because no model was available did not get to try either.
-		if ctx.Err() == nil && !errors.Is(runErr, llm.ErrExhausted) {
-			afterDead, _ := sr.board.CountDeadEnds(context.Background(), ch.ID)
-			if afterDead > beforeDead {
-				_ = sr.board.ResolveSignal(context.Background(), claimed, ch.ID)
-			} else {
-				_ = sr.board.DecaySignalPheromone(context.Background(), claimed, 0.4)
-			}
-		}
-		_ = sr.board.ReleaseLease(context.Background(), claimed, angle)
 	}
 }
 

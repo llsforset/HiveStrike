@@ -286,6 +286,22 @@ func firstLine(s string) string {
 	return s
 }
 
+// sharedTools are the tools a bee has for what it shares with the others on
+// its challenge: the discussion room (speak when there is something to say,
+// read it when the inbox is not enough) and the board as it is now, for a
+// bee that has been working while the others wrote to it.
+func (sr *SwarmRunner) sharedTools(ch board.Challenge, beeID string, role BeeRole) []runtime.Tool {
+	notes := new(int)
+	tools := []runtime.Tool{
+		&chatSendTool{board: sr.board, challenge: ch.ID, beeID: beeID, role: string(role), logf: sr.logf, said: notes},
+		&chatReadTool{board: sr.board, challenge: ch.ID, beeID: beeID},
+	}
+	if sr.features.BoardRead {
+		tools = append(tools, &boardReadTool{board: sr.board, challenge: ch.ID, beeID: beeID})
+	}
+	return tools
+}
+
 // inbox is what a bee is told before each model call: the messages of its
 // room and of the global room that it has not been handed yet. Reading them
 // here marks them read, so each line reaches a bee once.

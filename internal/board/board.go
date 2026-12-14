@@ -26,6 +26,9 @@ var schemaSQL string
 //go:embed schema_knowledge.sql
 var schemaKnowledgeSQL string
 
+//go:embed schema_attempts.sql
+var schemaAttemptsSQL string
+
 type Board struct {
 	db     *sql.DB
 	mu     sync.RWMutex
@@ -49,11 +52,11 @@ func Open(dbPath string) (*Board, error) {
 	}
 	// Single connection: callers must close Rows before starting another query.
 	db.SetMaxOpenConns(1)
-	// The second file only adds tables, so an older blackboard is brought up to
-	// date by the same statement.
-	applied := schemaSQL + "\n" + schemaKnowledgeSQL
+	// The later files only add tables and indexes, so an older blackboard is
+	// brought up to date by the same statements.
+	applied := schemaSQL + "\n" + schemaKnowledgeSQL + "\n" + schemaAttemptsSQL
 	if _, err := db.Exec(applied); err != nil && strings.Contains(strings.ToLower(err.Error()), "trigram") {
-		applied = strings.ReplaceAll(schemaSQL, "tokenize='trigram'", "tokenize='unicode61'") + "\n" + schemaKnowledgeSQL
+		applied = strings.ReplaceAll(schemaSQL, "tokenize='trigram'", "tokenize='unicode61'") + "\n" + schemaKnowledgeSQL + "\n" + schemaAttemptsSQL
 		if _, err2 := db.Exec(applied); err2 != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("apply schema: %w", err2)
@@ -556,6 +559,7 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 			break
 		}
 		fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, s.Title, s.PayloadJSON)
+		sb.WriteString(b.triesLine(ctx, s.ID))
 	}
 
 	sb.WriteString("\n### DEAD_ENDS (DO NOT REPEAT THESE PATHS)\n")
@@ -617,6 +621,14 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 	}
 	if shown == 0 {
 		sb.WriteString("(nothing said yet)\n")
+	}
+
+	// What the bees are working on now, by lead: a bee that chooses a lead
+	// sees who is on it already and how.
+	working := b.workingOn(ctx, challengeID)
+	if working != "" {
+		sb.WriteString("\n### BEES WORKING NOW (who is on which lead)\n")
+		sb.WriteString(working)
 	}
 
 	rendered := sb.String()

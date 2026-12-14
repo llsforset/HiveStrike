@@ -40,10 +40,14 @@ type Features struct {
 	FastPath bool `yaml:"fastpath"`
 	DeadEnds bool `yaml:"deadends"`
 	Arsenal  bool `yaml:"arsenal"`
+	// BoardRead gives every bee the tool board_read, to read the board of
+	// its challenge while it works. Without it a bee sees the board once,
+	// when it leaves.
+	BoardRead bool `yaml:"boardread"`
 }
 
 func DefaultFeatures() Features {
-	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true}
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true}
 }
 
 type Config struct {
@@ -184,6 +188,8 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.DeadEnds = false
 			case "arsenal":
 				cfg.Features.Arsenal = false
+			case "boardread":
+				cfg.Features.BoardRead = false
 			}
 		}
 	}
