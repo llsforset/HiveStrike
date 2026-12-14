@@ -411,6 +411,15 @@ func TestTheQueenAnswersABeeRequestForAnotherBee(t *testing.T) {
 	if open, _ := b.OpenBeeRequests(ctx, "c1"); len(open) != 0 {
 		t.Fatalf("an answered request is not one the queen owes an answer to: %+v", open)
 	}
+	// The answer counts as an answer on the board too: the request is no
+	// longer one nobody replied to, neither for the page nor for the queen's
+	// own reading of the help requests the room left open.
+	if open, _ := b.HelpRequests(ctx, board.HelpOpen); len(open) != 0 {
+		t.Fatalf("a request the queen answered is not an open help request any more: %+v", open)
+	}
+	if left, _ := b.UnansweredHelp(ctx, "c1"); len(left) != 0 {
+		t.Fatalf("a request the queen answered is not put to the queen as help nobody answered: %+v", left)
+	}
 	if len(sp.decisions) == 0 || sp.decisions[len(sp.decisions)-1].Plan == nil || len(sp.decisions[len(sp.decisions)-1].Plan.Roles) != 2 {
 		t.Fatalf("the bees of the plan, the asked one included, are sent: %+v", sp.decisions)
 	}

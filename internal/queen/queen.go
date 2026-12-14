@@ -564,6 +564,12 @@ func (q *Queen) answerRequests(ctx context.Context, c board.Challenge, plan *Pla
 			Channel: c.ID, AuthorBee: "queen", AuthorRole: "queen", Kind: board.MsgReply, Body: body, ReplyTo: ask.ID,
 		}); err != nil && !errors.Is(err, board.ErrDuplicateMessage) {
 			log.Printf("[queen] the request %s of %s was not answered: %v", ask.ID, c.ID, err)
+			continue
+		}
+		// The answer is counted on the board as the answer to the bee's help
+		// request: the request is no longer one nobody replied to.
+		if err := q.board.NoteHelpReply(ctx, ask.ID); err != nil {
+			log.Printf("[queen] the request %s of %s was answered but not marked so: %v", ask.ID, c.ID, err)
 		}
 	}
 }
