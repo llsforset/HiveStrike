@@ -33,6 +33,7 @@
 > - **求蜂与悬赏**（`bee_requests.go`、`bounty.go`）：`OpenBeeRequests`、`BeeRequest`、`OpenBounties`、`SigBounty`、`BountyTakes`。
 > - **核实**（`unverified.go`）：`UnverifiedConclusions`；事实的种类多了一个 `verification`（`FactKindVerification`）。
 > - **难度**（`difficulty.go`，表 `difficulty_lowered`）：`NoteDifficultyLowered`、`DifficultyLowered`。
+> - **读题目的两个声明**（`board.go`，核对时补进上面的代码块）：`challengeSelect`（题目各列的清单）和 `scanChallenge`；`ListChallenges`、`GetChallenge` 用它们。`SetStatus` 在题目不存在时返回 `sql.ErrNoRows`。`RenderCompactBoard` 的代码块是节选，以源文件为准：它现在还在每条线索下面写这条线索被试过几次和蜂的投票，并把悬赏要的角色写成一句话。
 
 
 **Architecture:** 纯 Go (`CGO_ENABLED=0`) 无外置依赖；黑板用 `modernc.org/sqlite` 实现正向信息素衰变 + 负向 `DeadEnd` 排斥 + CAS 原子租约；围栏在网络层通过内置 Fail-Closed HTTP/CONNECT 代理锁死出口白名单。
@@ -1011,7 +1012,7 @@ func (b *Board) Subscribe(challengeID string) <-chan struct{} {
 func (b *Board) bumpVersion(ctx context.Context, challengeID string) {
 	_, _ = b.db.ExecContext(ctx, `UPDATE challenges SET board_version = board_version + 1, updated_at = ? WHERE id = ?`, time.Now().Unix(), challengeID)
 	b.mu.RLock()
-	subs := b.notify[challengeID]
+	subs := append([]chan struct{}(nil), b.notify[challengeID]...)
 	b.mu.RUnlock()
 	for _, ch := range subs {
 		select {
@@ -1056,56 +1057,41 @@ func (b *Board) UpsertChallenge(ctx context.Context, c Challenge) error {
 }
 
 func (b *Board) ListChallenges(ctx context.Context) ([]Challenge, error) {
-	rows, err := b.db.QueryContext(ctx, `
-		SELECT id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status,
-		       base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, active_elapsed_sec, budget_bonus_sec, flag_submitted, board_version
-		FROM challenges ORDER BY base_points DESC, id ASC`)
+	rows, err := b.db.QueryContext(ctx, challengeSelect+` ORDER BY base_points DESC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Challenge
 	for rows.Next() {
-		var c Challenge
-		var epJSON, cidrJSON string
-		var hintUnlocked int
-		if err := rows.Scan(&c.ID, &c.Title, &c.Description, &epJSON, &cidrJSON, &c.Track, &c.Difficulty, &c.Status,
-			&c.BasePoints, &c.HintCost, &hintUnlocked, &c.FirstStartedAt, &c.ElapsedSec, &c.ActiveElapsedSec, &c.BudgetBonusSec, &c.FlagSubmitted, &c.BoardVersion); err != nil {
+		c, err := scanChallenge(rows.Scan)
+		if err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(epJSON), &c.TargetEndpoints)
-		_ = json.Unmarshal([]byte(cidrJSON), &c.AllowedCIDRs)
-		c.HintUnlocked = hintUnlocked == 1
 		out = append(out, c)
 	}
 	return out, rows.Err()
 }
 
 func (b *Board) GetChallenge(ctx context.Context, id string) (*Challenge, error) {
-	var c Challenge
-	var epJSON, cidrJSON string
-	var hintUnlocked int
-	err := b.db.QueryRowContext(ctx, `
-		SELECT id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status,
-		       base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, active_elapsed_sec, budget_bonus_sec, flag_submitted, board_version
-		FROM challenges WHERE id = ?`, id).Scan(
-		&c.ID, &c.Title, &c.Description, &epJSON, &cidrJSON, &c.Track, &c.Difficulty, &c.Status,
-		&c.BasePoints, &c.HintCost, &hintUnlocked, &c.FirstStartedAt, &c.ElapsedSec, &c.ActiveElapsedSec, &c.BudgetBonusSec, &c.FlagSubmitted, &c.BoardVersion)
+	row := b.db.QueryRowContext(ctx, challengeSelect+` WHERE id = ?`, id)
+	c, err := scanChallenge(row.Scan)
 	if err != nil {
 		return nil, err
 	}
-	_ = json.Unmarshal([]byte(epJSON), &c.TargetEndpoints)
-	_ = json.Unmarshal([]byte(cidrJSON), &c.AllowedCIDRs)
-	c.HintUnlocked = hintUnlocked == 1
 	return &c, nil
 }
 
 func (b *Board) SetStatus(ctx context.Context, id string, status ChallengeStatus) error {
-	_, err := b.db.ExecContext(ctx, `UPDATE challenges SET status = ?, updated_at = ? WHERE id = ?`, string(status), time.Now().Unix(), id)
-	if err == nil {
-		b.bumpVersion(ctx, id)
+	res, err := b.db.ExecContext(ctx, `UPDATE challenges SET status = ?, updated_at = ? WHERE id = ?`, string(status), time.Now().Unix(), id)
+	if err != nil {
+		return err
 	}
-	return err
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	b.bumpVersion(ctx, id)
+	return nil
 }
 
 func (b *Board) SetClassification(ctx context.Context, id string, track Track, diff Difficulty) error {

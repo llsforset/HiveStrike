@@ -290,11 +290,14 @@ func New(b *board.Board, arenaClient arena.Client, spawner BeeSpawner, cfg Queen
 		cfg.ReasonBudgetRatio = 0.25
 	}
 	return &Queen{
-		board:   b,
-		arena:   arenaClient,
-		spawner: spawner,
-		cfg:     cfg,
-		seenOps: make(map[string]struct{}),
+		board:     b,
+		arena:     arenaClient,
+		spawner:   spawner,
+		cfg:       cfg,
+		seenOps:   make(map[string]struct{}),
+		plannedAt: make(map[string]time.Time),
+
+		roundOpen: make(map[string]bool),
 	}
 }
 
