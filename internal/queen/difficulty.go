@@ -83,10 +83,17 @@ func (q *Queen) noteRound(challengeID string) {
 
 // lowerDifficultyWhenSolvedFast lowers the difficulty of a challenge the
 // queen sees solved when the solve took little active time: the challenge was
-// easier than its grade said. It is written once: a challenge that was
-// lowered is easy, or one that took long, and neither is lowered again.
+// easier than its grade said. The board keeps that it was done, so that the
+// ticks that follow — which see the same solved challenge — leave it.
 func (q *Queen) lowerDifficultyWhenSolvedFast(ctx context.Context, c board.Challenge) {
 	if time.Duration(c.ActiveElapsedSec)*time.Second > fastSolve {
+		return
+	}
+	lowered, err := q.board.DifficultyLowered(ctx, c.ID)
+	if err != nil || lowered {
+		if err != nil {
+			log.Printf("[queen] %s: could not read whether its difficulty was lowered: %v", c.ID, err)
+		}
 		return
 	}
 	next := nextDifficulty(c.Difficulty, false)
@@ -96,6 +103,9 @@ func (q *Queen) lowerDifficultyWhenSolvedFast(ctx context.Context, c board.Chall
 	if err := q.board.SetClassification(ctx, c.ID, c.Track, next); err != nil {
 		log.Printf("[queen] %s could not have its difficulty set to %s: %v", c.ID, next, err)
 		return
+	}
+	if err := q.board.NoteDifficultyLowered(ctx, c.ID); err != nil {
+		log.Printf("[queen] %s was lowered to %s but the board could not keep it: %v", c.ID, next, err)
 	}
 	log.Printf("[queen] %s solved in %s: difficulty %s -> %s", c.ID, time.Duration(c.ActiveElapsedSec)*time.Second, c.Difficulty, next)
 }

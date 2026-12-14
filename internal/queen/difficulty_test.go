@@ -167,6 +167,27 @@ func TestAFastSolveLowersTheDifficulty(t *testing.T) {
 	}
 }
 
+// A challenge lowered for a fast solve is not lowered again by the ticks that
+// follow: every tick sees the same solved challenge and the same short time,
+// and a hard challenge would be walked down to easy one step a tick.
+func TestAFastSolveLowersTheDifficultyOnce(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	gradedChallenge(t, b, board.DiffHard, 1)
+	_ = b.SetStatus(ctx, "c1", board.StatusSolved)
+	_ = b.SetActiveElapsed(ctx, "c1", 60)
+	q := New(b, nil, &capturingSpawner{}, QueenConfig{MaxBeesPerChallenge: 3})
+	q.SetAdaptiveDifficulty(true)
+	for i := 0; i < 4; i++ {
+		if err := q.Tick(ctx, time.Now(), 0); err != nil {
+			t.Fatal(err)
+		}
+		if c, _ := b.GetChallenge(ctx, "c1"); c.Difficulty != board.DiffMedium {
+			t.Fatalf("tick %d: a hard challenge solved in a minute is lowered to medium once and stays there, not %s", i, c.Difficulty)
+		}
+	}
+}
+
 // How many bees a plan may name follows the difficulty: an easy challenge
 // one fewer, a hard one one more, never none and never past the hard limit.
 func TestTheNumberOfBeesFollowsTheDifficulty(t *testing.T) {

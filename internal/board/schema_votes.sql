@@ -26,3 +26,11 @@ CREATE TABLE IF NOT EXISTS rebuttals (
     message_id TEXT PRIMARY KEY,
     challenge_id TEXT NOT NULL
 );
+
+-- The difficulty of a challenge is lowered for a solve that came fast once.
+-- The solved challenge and its short time stay the same on every tick of the
+-- queen, so the board keeps that the correction was made.
+CREATE TABLE IF NOT EXISTS difficulty_lowered (
+    challenge_id TEXT PRIMARY KEY,
+    at INTEGER NOT NULL
+);
