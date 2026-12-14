@@ -1,0 +1,204 @@
+package bees
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/HiveStrike/internal/queen"
+)
+
+// What the board says while a bee is working. A bee that read a lead is told,
+// before its next step and without being stopped in what it was doing, when
+// something grows out of that lead: another bee gave up on it, or got
+// somewhere from it. Each is handed over once.
+
+// A dead end that rests on the lead a working bee holds reaches it before its
+// next model call, while the call it had in hand is not interrupted.
+// beeAtWork is a bee inside its first model call on the lead it holds, with
+// what the model was asked since. end lets it go and returns its requests.
+type beeAtWork struct {
+	sr       *SwarmRunner
+	b        *board.Board
+	ch       board.Challenge
+	lead     string
+	requests [][]llm.Message
+	mu       sync.Mutex
+	release  chan struct{}
+	once     sync.Once
+}
+
+// startBeeAtWork launches a bee whose first model call waits until the test
+// lets it go. It works two steps, then reports.
+func startBeeAtWork(t *testing.T, change func(*SwarmRunner)) *beeAtWork {
+	t.Helper()
+	w := &beeAtWork{release: make(chan struct{})}
+	firstCall := make(chan struct{})
+	model := httptest.NewServer(http.HandlerFunc(func(wr http.ResponseWriter, r *http.Request) {
+		var req struct{ Messages []llm.Message }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.mu.Lock()
+		n := len(w.requests)
+		w.requests = append(w.requests, req.Messages)
+		w.mu.Unlock()
+		if n == 0 {
+			close(firstCall)
+			<-w.release
+		}
+		wr.Header().Set("Content-Type", "application/json")
+		if n < 2 {
+			_ = json.NewEncoder(wr).Encode(reply{
+				Choices: []replyChoice{{Finish: "tool_calls", Msg: replyMsg{Role: "assistant", Calls: []replyCall{{
+					ID: fmt.Sprintf("c%d", n), Type: "function",
+					Fn: replyFn{Name: "read_file", Args: mustJSON(t, map[string]any{"path": "note.txt"})},
+				}}}}},
+				Usage: replyUsage{P: 10, C: 5},
+			})
+			return
+		}
+		_ = json.NewEncoder(wr).Encode(reply{
+			Choices: []replyChoice{{Finish: "stop", Msg: replyMsg{Role: "assistant", Content: `{"facts":[],"signals":[],"dead_ends":[],"flags":[]}`}}},
+			Usage:   replyUsage{P: 10, C: 5},
+		})
+	}))
+	t.Cleanup(model.Close)
+	w.sr, w.b, w.ch = roomRunner(t, model.URL)
+	if change != nil {
+		change(w.sr)
+	}
+	ctx := context.Background()
+	lead, err := w.b.EmitSignal(ctx, board.Signal{ChallengeID: "c1", Kind: board.SigVulnLead, Title: "sqli in the login form", PheromoneBase: 3, CreatorBee: "scout"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.lead = lead
+	if err := w.sr.SpawnForStage(ctx, w.ch, queen.StageDecision{Action: queen.ActionSwarm, Tier: "fast"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-firstCall:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the bee never asked the model")
+	}
+	t.Cleanup(w.letGo)
+	return w
+}
+
+// giveUpOnTheLead writes a dead end that rests on the lead the bee holds.
+func (w *beeAtWork) giveUpOnTheLead(t *testing.T, reason string) {
+	t.Helper()
+	dead, err := w.b.RecordDeadEnd(context.Background(), board.DeadEnd{ChallengeID: "c1", Fingerprint: "given-up", Reason: reason, CreatorBee: "bee_other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.b.LinkRecords(context.Background(), "c1", board.RecSignal, w.lead, board.RecDead, dead, board.LinkBasedOn, "based_on of dead_end"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// end lets the bee go on, waits for it to end, and returns what the model was
+// asked, in order.
+func (w *beeAtWork) end(t *testing.T) [][]llm.Message {
+	t.Helper()
+	w.letGo()
+	idle, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := w.sr.WaitIdle(idle); err != nil {
+		t.Fatalf("the bee did not end: %v", err)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([][]llm.Message(nil), w.requests...)
+}
+
+func (w *beeAtWork) letGo() { w.once.Do(func() { close(w.release) }) }
+
+// A dead end that rests on the lead a working bee holds reaches it before its
+// next model call, while the call it had in hand is not interrupted, and each
+// is handed over once.
+func TestADeadEndOnTheLeadAWorkingBeeHoldsReachesItWithoutStoppingIt(t *testing.T) {
+	w := startBeeAtWork(t, nil)
+	w.giveUpOnTheLead(t, "WAF blocks the closing comment")
+	// The bee is still working, and nothing interrupted it.
+	if w.sr.Stats().Active != 1 {
+		t.Fatalf("the bee must still be working while the news waits for it")
+	}
+	requests := w.end(t)
+	if len(requests) != 3 {
+		t.Fatalf("the bee made three model calls, got %d", len(requests))
+	}
+	// The news is in the second request, after the tool result of the call that
+	// was in flight, as the last user message: the bee finishes what it was
+	// doing, reads what the board said, and goes on.
+	var where, lastTool = -1, -1
+	for i, m := range requests[1] {
+		switch {
+		case m.Role == "tool":
+			lastTool = i
+		case m.Role == "user" && strings.Contains(m.Content, "WAF blocks the closing comment"):
+			where = i
+		}
+	}
+	if where < 0 {
+		t.Fatalf("the dead end on the lead the bee holds must reach it before its next model call:\n%s", texts(requests[1]))
+	}
+	if lastTool < 0 || where <= lastTool {
+		t.Fatalf("the news must stand after the tool result of the call that was in flight, and before the model is asked again:\n%s", texts(requests[1]))
+	}
+	// The first request, already on its way, cannot hold it.
+	for _, m := range requests[0] {
+		if strings.Contains(m.Content, "WAF blocks the closing comment") {
+			t.Fatal("the news cannot be in a request that was sent before it was written")
+		}
+	}
+	// And it stays in the history, once.
+	if n := strings.Count(texts(requests[2]), "WAF blocks the closing comment"); n != 1 {
+		t.Fatalf("the third request must carry the news exactly once, it carries it %d times:\n%s", n, texts(requests[2]))
+	}
+}
+
+// The news carries no flag. What the board holds was written by bees and by
+// targets, and a flag that reached a record would be handed from there to
+// every bee that read it: it is taken out, as out of everything the board
+// renders.
+func TestWhatAWorkingBeeIsToldOfTheBoardCarriesNoFlag(t *testing.T) {
+	w := startBeeAtWork(t, nil)
+	w.giveUpOnTheLead(t, "the flag flag{in_a_dead_end_reason_7f3a} is not in this branch")
+	requests := w.end(t)
+	// A flag in the reason is the one thing that makes the news say it: the
+	// rest of the reason must still reach the bee, and the flag must not.
+	joined := texts(requests[len(requests)-1])
+	if !strings.Contains(joined, "is not in this branch") {
+		t.Fatalf("the reason of the dead end reaches the bee:\n%s", joined)
+	}
+	if strings.Contains(joined, "flag{in_a_dead_end_reason_7f3a}") {
+		t.Fatalf("a flag must not reach a bee through the board's news:\n%s", joined)
+	}
+	if !strings.Contains(joined, "[flag]") {
+		t.Fatalf("the flag is taken out and marked as such:\n%s", joined)
+	}
+}
+
+// With the board-read switch off a working bee is told nothing of the board,
+// as it was before.
+func TestWithTheBoardReadSwitchOffAWorkingBeeIsToldNothingOfTheBoard(t *testing.T) {
+	w := startBeeAtWork(t, func(sr *SwarmRunner) {
+		features := config.DefaultFeatures()
+		features.BoardRead = false
+		sr.SetFeatures(features)
+	})
+	w.giveUpOnTheLead(t, "WAF blocks the closing comment")
+	requests := w.end(t)
+	if texts(requests[len(requests)-1]) == "" || strings.Contains(texts(requests[len(requests)-1]), "[BLACKBOARD.") {
+		t.Fatalf("with the switch off no news of the board reaches the bee:\n%s", texts(requests[len(requests)-1]))
+	}
+}

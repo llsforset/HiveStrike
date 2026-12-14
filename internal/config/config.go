@@ -44,10 +44,15 @@ type Features struct {
 	// its challenge while it works. Without it a bee sees the board once,
 	// when it leaves.
 	BoardRead bool `yaml:"boardread"`
+	// ClaimOrder makes the order a bee is sent at the leads of its challenge
+	// follow how each lead went before: one that failed ranks lower, and the
+	// way that failed on a lead is named in the bee's mission, not to be sent
+	// again. Without it the leads are taken by pheromone alone.
+	ClaimOrder bool `yaml:"claimorder"`
 }
 
 func DefaultFeatures() Features {
-	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true}
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true}
 }
 
 type Config struct {
@@ -190,6 +195,8 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.Arsenal = false
 			case "boardread":
 				cfg.Features.BoardRead = false
+			case "claimorder":
+				cfg.Features.ClaimOrder = false
 			}
 		}
 	}

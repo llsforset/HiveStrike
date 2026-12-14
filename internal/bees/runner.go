@@ -516,7 +516,7 @@ func pickDistinctFamilies(profs []config.ModelProfile) (config.ModelProfile, con
 }
 
 func (sr *SwarmRunner) claimNext(ctx context.Context, ch board.Challenge, angle, beeID string, ttl time.Duration) (board.RankedSignal, bool) {
-	sigs, err := sr.board.ActiveSignals(ctx, ch.ID, time.Now(), 0.05)
+	sigs, err := sr.leadsInClaimOrder(ctx, ch.ID)
 	if err != nil {
 		return board.RankedSignal{}, false
 	}
@@ -904,6 +904,7 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 			default:
 				mission = fmt.Sprintf("Claimed signal [%s]: %s payload=%s", sig.ID, sig.Title, clip(sig.PayloadJSON, 600))
 			}
+			mission += sr.failedApproachesNote(ctx, claimed)
 		} else {
 			if role == "" {
 				role = SelectRoleForSignal(ch, board.Signal{})

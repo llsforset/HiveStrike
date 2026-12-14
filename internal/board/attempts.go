@@ -162,6 +162,8 @@ type SignalHistory struct {
 	Worked bool
 	// Open is how many bees are working on it now.
 	Open int
+	// Failed is how many attempts on it came to nothing.
+	Failed int
 	// FailedApproaches are the approaches that failed on it, in order, each
 	// named once.
 	FailedApproaches []string
@@ -186,6 +188,7 @@ func (b *Board) SignalHistory(ctx context.Context, signalID string) (SignalHisto
 		case OutcomeProgress:
 			h.Worked = true
 		case OutcomeFailed:
+			h.Failed++
 			key := strings.ToLower(strings.TrimSpace(a.Approach))
 			if key != "" && !seen[key] {
 				seen[key] = true

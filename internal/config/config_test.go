@@ -73,6 +73,26 @@ func TestDisableFeaturesFromEnv(t *testing.T) {
 	if !cfg.Features.Observer || !cfg.Features.DeadEnds || !cfg.Features.Arsenal {
 		t.Fatalf("other features should stay on: %+v", cfg.Features)
 	}
+	if !cfg.Features.BoardRead || !cfg.Features.ClaimOrder {
+		t.Fatalf("boardread and claimorder are on unless they are named: %+v", cfg.Features)
+	}
+}
+
+// Each switch of the proposal is named in HIVESTRIKE_DISABLE, so that a run
+// can be made without it and compared with one that has it.
+func TestTheSwitchesOfTheProposalAreNamed(t *testing.T) {
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("HIVESTRIKE_DISABLE", "boardread,claimorder")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Features.BoardRead || cfg.Features.ClaimOrder {
+		t.Fatalf("boardread and claimorder should be disabled: %+v", cfg.Features)
+	}
+	if !cfg.Features.Observer || !cfg.Features.RTK {
+		t.Fatalf("the other features stay on: %+v", cfg.Features)
+	}
 }
 
 func TestDefaultsCoverTheNewFields(t *testing.T) {

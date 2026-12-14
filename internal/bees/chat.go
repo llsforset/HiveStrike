@@ -303,8 +303,10 @@ func (sr *SwarmRunner) sharedTools(ch board.Challenge, beeID string, role BeeRol
 }
 
 // inbox is what a bee is told before each model call: the messages of its
-// room and of the global room that it has not been handed yet. Reading them
-// here marks them read, so each line reaches a bee once.
+// room and of the global room that it has not been handed yet, and what was
+// written to the board since its last step that rests on a record it has
+// read. Reading the messages here marks them read, so each line reaches a
+// bee once; the board's news is handed over once by its link.
 //
 // A reply to the bee's own help request comes first and is marked out, since
 // it is the one thing the bee is waiting for while it keeps working.
@@ -313,12 +315,17 @@ func (sr *SwarmRunner) inboxFor(beeID, challengeID string) func() string {
 	// One bee is asked from one goroutine at a time; the lock is what keeps two
 	// concurrent calls from handing the same line over twice.
 	var mu sync.Mutex
+	news := sr.boardNewsFor(beeID, challengeID)
 	return func() string {
 		mu.Lock()
 		defer mu.Unlock()
+		var whatTheBoardSaid string
+		if news != nil {
+			whatTheBoardSaid = news()
+		}
 		unread, err := sr.board.UnreadFor(ctx, beeID, challengeID)
 		if err != nil || len(unread) == 0 {
-			return ""
+			return whatTheBoardSaid
 		}
 		var replies, others []board.ChatMessage
 		for _, m := range unread {
@@ -345,7 +352,7 @@ func (sr *SwarmRunner) inboxFor(beeID, challengeID string) func() string {
 			}
 			fmt.Fprintf(&sb, "* [%s] %s%s: %s\n", m.Ref(), star, authorName(m), m.Body)
 		}
-		return sb.String()
+		return sb.String() + whatTheBoardSaid
 	}
 }
 
