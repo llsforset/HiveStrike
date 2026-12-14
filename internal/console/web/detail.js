@@ -173,12 +173,7 @@ window.makeDetailPages = function (k) {
     root.appendChild(split);
     if (!state.graph) { svg.replaceChildren(); return; }
     graphPage.render(svg, d.challenge.id);
-    const flag = state.graph.nodes.find((n) => n.chal === d.challenge.id && n.kind === "flag");
-    if (flag) graphPage.show(flag.id);
-    else if (state.graph.nodes.some((n) => n.chal === d.challenge.id)) {
-      const first = state.graph.nodes.find((n) => n.chal === d.challenge.id && n.kind === "bee");
-      if (first) graphPage.show(first.id);
-    }
+    graphPage.reopen(d.challenge.id);
   }
 
   // ------------------------------------------------------------ 标签：工蜂

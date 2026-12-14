@@ -111,7 +111,8 @@ window.makeGraphPage = function (k) {
   }
 
   let current = null;   // 线索图页选中的题目
-  let selected = null;  // 选中的卡片
+  let selected = null;  // 侧栏此刻显示的卡片
+  let picked = null;    // 读者点开的卡片，和它所在的题目
 
   // 图的大小：能放进容器就放进去，一打开看得见全貌；但卡片上的字不缩到
   // MIN_SCALE 以下，放不下的那部分靠容器横向滚动看。
@@ -255,9 +256,9 @@ window.makeGraphPage = function (k) {
   };
 
   function listen(g, id, text) {
-    g.addEventListener("click", () => show(id));
+    g.addEventListener("click", () => show(id, true));
     g.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); show(id); }
+      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); show(id, true); }
     });
     g.addEventListener("pointerenter", (ev) => { setLit([id], true); showTip(ev.clientX, ev.clientY, text); });
     g.addEventListener("pointermove", (ev) => showTip(ev.clientX, ev.clientY, text));
@@ -286,8 +287,23 @@ window.makeGraphPage = function (k) {
   function hideTip() { $("#tip").hidden = true; }
 
   // ------------------------------------------------------------ 侧栏：一张卡片的内容
-  function show(id) {
+  // reopen is the card the side panel shows after the graph of a challenge
+  // was drawn again.
+  function reopen(chal) {
+    // 读者在这道题上点开的卡片还在图上：还是它。页面每隔几秒重绘一次，
+    // 不能把读者点开的卡片换成别的。
+    if (picked && picked.chal === chal && nodeById(picked.id)) { show(picked.id, false); return; }
+    // 刚打开时选中 Flag（如果有）：它收尾整个故事。
+    const flag = state.graph.nodes.find((n) => n.chal === chal && n.kind === "flag");
+    if (flag) { show(flag.id, false); return; }
+    // 没有 Flag 的题目，从第一只工蜂看起。
+    const first = state.graph.nodes.find((n) => n.chal === chal && n.kind === "bee");
+    if (first) show(first.id, false);
+  }
+  // byReader says the card was opened by a click, not chosen by the page.
+  function show(id, byReader) {
     selected = id;
+    if (byReader) picked = { id: id, chal: (nodeById(id) || {}).chal };
     const n = nodeById(id);
     if (!n) return;
     const panel = $("#graph-panel");
@@ -365,7 +381,7 @@ window.makeGraphPage = function (k) {
   // 一行可点的文字，点了跳到那张卡片。
   function linkLine(name, card) {
     const p = el("p", "panel-text link", "· " + name + "：" + card.label);
-    p.addEventListener("click", () => show(card.id));
+    p.addEventListener("click", () => show(card.id, true));
     return p;
   }
 
@@ -454,10 +470,7 @@ window.makeGraphPage = function (k) {
     split.appendChild(panel);
     root.appendChild(split);
     render(svg, current);
-    // 刚打开时选中 Flag（如果有）：它收尾整个故事。
-    const flag = state.graph.nodes.find((n) => n.chal === current && n.kind === "flag");
-    if (flag) show(flag.id);
-    else if (selected) show(selected);
+    reopen(current);
   }
   function pageHeadLocal(title, sub) {
     const head = el("div", "page-head");
@@ -468,5 +481,5 @@ window.makeGraphPage = function (k) {
     return head;
   }
 
-  return { page, render, describe, layout, show };
+  return { page, render, describe, layout, show, reopen };
 };
