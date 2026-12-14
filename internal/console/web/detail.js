@@ -355,7 +355,9 @@ window.makeDetailPages = function (k) {
     const line = el("div", "msg-head");
     line.appendChild(el("span", "who", m.author === "queen" ? "蜂后" : m.author === "operator" ? "运营者" : m.author));
     if (m.role && m.author !== "queen" && m.author !== "operator") line.appendChild(el("span", null, (ROLE[m.role] || m.role)));
-    const kind = el("span", "msg-kind " + m.kind, MSG_KIND[m.kind] || m.kind);
+    // 工蜂请蜂后再派一只蜂（request_bee）时，正文是「BEE REQUEST (角色): 理由」：标成「求蜂」并写明角色，和卡住时的求助分开。
+    const asked = m.kind === "help" && /^BEE REQUEST \(([^)]*)\):/.exec(m.body || "");
+    const kind = el("span", "msg-kind " + m.kind, asked ? "求蜂 · " + (ROLE[asked[1]] || asked[1] || "?") : (MSG_KIND[m.kind] || m.kind));
     line.appendChild(kind);
     if (m.reply_to) line.appendChild(el("span", null, "回复 " + m.reply_to));
     line.appendChild(el("span", null, clock(m.at)));
@@ -386,9 +388,11 @@ window.makeDetailPages = function (k) {
       const line = el("div", "plan-line");
       line.appendChild(el("span", "who", (ROLE[r.role] || r.role) + " × " + r.count));
       line.appendChild(el("span", "goal", (r.focus ? r.focus + "：" : "") + (r.goal || "")));
-      // 最后一格说这只蜂去哪：一条线索的编号，或者从板子上找。
-      const where = el("span", "n" + (r.signal_id ? " at-sig" : ""), r.signal_id ? "线索 " + r.signal_id : "读板子");
+      // 最后一格说这只蜂去哪：一条线索的编号，或者由它自己挑。蜂后给出方向、不点线索时，工蜂自己选一条线索（claim_lead），没有合适的就自己开一条。
+      const chooses = !r.signal_id && state.overview && state.overview.switches && state.overview.switches.autonomy;
+      const where = el("span", "n" + (r.signal_id ? " at-sig" : ""), r.signal_id ? "线索 " + r.signal_id : chooses ? "自己挑线索" : "读板子");
       if (r.signal_id) where.title = "派往线索 " + r.signal_id;
+      else if (chooses) where.title = "蜂后给了方向，工蜂自己选一条线索，或者自己开一条";
       line.appendChild(where);
       rows.appendChild(line);
     }

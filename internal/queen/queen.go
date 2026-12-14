@@ -3,6 +3,7 @@ package queen
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -67,6 +68,9 @@ type Queen struct {
 	plannedAt map[string]time.Time
 	// autonomy says plans name directions and the bees choose their leads.
 	autonomy bool
+	// requestBees says the queen reads the requests of bees for other bees
+	// and answers them.
+	requestBees bool
 }
 
 // SetAutonomy says whether plans name directions instead of leads. It is
@@ -462,6 +466,10 @@ func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecisio
 	} else {
 		plan = RulePlanWith(req, "no planner is set", q.autonomy)
 	}
+	// A plan made by rule, and one made by a model that left a request out,
+	// sends a bee for a request when the challenge has room for one. A plan
+	// that already names the asked role answers the request as it stands.
+	plan = withRequestedBees(plan, req)
 	if err := q.board.SavePlan(ctx, plan.Plan, plan.Roles); err != nil {
 		log.Printf("[queen] plan for %s was not stored: %v", c.ID, err)
 	}
@@ -470,7 +478,34 @@ func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecisio
 	q.mu.Unlock()
 	q.tellRoom(ctx, c, dec, plan)
 	log.Printf("[queen] plan for %s (%s, %s tier) by %s: %s", c.ID, dec.Action, dec.Tier, plan.Plan.Source, strings.Join(plan.Plan.Division, "; "))
+	q.answerRequests(ctx, c, plan, req)
 	return plan
+}
+
+// answerRequests answers in the room the requests of bees for another bee:
+// for each, whether a bee of the asked role is sent with this plan. A reply
+// from the queen marks the request answered, so it is not put to the queen
+// again; the bee that asked reads it before its next step, if it is still at
+// work.
+func (q *Queen) answerRequests(ctx context.Context, c board.Challenge, plan *PlanWithRoles, req PlanRequest) {
+	for _, ask := range req.Requests {
+		role := requestedRole(ask, req)
+		sent := false
+		for _, line := range plan.Roles {
+			if line.Role == role && line.Count > 0 {
+				sent = true
+			}
+		}
+		body := fmt.Sprintf("BEE REQUEST ANSWERED: a %s bee is sent with this plan.", role)
+		if !sent {
+			body = fmt.Sprintf("BEE REQUEST ANSWERED: no %s bee is sent with this plan. The plan holds the work the board calls for now; ask again when what you found still calls for that role.", role)
+		}
+		if _, _, err := q.board.PostMessage(ctx, board.ChatMessage{
+			Channel: c.ID, AuthorBee: "queen", AuthorRole: "queen", Kind: board.MsgReply, Body: body, ReplyTo: ask.ID,
+		}); err != nil && !errors.Is(err, board.ErrDuplicateMessage) {
+			log.Printf("[queen] the request %s of %s was not answered: %v", ask.ID, c.ID, err)
+		}
+	}
 }
 
 // runningDue reports whether a challenge is due for a plan: when it has none
@@ -491,6 +526,9 @@ func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDec
 	}
 	if req.MaxBees <= 0 {
 		req.MaxBees = 3
+	}
+	if q.requestBees {
+		req.Requests, _ = q.board.OpenBeeRequests(ctx, c.ID)
 	}
 	req.Facts, _ = q.board.ListFacts(ctx, c.ID, 40)
 	req.Signals, _ = q.board.ActiveSignals(ctx, c.ID, time.Now(), 0.05)
@@ -529,3 +567,6 @@ func (q *Queen) tellRoom(ctx context.Context, c board.Challenge, dec StageDecisi
 		log.Printf("[queen] plan for %s was not told to the room: %v", c.ID, err)
 	}
 }
+
+// SetRequestBees says whether bees may ask the queen for another bee.
+func (q *Queen) SetRequestBees(on bool) { q.requestBees = on }

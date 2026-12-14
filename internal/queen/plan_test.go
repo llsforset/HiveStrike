@@ -369,3 +369,148 @@ func TestWithAutonomySeveralBeesMayWorkOneLead(t *testing.T) {
 		t.Fatalf("the same approach is not sent twice at one lead: %v %+v", err, p3)
 	}
 }
+
+// A bee may ask the queen for another bee. The queen reads the requests it
+// has not answered before it plans, the rule plan sends a bee of the asked
+// role for each of them while bees may be had, and the queen answers each in
+// the room.
+func TestTheQueenAnswersABeeRequestForAnotherBee(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	sp := &capturingSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 3})
+	q.SetPlanner(NewModelPlanner(&planModel{err: errors.New("503 upstream")}))
+	q.SetRequestBees(true)
+	asked, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "c1", AuthorBee: "bee_a", AuthorRole: "exploit", Kind: board.MsgHelp,
+		Body: board.BeeRequestPrefix + " (pivot): a credential was found and I cannot use it"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	// The rule plan held one line for the one open lead; the request adds
+	// a pivot bee.
+	_, roles, err := b.LatestPlan(ctx, "c1")
+	if err != nil || len(roles) != 2 || roles[1].Role != RolePivot {
+		t.Fatalf("a bee of the asked role is added to the plan: %v %+v", err, roles)
+	}
+	// The queen answered in the room, as a reply to the request.
+	room, _ := b.MessagesOf(ctx, "c1", 0)
+	var answered bool
+	for _, m := range room {
+		if m.Kind == board.MsgReply && m.ReplyTo == asked.ID && m.AuthorBee == "queen" && strings.Contains(m.Body, "pivot") {
+			answered = true
+		}
+	}
+	if !answered {
+		t.Fatalf("the queen answers the request in the room: %+v", room)
+	}
+	// The answered request is not put to the queen again.
+	if open, _ := b.OpenBeeRequests(ctx, "c1"); len(open) != 0 {
+		t.Fatalf("an answered request is not one the queen owes an answer to: %+v", open)
+	}
+	if len(sp.decisions) == 0 || sp.decisions[len(sp.decisions)-1].Plan == nil || len(sp.decisions[len(sp.decisions)-1].Plan.Roles) != 2 {
+		t.Fatalf("the bees of the plan, the asked one included, are sent: %+v", sp.decisions)
+	}
+	if asked := sp.decisions[len(sp.decisions)-1].Plan.Roles[1]; asked.Role != RolePivot || asked.Signal != "" {
+		t.Fatalf("the plan handed to the spawner carries the asked bee: %+v", asked)
+	}
+}
+
+// With the request switch off the queen neither reads the requests nor
+// answers them.
+func TestWithTheRequestSwitchOffTheQueenIgnoresBeeRequests(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	sp := &capturingSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 3})
+	q.SetPlanner(NewModelPlanner(&planModel{err: errors.New("503 upstream")}))
+	if _, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "c1", AuthorBee: "bee_a", AuthorRole: "exploit", Kind: board.MsgHelp,
+		Body: board.BeeRequestPrefix + " (pivot): a credential was found"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	_, roles, _ := b.LatestPlan(ctx, "c1")
+	if len(roles) != 1 {
+		t.Fatalf("the plan is what the rule makes of the board: %+v", roles)
+	}
+	room, _ := b.MessagesOf(ctx, "c1", 0)
+	for _, m := range room {
+		if m.Kind == board.MsgReply {
+			t.Fatalf("with the switch off the queen answers no request: %+v", room)
+		}
+	}
+}
+
+// A model plan is told of the requests, and what it answers for them stands:
+// the queen answers each request with whether a bee of that role was sent.
+func TestAModelPlanIsToldOfBeeRequestsAndAnswersThem(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	sp := &capturingSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 3})
+	model := &planModel{text: `{"rationale":"the credential is the way in","roles":[{"role":"exploit","count":1,"goal":"prove the injection"},{"role":"pivot","count":1,"focus":"the credential","goal":"reach the internal host"}]}`}
+	q.SetPlanner(NewModelPlanner(model))
+	q.SetRequestBees(true)
+	asked, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "c1", AuthorBee: "bee_a", AuthorRole: "exploit", Kind: board.MsgHelp,
+		Body: board.BeeRequestPrefix + " (pivot): a credential was found and I cannot use it"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	prompt := ""
+	if p, ok := q.planner.(*ModelPlanner); ok {
+		prompt = p.lastPrompt()
+	}
+	if !strings.Contains(prompt, "REQUESTS FOR A BEE") || !strings.Contains(prompt, "bee_a asks for pivot: a credential was found") {
+		t.Fatalf("the question tells the model of the request: %q", prompt)
+	}
+	room, _ := b.MessagesOf(ctx, "c1", 0)
+	for _, m := range room {
+		if m.Kind == board.MsgReply && m.ReplyTo == asked.ID {
+			if !strings.Contains(m.Body, "a pivot bee is sent with this plan") {
+				t.Fatalf("the queen says that a bee of the asked role is on its way: %q", m.Body)
+			}
+			return
+		}
+	}
+	t.Fatalf("the queen answers the request: %+v", room)
+}
+
+// A request the plan has no room for is answered too, with a no.
+func TestARequestThePlanHasNoRoomForIsAnsweredWithANo(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	sp := &capturingSpawner{}
+	// One bee may run on the challenge at once, and the rule plan uses it.
+	q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 1})
+	q.SetPlanner(NewModelPlanner(&planModel{err: errors.New("503 upstream")}))
+	q.SetRequestBees(true)
+	asked, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "c1", AuthorBee: "bee_a", AuthorRole: "exploit", Kind: board.MsgHelp,
+		Body: board.BeeRequestPrefix + " (pivot): a credential was found"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	room, _ := b.MessagesOf(ctx, "c1", 0)
+	for _, m := range room {
+		if m.Kind == board.MsgReply && m.ReplyTo == asked.ID {
+			if !strings.Contains(m.Body, "no pivot bee is sent with this plan") {
+				t.Fatalf("the queen says that no bee of the role can be sent now: %q", m.Body)
+			}
+			return
+		}
+	}
+	t.Fatalf("the queen answers the request even when it sends nobody: %+v", room)
+}

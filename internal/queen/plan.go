@@ -59,6 +59,9 @@ type PlanRequest struct {
 	// Bees is how the bees that ran on this challenge ended, and what each
 	// was sent at, so the plan takes account of what was already tried.
 	Bees []board.BeeRun
+	// Requests are the requests of bees for another bee that the queen has
+	// not answered yet, oldest first.
+	Requests []board.BeeRequest
 }
 
 // PlanWithRoles is a plan with its lines.
@@ -208,6 +211,12 @@ func planUserPrompt(req PlanRequest) string {
 		sb.WriteString("\nPrevious plan and how it stands:\n")
 		for _, r := range req.Previous.Roles {
 			fmt.Fprintf(&sb, "- %s x%d at %s: %s\n", r.Role, r.Count, orEmpty(r.Signal, "any lead"), r.Goal)
+		}
+	}
+	if len(req.Requests) > 0 {
+		sb.WriteString("\nREQUESTS FOR A BEE (a bee asks for another one; answer each by sending a bee of that role, or say why not):\n")
+		for _, r := range req.Requests {
+			fmt.Fprintf(&sb, "- [%s] %s asks for %s: %s\n", r.ID, r.BeeID, orEmpty(r.Role, "any role"), clipRunes(r.Reason, 400))
 		}
 	}
 	sb.WriteString("\nROLES:\n")
@@ -444,4 +453,52 @@ func RulePlanWith(req PlanRequest, why string, autonomy bool) *PlanWithRoles {
 	p.Plan.Division = division
 	p.Plan.Rationale += " The bees choose their own leads."
 	return p
+}
+
+// withRequestedBees adds to a plan a bee for each request of a bee for
+// another bee that the plan does not answer yet, as far as the limit of the
+// challenge allows. A request is answered by a plan that already names the
+// asked role; otherwise a line is added for it, with what the bee gave as
+// its reason as the goal.
+func withRequestedBees(plan *PlanWithRoles, req PlanRequest) *PlanWithRoles {
+	if len(req.Requests) == 0 {
+		return plan
+	}
+	maxBees := req.MaxBees
+	if maxBees <= 0 || maxBees > PlanMaxBees {
+		maxBees = PlanMaxBees
+	}
+	named := 0
+	for _, r := range plan.Roles {
+		named += r.Count
+	}
+	out := &PlanWithRoles{Plan: plan.Plan, Roles: append([]board.PlanRole(nil), plan.Roles...)}
+	out.Plan.Division = append([]string(nil), plan.Plan.Division...)
+	for _, ask := range req.Requests {
+		role := requestedRole(ask, req)
+		answered := false
+		for _, r := range out.Roles {
+			if r.Role == role && r.Count > 0 {
+				answered = true
+			}
+		}
+		if answered || named >= maxBees {
+			continue
+		}
+		line := board.PlanRole{Role: role, Count: 1, Goal: "A bee asked for this role: " + clipRunes(ask.Reason, 300)}
+		out.Roles = append(out.Roles, line)
+		out.Plan.Division = append(out.Plan.Division, fmt.Sprintf("%s x1: %s", role, line.Goal))
+		named++
+	}
+	return out
+}
+
+// requestedRole is the role a request for a bee is a request for: the one it
+// names, when the swarm has it; else the role the track of the challenge
+// calls for.
+func requestedRole(ask board.BeeRequest, req PlanRequest) string {
+	if rePlanRole[ask.Role] {
+		return ask.Role
+	}
+	return roleForChallenge(req.Challenge)
 }

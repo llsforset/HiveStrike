@@ -58,10 +58,14 @@ type Features struct {
 	// instead. Without it the bee takes the strongest lead that is free when
 	// it leaves, as a line without a lead always did.
 	Autonomy bool `yaml:"autonomy"`
+	// RequestBees lets a bee ask the queen for another bee, with a role and
+	// a reason; the queen decides on its next tick and answers in the room.
+	// Without it the bee has no tool to ask with.
+	RequestBees bool `yaml:"requestbees"`
 }
 
 func DefaultFeatures() Features {
-	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true}
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true}
 }
 
 type Config struct {
@@ -213,6 +217,8 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.Rebuttals = false
 			case "autonomy":
 				cfg.Features.Autonomy = false
+			case "requestbees":
+				cfg.Features.RequestBees = false
 			}
 		}
 	}

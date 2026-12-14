@@ -470,6 +470,10 @@ func Wire(opts Options) (*App, error) {
 	// Plans name directions, and each bee chooses its lead, when the autonomy
 	// switch is on; the same switch is told to the bees below.
 	a.queen.SetAutonomy(cfg.Features.Autonomy)
+	// A bee may ask the queen for another bee; the queen answers in the room.
+	a.queen.SetRequestBees(cfg.Features.RequestBees)
+	// A bee may ask the queen for another bee; the queen answers in the room.
+	a.queen.SetRequestBees(cfg.Features.RequestBees)
 	a.queen.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
 	if a.coord != nil {
 		// No bee is sent at a challenge before its target is started. The
