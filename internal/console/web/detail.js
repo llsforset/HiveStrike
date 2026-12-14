@@ -420,9 +420,15 @@ window.makeDetailPages = function (k) {
     // 这道题上的关系：哪条记录基于哪条。
     if (d.links && d.links.length) {
       root.appendChild(el("h2", "section", "记录之间的关系", "由工蜂在报告里自己写明，引擎只校验记录存在"));
-      const table = el("table", "data");
+      // 列宽由表头说定：格子里的字再长，也不把后两栏顶出屏幕，长的那一格打着省略号，
+      // 全文在鼠标悬停时读。
+      const table = el("table", "data fixed");
       const tr = el("tr");
-      for (const h of ["从", "关系", "到"]) tr.appendChild(el("th", null, h));
+      for (const [h, wide] of [["从", "45%"], ["关系", "15%"], ["到", "40%"]]) {
+        const th = el("th", null, h);
+        th.style.width = wide;
+        tr.appendChild(th);
+      }
       table.appendChild(tr);
       // A record is named by what it says. A message of the room by the
       // first words of its body, as the graph names it; one whose words the
@@ -434,11 +440,19 @@ window.makeDetailPages = function (k) {
         return said ? flat(said.body, 120) : null;
       };
       const name = (kind, id) => (NODE[kind] || kind) + "：" + (words(id) || id);
+      // 一格的长文字：块级的一行，超出的部分打省略号，全文在悬停时读。
+      const cell = (text) => {
+        const td = el("td", "clip");
+        const line = el("div", "clip-text", text);
+        line.title = text;
+        td.appendChild(line);
+        return td;
+      };
       for (const l of d.links) {
         const row = el("tr");
-        row.appendChild(el("td", "clip", name(l.src_kind, l.src_id)));
+        row.appendChild(cell(name(l.src_kind, l.src_id)));
         row.appendChild(el("td", null, EDGE[l.kind] || l.kind));
-        row.appendChild(el("td", "clip", name(l.dst_kind, l.dst_id)));
+        row.appendChild(cell(name(l.dst_kind, l.dst_id)));
         table.appendChild(row);
       }
       const wrap = el("div", "card table-wrap");

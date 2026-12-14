@@ -274,7 +274,10 @@ table.data th.num { text-align: right; }
 table.data tr:last-child td { border-bottom: 0; }
 table.data tbody tr:hover td { background: var(--sunken); }
 table.data tbody tr.row-link { cursor: pointer; }
-table.data td.clip { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 列宽由表头说定的表（table-layout: fixed）：格子里的字不撑开列。 */
+table.data.fixed { table-layout: fixed; }
+/* 格子里的长文字：一块一行，超出的打省略号。max-width 对单元格不起作用，所以截断放在里面这块上。 */
+table.data td.clip .clip-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .table-wrap { overflow-x: auto; }
 .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); justify-content: flex-end; max-width: 760px; }
 
