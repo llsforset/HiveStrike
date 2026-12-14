@@ -393,6 +393,7 @@ const (
 - `task_deadline`（默认 6 小时）：`Capabilities.Timed` 的靶场，计分任务到时截止，之后靶场不再接受回答。平台的文档没有说任务是什么时候创建的，所以引擎从**自己启动**的时刻起算。
 - `tsecbench.hints` 取 `never` 或 `last_resort`（默认）。`last_resort` 是一条规则（`internal/app/hint.go` 的 `lastResort`），四条都要满足才读一次提示：① 任务已过去三分之二（`hintLateShare`）；② 这道题一面 Flag 都没拿到；③ 这道题没取过提示，也没有完成（靶场或黑板上都没有说它完成）；④ 任务里**另有**别的题被解出——这说明蜂能解这个任务的题，问题在这道题；一道都没解出时，提示多半不是缺的那样东西。没有截止时间的任务永远到不了「最后手段」。蜂后经 `Queen.SetHintGate` 在读提示之前问这个问题。
 - `stuck_after`（默认 5 分钟）和 `-stuck` 旗标：一拍卡了这么久，引擎认为自己挂住了并退出，交给 `entrypoint.sh` 重启。启动失败时，清理代码不再吞掉真正的原因（`ef4555f`）。
+- **磁盘将满时**（`internal/app/disk.go`，2026-12-14 补）：数据目录所在的文件系统剩余空间低于 `disk_min_free_mb`（默认 1024 MB；`0` 关掉，负数拒绝启动）时，引擎每分钟最多看一次磁盘，在蜂后的一拍之后处理（`watchTheDisk`）。板子回答哪些原件可以清（`Board.TrimmableArtifacts(ctx, keepRecent, olderThan)`）：**已解出的题**里，没有 Flag 账本行、事实、线索以它为证据，不在每题最新的 `keepRecent`（40）个里，并且早于一小时。处理是把文件的内容换成一行说明（`trimNote`）：路径留着，黑板上的行不删，所以线索图按文件名取的时间、账本指着的证明都不受影响。一次最多 `trimBatch`（200）个，文件读不到或写不了就跳过并记日志。**未解出的题的原件一个都不碰**：Flag 的门禁要在它们最近的原件里找证据。不清工作区里蜂下载的文件。
 - **尚未实现**：`manual` 靶场（渗透测试）。`config.Manual` 的两个键 `scope_file`、`report_file` 和类型已经在配置里，配置校验也会要求 `scope_file`（`-target manual -check` 没有它时以 2 退出，提示 `target manual needs manual.scope_file`）。但还没有实现 `Range` 的包，`internal/app` 里也没有装配它。
 
 ### 6.11 2026-12-14 实现增补：工蜂的自主权与讨论机制（落地时新增，均有测试）

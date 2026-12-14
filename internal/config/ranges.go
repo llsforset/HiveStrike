@@ -38,6 +38,11 @@ const DefaultTaskDeadline = 6 * time.Hour
 // their own. Five minutes is far beyond any healthy tick.
 const DefaultStuckAfter = 5 * time.Minute
 
+// DefaultDiskMinFreeMB is how much room the data disk keeps unless the YAML
+// says otherwise: one gibibyte, room for the board, the transcripts of a
+// long run and the reports.
+const DefaultDiskMinFreeMB = 1024
+
 // DefaultMaxNotes is how many findings and notes a bee may post in the rooms
 // in one run, unless the YAML says otherwise. A help request, an answer and a
 // rebuttal are not counted.
@@ -96,6 +101,9 @@ func (c *Config) validateRange() error {
 	}
 	if c.TaskDeadline < 0 {
 		problems = append(problems, "task_deadline must not be negative")
+	}
+	if c.DiskMinFreeMB < 0 {
+		problems = append(problems, "disk_min_free_mb must not be negative: write 0 to switch the check off")
 	}
 	// stuck_after is not checked here: zero and a negative value switch the
 	// watch off, which is the operator's choice and not a mistake to refuse.

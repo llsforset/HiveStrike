@@ -116,6 +116,12 @@ type Config struct {
 	// TaskDeadline is how long a scoring task lasts. It bounds the time a
 	// challenge may take, so that a hosted run reaches every challenge.
 	TaskDeadline time.Duration `yaml:"task_deadline"`
+	// DiskMinFreeMB is how much room the data disk must keep. Below it the
+	// engine empties the artifacts of solved challenges that nothing on the
+	// board rests on (a row of the flag ledger, a fact, a lead), oldest
+	// first, until there is room again. Zero switches this off. Left out, it
+	// is DefaultDiskMinFreeMB.
+	DiskMinFreeMB int64 `yaml:"disk_min_free_mb"`
 	// StuckAfter is how long one tick of the engine may take before the
 	// engine is given up and the process ended, so that the watchdog
 	// restarts it. Zero (written as 0s) or a negative value switches the
@@ -161,6 +167,7 @@ func Load(yamlPath string) (*Config, error) {
 		DailyRunDuration:        8 * time.Hour,
 		TaskDeadline:            DefaultTaskDeadline,
 		StuckAfter:              DefaultStuckAfter,
+		DiskMinFreeMB:           DefaultDiskMinFreeMB,
 		BeeLimits:               DefaultBeeLimits(),
 		TSecBench:               TSecBenchSettings{Hints: HintsLastResort, ResetsPerChallenge: 2},
 		FlagRegex:               DefaultFlagRegex,

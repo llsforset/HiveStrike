@@ -137,8 +137,10 @@ type App struct {
 	syncErrors  int
 	known       int
 	lastSummary time.Time
-	report      *Report
-	finished    bool
+	// lastTrim is when the disk under the data directory was last looked at.
+	lastTrim time.Time
+	report   *Report
+	finished bool
 }
 
 // tokenRecorder writes usage under a context of its own: a bee that is
@@ -919,6 +921,9 @@ func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) erro
 	if summaryDue {
 		a.logf("[run] %s", a.summary())
 	}
+	// The disk is looked at after the queen has had its tick: a nearly full
+	// disk is seen to without taking the time of a decision.
+	a.watchTheDisk(ctx, now)
 	return err
 }
 
@@ -1060,6 +1065,7 @@ func (a *App) Run(ctx context.Context) error {
 	a.mu.Lock()
 	a.lastSync = time.Now()
 	a.lastSummary = time.Now()
+	a.lastTrim = time.Now()
 	a.mu.Unlock()
 	watch.begin(time.Now())
 	firstSyncErr := a.SyncChallenges(runCtx)
