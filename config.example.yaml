@@ -66,7 +66,47 @@ features:
 # 一只蜂一次运行里最多在讨论室发几条发现和笔记。求助、回复和反驳不计数。默认 4。
 # max_notes: 4
 
-# 平台。开放调试后按官方手册填写；环境变量 ARENA_BASE_URL 和 ARENA_TOKEN 可以覆盖这两项。
+# 靶场。引擎对每个靶场是同一套，不同的只是靶场这一层。target 取下面四个名字之一；
+# 命令行 -target <名字> 覆盖它。不写的时候，引擎按下面“平台”一段的地址行事（阿里比赛平台）。
+#   tsecbench  腾讯 TSecBench：计分任务，靶标由引擎启动和关闭，一题可以有多面 Flag，有 6 小时的截止时间。
+#   alictf     阿里比赛平台：题目自带地址，没有要启动的东西。
+#   manual     渗透测试：自己的靶标、一份范围文件、结束时一份报告。（尚未实现：-target manual -check 以 2 退出。）
+#   local      内置靶场，彩排用（和 -local 相同）。
+# target: tsecbench
+#
+# 计分任务从引擎启动起算的时间上限，默认 6h。没有截止时间的靶场不受它影响。
+# task_deadline: 6h
+#
+# 蜂后的决策间隔和向靶场同步题目的间隔（上面 tick_interval、arena_sync_interval）。
+#
+# 一拍卡了这么久，引擎认为自己挂住了并退出，交给看门狗重启。写 0s 关掉这项看护。
+# stuck_after: 5m
+#
+# 腾讯 TSecBench 的选择。提示会扣分：默认只在最后手段时取（任务过去三分之二、这道题一面 Flag 都没拿到、
+# 没取过提示、并且别的题已解出过）；never 是一次也不取。
+# 靶标被蜂弄坏、又快要放弃时，关掉靶标、下一只蜂来时重新启动；这是每道题允许的次数，默认 0 = 从不重置。
+# tsecbench:
+#   hints: last_resort
+#   resets_per_challenge: 2
+#
+# 渗透测试（target: manual）：范围文件写明靶标、目标和规则；报告默认写到数据目录下的 report.md。
+# manual:
+#   scope_file: /app/scope.yaml
+#   report_file: /data/pentest-report.md
+#
+# 模型写出的一条命令最多能占用的资源。整段不写就是下面这些；某一格写 0 表示这一项不限。
+# bee_limits:
+#   memory_mb: 4096
+#   processes: 256
+#   file_mb: 512
+#   cpu_sec: 7200
+
+# 腾讯 TSecBench 平台为计分任务签发的地址和令牌。环境变量 BENCHMARK_BASE_URL、BENCHMARK_TOKEN 可以覆盖。
+# 令牌同样优先走环境变量，理由见下面“平台”一段。
+# benchmark_base_url: <平台为计分任务签发的地址>
+# benchmark_token: REPLACE_ME
+
+# 平台（阿里比赛平台）。开放调试后按官方手册填写；环境变量 ARENA_BASE_URL 和 ARENA_TOKEN 可以覆盖这两项。
 # 令牌优先走环境变量：挂载进容器的这个文件保持宿主机权限（通常 0644），bee 用户读得到。
 # 令牌确实写在文件里时，-check 会以退出码 2 结束并说明原因。
 # arena_base_url: http://PLATFORM_HOST:PORT
