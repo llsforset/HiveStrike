@@ -200,3 +200,32 @@ func TestSetTargetEndpointsMovesOnlyThatColumn(t *testing.T) {
 		t.Fatalf("a closed target must hold an empty list, not nil: %+v", closed.TargetEndpoints)
 	}
 }
+
+// A range may give a challenge several flags. How many of them the ledger
+// holds as accepted is what tells the engine whether the challenge has
+// anything left to take. Only accepted flags count: a refused one was never
+// a flag of the challenge, and a pending one is not taken yet.
+func TestAcceptedFlagCountCountsOnlyWhatThePlatformTook(t *testing.T) {
+	b := openEmptyBoard(t)
+	ctx := context.Background()
+	const ins = `INSERT INTO flag_ledger (flag_value, challenge_id, artifact_id, status, attempts, created_at, updated_at) VALUES (?, ?, '', ?, 1, 1, 1)`
+	rows := []struct{ flag, chal, status string }{
+		{"flag{a}", "c1", "accepted"}, {"flag{b}", "c1", "accepted"}, {"flag{wrong}", "c1", "rejected"},
+		{"flag{later}", "c1", "pending"}, {"flag{other}", "c2", "accepted"},
+	}
+	for _, r := range rows {
+		if _, err := b.DB().ExecContext(ctx, ins, r.flag, r.chal, r.status); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := b.AcceptedFlagCount(ctx, "c1")
+	if err != nil || n != 2 {
+		t.Fatalf("c1 has two accepted flags, got %d err %v", n, err)
+	}
+	if n, _ := b.AcceptedFlagCount(ctx, "c2"); n != 1 {
+		t.Fatalf("c2 has one accepted flag, got %d", n)
+	}
+	if n, _ := b.AcceptedFlagCount(ctx, "c9"); n != 0 {
+		t.Fatalf("a challenge with no flag in the ledger has none, got %d", n)
+	}
+}

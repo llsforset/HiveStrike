@@ -3,6 +3,7 @@ package arena
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/url"
@@ -115,6 +116,34 @@ func (c *Coordinator) Over() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.over
+}
+
+// Progress answers what the last Sync read about a challenge, and whether
+// the range lists it. Nothing is asked of the range.
+func (c *Coordinator) Progress(challengeID string) (ChallengeInfo, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ci, ok := c.info[challengeID]
+	return ci, ok
+}
+
+// Outstanding reports whether a challenge still holds flags that were not
+// captured: the range says so about its progress, and does not say it is
+// complete. What the range does not list holds nothing to take.
+//
+// A range that does not count flags is read as one flag per challenge, which
+// is what a range without a lifecycle always meant. This is the question the
+// engine asks before a challenge is closed after a flag was accepted.
+func (c *Coordinator) Outstanding(challengeID string) bool {
+	ci, ok := c.Progress(challengeID)
+	if !ok || ci.Completed {
+		return false
+	}
+	total := ci.FlagCount
+	if total <= 0 {
+		total = 1
+	}
+	return ci.FlagsAccepted < total
 }
 
 // Sync reads the range's list onto the board and corrects what the
@@ -383,6 +412,51 @@ func (c *Coordinator) Release(ctx context.Context, id string) error {
 	_ = c.board.SetTargetEndpoints(context.WithoutCancel(ctx), id, nil)
 	c.logf("[range] closed %s", id)
 	return nil
+}
+
+// ReleaseAll closes every target the coordinator still holds. It is what a
+// run calls when it ends: whatever is still started, solved or not, is
+// given back to the range.
+//
+// The targets are read off the list first when the range answers one, so a
+// target this process started whose answer was lost is closed as well. A
+// list that does not come through is no reason to leave a target running:
+// what the coordinator holds is closed either way.
+//
+// Every close is made, whatever the others came to. The errors are joined
+// and answered, and a target whose close failed stays started: a caller that
+// tries again finds it, and the next list sets the record right.
+func (c *Coordinator) ReleaseAll(ctx context.Context) error {
+	if !c.lifecycle() {
+		return nil
+	}
+	if err := c.Sync(ctx); err != nil && !errors.Is(err, ErrNoTask) && !errors.Is(err, ErrTaskOver) {
+		c.logf("[range] the last list did not come through, closing what is held: %v", err)
+	}
+	c.mu.Lock()
+	ids := make([]string, 0, len(c.started))
+	for id := range c.started {
+		ids = append(ids, id)
+	}
+	c.mu.Unlock()
+	sort.Strings(ids)
+	var errs []error
+	for _, id := range ids {
+		if err := c.Release(ctx, id); err != nil {
+			if errors.Is(err, ErrTaskOver) {
+				// The task is over: nothing more can be closed. The range
+				// has already taken its targets down.
+				c.mu.Lock()
+				c.started = map[string]bool{}
+				c.want = map[string]bool{}
+				c.pendingStop = map[string]bool{}
+				c.mu.Unlock()
+				return nil
+			}
+			errs = append(errs, fmt.Errorf("%s: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Started is the set of challenges whose target is running, and Wanted is

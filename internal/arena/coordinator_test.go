@@ -324,3 +324,107 @@ func TestARangeWithoutALifecycleIsLeftAlone(t *testing.T) {
 		t.Fatalf("still nothing started or closed: starts=%d stops=%d", starts, stops)
 	}
 }
+
+// Progress is read from the list the coordinator already holds. It says how
+// many flags a challenge has and how many were taken, and what the range
+// says about it, without another call to the range.
+func TestProgressIsReadFromTheLastList(t *testing.T) {
+	f := newFixture(t, 3)
+	// Two flags on c1, of which one was taken by an earlier run of the task.
+	c1 := f.r.add("c1")
+	c1.info.FlagCount, c1.info.FlagsAccepted = 2, 1
+	done := f.r.add("c2")
+	done.info.FlagCount, done.info.FlagsAccepted, done.info.Completed = 1, 1, true
+	// c3 has one flag and nothing taken yet.
+	f.r.add("c3")
+	if err := f.c.Sync(context.Background()); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	f.r.mu.Lock()
+	lists := f.r.lists
+	f.r.mu.Unlock()
+
+	got, ok := f.c.Progress("c1")
+	if !ok {
+		t.Fatal("c1 is on the list and must be found")
+	}
+	if got.FlagCount != 2 || got.FlagsAccepted != 1 || got.Completed {
+		t.Fatalf("c1 has one flag outstanding: %+v", got)
+	}
+	if !f.c.Outstanding("c1") || !f.c.Outstanding("c3") {
+		t.Fatal("a challenge with fewer accepted flags than it has is outstanding")
+	}
+	if got, ok := f.c.Progress("c2"); !ok || !got.Completed || f.c.Outstanding("c2") {
+		t.Fatalf("a complete challenge is not outstanding: %+v found=%v", got, ok)
+	}
+	if _, ok := f.c.Progress("c9"); ok {
+		t.Fatal("a challenge that is not on the list is not found")
+	}
+	if f.c.Outstanding("c9") {
+		t.Fatal("what the range does not list holds no flags to take")
+	}
+	f.r.mu.Lock()
+	after := f.r.lists
+	f.r.mu.Unlock()
+	if after != lists {
+		t.Fatalf("reading the progress must not ask the range for its list again: %d lists before, %d after", lists, after)
+	}
+}
+
+// ReleaseAll closes every target the coordinator still holds, and only
+// those: what the range runs for other reasons, or what another process
+// holds, is left alone unless the list said it is ours. It is what a run
+// calls when it ends.
+//
+// A close that failed is answered, and the target is remembered as still
+// running: a caller that retries can ask again, and the next list sets the
+// record right.
+func TestReleaseAllClosesWhatTheCoordinatorHolds(t *testing.T) {
+	f := newFixture(t, 3)
+	for _, id := range []string{"c1", "c2", "c3"} {
+		f.r.add(id)
+	}
+	ctx := context.Background()
+	for _, id := range []string{"c1", "c2", "c3"} {
+		if _, err := f.c.EnsureStarted(ctx, id); err != nil {
+			t.Fatalf("start %s: %v", id, err)
+		}
+	}
+	// The next close fails once: one target cannot be closed at the moment.
+	f.r.failNext["stop"] = ErrRangeDown
+	err := f.c.ReleaseAll(ctx)
+	if err == nil {
+		t.Fatal("a close that failed must be answered, not dropped")
+	}
+	f.r.mu.Lock()
+	stops := f.r.stops
+	f.r.mu.Unlock()
+	started, _ := f.c.Started()
+	if stops != 3 || len(started) != 1 {
+		t.Fatalf("all three were asked to close and one is still held: stops=%d started=%v", stops, started)
+	}
+	if len(started) != 1 {
+		t.Fatalf("exactly the target whose close failed is still held, got %v", started)
+	}
+	// A target that is still running keeps its addresses reachable, and the
+	// ones that were closed lose theirs.
+	if hosts := f.hosts[started[0]]; len(hosts) == 0 {
+		t.Fatalf("%s is still started, so its addresses must stay reachable until it is closed", started[0])
+	}
+	for _, id := range []string{"c2", "c3"} {
+		if hosts := f.hosts[id]; len(hosts) != 0 {
+			t.Fatalf("%s was closed, so its addresses must be taken back: %v", id, hosts)
+		}
+	}
+	// The second call closes the one that failed and answers nothing.
+	if err := f.c.ReleaseAll(ctx); err != nil {
+		t.Fatalf("the second call closes what is left: %v", err)
+	}
+	if started, _ := f.c.Started(); len(started) != 0 {
+		t.Fatalf("nothing is held any more, got %v", started)
+	}
+	// A range that runs nothing for the engine has nothing to close.
+	if err := f.c.ReleaseAll(ctx); err != nil {
+		t.Fatalf("nothing to close is not an error: %v", err)
+	}
+}

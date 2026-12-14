@@ -64,7 +64,10 @@ type Options struct {
 	// ConsoleAddr is where the management page listens. The interface is
 	// always the loopback one; only the port of this address is read.
 	ConsoleAddr string
-	Logf        func(format string, args ...any)
+	// Range is a range built by the caller, in place of the one the
+	// configuration names. It is for a test that brings its own.
+	Range arena.Range
+	Logf  func(format string, args ...any)
 }
 
 const (
@@ -82,12 +85,15 @@ type App struct {
 	mode  string
 	start time.Time
 
-	board    *board.Board
-	scope    *firewall.Scope
-	proxy    *firewall.ScopeProxy
-	socks    *firewall.SOCKS5Proxy
-	mcpMgr   *mcp.Manager
-	arena    arena.Client
+	board  *board.Board
+	scope  *firewall.Scope
+	proxy  *firewall.ScopeProxy
+	socks  *firewall.SOCKS5Proxy
+	mcpMgr *mcp.Manager
+	arena  arena.Client
+	// coord owns the lifecycle calls of a range that starts its targets;
+	// nil for a range that has nothing to start.
+	coord    *arena.Coordinator
 	ledger   *arena.FlagLedger
 	router   *llm.Router
 	filter   *rtk.Filter
@@ -224,6 +230,16 @@ func Wire(opts Options) (*App, error) {
 	} else if cfg.ArenaBaseURL == "" {
 		a.arena = nil
 	}
+	// A range brought by the caller takes the place of the platform the
+	// configuration names, in both of its roles: a range whose targets are
+	// started and closed, and the platform the ledger submits flags to.
+	if r := opts.Range; r != nil {
+		if client, ok := r.(arena.Client); ok {
+			a.arena = client
+		} else {
+			a.arena = nil
+		}
+	}
 	scope.DenyHosts(a.credentialHosts())
 
 	proxy, err := firewall.StartScopeProxy(cfg.ProxyListenAddr, scope)
@@ -251,6 +267,14 @@ func Wire(opts Options) (*App, error) {
 	if a.arena != nil {
 		a.counts = arena.NewCountingClient(a.arena)
 		a.arena = a.counts
+	}
+	// A range that starts and closes its targets is spoken to through the
+	// coordinator: it alone makes those calls, and the addresses of a target
+	// belong to its challenge only while the target runs.
+	if r := opts.Range; r != nil && r.Capabilities().HasLifecycle {
+		a.coord = arena.NewCoordinator(r, b)
+		a.coord.SetHosts = func(id string, hosts []string) { scope.SetChallengeHosts(id, hosts) }
+		a.coord.Logf = logf
 	}
 	a.ledger = arena.NewFlagLedger(b, a.arena)
 	if err := a.ledger.Recover(context.Background()); err != nil {
@@ -334,6 +358,21 @@ func Wire(opts Options) (*App, error) {
 	// profile answers, or the answer is not usable, it divides by rule.
 	a.queen.SetPlanner(queen.NewModelPlanner(a.router))
 	a.queen.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
+	if a.coord != nil {
+		// No bee is sent at a challenge before its target is started. The
+		// coordinator starts it, or answers that the range has no slot.
+		a.queen.SetSpawnGate(func(ctx context.Context, id string) error {
+			if a.coord.Over() {
+				return arena.ErrTaskOver
+			}
+			_, err := a.coord.EnsureStarted(ctx, id)
+			return err
+		})
+		// A challenge with several flags stays open until every flag of it
+		// was taken. What counts is the range's own count, and what this run
+		// had accepted so far when the range's list is older than that.
+		a.spawner.SetFlagsOutstanding(func(id string) bool { return a.flagsOutstanding(id) })
+	}
 	// While no profile can take a request the queen holds the ladder: bees
 	// spawned into an outage would only burn every challenge's active budget.
 	a.queen.SetHealthProbe(a.router.Available)
@@ -546,6 +585,17 @@ func (a *App) Router() *llm.Router       { return a.router }
 func (a *App) Testbed() *testbed.Testbed { return a.testbed }
 func (a *App) Arena() arena.Client       { return a.arena }
 func (a *App) Mode() string              { return a.mode }
+
+// Targets is what the range runs for this engine: the ids of the challenges
+// whose target is started, and of those that asked for one and wait for a
+// slot. Both are empty for a range that starts nothing, or before the first
+// list was read.
+func (a *App) Targets() (started, waiting []string) {
+	if a.coord == nil {
+		return nil, nil
+	}
+	return a.coord.Started()
+}
 func (a *App) Warnings() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -561,6 +611,12 @@ func (a *App) SyncChallenges(ctx context.Context) error {
 	a.mu.Unlock()
 	if a.arena == nil {
 		return nil
+	}
+	if a.coord != nil {
+		// The range's list is read by the coordinator, which also corrects
+		// what is started: a process that was restarted finds the targets it
+		// left running.
+		return a.syncThroughCoordinator(ctx)
 	}
 	chals, err := a.arena.ListChallenges(ctx)
 	if err != nil {
@@ -605,6 +661,90 @@ func (a *App) SyncChallenges(ctx context.Context) error {
 	return nil
 }
 
+// syncThroughCoordinator reads the list of a range that starts its targets.
+// The coordinator reads it onto the board and makes the addresses reachable
+// of the targets that run; here the engine acts on what the list says about
+// progress:
+//
+//   - a challenge the range says is complete has nothing left to do. Its
+//     target is released, which frees a slot for a challenge still waiting,
+//     and it is recorded as solved if a flag of it was never the last one.
+//   - a challenge whose target the range no longer runs is out of reach for
+//     its bees, and nothing is written for it: it waits for its next start.
+//
+// A challenge with several flags stays open for as long as the range lists
+// flags of it that were not taken.
+func (a *App) syncThroughCoordinator(ctx context.Context) error {
+	err := a.coord.Sync(ctx)
+	if err != nil {
+		a.mu.Lock()
+		a.syncErrors++
+		a.mu.Unlock()
+	}
+	chals, listErr := a.board.ListChallenges(ctx)
+	if listErr != nil {
+		return listErr
+	}
+	if err != nil {
+		return err
+	}
+	var released []string
+	for _, c := range chals {
+		ci, listed := a.coord.Progress(c.ID)
+		if !listed || !ci.Completed {
+			continue
+		}
+		if c.Status != board.StatusSolved {
+			// The last flag of the challenge was taken, by this run or by an
+			// earlier one. What closed it is the range's word, not a flag
+			// in hand, so no flag is written as the one that solved it.
+			_ = a.board.SetStatus(ctx, c.ID, board.StatusSolved)
+			a.logf("[range] %s is complete on the range (%d of %d flags)", c.ID, ci.FlagsAccepted, ci.FlagCount)
+		}
+		if relErr := a.coord.Release(ctx, c.ID); relErr != nil && !errors.Is(relErr, arena.ErrTaskOver) {
+			a.logf("[range] could not release %s: %v", c.ID, relErr)
+		} else if relErr == nil {
+			released = append(released, c.ID)
+		}
+	}
+	if len(released) > 0 {
+		a.logf("[range] released %s", strings.Join(released, " "))
+	}
+	a.mu.Lock()
+	changed := len(chals) != a.known
+	a.known = len(chals)
+	a.mu.Unlock()
+	if changed {
+		a.logf("[range] %d challenges on the board", len(chals))
+	}
+	return nil
+}
+
+// flagsOutstanding says whether a challenge still holds flags that were not
+// captured. It is asked when a flag of the challenge was accepted, to decide
+// whether the challenge closes.
+//
+// How many flags were taken is the larger of what the range's last list said
+// and what this process had accepted since: a flag that was just accepted
+// closes a challenge whose last flag it was, without waiting for the next
+// list, and a flag the range took in an earlier run is not forgotten after
+// a restart. A challenge the range does not list has nothing left to take.
+func (a *App) flagsOutstanding(id string) bool {
+	ci, listed := a.coord.Progress(id)
+	if !listed || ci.Completed {
+		return false
+	}
+	taken := ci.FlagsAccepted
+	if n, err := a.board.AcceptedFlagCount(context.Background(), id); err == nil && n > taken {
+		taken = n
+	}
+	total := ci.FlagCount
+	if total <= 0 {
+		total = 1
+	}
+	return taken < total
+}
+
 // Tick syncs when due and runs one round of queen decisions. delta is the time
 // since the previous tick; the queen credits it only to challenges with
 // running bees.
@@ -622,6 +762,11 @@ func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) erro
 	if due {
 		if err := a.SyncChallenges(ctx); err != nil {
 			a.logf("[arena] sync failed: %v", err)
+		}
+	}
+	if a.coord != nil {
+		if err := a.coord.Flush(ctx); err != nil && !errors.Is(err, arena.ErrQueueFull) {
+			a.logf("[range] %v", err)
 		}
 	}
 	err := a.queen.Tick(ctx, now, delta)
@@ -801,6 +946,18 @@ func (a *App) Finish() error {
 	flush, cancelFlush := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = a.ledger.RetryPending(flush, 32)
 	cancelFlush()
+
+	// The targets the range still runs for this engine are given back before
+	// anything is closed down: the last flag may have been sent a moment ago,
+	// and whether its challenge was solved or not, a target left running
+	// holds a slot that the next run needs.
+	if a.coord != nil {
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 15*time.Second)
+		if err := a.coord.ReleaseAll(closeCtx); err != nil {
+			a.logf("[hivestrike] WARNING: targets may still be running on the range: %v", err)
+		}
+		cancelClose()
+	}
 
 	report := a.Report()
 	a.mu.Lock()

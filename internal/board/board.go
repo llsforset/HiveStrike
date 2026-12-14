@@ -865,6 +865,15 @@ func (b *Board) CountFlagLedger(ctx context.Context, status string) (int64, erro
 	return n, err
 }
 
+// AcceptedFlagCount is how many flags of a challenge the platform took. It
+// is what tells the engine whether a challenge with several flags has
+// anything left to take; a challenge with no flag in the ledger has none.
+func (b *Board) AcceptedFlagCount(ctx context.Context, challengeID string) (int, error) {
+	var n int
+	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM flag_ledger WHERE challenge_id = ? AND status = 'accepted'`, challengeID).Scan(&n)
+	return n, err
+}
+
 func clipRunes(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {

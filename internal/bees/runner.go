@@ -213,6 +213,13 @@ type SwarmRunner struct {
 	autoSubmit bool
 	logf       func(format string, args ...any)
 
+	// flagsOutstanding says, for a challenge, whether it still holds flags
+	// that were not captured. Nil means the range has one flag per
+	// challenge: the first accepted flag ends it, as it always did. A range
+	// with several flags answers true until the range says the challenge is
+	// complete, and the challenge stays open for as long.
+	flagsOutstanding func(challengeID string) bool
+
 	// solveMu serializes the finish of a challenge; finalized remembers which
 	// ones already had their closing steps, since the board row itself may be
 	// marked solved by ApplyBeeOutput first.
@@ -648,13 +655,36 @@ func (sr *SwarmRunner) LatestPlan(challengeID string) *queen.PlanWithRoles {
 	return &queen.PlanWithRoles{Plan: *p, Roles: roles}
 }
 
-// markSolved is the single place a challenge becomes solved, whichever path
-// found the flag: an automatic capture, the submit_flag tool, or the final JSON.
+// SetFlagsOutstanding tells the runner which challenges still hold flags
+// that were not captured. Nil, the default, means every challenge has one
+// flag: the first accepted flag ends it, as it always did.
+func (sr *SwarmRunner) SetFlagsOutstanding(fn func(challengeID string) bool) {
+	sr.flagsOutstanding = fn
+}
+
+// markSolved is called when a flag of a challenge was accepted, whichever path
+// found it: an automatic capture, the submit_flag tool, or the final JSON. It
+// is the single place a challenge becomes solved. When the range says the
+// challenge still holds flags that were not captured, the flag is recorded as
+// loot and nothing else moves: the challenge stays open and its bees go on
+// until the range says it is complete.
 func (sr *SwarmRunner) markSolved(ch board.Challenge, beeID, flag, artifactID, steps string) {
 	sr.solveMu.Lock()
 	defer sr.solveMu.Unlock()
 	ctx := context.Background()
 	if sr.finalized[ch.ID] {
+		return
+	}
+	if fn := sr.flagsOutstanding; fn != nil && fn(ch.ID) {
+		// Another flag of this challenge was taken. The challenge stays open.
+		if artifactID != "" {
+			_, _ = sr.board.AddFact(ctx, board.Fact{
+				ChallengeID: ch.ID, Kind: "loot", Title: "flag captured",
+				Summary:            "steps: " + steps + " (the challenge holds more flags)",
+				EvidenceArtifactID: artifactID, CreatorBee: beeID,
+			})
+		}
+		sr.logf("[flag] accepted chal=%s bee=%s (more flags outstanding)", ch.ID, beeID)
 		return
 	}
 	sr.finalized[ch.ID] = true
