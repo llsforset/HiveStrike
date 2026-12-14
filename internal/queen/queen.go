@@ -65,6 +65,18 @@ type Queen struct {
 	}
 	// plannedAt is when a challenge was last planned, by challenge id.
 	plannedAt map[string]time.Time
+	// autonomy says plans name directions and the bees choose their leads.
+	autonomy bool
+}
+
+// SetAutonomy says whether plans name directions instead of leads. It is
+// what the model is asked for, and what the rule plan writes; the bees take
+// the leads themselves (bees.SwarmRunner.SetFeatures, Autonomy).
+func (q *Queen) SetAutonomy(on bool) {
+	q.autonomy = on
+	if p, ok := q.planner.(*ModelPlanner); ok {
+		p.SetAutonomy(on)
+	}
 }
 
 func New(b *board.Board, arenaClient arena.Client, spawner BeeSpawner, cfg QueenConfig) *Queen {
@@ -89,7 +101,7 @@ func New(b *board.Board, arenaClient arena.Client, spawner BeeSpawner, cfg Queen
 
 // SetPlanner gives the queen a model to divide the work with. Without one the
 // work is divided by rule.
-func (q *Queen) SetPlanner(p Planner) { q.planner = p }
+func (q *Queen) SetPlanner(p Planner) { q.planner = p; q.SetAutonomy(q.autonomy) }
 
 func (q *Queen) BindFlagRetry(fn func(context.Context) error) { q.retryFlags = fn }
 
@@ -443,12 +455,12 @@ func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecisio
 		p, err := q.planner.Plan(ctx, req)
 		if err != nil {
 			log.Printf("[queen] plan for %s by rule: %v", c.ID, err)
-			plan = RulePlan(req, err.Error())
+			plan = RulePlanWith(req, err.Error(), q.autonomy)
 		} else {
 			plan = p
 		}
 	} else {
-		plan = RulePlan(req, "no planner is set")
+		plan = RulePlanWith(req, "no planner is set", q.autonomy)
 	}
 	if err := q.board.SavePlan(ctx, plan.Plan, plan.Roles); err != nil {
 		log.Printf("[queen] plan for %s was not stored: %v", c.ID, err)

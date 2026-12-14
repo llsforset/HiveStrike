@@ -90,8 +90,22 @@ func TestTheSwitchesOfTheProposalAreNamed(t *testing.T) {
 	if cfg.Features.BoardRead || cfg.Features.ClaimOrder {
 		t.Fatalf("boardread and claimorder should be disabled: %+v", cfg.Features)
 	}
-	if !cfg.Features.Observer || !cfg.Features.RTK {
+	if !cfg.Features.Observer || !cfg.Features.RTK || !cfg.Features.Autonomy {
 		t.Fatalf("the other features stay on: %+v", cfg.Features)
+	}
+}
+
+// The autonomy switch is named like the others, and it is on unless it is
+// switched off.
+func TestTheAutonomySwitchIsReadFromTheEnvironment(t *testing.T) {
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("HIVESTRIKE_DISABLE", "AUTONOMY")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Features.Autonomy || !cfg.Features.ClaimOrder {
+		t.Fatalf("autonomy is off by its name and the others stay on: %+v", cfg.Features)
 	}
 }
 

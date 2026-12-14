@@ -1,0 +1,375 @@
+package bees
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/HiveStrike/internal/queen"
+)
+
+// The autonomy of a bee under a plan. The queen names a direction (which
+// role, towards what, and what to come back with) and no lead; the bee takes
+// the lead it chooses out of the open ones, or opens one of its own.
+
+// choosingFixture is a board with two leads and a runner whose model, on its
+// first call, calls one tool, and on its second call answers with one text.
+// What the model was asked is kept, so a test can read what the tool said.
+type choosingFixture struct {
+	sr     *SwarmRunner
+	b      *board.Board
+	ch     board.Challenge
+	strong string
+	aimed  string
+	mu     sync.Mutex
+	asked  [][]llm.Message
+	// firstCall gives the tool call of the first model call. It is asked
+	// after the board is written, so it can name a lead.
+	firstCall func(w *choosingFixture) (name string, args map[string]any)
+	report    string
+}
+
+// newChoosingFixture builds the fixture. The strong lead "sqli in the login
+// form" is the stronger by pheromone; aimed is weaker and is the one in the
+// direction the plan names.
+func newChoosingFixture(t *testing.T, firstCall func(w *choosingFixture) (string, map[string]any), report string) *choosingFixture {
+	t.Helper()
+	w := &choosingFixture{firstCall: firstCall, report: report}
+	model := httptest.NewServer(http.HandlerFunc(func(wr http.ResponseWriter, r *http.Request) {
+		var req struct{ Messages []llm.Message }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.mu.Lock()
+		n := len(w.asked)
+		w.asked = append(w.asked, req.Messages)
+		w.mu.Unlock()
+		wr.Header().Set("Content-Type", "application/json")
+		if n == 0 && w.firstCall != nil {
+			name, args := w.firstCall(w)
+			_ = json.NewEncoder(wr).Encode(reply{
+				Choices: []replyChoice{{Finish: "tool_calls", Msg: replyMsg{Role: "assistant", Calls: []replyCall{{
+					ID: "c0", Type: "function", Fn: replyFn{Name: name, Args: mustJSON(t, args)},
+				}}}}},
+				Usage: replyUsage{P: 10, C: 5},
+			})
+			return
+		}
+		_ = json.NewEncoder(wr).Encode(reply{
+			Choices: []replyChoice{{Finish: "stop", Msg: replyMsg{Role: "assistant", Content: w.report}}},
+			Usage:   replyUsage{P: 10, C: 5},
+		})
+	}))
+	t.Cleanup(model.Close)
+	w.sr, w.b, w.ch = roomRunner(t, model.URL)
+	w.sr.SetFeatures(config.DefaultFeatures())
+	ctx := context.Background()
+	art, err := w.b.AddArtifact(ctx, board.Artifact{ChallengeID: "c1", Kind: "command_output", FilePath: t.TempDir() + "/a.log", SHA256: "00", SizeBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.strong, err = w.b.EmitSignal(ctx, board.Signal{ChallengeID: "c1", Kind: board.SigVulnLead, Title: "sqli in the login form", PheromoneBase: 5, CreatorBee: "scout", EvidenceArtifactID: art})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.aimed, err = w.b.EmitSignal(ctx, board.Signal{ChallengeID: "c1", Kind: board.SigVulnLead, Title: "XSS through the error parameter of the login form", PheromoneBase: 2, CreatorBee: "scout"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// directionPlan is a plan whose one line names a role and a direction, and
+// no lead.
+func directionPlan() *queen.PlanWithRoles {
+	return &queen.PlanWithRoles{Plan: board.Plan{ID: "plan_c1_1", Challenge: "c1"}, Roles: []board.PlanRole{
+		{Role: "exploit", Count: 1, Focus: "the login form: cross-site scripting", Goal: "prove that the error parameter of the login form can be made to run script"},
+	}}
+}
+
+// sendPlan sends the plan and waits for the bees to end.
+func (w *choosingFixture) sendPlan(t *testing.T, plan *queen.PlanWithRoles) {
+	t.Helper()
+	if err := w.sr.SpawnForStage(context.Background(), w.ch, queen.StageDecision{Action: queen.ActionSwarm, Tier: "fast", Plan: plan}); err != nil {
+		t.Fatal(err)
+	}
+	idle, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	err := w.sr.WaitIdle(idle)
+	cancel()
+	if err != nil {
+		t.Fatalf("the bee did not end: %v", err)
+	}
+}
+
+// answered is what the tools answered between the first and the second model
+// call, joined.
+func (w *choosingFixture) answered() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.asked) < 2 {
+		return ""
+	}
+	var parts []string
+	for _, m := range w.asked[1] {
+		if m.Role == "tool" {
+			parts = append(parts, m.Content)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// firstPrompt is the first user message the model was asked.
+func (w *choosingFixture) firstPrompt() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, m := range w.asked[0] {
+		if m.Role == "user" {
+			return m.Content
+		}
+	}
+	return ""
+}
+
+var emptyReport = `{"facts":[],"signals":[],"dead_ends":[],"flags":[]}`
+
+// A bee of a line that names no lead holds no lead when it leaves and is
+// told that it chooses one; the lead it takes with claim_lead is held from
+// then on, and its try at it is written down.
+func TestABeeSentInADirectionChoosesItsLead(t *testing.T) {
+	w := newChoosingFixture(t, func(w *choosingFixture) (string, map[string]any) {
+		return "claim_lead", map[string]any{"signal_id": w.aimed}
+	}, emptyReport)
+	w.sendPlan(t, directionPlan())
+	ctx := context.Background()
+	// It chose the weaker lead, which lies in its direction, and not the
+	// strongest one.
+	runs, err := w.b.BeeRunsOf(ctx, "c1")
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("one bee, one run: %v %+v", err, runs)
+	}
+	if runs[0].Claimed != w.aimed {
+		t.Fatalf("the bee holds the lead it chose: held %q, chose %q", runs[0].Claimed, w.aimed)
+	}
+	attempts, err := w.b.AttemptsOf(ctx, w.aimed)
+	if err != nil || len(attempts) != 1 || attempts[0].BeeID != runs[0].ID {
+		t.Fatalf("the try at the chosen lead is written down for this bee: %v %+v", err, attempts)
+	}
+	if others, _ := w.b.AttemptsOf(ctx, w.strong); len(others) != 0 {
+		t.Fatalf("nothing is written on the lead the bee did not choose: %+v", others)
+	}
+	// The lead is released when the bee ends: another bee can take it.
+	if ok, err := w.b.ClaimSignalLease(ctx, w.aimed, "bee_next", "plan1", time.Minute, time.Now()); err != nil || !ok {
+		t.Fatalf("the lead must be free once the bee that chose it has ended: ok=%v err=%v", ok, err)
+	}
+	if !strings.Contains(w.answered(), "you hold lead "+w.aimed) {
+		t.Fatalf("the tool says the bee holds the lead: %q", w.answered())
+	}
+	if !strings.Contains(w.firstPrompt(), "choose the one you work on") || !strings.Contains(w.firstPrompt(), "prove that the error parameter") {
+		t.Fatalf("the mission keeps what the bee was sent for and says it chooses its lead: %q", w.firstPrompt())
+	}
+}
+
+// claim_lead without a lead shows the open leads and who is on them, so a
+// bee chooses with the board as it is now and not as it was when it left.
+func TestABeeThatChoosesSeesTheOpenLeadsAndWhoIsOnThem(t *testing.T) {
+	w := newChoosingFixture(t, func(w *choosingFixture) (string, map[string]any) {
+		return "claim_lead", nil
+	}, emptyReport)
+	// Another bee is at work on the strong lead, in its own angle.
+	ctx := context.Background()
+	if ok, err := w.b.ClaimSignalLease(ctx, w.strong, "bee_other", "plan0", time.Minute, time.Now()); err != nil || !ok {
+		t.Fatalf("the other bee takes the strong lead: %v", err)
+	}
+	id, err := w.b.OpenAttempt(ctx, board.Attempt{ChallengeID: "c1", SignalID: w.strong, BeeID: "bee_other", Role: "exploit", Approach: "exploit: union injection", StartedAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = id
+	w.sendPlan(t, directionPlan())
+	answer := w.answered()
+	for _, want := range []string{w.strong, w.aimed, "sqli in the login form", "XSS through the error parameter", "bee_other", "union injection"} {
+		if !strings.Contains(answer, want) {
+			t.Fatalf("the open leads and who is on them are shown; %q is missing from:\n%s", want, answer)
+		}
+	}
+	// Listing the leads takes none.
+	runs, _ := w.b.BeeRunsOf(ctx, "c1")
+	if len(runs) != 1 || runs[0].Claimed != "" {
+		t.Fatalf("a bee that only looked holds no lead: %+v", runs)
+	}
+}
+
+// A bee that names a lead that is not open on the challenge is told so, and
+// holds nothing.
+func TestABeeThatNamesALeadThatIsNotOpenHoldsNothing(t *testing.T) {
+	w := newChoosingFixture(t, func(w *choosingFixture) (string, map[string]any) {
+		return "claim_lead", map[string]any{"signal_id": "sig_made_up"}
+	}, emptyReport)
+	w.sendPlan(t, directionPlan())
+	if answer := w.answered(); !strings.Contains(answer, "not an open lead") {
+		t.Fatalf("the bee is told the lead is not open: %q", answer)
+	}
+	runs, _ := w.b.BeeRunsOf(context.Background(), "c1")
+	if len(runs) != 1 || runs[0].Claimed != "" {
+		t.Fatalf("the bee holds nothing: %+v", runs)
+	}
+}
+
+// A lead held by another bee under the same angle cannot be taken: the bee
+// is told who works on the leads now, and goes on with another or its own.
+func TestALeadHeldByAnotherBeeIsNotTaken(t *testing.T) {
+	w := newChoosingFixture(t, func(w *choosingFixture) (string, map[string]any) {
+		return "claim_lead", map[string]any{"signal_id": w.aimed}
+	}, emptyReport)
+	ctx := context.Background()
+	// The plan gives its one bee the angle plan0.
+	if ok, err := w.b.ClaimSignalLease(ctx, w.aimed, "bee_other", "plan0", time.Minute, time.Now()); err != nil || !ok {
+		t.Fatalf("the other bee takes the lead: %v", err)
+	}
+	w.sendPlan(t, directionPlan())
+	if answer := w.answered(); !strings.Contains(answer, "held by another bee") {
+		t.Fatalf("the bee is told the lead is taken: %q", answer)
+	}
+	runs, _ := w.b.BeeRunsOf(ctx, "c1")
+	if len(runs) != 1 || runs[0].Claimed != "" {
+		t.Fatalf("the bee holds no lead: %+v", runs)
+	}
+	// The other bee's lease stands.
+	if ok, _ := w.b.ClaimSignalLease(ctx, w.aimed, "bee_third", "plan0", time.Minute, time.Now()); ok {
+		t.Fatalf("the other bee still holds the lead")
+	}
+}
+
+// A bee that chooses may open a lead of its own instead of taking one: the
+// lead is on the board under its name, and the bee wrote no try at any lead.
+func TestABeeThatChoosesMayOpenALeadOfItsOwn(t *testing.T) {
+	w := newChoosingFixture(t, nil, `{"facts":[],"signals":[{"kind":"vuln_lead","title":"the reset token is predictable","payload":{"where":"/reset"},"pheromone":4}],"dead_ends":[],"flags":[]}`)
+	w.sendPlan(t, directionPlan())
+	ctx := context.Background()
+	sigs, _ := w.b.ActiveSignals(ctx, "c1", time.Now(), 0.05)
+	runs, _ := w.b.BeeRunsOf(ctx, "c1")
+	if len(sigs) != 3 || len(runs) != 1 {
+		t.Fatalf("the board holds the two leads and the one opened: %d leads, %d runs", len(sigs), len(runs))
+	}
+	found := false
+	for _, s := range sigs {
+		if s.Title == "the reset token is predictable" && s.CreatorBee == runs[0].ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the lead the bee opened is on the board under its name: %+v", sigs)
+	}
+	for _, id := range []string{w.strong, w.aimed} {
+		if attempts, _ := w.b.AttemptsOf(ctx, id); len(attempts) != 0 {
+			t.Fatalf("the bee tried no lead it did not take: %+v", attempts)
+		}
+	}
+}
+
+// With the autonomy switch off a line that names no lead sends the bee at
+// the strongest lead that is free when it leaves, as before, and the bee has
+// no tool to choose with.
+func TestWithTheAutonomySwitchOffTheBeeTakesTheStrongestLeadWhenItLeaves(t *testing.T) {
+	w := newChoosingFixture(t, func(w *choosingFixture) (string, map[string]any) {
+		return "claim_lead", map[string]any{"signal_id": w.aimed}
+	}, emptyReport)
+	w.sr.SetFeatures(config.Features{})
+	w.sendPlan(t, directionPlan())
+	runs, _ := w.b.BeeRunsOf(context.Background(), "c1")
+	if len(runs) != 1 || runs[0].Claimed != w.strong {
+		t.Fatalf("with the switch off the strongest lead is taken when the bee leaves: %+v", runs)
+	}
+	if answer := w.answered(); !strings.Contains(answer, "unknown tool") {
+		t.Fatalf("with the switch off the bee has no tool to choose with: %q", answer)
+	}
+}
+
+// A line that names a lead is not changed by the switch: the bee holds that
+// lead when it leaves.
+func TestALineThatNamesALeadIsSentAtItWhicheverWayTheSwitchStands(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		w := newChoosingFixture(t, nil, emptyReport)
+		if !on {
+			w.sr.SetFeatures(config.Features{})
+		}
+		plan := directionPlan()
+		plan.Roles[0].Signal = w.strong
+		w.sendPlan(t, plan)
+		runs, _ := w.b.BeeRunsOf(context.Background(), "c1")
+		if len(runs) != 1 || runs[0].Claimed != w.strong {
+			t.Fatalf("autonomy on=%v: the bee holds the lead the line names: %+v", on, runs)
+		}
+	}
+}
+
+// Several bees work one lead: two lines of a plan may name the same lead,
+// and the bees hold it at once, each under its own angle. The board a bee
+// leaves with says who is on the lead already and with what approach.
+func TestTwoBeesOfAPlanHoldOneLeadAtOnce(t *testing.T) {
+	// The first bee is held inside its first model call, so it is at work on
+	// the lead when the second leaves.
+	w := newChoosingFixture(t, nil, emptyReport)
+	ctx := context.Background()
+	// Another bee is at work on the lead, as the engine writes it down: it
+	// holds the lease and its try at the lead is open.
+	if ok, err := w.b.ClaimSignalLease(ctx, w.strong, "bee_first", "old0", time.Minute, time.Now()); err != nil || !ok {
+		t.Fatalf("the other bee takes the lead: %v", err)
+	}
+	if _, err := w.b.OpenAttempt(ctx, board.Attempt{ChallengeID: "c1", SignalID: w.strong, BeeID: "bee_first", Role: "exploit", Approach: "exploit: union injection", StartedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	// The plan names the same lead on both lines, with two approaches.
+	plan := &queen.PlanWithRoles{Plan: board.Plan{ID: "plan_c1_2", Challenge: "c1"}, Roles: []board.PlanRole{
+		{Role: "exploit", Count: 1, Focus: "union injection", Goal: "read the users table", Signal: w.strong},
+		{Role: "exploit", Count: 1, Focus: "blind injection with sleep", Goal: "read a value without output", Signal: w.strong},
+	}}
+	w.sendPlan(t, plan)
+	// Both bees hold the lead at once, each under its own angle.
+	runs, _ := w.b.BeeRunsOf(ctx, "c1")
+	if len(runs) != 2 {
+		t.Fatalf("two bees were sent: %+v", runs)
+	}
+	for _, r := range runs {
+		if r.Claimed != w.strong {
+			t.Fatalf("both hold the lead the lines name: %+v", runs)
+		}
+	}
+	prompt := w.firstPrompt()
+	if !strings.Contains(prompt, "bee_first") || !strings.Contains(prompt, "union injection") {
+		t.Fatalf("the board the second bee leaves with says who is on the lead and how: %q", prompt)
+	}
+}
+
+// A bee that holds a lead another bee works on is told, in its mission, who
+// that is and with what approach. It holds the lead either because its line
+// named it, or because it chose it.
+func TestABeeOnALeadOthersWorkIsToldTheirApproaches(t *testing.T) {
+	w := newChoosingFixture(t, func(w *choosingFixture) (string, map[string]any) {
+		return "claim_lead", map[string]any{"signal_id": w.aimed}
+	}, emptyReport)
+	ctx := context.Background()
+	if ok, err := w.b.ClaimSignalLease(ctx, w.aimed, "bee_first", "old0", time.Minute, time.Now()); err != nil || !ok {
+		t.Fatalf("the other bee takes the lead: %v", err)
+	}
+	if _, err := w.b.OpenAttempt(ctx, board.Attempt{ChallengeID: "c1", SignalID: w.aimed, BeeID: "bee_first", Role: "exploit", Approach: "exploit: a reflected script in the error parameter", StartedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	w.sendPlan(t, directionPlan())
+	runs, _ := w.b.BeeRunsOf(ctx, "c1")
+	if len(runs) != 1 || runs[0].Claimed != w.aimed {
+		t.Fatalf("the bee chose the lead the other bee works on: %+v", runs)
+	}
+	// The bee chose the lead while it worked, so it was not told in its
+	// mission; it is told by the tool, and the line of it is in the answer.
+	answer := w.answered()
+	if !strings.Contains(answer, "bee_first") || !strings.Contains(answer, "a reflected script in the error parameter") || !strings.Contains(answer, "differs") {
+		t.Fatalf("the bee is told who is on the lead it took and how: %q", answer)
+	}
+}

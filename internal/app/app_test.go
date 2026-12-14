@@ -47,6 +47,8 @@ type rehearsal struct {
 	// plans is the latest plan of each challenge and its lines, for the
 	// challenges that were planned.
 	plans map[string]*queen.PlanWithRoles
+	// runs are the bee runs of each challenge, oldest first.
+	runs map[string][]board.BeeRun
 }
 
 func rehearse(t *testing.T, cfg *config.Config) *rehearsal {

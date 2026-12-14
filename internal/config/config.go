@@ -52,10 +52,16 @@ type Features struct {
 	// Rebuttals lets a bee rebut, in its final report, what another bee said
 	// in the room. Without it the rebuttals of a report are not posted.
 	Rebuttals bool `yaml:"rebuttals"`
+	// Autonomy is how a bee works under a plan that names a direction and
+	// no lead: the bee is told the direction and which open leads lie in it,
+	// picks the one it takes (claim_lead), and may open a lead of its own
+	// instead. Without it the bee takes the strongest lead that is free when
+	// it leaves, as a line without a lead always did.
+	Autonomy bool `yaml:"autonomy"`
 }
 
 func DefaultFeatures() Features {
-	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true}
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true}
 }
 
 type Config struct {
@@ -205,6 +211,8 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.ClaimOrder = false
 			case "rebuttals":
 				cfg.Features.Rebuttals = false
+			case "autonomy":
+				cfg.Features.Autonomy = false
 			}
 		}
 	}

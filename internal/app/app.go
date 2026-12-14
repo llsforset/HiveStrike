@@ -467,6 +467,9 @@ func Wire(opts Options) (*App, error) {
 	// The queen asks a model how to divide the work of a swarm stage. When no
 	// profile answers, or the answer is not usable, it divides by rule.
 	a.queen.SetPlanner(queen.NewModelPlanner(a.router))
+	// Plans name directions, and each bee chooses its lead, when the autonomy
+	// switch is on; the same switch is told to the bees below.
+	a.queen.SetAutonomy(cfg.Features.Autonomy)
 	a.queen.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
 	if a.coord != nil {
 		// No bee is sent at a challenge before its target is started. The

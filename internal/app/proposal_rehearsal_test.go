@@ -1,6 +1,7 @@
 package app
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/llsforset/HiveStrike/internal/config"
@@ -19,6 +20,7 @@ func TestARehearsalSolvesEveryChallengeWithTheSwitchesOfTheProposalOnAndOff(t *t
 			c.Features.BoardRead = false
 			c.Features.ClaimOrder = false
 			c.Features.Rebuttals = false
+			c.Features.Autonomy = false
 		}},
 	}
 	for _, c := range cases {
@@ -34,6 +36,30 @@ func TestARehearsalSolvesEveryChallengeWithTheSwitchesOfTheProposalOnAndOff(t *t
 			}
 			if starts, stops, wrong, dupes := rng.counters(); wrong != 0 || dupes != 0 {
 				t.Fatalf("nothing wrong or repeated must reach the range: starts=%d stops=%d wrong=%d duplicate=%d", starts, stops, wrong, dupes)
+			}
+			// With autonomy on the rehearsal walks the new path: plans name
+			// directions, and bees take their lead themselves. With it off
+			// none does, and the plans name the leads.
+			choosing, named := 0, 0
+			for _, runs := range r.runs {
+				for _, run := range runs {
+					if strings.Contains(run.Mission, "The plan names no lead: choose the one you work on.") {
+						choosing++
+					}
+				}
+			}
+			for _, p := range r.plans {
+				for _, line := range p.Roles {
+					if line.Signal != "" {
+						named++
+					}
+				}
+			}
+			if c.name == "on" && (choosing == 0 || named != 0) {
+				t.Fatalf("with autonomy on bees are sent in directions and choose their leads: %d bees chose, %d plan lines name a lead", choosing, named)
+			}
+			if c.name == "off" && (choosing != 0 || named == 0) {
+				t.Fatalf("with autonomy off plans name leads and no bee chooses: %d bees chose, %d plan lines name a lead", choosing, named)
 			}
 		})
 	}

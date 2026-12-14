@@ -206,10 +206,20 @@ type conversation struct {
 	scout     bool
 	observer  bool
 	// queen: the engine asked for a plan, not for a step of the solution.
-	queen   bool
-	prompt  string
-	outputs []string // tool results, in order
-	calls   []string // tool names called so far, in order
+	queen bool
+	// directions: the queen was asked for directions and not for leads.
+	directions bool
+	prompt     string
+	outputs    []string // tool results, in order
+	// claims are the answers of claim_lead, in order. They are kept apart
+	// from outputs: the steps of the solution are counted by tool results,
+	// and choosing a lead is not one of them.
+	claims []string
+	calls  []string // tool names called so far, in order
+	// choosing says the mission asks the bee to choose its lead.
+	choosing bool
+	// pending is the name of the call each tool message answers, in order.
+	pending []string
 }
 
 func readConversation(req chatRequest) conversation {
@@ -220,21 +230,34 @@ func readConversation(req chatRequest) conversation {
 			c.scout = c.scout || strings.Contains(m.Content, "Scout Bee")
 			c.observer = c.observer || strings.Contains(m.Content, "Observer")
 			c.queen = c.queen || strings.Contains(m.Content, "You are the queen of a swarm")
+			c.directions = c.directions || strings.Contains(m.Content, "leaves the choice of lead to the bee")
 		case "user":
 			if c.prompt == "" {
 				c.prompt = m.Content
 			}
 		case "tool":
-			c.outputs = append(c.outputs, m.Content)
+			// A tool message answers the oldest call not answered yet.
+			name := ""
+			if len(c.pending) > 0 {
+				name, c.pending = c.pending[0], c.pending[1:]
+			}
+			if name == "claim_lead" {
+				c.claims = append(c.claims, m.Content)
+			} else {
+				c.outputs = append(c.outputs, m.Content)
+			}
 		case "assistant":
 			for _, tc := range m.ToolCalls {
 				c.calls = append(c.calls, tc.Function.Name)
+				c.pending = append(c.pending, tc.Function.Name)
 			}
 		}
 	}
 	if m := reChallenge.FindStringSubmatch(c.prompt); m != nil {
 		c.challenge = m[1]
 	}
+	// The mission of a bee sent in a direction that names no lead says so.
+	c.choosing = strings.Contains(c.prompt, "The plan names no lead: choose the one you work on.")
 	return c
 }
 
@@ -425,6 +448,20 @@ func respond(tracks map[string]string, logf func(string, ...any), req chatReques
 
 	// The grab list of a step does not depend on what was learned, so the
 	// steps are replayed once as they are, then rebuilt with the result.
+	// A bee whose plan names a direction and no lead takes a lead first, as
+	// the mission asks: it looks at the open leads, then takes the first.
+	if c.choosing {
+		switch len(c.claims) {
+		case 0:
+			return toolCall("look", "claim_lead", map[string]any{})
+		case 1:
+			m := rePlanSignal.FindStringSubmatch(c.claims[0])
+			if m == nil {
+				return finalText("report", stuckReport(e.track, "the scripted bee found no open lead to take"))
+			}
+			return toolCall("choose", "claim_lead", map[string]any{"signal_id": m[1]})
+		}
+	}
 	replay(e, c, solveSteps(e))
 	steps := solveSteps(e)
 	if e.flag != "" {
@@ -447,6 +484,17 @@ func queenPlan(c conversation) string {
 	ids := rePlanSignal.FindAllStringSubmatch(c.prompt, -1)
 	if len(ids) > 3 {
 		ids = ids[:3]
+	}
+	// Asked for directions and not for leads, the scripted queen names the
+	// direction of each open lead and leaves the choice of lead to the bee.
+	if len(ids) > 0 && c.directions {
+		// The list of signals is the only part of the question whose lines
+		// start with a signal id in brackets.
+		var roles []any
+		for _, m := range ids {
+			roles = append(roles, map[string]any{"role": "exploit", "count": 1, "focus": "towards the lead " + m[1], "goal": "work the lead " + m[1]})
+		}
+		return encode(map[string]any{"rationale": "the scripted queen sends its bees towards the open leads and lets each choose", "roles": roles})
 	}
 	if len(ids) == 0 {
 		return encode(map[string]any{

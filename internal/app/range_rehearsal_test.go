@@ -95,7 +95,8 @@ func rehearseOnRange(t *testing.T, rng *rehearsalTSecBench, change func(*config.
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	res := &rehearsal{app: app, chals: map[string]board.Challenge{}, facts: map[string][]board.Fact{}, plans: map[string]*queen.PlanWithRoles{}}
+	res := &rehearsal{app: app, chals: map[string]board.Challenge{}, facts: map[string][]board.Fact{}, plans: map[string]*queen.PlanWithRoles{},
+		runs: map[string][]board.BeeRun{}}
 	chals, _ := app.Board().ListChallenges(context.Background())
 	for _, c := range chals {
 		got, err := app.Board().GetChallenge(context.Background(), c.ID)
@@ -104,6 +105,10 @@ func rehearseOnRange(t *testing.T, rng *rehearsalTSecBench, change func(*config.
 		}
 		res.chals[c.ID] = *got
 		res.facts[c.ID], _ = app.Board().ListFacts(context.Background(), c.ID, 50)
+		res.runs[c.ID], _ = app.Board().BeeRunsOf(context.Background(), c.ID)
+		if p, roles, err := app.Board().LatestPlan(context.Background(), c.ID); err == nil && p != nil {
+			res.plans[c.ID] = &queen.PlanWithRoles{Plan: *p, Roles: roles}
+		}
 	}
 	stop()
 	if err := app.Finish(); err != nil {

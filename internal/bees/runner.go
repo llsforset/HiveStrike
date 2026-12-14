@@ -874,18 +874,25 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		sr.mu.Unlock()
 	}()
 
-	// A bee that works on a signal holds a lease on it, whichever way the
-	// signal was chosen: the plan named it, or the bee took the next free one.
-	// The named signal is claimed and never assumed, because a bee of an
+	// A bee that works on a lead holds a lease on it, whichever way the lead
+	// was chosen: the plan named it, the bee took the next free one, or the
+	// bee chose it out of the open leads (claim_lead).
+	//
+	// A lead the plan names is claimed and never assumed, because a bee of an
 	// earlier plan may still hold it; when the claim fails the bee takes the
-	// strongest lead that is free and its mission says so.
-	// A bee that works on a signal holds a lease on it, whichever way the
-	// signal was chosen: its mission named it, or it took the next free one.
-	// A named signal is claimed and never assumed, because a bee of an earlier
-	// plan may still hold it. The mission keeps what the bee was sent for and
-	// says which signal it holds.
+	// strongest lead that is free, and its mission says so.
+	//
+	// A line of the plan that names no lead sends the bee in a direction. With
+	// the autonomy switch on the bee then holds no lead when it leaves: its
+	// mission names the direction and the open leads, and the bee takes the one
+	// it chooses with claim_lead, or opens one of its own. With the switch off
+	// it takes the strongest lead that is free when it leaves, as such a line
+	// always did.
 	claimed = ""
 	named := false
+	// choosing says the bee leaves without a lead and chooses one while it
+	// works.
+	choosing := false
 	var sig board.RankedSignal
 	if role != RoleScout && role != RoleBlitz {
 		if preferSignal != "" {
@@ -893,7 +900,11 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 				claimed, named = preferSignal, true
 			}
 		}
-		if claimed == "" {
+		if claimed == "" && preferSignal == "" && role != "" && sr.features.Autonomy {
+			choosing = true
+			mission = sr.directionMission(mission)
+		}
+		if claimed == "" && !choosing {
 			var ok bool
 			if sig, ok = sr.claimNext(ctx, ch, angle, beeID, signalLeaseTTL); ok {
 				claimed = sig.ID
@@ -915,7 +926,7 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 				mission = fmt.Sprintf("Claimed signal [%s]: %s payload=%s", sig.ID, sig.Title, clip(sig.PayloadJSON, 600))
 			}
 			mission += sr.failedApproachesNote(ctx, claimed)
-		} else {
+		} else if !choosing {
 			if role == "" {
 				role = SelectRoleForSignal(ch, board.Signal{})
 			}
@@ -984,6 +995,23 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	}})
 	// The room of this challenge, and the board as it is now.
 	tools = append(tools, sr.sharedTools(ch, beeID, role)...)
+	// A bee that chooses its lead takes it with this tool. The lead is held
+	// from the moment it does, and the attempt on it is opened then, so the
+	// bee's try at it is counted from the bee's own beginning.
+	if choosing {
+		tools = append(tools, &claimLeadTool{
+			board: sr.board, challenge: ch.ID, beeID: beeID, role: string(role), angle: angle,
+			onClaimed: func(lead string) {
+				claimed = lead
+				attemptID, _ = sr.board.OpenAttempt(context.Background(), board.Attempt{
+					ChallengeID: ch.ID, SignalID: lead, BeeID: beeID, Role: string(role), Approach: planGoalApproach(mission, role),
+					StartedAt: started,
+				})
+				_ = sr.board.BeeClaimed(context.Background(), beeID, lead)
+			},
+			logf: sr.logf,
+		})
+	}
 
 	beeCtx, beeCancel := context.WithCancel(ctx)
 	defer beeCancel()

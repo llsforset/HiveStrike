@@ -234,3 +234,138 @@ func TestQueenFallsBackOnTheRules(t *testing.T) {
 		t.Fatalf("the plan must say why it was made by rule: %q", p.Rationale)
 	}
 }
+
+// With autonomy on, the queen names a direction and the question each bee
+// must answer, and not a lead: the model is not asked for signal_id, and a
+// line that names none is a full line. The rule plan sends as many bees as
+// the stage allows, each towards what a strongest lead is about, and holds
+// no lead for any of them.
+func TestWithAutonomyThePlanNamesDirectionsAndNoLeads(t *testing.T) {
+	req := planFixture()
+	model := &planModel{text: `{"rationale":"two ways in","roles":[{"role":"exploit","count":1,"focus":"the login form","goal":"prove the injection"},{"role":"pivot","count":1,"focus":"the credential","goal":"reach the internal host"}]}`}
+	planner := NewModelPlanner(model)
+	planner.SetAutonomy(true)
+	p, err := planner.Plan(context.Background(), req)
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if len(p.Roles) != 2 || p.Roles[0].Signal != "" || p.Roles[1].Signal != "" {
+		t.Fatalf("a line names no lead: %+v", p.Roles)
+	}
+	// The question asks for the leads to be left to the bees, and no longer
+	// offers the old wording under which every line named one.
+	prompt := planner.lastPrompt()
+	if !strings.Contains(prompt, "leaves the choice of lead to the bee") || !strings.Contains(prompt, `"signal_id":"leave empty`) || strings.Contains(prompt, `"signal_id":"sig_... or empty"`) {
+		t.Fatalf("the model is asked for directions and not for leads: %q", prompt)
+	}
+	// Off: the question is the one there was.
+	plain := NewModelPlanner(model)
+	if _, err := plain.Plan(context.Background(), req); err != nil || strings.Contains(plain.lastPrompt(), "leaves the choice of lead to the bee") {
+		t.Fatalf("with autonomy off the question is unchanged: %v", err)
+	}
+	// A line may still name a lead when the queen is sure of it.
+	named := &planModel{text: `{"rationale":"this lead is the way","roles":[{"role":"exploit","count":1,"focus":"the login form","goal":"prove the injection","signal_id":"sig_1"}]}`}
+	planner2 := NewModelPlanner(named)
+	planner2.SetAutonomy(true)
+	p2, err := planner2.Plan(context.Background(), req)
+	if err != nil || len(p2.Roles) != 1 || p2.Roles[0].Signal != "sig_1" {
+		t.Fatalf("a line that names an open lead keeps it: %v %+v", err, p2)
+	}
+}
+
+// The rule plan with autonomy on names no lead either.
+func TestWithAutonomyTheRulePlanNamesNoLead(t *testing.T) {
+	rp := RulePlanWith(planFixture(), "no answer", true)
+	if len(rp.Roles) != 3 {
+		t.Fatalf("as many bees as leads and the limit allow: %+v", rp.Roles)
+	}
+	for i, r := range rp.Roles {
+		if r.Signal != "" || r.Goal == "" || r.Count != 1 {
+			t.Fatalf("line %d names a role and a direction, and no lead: %+v", i, r)
+		}
+	}
+	if !strings.Contains(rp.Roles[0].Focus, "lead sig_1") || !strings.Contains(rp.Roles[0].Goal, "Answer the lead") {
+		t.Fatalf("the direction is taken from the lead it would have been sent at: %+v", rp.Roles[0])
+	}
+	// Off: the leads are taken in order, as before.
+	off := RulePlanWith(planFixture(), "no answer", false)
+	if off.Roles[0].Signal != "sig_1" || off.Roles[1].Signal != "sig_2" {
+		t.Fatalf("with autonomy off the rule plan names the leads: %+v", off.Roles)
+	}
+}
+
+// The queen plans by its autonomy setting: a rule plan made with it on names
+// no lead, whichever way the planner was given.
+func TestTheQueenPlansByItsAutonomySetting(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		ctx := context.Background()
+		b := openQueenBoard(t)
+		swarmChallenge(t, b)
+		sp := &capturingSpawner{}
+		q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 3})
+		// The setting is given before the planner, to see that it survives.
+		q.SetAutonomy(on)
+		q.SetPlanner(NewModelPlanner(&planModel{err: errors.New("503 upstream")}))
+		if err := q.Tick(ctx, time.Now(), 0); err != nil {
+			t.Fatal(err)
+		}
+		_, roles, err := b.LatestPlan(ctx, "c1")
+		if err != nil || len(roles) != 1 {
+			t.Fatalf("autonomy on=%v: one line: %v %+v", on, err, roles)
+		}
+		want := "sig_"
+		if on {
+			want = ""
+		}
+		if (roles[0].Signal == "") != (want == "") {
+			t.Fatalf("autonomy on=%v: the line names %q", on, roles[0].Signal)
+		}
+		room, _ := b.MessagesOf(ctx, "c1", 0)
+		told := ""
+		for _, m := range room {
+			told += m.Body
+		}
+		if strings.Contains(told, "at signal ") != !on {
+			t.Fatalf("autonomy on=%v: the room is told %q", on, told)
+		}
+	}
+}
+
+// Several bees may work one lead, each with a different approach: with
+// autonomy on a plan may name the same lead on more than one line, and each
+// line keeps it. The approaches are told apart by the lines' focus.
+func TestWithAutonomySeveralBeesMayWorkOneLead(t *testing.T) {
+	req := planFixture()
+	m := &planModel{text: `{"rationale":"two ways at the login","roles":[
+		{"role":"exploit","count":1,"focus":"union injection","goal":"read the users table","signal_id":"sig_1"},
+		{"role":"exploit","count":1,"focus":"blind injection with sleep","goal":"read a value without output","signal_id":"sig_1"},
+		{"role":"pivot","count":1,"focus":"the credential","goal":"reach the internal host","signal_id":"sig_2"}]}`}
+	on := NewModelPlanner(m)
+	on.SetAutonomy(true)
+	p, err := on.Plan(context.Background(), req)
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if len(p.Roles) != 3 || p.Roles[0].Signal != "sig_1" || p.Roles[1].Signal != "sig_1" || p.Roles[2].Signal != "sig_2" {
+		t.Fatalf("with autonomy on two lines may name one lead: %+v", p.Roles)
+	}
+	if p.Roles[0].Focus == p.Roles[1].Focus {
+		t.Fatalf("two bees on one lead take different approaches: %+v", p.Roles[:2])
+	}
+	// Off: a lead is named by one line only, as before.
+	off := NewModelPlanner(m)
+	p2, err := off.Plan(context.Background(), req)
+	if err != nil || len(p2.Roles) != 3 || p2.Roles[1].Signal != "" {
+		t.Fatalf("with autonomy off the second line on a lead loses it: %v %+v", err, p2)
+	}
+	// Two lines with the same approach on one lead are not two bees: the
+	// second takes another lead.
+	same := NewModelPlanner(&planModel{text: `{"rationale":"x","roles":[
+		{"role":"exploit","count":1,"focus":"union injection","goal":"a","signal_id":"sig_1"},
+		{"role":"exploit","count":1,"focus":"union injection","goal":"b","signal_id":"sig_1"}]}`})
+	same.SetAutonomy(true)
+	p3, err := same.Plan(context.Background(), req)
+	if err != nil || len(p3.Roles) != 2 || p3.Roles[1].Signal != "" {
+		t.Fatalf("the same approach is not sent twice at one lead: %v %+v", err, p3)
+	}
+}
