@@ -36,6 +36,35 @@ features:
   fastpath: true
   deadends: true
   arsenal: true
+  # 下面每一项都能单独关掉：写 false，或者用环境变量 HIVESTRIKE_DISABLE=名字1,名字2（名字和键名一样）。
+  # 全部关掉时蜂群按原来的方式解题；每一项只是让蜂合作得更好。
+  #
+  # boardread    每只蜂都能随时读自己这道题的黑板（工具 board_read）；黑板上有重要变化时，经收件箱告诉它一次。
+  # claimorder   蜂被派向线索的顺序看线索以前走得怎样：失败过的排后，失败过的做法写进任务里不再重试。
+  # rebuttals    蜂可以在收尾报告里反驳讨论室里别的蜂说的话；被反驳的蜂下一步先读到它。
+  # autonomy     计划只给方向和要回答的问题，蜂自己挑线索（工具 claim_lead），也可以自己开一条。
+  #              关掉后，蜂出发时拿最强的那条空闲线索。
+  # requestbees  蜂可以用工具 request_bee 向蜂后要另一种角色的蜂；蜂后下一步决定并在讨论室里答复。
+  # verification 蜂后可以派一只蜂去核实别的蜂得出、但没人核实过的结论。
+  # bounties     蜂怀疑却证明不了的线索可以写成悬赏（线索种类 bounty，写明要哪种蜂）；没人认领的悬赏成为蜂后的候选方向。
+  # votes        蜂可以用工具 record_vote 对线索或事实表态（确认 / 质疑），必须写明看过的证据；
+  #              被多只蜂质疑的线索排后；蜂后规划前能读到票数。
+  # disputes     蜂后规划前读讨论室里没人回应的求助和没了结的反驳，交给规划模型。
+  # difficulty   难度按进展修正：一轮蜂群没拿到 Flag 就上调一级，很快解出就下调一级；
+  #              每份计划的蜂数跟着难度走：简单少一只、困难多一只，最少 1 只，最多 4 只。
+  boardread: true
+  claimorder: true
+  rebuttals: true
+  autonomy: true
+  requestbees: true
+  verification: true
+  bounties: true
+  votes: true
+  disputes: true
+  difficulty: true
+
+# 一只蜂一次运行里最多在讨论室发几条发现和笔记。求助、回复和反驳不计数。默认 4。
+# max_notes: 4
 
 # 平台。开放调试后按官方手册填写；环境变量 ARENA_BASE_URL 和 ARENA_TOKEN 可以覆盖这两项。
 # 令牌优先走环境变量：挂载进容器的这个文件保持宿主机权限（通常 0644），bee 用户读得到。

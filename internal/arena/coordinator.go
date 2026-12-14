@@ -238,12 +238,28 @@ func (c *Coordinator) store(ctx context.Context, chals []ChallengeInfo, _ []boar
 		}
 		if err := c.board.UpsertChallenge(ctx, board.Challenge{
 			ID: ci.ID, Title: ci.Title, Description: ci.Description, TargetEndpoints: endpoints,
-			BasePoints: ci.Points,
+			BasePoints: ci.Points, Difficulty: rangeDifficulty(ci.Difficulty),
 		}); err != nil {
 			c.logf("[range] could not store %s: %v", ci.ID, err)
 		}
 	}
 	return nil
+}
+
+// rangeDifficulty is the range's grade of a challenge as the board names
+// it, when the range says one of the three grades. It is where a challenge
+// starts: the board keeps it only for a challenge that is new on it, and
+// what the bees find out later is never written over by it.
+func rangeDifficulty(grade string) board.Difficulty {
+	switch board.Difficulty(strings.ToLower(strings.TrimSpace(grade))) {
+	case board.DiffEasy:
+		return board.DiffEasy
+	case board.DiffMedium:
+		return board.DiffMedium
+	case board.DiffHard:
+		return board.DiffHard
+	}
+	return board.DiffUnknown
 }
 
 // setHosts hands the addresses of a challenge to the engine, or takes them

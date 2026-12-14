@@ -338,3 +338,25 @@ func TestTheDisputesSwitchIsReadFromTheEnvironment(t *testing.T) {
 		t.Fatalf("disputes is on unless it is switched off: %+v", on.Features)
 	}
 }
+
+// The difficulty switch is named like the others, is on unless it is switched
+// off, and switching it off leaves the others alone.
+func TestTheDifficultySwitchIsReadFromTheEnvironment(t *testing.T) {
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("HIVESTRIKE_DISABLE", "DIFFICULTY")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Features.Difficulty || !cfg.Features.Disputes {
+		t.Fatalf("difficulty is off by its name and the others stay on: %+v", cfg.Features)
+	}
+	t.Setenv("HIVESTRIKE_DISABLE", "")
+	on, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !on.Features.Difficulty {
+		t.Fatalf("difficulty is on unless it is switched off: %+v", on.Features)
+	}
+}

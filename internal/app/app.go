@@ -480,6 +480,8 @@ func Wire(opts Options) (*App, error) {
 	a.queen.SetVotes(cfg.Features.Votes)
 	// The queen reads what the room left open before it plans.
 	a.queen.SetDisputes(cfg.Features.Disputes)
+	// The difficulty of a challenge is corrected as the work goes.
+	a.queen.SetAdaptiveDifficulty(cfg.Features.Difficulty)
 	a.queen.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
 	if a.coord != nil {
 		// No bee is sent at a challenge before its target is started. The

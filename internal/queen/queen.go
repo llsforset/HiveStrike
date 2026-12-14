@@ -83,7 +83,20 @@ type Queen struct {
 	// disputes says the queen reads what the room left open before it
 	// plans: help requests no bee answered and disputes nobody settled.
 	disputes bool
+	// adaptiveDifficulty says the difficulty is corrected as the work goes,
+	// and the number of bees follows it.
+	adaptiveDifficulty bool
+	// roundOpen holds, for each challenge that was sent a round of the
+	// swarm, that the round is not yet looked at for a raise of the
+	// difficulty.
+	roundOpen map[string]bool
 }
+
+// SetAdaptiveDifficulty says whether the difficulty of a challenge is
+// corrected as the work goes: raised when a round of the swarm ends without
+// a flag, lowered when the challenge is solved fast. The number of bees a
+// plan may name follows the difficulty only while it is on.
+func (q *Queen) SetAdaptiveDifficulty(on bool) { q.adaptiveDifficulty = on }
 
 // SetDisputes says whether the queen reads what the room left open before it
 // plans: help requests no bee answered and disputes nobody settled.
@@ -128,6 +141,8 @@ func New(b *board.Board, arenaClient arena.Client, spawner BeeSpawner, cfg Queen
 		cfg:       cfg,
 		seenOps:   make(map[string]struct{}),
 		plannedAt: make(map[string]time.Time),
+
+		roundOpen: make(map[string]bool),
 	}
 }
 
@@ -352,11 +367,19 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			}
 		}
 		if c.Status == board.StatusSolved {
+			if q.adaptiveDifficulty {
+				q.lowerDifficultyWhenSolvedFast(ctx, c)
+			}
 			q.spawner.CancelChallenge(c.ID)
 			continue
 		}
 		if c.Status == board.StatusParked {
 			continue
+		}
+		// A round of the swarm is over and the challenge is still unsolved:
+		// the next plan is made for a harder challenge.
+		if q.adaptiveDifficulty && c.Status == board.StatusSwarm && q.spawner.RunningBees(c.ID) == 0 {
+			c = q.correctDifficulty(ctx, c)
 		}
 		if delta > 0 && q.spawner.RunningBees(c.ID) > 0 {
 			sec := int64(delta.Seconds())
@@ -452,6 +475,9 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			_, _ = q.board.DB().ExecContext(ctx, `UPDATE challenges SET first_started_at = ? WHERE id = ? AND first_started_at = 0`, now.Unix(), c.ID)
 		}
 		dec.Plan = q.planFor(ctx, c, dec, elapsed, now, easyQueueEmpty)
+		if q.adaptiveDifficulty && dec.Action == ActionSwarm {
+			q.noteRound(c.ID)
+		}
 		_ = q.spawner.SpawnForStage(ctx, c, dec)
 	}
 	return nil
@@ -500,6 +526,9 @@ func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecisio
 	plan = withRequestedBees(plan, req)
 	if q.verification {
 		plan = withVerification(plan, req)
+	}
+	if q.adaptiveDifficulty {
+		plan.Plan.Rationale += fmt.Sprintf(" At most %d bees in a plan, by the difficulty of the challenge (%s).", req.MaxBees, c.Difficulty)
 	}
 	if err := q.board.SavePlan(ctx, plan.Plan, plan.Roles); err != nil {
 		log.Printf("[queen] plan for %s was not stored: %v", c.ID, err)
@@ -553,7 +582,7 @@ func runningDue(last time.Time, now time.Time, running int) bool {
 func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDecision, elapsed time.Duration) PlanRequest {
 	req := PlanRequest{
 		Challenge: c, Action: dec.Action, Tier: dec.Tier, Elapsed: elapsed,
-		MaxBees: q.cfg.MaxBeesPerChallenge,
+		MaxBees: q.beesFor(c),
 	}
 	if req.MaxBees <= 0 {
 		req.MaxBees = 3

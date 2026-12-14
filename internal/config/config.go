@@ -81,10 +81,17 @@ type Features struct {
 	// answered — and put them to the planning model. Without it the queen is
 	// told of neither.
 	Disputes bool `yaml:"disputes"`
+	// Difficulty corrects the difficulty of a challenge as the work goes:
+	// raised when a round of the swarm ends without a flag, lowered when the
+	// challenge is solved fast. How many bees a plan may name follows it: one
+	// fewer for an easy challenge, one more for a hard one, within the limit
+	// of max_bees_per_challenge and the most a plan may hold. Without it the
+	// grade stays as it was classified and every plan has the limit.
+	Difficulty bool `yaml:"difficulty"`
 }
 
 func DefaultFeatures() Features {
-	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true, Verification: true, Bounties: true, Votes: true, Disputes: true}
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true, Verification: true, Bounties: true, Votes: true, Disputes: true, Difficulty: true}
 }
 
 type Config struct {
@@ -246,6 +253,8 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.Votes = false
 			case "disputes":
 				cfg.Features.Disputes = false
+			case "difficulty":
+				cfg.Features.Difficulty = false
 			}
 		}
 	}
