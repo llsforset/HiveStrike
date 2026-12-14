@@ -61,7 +61,20 @@ type Config struct {
 	TickInterval      time.Duration `yaml:"tick_interval"`
 	ArenaBaseURL      string        `yaml:"arena_base_url"`
 	ArenaToken        string        `yaml:"arena_token"`
-	// TokenInFile says the token was read from the YAML and not from the
+	// Target is which range the engine talks to (see ranges.go). Empty
+	// means not chosen, which is how a YAML written before the setting
+	// existed still loads. The command line may override it.
+	Target string `yaml:"target"`
+	// TaskDeadline is how long a scoring task lasts. It bounds the time a
+	// challenge may take, so that a hosted run reaches every challenge.
+	TaskDeadline time.Duration `yaml:"task_deadline"`
+	// BenchmarkBaseURL and BenchmarkToken are what the TSecBench platform
+	// issued for a scoring task, under the names it issued them in.
+	BenchmarkBaseURL string            `yaml:"benchmark_base_url"`
+	BenchmarkToken   string            `yaml:"benchmark_token"`
+	TSecBench        TSecBenchSettings `yaml:"tsecbench"`
+	Manual           ManualSettings    `yaml:"manual"`
+	// TokenInFile says a token was read from the YAML and not from the
 	// environment. The file then holds a secret, and who can read it matters.
 	TokenInFile             bool           `yaml:"-"`
 	LLMGatewayURL           string         `yaml:"llm_gateway_url"`
@@ -87,6 +100,8 @@ func Load(yamlPath string) (*Config, error) {
 		MaxBeesPerChallenge:     3,
 		ReasonTokenBudgetRatio:  0.25,
 		DailyRunDuration:        8 * time.Hour,
+		TaskDeadline:            DefaultTaskDeadline,
+		TSecBench:               TSecBenchSettings{Hints: HintsLastResort, ResetsPerChallenge: 2},
 		FlagRegex:               `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`,
 		MaxScoutConcurrency:     6,
 		Features:                DefaultFeatures(),
@@ -107,7 +122,7 @@ func Load(yamlPath string) (*Config, error) {
 			return nil, fmt.Errorf("parse config yaml: %w", err)
 		}
 	}
-	cfg.TokenInFile = cfg.ArenaToken != ""
+	cfg.TokenInFile = cfg.ArenaToken != "" || cfg.BenchmarkToken != ""
 	if v := os.Getenv("HIVESTRIKE_DATA_DIR"); v != "" {
 		cfg.DataDir = v
 	}
@@ -116,6 +131,12 @@ func Load(yamlPath string) (*Config, error) {
 	}
 	if v := os.Getenv("ARENA_TOKEN"); v != "" {
 		cfg.ArenaToken = v
+	}
+	if v := os.Getenv("BENCHMARK_BASE_URL"); v != "" {
+		cfg.BenchmarkBaseURL = v
+	}
+	if v := os.Getenv("BENCHMARK_TOKEN"); v != "" {
+		cfg.BenchmarkToken = v
 	}
 	if v := os.Getenv("LLM_GATEWAY_URL"); v != "" {
 		cfg.LLMGatewayURL = v
@@ -175,6 +196,14 @@ func Load(yamlPath string) (*Config, error) {
 	if cfg.FlagRegex == "" {
 		cfg.FlagRegex = `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`
 	}
+	if v := os.Getenv("HIVESTRIKE_TASK_DEADLINE"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid HIVESTRIKE_TASK_DEADLINE=%q: %w", v, err)
+		}
+		cfg.TaskDeadline = d
+	}
+	cfg.rangeDefaults()
 	return cfg, nil
 }
 
@@ -214,6 +243,9 @@ func (c *Config) Validate() error {
 			// A gateway knows one of the two and may answer 400 to the other.
 			problems = append(problems, "model profile "+p.ID+" sets both thinking_type and enable_thinking; keep the one its gateway takes")
 		}
+	}
+	if err := c.validateRange(); err != nil {
+		problems = append(problems, err.Error())
 	}
 	if len(problems) == 0 {
 		return nil
@@ -255,5 +287,5 @@ func (c *Config) Warnings() []string {
 	if c.ArenaBaseURL == "" {
 		out = append(out, "no arena_base_url: nothing is synced from a platform unless -local is used")
 	}
-	return out
+	return append(out, c.rangeWarnings()...)
 }

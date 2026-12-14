@@ -1,0 +1,181 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Which range the engine talks to is one setting, `target`, that the command
+// line may override. Every range's address and token come from the
+// environment the platform issued them in.
+
+// The four names a range may be given. An empty one is "not chosen": the
+// engine then behaves as it did before the setting existed, so a YAML
+// written then still loads.
+func TestTargetNamesAndDefault(t *testing.T) {
+	if TargetTSecBench != "tsecbench" || TargetAliCTF != "alictf" || TargetManual != "manual" || TargetLocal != "local" {
+		t.Fatalf("the names of the ranges: %q %q %q %q", TargetTSecBench, TargetAliCTF, TargetManual, TargetLocal)
+	}
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Target != "" {
+		t.Fatalf("without a choice the target is unset, got %q", cfg.Target)
+	}
+	if cfg.TaskDeadline != 6*time.Hour {
+		t.Fatalf("a scoring task is written as six hours unless the YAML says otherwise, got %s", cfg.TaskDeadline)
+	}
+}
+
+// The TSecBench platform issues BENCHMARK_BASE_URL and BENCHMARK_TOKEN when
+// a task is created; the engine reads them under their own names.
+func TestTSecBenchComesFromItsOwnEnvironment(t *testing.T) {
+	t.Setenv("BENCHMARK_BASE_URL", "https://tsec.example/api")
+	t.Setenv("BENCHMARK_TOKEN", "00000000-0000-4000-8000-000000000001")
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.BenchmarkBaseURL != "https://tsec.example/api" || cfg.BenchmarkToken != "00000000-0000-4000-8000-000000000001" {
+		t.Fatalf("the benchmark address and token: %q %q", cfg.BenchmarkBaseURL, cfg.BenchmarkToken)
+	}
+	if cfg.TokenInFile {
+		t.Fatal("a token read from the environment is not in the file")
+	}
+	// The competition's settings are a different range's and stay apart.
+	if cfg.ArenaBaseURL != "" || cfg.ArenaToken != "" {
+		t.Fatalf("the competition's settings must not be touched: %q %q", cfg.ArenaBaseURL, cfg.ArenaToken)
+	}
+}
+
+// A token written into the YAML puts it into the file, whoever can read it.
+func TestATSecBenchTokenInTheYAMLIsInTheFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	t.Setenv("BENCHMARK_TOKEN", "")
+	body := "target: tsecbench\nbenchmark_token: from-file\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil || cfg.Target != "tsecbench" || cfg.BenchmarkToken != "from-file" || !cfg.TokenInFile {
+		t.Fatalf("token=%q in_file=%v target=%q err=%v", cfg.BenchmarkToken, cfg.TokenInFile, cfg.Target, err)
+	}
+	// The environment wins over the file for which token is used. The file
+	// still holds a token, so it is still a file the bees must not read:
+	// which token the engine uses is one question, and what a bee can read
+	// is another.
+	t.Setenv("BENCHMARK_TOKEN", "from-env")
+	cfg, err = Load(path)
+	if err != nil || cfg.BenchmarkToken != "from-env" || !cfg.TokenInFile {
+		t.Fatalf("token=%q in_file=%v err=%v: the environment decides the token, and the file still holds one", cfg.BenchmarkToken, cfg.TokenInFile, err)
+	}
+	// With the token out of the file, the file is no secret any more.
+	if err := os.WriteFile(path, []byte("target: tsecbench\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path)
+	if err != nil || cfg.BenchmarkToken != "from-env" || cfg.TokenInFile {
+		t.Fatalf("token=%q in_file=%v err=%v: a token that is only in the environment is not in the file", cfg.BenchmarkToken, cfg.TokenInFile, err)
+	}
+}
+
+// The task's time limit is the platform's to set; the YAML says how long.
+func TestTaskDeadlineIsConfigurable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	if err := os.WriteFile(path, []byte("task_deadline: 90m\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil || cfg.TaskDeadline != 90*time.Minute {
+		t.Fatalf("task_deadline = %s, err %v", cfg.TaskDeadline, err)
+	}
+	if err := os.WriteFile(path, []byte("task_deadline: 0s\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path)
+	if err != nil || cfg.TaskDeadline != 6*time.Hour {
+		t.Fatalf("a zero limit is no limit and falls back to the default, got %s err %v", cfg.TaskDeadline, err)
+	}
+}
+
+// The TSecBench block. A hint costs score, and the platform does not say how
+// much until the hint is read. So the default is to read one only as a last
+// resort: late in the task, for a challenge that has no flag at all. Reading
+// hints can be switched off entirely. A damaged target is started again at
+// most twice.
+func TestTSecBenchDefaults(t *testing.T) {
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.TSecBench.Hints != HintsLastResort || cfg.TSecBench.ResetsPerChallenge != 2 {
+		t.Fatalf("defaults: %+v", cfg.TSecBench)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("tsecbench:\n  hints: never\n  resets_per_challenge: 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path)
+	if err != nil || cfg.TSecBench.Hints != HintsNever || cfg.TSecBench.ResetsPerChallenge != 0 {
+		t.Fatalf("from the YAML: %+v err %v", cfg.TSecBench, err)
+	}
+}
+
+// Validate refuses what cannot run: a range nobody knows, a limit that is
+// negative, a hint setting that is not one of the two, a negative number of
+// resets. A manual range needs its scope file: without one there is no task.
+func TestValidateRefusesWhatCannotRunAboutRanges(t *testing.T) {
+	fine := TSecBenchSettings{Hints: HintsNever, ResetsPerChallenge: 2}
+	for name, cfg := range map[string]*Config{
+		"unknown range":        {Target: "ctf365", TSecBench: fine},
+		"negative limit":       {TaskDeadline: -time.Hour, TSecBench: fine},
+		"unknown hint setting": {TSecBench: TSecBenchSettings{Hints: "always", ResetsPerChallenge: 2}},
+		"negative resets":      {TSecBench: TSecBenchSettings{Hints: HintsNever, ResetsPerChallenge: -1}},
+	} {
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("%s must be refused", name)
+		}
+	}
+	plain := &Config{TSecBench: fine}
+	if err := plain.Validate(); err != nil {
+		t.Fatalf("a configuration with no range chosen is fine: %v", err)
+	}
+	manual := *plain
+	manual.Target = TargetManual
+	if err := manual.Validate(); err == nil {
+		t.Fatal("a manual range without a scope file must be refused")
+	}
+	manual.Manual.ScopeFile = "/app/scope.yaml"
+	if err := manual.Validate(); err != nil {
+		t.Fatalf("a manual range with a scope file is fine: %v", err)
+	}
+}
+
+// What is legal but costs: a range chosen whose address was never set.
+func TestWarningsNameARangeWithoutItsAddress(t *testing.T) {
+	t.Setenv("BENCHMARK_BASE_URL", "")
+	t.Setenv("BENCHMARK_TOKEN", "")
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("LLM_GATEWAY_URL", "http://127.0.0.1:9000/v1")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	cfg.Target = TargetTSecBench
+	var said bool
+	for _, w := range cfg.Warnings() {
+		if strings.Contains(w, "BENCHMARK_BASE_URL") {
+			said = true
+		}
+	}
+	if !said {
+		t.Fatalf("a TSecBench target without its address must be named in the warnings: %v", cfg.Warnings())
+	}
+}

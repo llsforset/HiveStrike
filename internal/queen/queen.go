@@ -42,6 +42,10 @@ type Queen struct {
 	// planner divides the work of a swarm stage. Nil means the queen divides
 	// it by rule.
 	planner Planner
+	// gate is asked before bees are sent at a challenge. A range that
+	// starts its targets answers here whether the challenge's target is
+	// running; nil means nothing has to be started.
+	gate func(ctx context.Context, challengeID string) error
 
 	mu      sync.Mutex
 	seenOps map[string]struct{}
@@ -80,6 +84,13 @@ func New(b *board.Board, arenaClient arena.Client, spawner BeeSpawner, cfg Queen
 func (q *Queen) SetPlanner(p Planner) { q.planner = p }
 
 func (q *Queen) BindFlagRetry(fn func(context.Context) error) { q.retryFlags = fn }
+
+// SetSpawnGate gives the queen the question to ask before bees are sent at
+// a challenge: is its target ready? An error from the gate means "not yet":
+// nothing is spawned for the challenge on this tick, nothing of its state
+// moves, and it is asked again on the next tick. A scout is not sent through
+// the gate: it reads the challenge and not its target.
+func (q *Queen) SetSpawnGate(fn func(ctx context.Context, challengeID string) error) { q.gate = fn }
 
 // SetHealthProbe lets the queen hold the ladder while no model profile can take
 // requests. Without it, a gateway outage would burn every challenge's active
@@ -300,6 +311,18 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			}
 		} else if q.spawner.RunningBees(c.ID) == 0 && q.spawner.ActiveSolveChallenges() >= q.cfg.MaxConcurrentChallenges {
 			continue
+		}
+		if q.gate != nil && dec.Action != ActionScout {
+			// Nothing is written for a challenge whose target is not ready:
+			// it waits as it is, and loses no time by waiting.
+			if err := q.gate(ctx, c.ID); err != nil {
+				continue
+			}
+			// The gate may have written where the target is. The bee is
+			// sent at the challenge as the board holds it now.
+			if fresh, err := q.board.GetChallenge(ctx, c.ID); err == nil {
+				c = *fresh
+			}
 		}
 		if dec.Action == ActionPark {
 			if q.arena != nil && ShouldUnlockHint(c, elapsed, easyQueueEmpty, 0.35, 10) {

@@ -1,0 +1,124 @@
+package config
+
+import (
+	"errors"
+	"strings"
+	"time"
+)
+
+// Everything in this file is about which range the engine talks to. The
+// engine itself is the same for every range; what differs is behind
+// arena.Range (internal/arena/range.go).
+
+// The names a range may be given in `target` or with -target.
+const (
+	// TargetTSecBench is the TSecBench platform: a scoring task with
+	// started targets, several flags per challenge and a time limit.
+	TargetTSecBench = "tsecbench"
+	// TargetAliCTF is the competition platform: the addresses come with
+	// the challenge list and there is nothing to start.
+	TargetAliCTF = "alictf"
+	// TargetManual is a penetration test of targets of the operator's own:
+	// no platform, a scope file, and a report at the end.
+	TargetManual = "manual"
+	// TargetLocal is the built-in testbed, for rehearsals.
+	TargetLocal = "local"
+)
+
+// KnownTargets is every name a range may be given.
+var KnownTargets = []string{TargetTSecBench, TargetAliCTF, TargetManual, TargetLocal}
+
+// DefaultTaskDeadline is how long a scoring task lasts unless the YAML says
+// otherwise. The TSecBench platform gives a task six hours.
+const DefaultTaskDeadline = 6 * time.Hour
+
+// How the TSecBench range may read hints. A hint costs score, and the
+// platform does not say how much until the hint is read.
+const (
+	// HintsNever: no hint is ever read.
+	HintsNever = "never"
+	// HintsLastResort: a hint is read late in the task, for a challenge
+	// that has no flag at all, and at most once per challenge.
+	HintsLastResort = "last_resort"
+)
+
+// TSecBenchSettings are the choices of the TSecBench range.
+type TSecBenchSettings struct {
+	// Hints is HintsNever or HintsLastResort. The default is last_resort.
+	Hints string `yaml:"hints"`
+	// ResetsPerChallenge is how many times the target of a challenge is
+	// closed and started again after the bees damaged it. Zero means never.
+	ResetsPerChallenge int `yaml:"resets_per_challenge"`
+}
+
+// ManualSettings are the choices of the manual range.
+type ManualSettings struct {
+	// ScopeFile holds the targets, the goal and the rules of the test. Only
+	// what it names may be touched.
+	ScopeFile string `yaml:"scope_file"`
+	// ReportFile is where the penetration report is written at the end. The
+	// default is report.md under the data directory.
+	ReportFile string `yaml:"report_file"`
+}
+
+// rangeDefaults fills what a YAML may leave out.
+func (c *Config) rangeDefaults() {
+	if c.TaskDeadline <= 0 {
+		c.TaskDeadline = DefaultTaskDeadline
+	}
+	if c.TSecBench.Hints == "" {
+		c.TSecBench.Hints = HintsLastResort
+	}
+}
+
+// validateRange refuses what cannot run. A range that was not chosen is
+// fine: the engine then behaves as it did before the setting existed.
+func (c *Config) validateRange() error {
+	var problems []string
+	if c.Target != "" && !KnownTarget(c.Target) {
+		problems = append(problems, "target "+c.Target+" is not one of "+strings.Join(KnownTargets, ", "))
+	}
+	if c.TaskDeadline < 0 {
+		problems = append(problems, "task_deadline must not be negative")
+	}
+	switch c.TSecBench.Hints {
+	case "", HintsNever, HintsLastResort:
+	default:
+		problems = append(problems, "tsecbench.hints "+c.TSecBench.Hints+" is neither "+HintsNever+" nor "+HintsLastResort)
+	}
+	if c.TSecBench.ResetsPerChallenge < 0 {
+		problems = append(problems, "tsecbench.resets_per_challenge must not be negative")
+	}
+	if c.Target == TargetManual && strings.TrimSpace(c.Manual.ScopeFile) == "" {
+		problems = append(problems, "target manual needs manual.scope_file: the file that names the targets and the rules of the test")
+	}
+	if len(problems) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(problems, "; "))
+}
+
+// KnownTarget says whether name is a range the engine knows.
+func KnownTarget(name string) bool {
+	for _, t := range KnownTargets {
+		if t == name {
+			return true
+		}
+	}
+	return false
+}
+
+// rangeWarnings names what is legal but cannot score.
+func (c *Config) rangeWarnings() []string {
+	var out []string
+	switch c.Target {
+	case TargetTSecBench:
+		if c.BenchmarkBaseURL == "" {
+			out = append(out, "target tsecbench: BENCHMARK_BASE_URL is empty, the platform's address is missing")
+		}
+		if c.BenchmarkToken == "" {
+			out = append(out, "target tsecbench: BENCHMARK_TOKEN is empty, no scoring task can be reached")
+		}
+	}
+	return out
+}
