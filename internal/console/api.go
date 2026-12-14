@@ -396,6 +396,10 @@ type beeView struct {
 
 // messageView is one line of a room as the page shows it.
 type messageView struct {
+	// ID is the id the board knows the message by. The relations between
+	// the records of a challenge name a message by it, so the page needs
+	// it to say which message a relation starts or ends at.
+	ID      string            `json:"id"`
 	Ref     string            `json:"ref"`
 	Seq     int64             `json:"seq"`
 	Author  string            `json:"author"`
@@ -671,7 +675,7 @@ func (c *Console) messageViews(msgs []board.ChatMessage) []messageView {
 	out := make([]messageView, 0, len(msgs))
 	for _, m := range msgs {
 		out = append(out, messageView{
-			Ref: m.Ref(), Seq: m.Seq, Author: m.AuthorBee, Role: m.AuthorRole, Kind: m.Kind,
+			ID: m.ID, Ref: m.Ref(), Seq: m.Seq, Author: m.AuthorBee, Role: m.AuthorRole, Kind: m.Kind,
 			Body: c.quiet(m.Body), ReplyTo: m.ReplyTo, BasedOn: m.BasedOn, At: m.CreatedAt,
 		})
 	}

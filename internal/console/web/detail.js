@@ -424,10 +424,16 @@ window.makeDetailPages = function (k) {
       const tr = el("tr");
       for (const h of ["从", "关系", "到"]) tr.appendChild(el("th", null, h));
       table.appendChild(tr);
-      const name = (kind, id) => {
+      // A record is named by what it says. A message of the room by the
+      // first words of its body, as the graph names it; one whose words the
+      // page does not have is named by its id: there is nothing else to call it.
+      const words = (id) => {
         const hit = d.facts.find((f) => f.id === id) || d.signals.find((s) => s.id === id) || d.dead_ends.find((x) => x.id === id);
-        return (NODE[kind] || kind) + "：" + (hit ? hit.title || hit.fingerprint : id);
+        if (hit) return hit.title || hit.fingerprint;
+        const said = (d.room || []).find((m) => m.id === id);
+        return said ? flat(said.body, 120) : null;
       };
+      const name = (kind, id) => (NODE[kind] || kind) + "：" + (words(id) || id);
       for (const l of d.links) {
         const row = el("tr");
         row.appendChild(el("td", "clip", name(l.src_kind, l.src_id)));

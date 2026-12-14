@@ -135,7 +135,9 @@ for (const name of factories) {
         const nodeOfGraph = { id: "n1", kind: "target", label: "t", detail: "{}" };
         const args = { rangeCard: [kit.state.overview, kit.state.range], intoSettings: [node("dl"), () => {}],
           render: [node("svg"), { id: "c1", nodes: [], edges: [], bees: [], challenges: [] }],
-          layout: [{ id: "c1", nodes: [], edges: [], bees: [], challenges: [] }], describe: [nodeOfGraph], show: ["n1"] }[fn] || [root];
+          layout: [{ id: "c1", nodes: [], edges: [], bees: [], challenges: [] }], describe: [nodeOfGraph], show: ["n1"],
+          // A graph with nothing in it: no card, no Flag and no bee to open.
+          reopen: ["c1"] }[fn] || [root];
         const out = draw(...args);
         if (out && typeof out.then === "function") await out;
         clearTimeout(alarm);
