@@ -478,3 +478,58 @@ func randHex(n int) string {
 	_, _ = rand.Read(buf)
 	return hex.EncodeToString(buf)
 }
+
+// arena.Range. The testbed's targets run from the moment the testbed starts,
+// so there is nothing to start or to stop for a challenge.
+
+// Capabilities names what the testbed offers: hints, one flag per challenge
+// and no end of the task. It has no operator messages.
+func (t *Testbed) Capabilities() arena.Capabilities {
+	return arena.Capabilities{HasHints: true}
+}
+
+// StartChallenge answers the addresses of a target that runs already.
+func (t *Testbed) StartChallenge(ctx context.Context, challengeID string) ([]string, error) {
+	chals, err := t.ListChallenges(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range chals {
+		if c.ID == challengeID {
+			return c.TargetEndpoints, nil
+		}
+	}
+	return nil, fmt.Errorf("unknown challenge %s", challengeID)
+}
+
+// StopChallenge is nothing: a rehearsal keeps its targets until the testbed
+// closes.
+func (t *Testbed) StopChallenge(context.Context, string) error { return nil }
+
+// List is ListChallenges as a Range answers it.
+func (t *Testbed) List(ctx context.Context) ([]arena.ChallengeInfo, error) {
+	chals, err := t.ListChallenges(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]arena.ChallengeInfo, 0, len(chals))
+	for _, c := range chals {
+		out = append(out, arena.ChallengeInfo{
+			ID: c.ID, Title: c.Title, Description: c.Description, Points: c.BasePoints,
+			FlagCount: 1, State: arena.ChRunning, Endpoints: c.TargetEndpoints,
+		})
+	}
+	return out, nil
+}
+
+// Submit sends a flag and answers what the target made of it.
+func (t *Testbed) Submit(ctx context.Context, challengeID, flag string) (arena.Verdict, error) {
+	accepted, note, err := t.SubmitFlag(ctx, challengeID, flag)
+	if err != nil {
+		return arena.Verdict{Code: arena.VerdictRetry, Note: note + ": " + err.Error()}, nil
+	}
+	if accepted {
+		return arena.Verdict{Code: arena.VerdictAccepted, Note: note}, nil
+	}
+	return arena.Verdict{Code: arena.VerdictRefused, Note: note}, nil
+}

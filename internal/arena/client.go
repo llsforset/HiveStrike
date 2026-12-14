@@ -176,3 +176,49 @@ func (c *HTTPClient) PollOperatorMessages(ctx context.Context) ([]OperatorMessag
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/operator/messages", nil, &resp)
 	return resp.Messages, err
 }
+
+// Capabilities names what the competition platform offers: hints and
+// operator messages, one flag per challenge, targets that are always there
+// in the list and no end of the task. Start and Stop answer nothing, so the
+// client is a Range without a call for either.
+func (c *HTTPClient) Capabilities() Capabilities {
+	return Capabilities{HasHints: true, HasMessages: true}
+}
+
+// StartChallenge answers no address: this platform hands out the targets in
+// its list and there is nothing to start.
+func (c *HTTPClient) StartChallenge(context.Context, string) ([]string, error) { return nil, nil }
+
+// StopChallenge is nothing: there is no target to release.
+func (c *HTTPClient) StopChallenge(context.Context, string) error { return nil }
+
+// List is ListChallenges as a Range answers it. The platform says nothing
+// about progress; the challenge counts as having the one flag the engine
+// submits for it.
+func (c *HTTPClient) List(ctx context.Context) ([]ChallengeInfo, error) {
+	chals, err := c.ListChallenges(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ChallengeInfo, 0, len(chals))
+	for _, ch := range chals {
+		out = append(out, ChallengeInfo{
+			ID: ch.ID, Title: ch.Title, Description: ch.Description, Points: ch.BasePoints,
+			FlagCount: 1, State: ChRunning, Endpoints: ch.TargetEndpoints,
+		})
+	}
+	return out, nil
+}
+
+// Submit sends a flag and answers what the platform made of it. A transport
+// failure is a VerdictRetry and not an error: the ledger keeps the flag.
+func (c *HTTPClient) Submit(ctx context.Context, id, flag string) (Verdict, error) {
+	accepted, note, err := c.SubmitFlag(ctx, id, flag)
+	if err != nil {
+		return Verdict{Code: VerdictRetry, Note: err.Error()}, nil
+	}
+	if accepted {
+		return Verdict{Code: VerdictAccepted, Note: note}, nil
+	}
+	return Verdict{Code: VerdictRefused, Note: note}, nil
+}
