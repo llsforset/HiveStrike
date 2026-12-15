@@ -182,9 +182,10 @@ func (c *Console) apiControl(w http.ResponseWriter, r *http.Request) {
 //     preflight with a permission.
 //   - When the request says where it is from (Origin, and the browser's own
 //     Sec-Fetch-Site), it must be this console's origin. A request that says
-//     nothing about its origin is one sent without a browser, from the host
-//     itself; the console listens on the loopback interface only, so that is
-//     the operator's own tool.
+//     nothing about its origin is one sent without a browser. From the host
+//     itself that is the operator's own tool: the console listens on the
+//     loopback interface only, unless a password is set, and then such a
+//     request waits for the password like every other.
 func fromTheConsole(r *http.Request) (reason string, ok bool) {
 	contentType := strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0])
 	if contentType != "application/json" {

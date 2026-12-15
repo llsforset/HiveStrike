@@ -62,9 +62,17 @@ type Options struct {
 	// Console serves the management page beside the swarm. Without it the
 	// engine opens no listener at all, which is what a competition run needs.
 	Console bool
-	// ConsoleAddr is where the management page listens. The interface is
-	// always the loopback one; only the port of this address is read.
+	// ConsoleAddr is where the management page listens. Only the port of
+	// this address is read, and the interface is the loopback one, unless a
+	// ConsolePassword is given.
 	ConsoleAddr string
+	// ConsolePassword is the password of the management page. With one, the
+	// page asks for it on every request, and ConsoleAddr is listened on as
+	// it is written, so the page can be reached from another machine. With
+	// none, the page is served on the loopback interface only, as it always
+	// was: a request from another machine could not be told from the
+	// operator's own tools then.
+	ConsolePassword []byte
 	// Range is a range built by the caller, in place of the one the
 	// configuration names. It is for a test that brings its own.
 	Range arena.Range
@@ -178,6 +186,9 @@ func Wire(opts Options) (*App, error) {
 	if !opts.Scripted && len(cfg.Models) == 0 {
 		return nil, errors.New("no model profile configured: add one under `models:` in the YAML (see config.example.yaml), or rehearse with -local -scripted")
 	}
+	// The first bee of every challenge is a scout of the fast tier, and no
+	// request of that tier can fall back to another: without a fast profile
+	// every scout would end at once, and the queen would send the next.
 	a := &App{
 		cfg: cfg, opts: opts, logf: logf, start: time.Now(),
 		guard: make(chan guardEvent, guardQueueLen), guardStop: make(chan struct{}),
@@ -491,9 +502,16 @@ func Wire(opts Options) (*App, error) {
 	// built over the board after the board is open, and every later line of
 	// the engine is written to it too.
 	if opts.Console {
+		// A password that cannot protect the page, or an address the page
+		// cannot be opened from another machine on, is refused before the
+		// engine exists.
+		if _, err := consoleListenAddress(opts); err != nil {
+			return fail(fmt.Errorf("management page: %w", err))
+		}
 		a.console = console.New(a.board, consoleState{app: a})
 		a.console.SetRange(consoleState{app: a})
 		a.console.SetOperator(&operator{app: a})
+		a.console.SetPassword(opts.ConsolePassword)
 		c := a.console
 		a.logf = func(format string, args ...any) {
 			logf(format, args...)
@@ -1000,16 +1018,35 @@ func (a *App) allSolved(ctx context.Context) bool {
 	return true
 }
 
+// hasFastModel says whether a profile of the fast tier is configured. The
+// router lets a request fall to a lower tier (reason to code to fast, code to
+// fast) and never to a higher one, so a request of the fast tier has nowhere
+// to go without one.
+func hasFastModel(cfg *config.Config) bool {
+	for _, p := range cfg.Models {
+		if p.Tier == "fast" {
+			return true
+		}
+	}
+	return false
+}
+
 // defaultConsoleAddr is where the management page listens unless another port
 // is named.
 const defaultConsoleAddr = "127.0.0.1:8080"
 
 // ConsoleAddr is the address the management page is served on, or "" when the
-// engine runs without one. The interface is the loopback one whatever the
-// configured address names, so the page is never reachable from another host.
+// engine runs without one. Without a password only the port of the configured
+// address is read, and the interface is the loopback one whatever that
+// address names, so the page is never reachable from another host. With a
+// password the address is listened on as it is written: Wire has refused one
+// that names no host to listen on.
 func (a *App) ConsoleAddr() string {
 	if a.console == nil {
 		return ""
+	}
+	if len(a.opts.ConsolePassword) > 0 {
+		return a.opts.ConsoleAddr
 	}
 	// Only the port is kept. A host named in the address is not listened on.
 	_, port, err := net.SplitHostPort(a.opts.ConsoleAddr)
@@ -1017,6 +1054,32 @@ func (a *App) ConsoleAddr() string {
 		port = "8080"
 	}
 	return net.JoinHostPort("127.0.0.1", port)
+}
+
+// consoleListenAddress is the address the page listens on, as the options
+// name it. A password that is too short, or an address without a host when
+// the page is to be opened from another machine, is refused here, before
+// anything listens.
+func consoleListenAddress(opts Options) (addr string, err error) {
+	if len(opts.ConsolePassword) == 0 {
+		return "", nil
+	}
+	if len([]rune(string(opts.ConsolePassword))) < console.MinPasswordRunes {
+		return "", fmt.Errorf("the password of the management page is too short: it must be at least %d characters", console.MinPasswordRunes)
+	}
+	host, port, splitErr := net.SplitHostPort(opts.ConsoleAddr)
+	if splitErr != nil || port == "" {
+		return "", fmt.Errorf("the management page with a password needs an address to listen on, host and port: %q is not one", opts.ConsoleAddr)
+	}
+	if host == "localhost" {
+		// The name of the loopback interface is not the only spelling of it,
+		// and "localhost" may resolve to an address a listener cannot bind.
+		host = "127.0.0.1"
+	}
+	if host == "" {
+		return "", fmt.Errorf("the management page with a password is to listen on every interface, and no host was named in %q: write the interface, or 0.0.0.0 for all of them", opts.ConsoleAddr)
+	}
+	return net.JoinHostPort(host, port), nil
 }
 
 // serveConsole starts the management page and returns once it is listening.
@@ -1039,7 +1102,11 @@ func (a *App) serveConsole(ctx context.Context) error {
 		_ = srv.Shutdown(shutdown)
 	}()
 	go func() { _ = srv.Serve(ln) }()
-	a.logf("[hivestrike] management page on http://%s (loopback only)", ln.Addr())
+	if len(a.opts.ConsolePassword) > 0 {
+		a.logf("[hivestrike] management page on http://%s (it asks for its password on every request, and is reachable from other machines; the password travels as it is, so use it over a network you trust or through a tunnel)", ln.Addr())
+	} else {
+		a.logf("[hivestrike] management page on http://%s (loopback only)", ln.Addr())
+	}
 	return nil
 }
 
@@ -1206,6 +1273,11 @@ func (a *App) Finish() error {
 	// written before the board is closed.
 	a.writePentestReport()
 	a.close()
+	if a.console != nil && len(a.opts.ConsolePassword) > 0 {
+		// Said once at the end, and not on each wrong password: a stranger
+		// trying passwords would otherwise fill the log.
+		a.logf("[hivestrike] %d requests to the management page came without the right password", a.console.WrongPasswords())
+	}
 	a.logf("[hivestrike] stopped: %s", report.headline())
 	if a.opts.ReportPath != "" {
 		if err := a.WriteReport(a.opts.ReportPath); err != nil {

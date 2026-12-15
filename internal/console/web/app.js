@@ -86,11 +86,26 @@
     busy: false,
   };
 
+  // ------------------------------------------------------------ 口令框
+  // 引擎为页面设了口令时，每一次请求都带上它；口令只在 gate.js 的内存里。
+  const gate = window.makeGate({ $ });
+
+  // 使用者交出口令：页面记住它，收起口令框，重新取数。口令不对的话，
+  // 下一次轮询会再得到 401，口令框带着错误提示回来。
+  function unlock() {
+    const input = $("#gate-password");
+    const value = input ? input.value : "";
+    if (!value) return;
+    gate.take(value);
+    gate.hide();
+    schedule();
+  }
+
   // ------------------------------------------------------------ 取数
   async function getJSON(path) {
-    const res = await fetch(path, { cache: "no-store", credentials: "same-origin" });
+    const res = await fetch(path, { cache: "no-store", credentials: "same-origin", headers: gate.headers() });
     if (!res.ok) {
-      const err = new Error("引擎回答 " + res.status);
+      const err = new Error(gate.asks(res.status) ? "引擎要这一页的口令" : "引擎回答 " + res.status);
       err.status = res.status;
       throw err;
     }
@@ -99,7 +114,8 @@
   async function postJSON(path, body) {
     const res = await fetch(path, {
       method: "POST", cache: "no-store", credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
+      // 请求头合并：控制请求要说明自己是 JSON，口令头也在。
+      headers: Object.assign({ "Content-Type": "application/json" }, gate.headers()),
       body: JSON.stringify(body || {}),
     });
     let data = null;
@@ -121,6 +137,8 @@
     pollTimer = null;
     pollSeq++;
   }
+  // pollOnce 取一轮数据。它回答 false 时页面在等口令：这一轮没有取到
+  // 数据，调用它的不要排下一轮，等使用者交出口令。
   async function pollOnce(seq) {
     try {
       const v = state.view;
@@ -150,11 +168,21 @@
         state.range = await getJSON("/api/range");
       }
       if (seq !== pollSeq) return;
+      waitingForPassword = false;
       setOnline(true);
     } catch (e) {
       if (seq !== pollSeq) return;
+      // 引擎在要口令：再问多少次也是 401，所以不再重试，等使用者输入。
+      if (gate.asks(e && e.status)) {
+        // 口令在手的 401 是它被拒了；没有口令的 401 是第一次问。
+        gate.show(gate.held());
+        waitingForPassword = true;
+        setOnline(false);
+        return false;
+      }
       setOnline(false, e);
     }
+    return true;
   }
   // 总览每轮都要的题目列表与求助数，给侧栏的角标用。
   async function pollBadges(seq) {
@@ -168,7 +196,8 @@
     stopPolling();
     const seq = pollSeq;
     const tick = async () => {
-      await pollOnce(seq);
+      const online = await pollOnce(seq);
+      if (!online) return;
       if (state.view !== "overview") await pollBadges(seq);
       if (seq !== pollSeq) return;
       paint();
@@ -177,6 +206,9 @@
     tick();
   }
 
+  // waitingForPassword is on while the page shows the box that asks for the
+  // password: the engine is not out of reach, and nothing is being retried.
+  let waitingForPassword = false;
   function setOnline(ok, err) {
     const note = $("#poll-note");
     const dot = $("#engine-dot");
@@ -186,7 +218,7 @@
       note.classList.remove("bad");
       dot.classList.remove("warn");
     } else {
-      note.textContent = "连不上引擎（" + (err && err.message ? err.message : "未知原因") + "），重试中…";
+      note.textContent = waitingForPassword ? "等待输入口令" : "连不上引擎（" + (err && err.message ? err.message : "未知原因") + "），重试中…";
       note.classList.add("bad");
       dot.classList.add("warn");
       engine.classList.remove("live");
@@ -320,6 +352,13 @@
       await pollOnce(pollSeq);
       paint();
     } catch (e) {
+      if (gate.asks(e && e.status)) {
+        // 页面手里的口令引擎不再认了：问过口令再由使用者重按。
+        gate.show(true);
+        waitingForPassword = true;
+        setOnline(false);
+        return;
+      }
       setOnline(false, e);
       toast(e.message, true);
     } finally {
@@ -391,6 +430,11 @@
   }
 
   window.addEventListener("hashchange", navigate);
+  // 口令框的提交。表单的 target 不写在标记里，由这里接上。
+  $("#gate-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    unlock();
+  });
   applyTheme();
   initLayout();
   navigate();

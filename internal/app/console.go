@@ -3,7 +3,8 @@ package app
 import "github.com/llsforset/HiveStrike/internal/console"
 
 // The management page. It is part of the engine and served by it, on the
-// loopback interface of its own host and nowhere else.
+// loopback interface of its own host; with a password it is served on the
+// interface the address names, so it can be opened from another machine.
 //
 // ctf mode, the default, opens no listener for it: the engine does exactly
 // what it did before the page existed. ui mode serves it beside the swarm.

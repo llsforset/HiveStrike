@@ -1,10 +1,13 @@
 // Package console is the management page of HiveStrike: what the swarm knows,
 // what each bee did and what was said in the rooms, served by the engine
-// itself on the loopback interface of its own host.
+// itself. It listens on the loopback interface of its own host, and on
+// another interface only when a password is set: every read and every write
+// then waits for it.
 //
-// It shows; it does not act. Nothing here writes to the blackboard or sends
-// anything to a target. A page loads from the engine and asks it for JSON;
-// no script, font or style is fetched from anywhere else.
+// It shows, and it offers the engine's few controls to the operator. Nothing
+// here writes to the blackboard or sends anything to a target on its own. A
+// page loads from the engine and asks it for JSON; no script, font or style
+// is fetched from anywhere else.
 //
 // Text of a target, of a model or of another agent goes out as JSON and is
 // put on the page as text (textContent), never as markup.
@@ -48,6 +51,13 @@ type Console struct {
 	log    []LogLine
 	since  time.Time
 	logMax int
+
+	// password is what every request carries when the page is served
+	// beyond the loopback interface; empty asks for nothing. wrong counts
+	// the requests that came without it.
+	passwordMu sync.Mutex
+	password   string
+	wrong      int
 
 	// What the board holds as flags, for the gate on the way to a page. It is
 	// read at most once a second.
@@ -123,7 +133,29 @@ func (c *Console) reads() []readRoute {
 }
 
 // Handler is the console over HTTP.
+//
+// The page is made of two kinds of answer. Its files — the markup, the
+// scripts and the style — are served to anyone: they carry nothing of a run,
+// and the box that asks for the password is one of them, so a browser must
+// be able to load them before the password is typed. Everything it reads
+// and every way it acts waits for the password when one is set: nothing of
+// a run is answered without it, and no order can be given.
 func (c *Console) Handler() http.Handler {
+	// The page's files come out of the binary. Each is named, so nothing else
+	// in the binary is reachable through the console.
+	files := http.NewServeMux()
+	files.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, web, "web/index.html")
+	})
+	for _, name := range []string{"app.js", "pages.js", "graph.js", "detail.js", "range.js", "gate.js"} {
+		files.HandleFunc("GET /"+name, func(w http.ResponseWriter, r *http.Request) {
+			http.ServeFileFS(w, r, web, "web/"+name)
+		})
+	}
+	files.HandleFunc("GET /style.css", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, web, "web/style.css")
+	})
+
 	mux := http.NewServeMux()
 	for _, r := range c.reads() {
 		mux.HandleFunc(r.Pattern, r.Answer)
@@ -131,27 +163,27 @@ func (c *Console) Handler() http.Handler {
 	// The ways the page acts on the engine. Each is a POST with JSON, so another
 	// page cannot set them off by a link or an image.
 	mux.HandleFunc("POST /api/control/{action}", c.apiControl)
-	// The page and its files come out of the binary. Each is named, so nothing
-	// else in the binary is reachable through the console.
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, web, "web/index.html")
-	})
-	// Each file is named, so nothing else in the binary is reachable through
-	// the console. The pages are separate files so each can be read on its own.
-	for _, name := range []string{"app.js", "pages.js", "graph.js", "detail.js", "range.js"} {
-		mux.HandleFunc("GET /"+name, func(w http.ResponseWriter, r *http.Request) {
-			http.ServeFileFS(w, r, web, "web/"+name)
-		})
-	}
-	mux.HandleFunc("GET /style.css", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, web, "web/style.css")
-	})
-	return headers(mux)
+
+	return headers(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A file of the page is told by its handler being registered for
+		// exactly its method and path.
+		if _, pattern := files.Handler(r); pattern != "" {
+			files.ServeHTTP(w, r)
+			return
+		}
+		// With a password set, nothing else is answered without it: not a
+		// read, and not a write. It is what lets the page be served on another
+		// interface than the loopback one.
+		if !c.authorized(r) {
+			c.askPassword(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
 }
 
 // headers is what every answer carries. The page is a console of a running
-// engine on the local host: nothing of it is cached, and nothing is loaded
-// from another origin.
+// engine: nothing of it is cached, and nothing is loaded from another origin.
 func headers(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
@@ -164,7 +196,9 @@ func headers(next http.Handler) http.Handler {
 	})
 }
 
-// Serve listens on a loopback address until the context ends.
+// Serve listens on the address until the context ends. The address is the
+// loopback one unless the engine set a password, which is what lets it be
+// another.
 func (c *Console) Serve(ctx context.Context, addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

@@ -6,10 +6,14 @@
 //	hivestrike -local -scripted -tick 300ms -duration 1m            built-in testbed, built-in model
 //	hivestrike -mode ui -config /app/config.yaml                    the same, with the management page on 127.0.0.1:8080
 //	hivestrike -local -scripted -mode ui -ui-listen 8090            a rehearsal watched from the page
+//	hivestrike -mode ui -ui-listen 0.0.0.0:8080 -ui-password-env HIVESTRIKE_UI_PASSWORD   the page opened from another machine
 //
 // -mode is ctf (the default) or ui. ctf opens no listener and is what a
 // competition run uses; ui serves the management page on the loopback
-// interface beside the swarm.
+// interface beside the swarm. With -ui-password-env the page asks for a
+// password on every read and write and listens where -ui-listen says; the
+// files the page is made of are served without it, since the box that asks
+// for the password is one of them.
 //
 // Parsing flags is all this file does. The wiring, the loop, the shutdown and
 // the report live in internal/app, so they can be tested without a process.
@@ -44,7 +48,8 @@ func main() {
 	check := flag.Bool("check", false, "validate the configuration and the wiring, then exit")
 	untilSolved := flag.Bool("until-solved", false, "stop as soon as every challenge on the board is solved")
 	mode := flag.String("mode", "ctf", "ctf: no listener (a competition run); ui: serve the management page")
-	uiListen := flag.String("ui-listen", "127.0.0.1:8080", "port of the management page in -mode ui (the interface is always the loopback one)")
+	uiListen := flag.String("ui-listen", "127.0.0.1:8080", "address of the management page in -mode ui (without -ui-password-env only the port is read, and the interface is the loopback one)")
+	uiPasswordEnv := flag.String("ui-password-env", "", "name of an environment variable that holds the password of the management page. With it the page asks for the password on every request and -ui-listen is listened on as written, so the page can be opened from another machine")
 	target := flag.String("target", "", "which range to fight: tsecbench, alictf, manual or local (default: target from the YAML)")
 	stuck := flag.Duration("stuck", 0, "give the engine up when one tick takes this long (default: stuck_after from the YAML, 5m)")
 	flag.Parse()
@@ -104,10 +109,25 @@ func main() {
 		cfg.DailyRunDuration = *duration
 	}
 
+	// The password of the page comes from the environment and is never a
+	// flag: a flag is read by everyone who can list the processes of the host.
+	var uiPassword []byte
+	if *uiPasswordEnv != "" {
+		if *mode != "ui" {
+			log.Printf("hivestrike: -ui-password-env is for -mode ui")
+			os.Exit(2)
+		}
+		value, set := os.LookupEnv(*uiPasswordEnv)
+		if !set || value == "" {
+			log.Printf("hivestrike: the environment variable %s is not set or is empty", *uiPasswordEnv)
+			os.Exit(2)
+		}
+		uiPassword = []byte(value)
+	}
 	engine, err := app.Wire(app.Options{
 		Config: cfg, ConfigPath: *cfgPath, CatalogPath: *catalogPath,
 		Local: *local, Scripted: *scripted, TickInterval: *tick, ReportPath: *reportPath, UntilSolved: *untilSolved,
-		Console: *mode == "ui", ConsoleAddr: *uiListen, StuckAfter: *stuck,
+		Console: *mode == "ui", ConsoleAddr: *uiListen, ConsolePassword: uiPassword, StuckAfter: *stuck,
 		Logf: log.Printf,
 	})
 	if err != nil {
