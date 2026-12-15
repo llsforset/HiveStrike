@@ -150,6 +150,9 @@ type App struct {
 	lastTrim time.Time
 	report   *Report
 	finished bool
+	// closed is set by Close, for an engine that was never run. Finish
+	// closes the engine its own way and does not look at it.
+	closed bool
 }
 
 // tokenRecorder writes usage under a context of its own: a bee that is
@@ -1294,6 +1297,22 @@ func (a *App) Finish() error {
 
 // Shutdown is Finish under an older name, for callers that have a context.
 func (a *App) Shutdown(context.Context) error { return a.Finish() }
+
+// Close releases everything the engine holds and does nothing else: no
+// report is taken, none is written, and the log of the end of a run is not
+// written. It is for an engine that was built and never run, as one that
+// only had its configuration checked. Closing it again, or after a run
+// ended, changes nothing.
+func (a *App) Close() {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	a.closed = true
+	a.mu.Unlock()
+	a.close()
+}
 
 // close releases everything Wire built, in reverse order. It is safe to call
 // twice.

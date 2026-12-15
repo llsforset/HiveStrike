@@ -162,3 +162,64 @@ func TestCheckEndsWithTwoWhenTheRangeCannotBeUsed(t *testing.T) {
 		})
 	}
 }
+
+// A check is a look, not a run. On the penetration-test range the end of a
+// run writes a report; the check must not write it, or a look at the
+// configuration between two runs would replace the report of the first with
+// one that says nothing was found.
+//
+// Building the engine makes the database and the two working directories in
+// the data directory, on every range, and a check builds the engine: that is
+// not what this test is about.
+func TestACheckLeavesTheReportOfTheEarlierRunAndWritesNothing(t *testing.T) {
+	bin := build(t)
+	dir := t.TempDir()
+	data := filepath.Join(dir, "data")
+	if err := os.MkdirAll(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	earlier := filepath.Join(data, "pentest-report.md")
+	const reportOfTheEarlierRun = "# The test of yesterday\n\nA finding that was checked.\n"
+	if err := os.WriteFile(earlier, []byte(reportOfTheEarlierRun), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scope := filepath.Join(dir, "scope.yaml")
+	if err := os.WriteFile(scope, []byte("title: A check\ntargets:\n  - id: web-01\n    address: [127.0.0.1:9]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "config.yaml")
+	// A fast-tier profile is what every configuration that can run needs.
+	conf := "data_dir: " + data + "\ntarget: manual\nmanual:\n  scope_file: " + scope +
+		"\nmodels:\n  - id: none\n    tier: fast\n    model: none\n    base_url: http://127.0.0.1:9/v1\n    api_key_env: HIVESTRIKE_TEST_CHECK_KEY\n"
+	if err := os.WriteFile(cfg, []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, "-check", "-config", cfg, "-catalog", filepath.Join(dir, "none.yaml"))
+	cmd.Env = append(rangeEnv("http://127.0.0.1:9", ""), "HIVESTRIKE_TEST_CHECK_KEY=not-a-key")
+	out, err := cmd.CombinedOutput()
+	code := 0
+	if exit, ok := err.(*exec.ExitError); ok {
+		code = exit.ExitCode()
+	} else if err != nil {
+		t.Fatalf("run -check: %v\n%s", err, out)
+	}
+	if code != 0 || !strings.Contains(string(out), "configuration and wiring are fine") {
+		t.Fatalf("the check ends well: code=%d\n%s", code, out)
+	}
+	// The report of the earlier run is where it was, as it was.
+	got, err := os.ReadFile(earlier)
+	if err != nil {
+		t.Fatalf("the report of the earlier run is gone: %v\n%s", err, out)
+	}
+	if string(got) != reportOfTheEarlierRun {
+		t.Fatalf("the check replaced the report of the earlier run:\n%s", got)
+	}
+	// A check is not a run, and its log must not say a run ended: the line
+	// that says a report was written, and the one that closes the log of a
+	// run, belong to a run.
+	for _, word := range []string{"penetration report written", "stopped:", "report written to"} {
+		if strings.Contains(string(out), word) {
+			t.Fatalf("the log of a check must not say %q:\n%s", word, out)
+		}
+	}
+}

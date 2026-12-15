@@ -135,13 +135,18 @@ func main() {
 		os.Exit(2)
 	}
 	if *check {
+		// The check is a look, not a run: it ends by closing what was built and
+		// nothing more. The end of a run takes a report and, on a penetration
+		// test, writes one over the report of the run before; a check that
+		// ended the way a run ends replaced it with one that says nothing
+		// was found.
 		// A file that holds the arena token and can be read by the bees is not
 		// a warning to read past: the check fails until it is fixed.
 		if leaks := engine.CredentialLeaks(); len(leaks) > 0 {
 			for _, leak := range leaks {
 				log.Printf("hivestrike: %s", leak)
 			}
-			_ = engine.Shutdown(context.Background())
+			engine.Close()
 			os.Exit(2)
 		}
 		// A range that starts its targets is asked for its list once before
@@ -154,14 +159,14 @@ func main() {
 		cancelCheck()
 		if err != nil {
 			log.Printf("hivestrike: the range cannot be used: %v", err)
-			_ = engine.Shutdown(context.Background())
+			engine.Close()
 			os.Exit(2)
 		}
 		if st != nil {
 			fmt.Println(st)
 		}
 		fmt.Println("configuration and wiring are fine")
-		_ = engine.Shutdown(context.Background())
+		engine.Close()
 		return
 	}
 
