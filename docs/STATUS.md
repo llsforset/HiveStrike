@@ -343,11 +343,11 @@ make image MIRROR=https://mirrors.tuna.tsinghua.edu.cn/debian
 
 1. **蜂后会把一道已经解出的题写回「蜂群」阶段**（`internal/queen/queen.go`，`Tick` 里写回状态的那一句：`if target := statusFor(dec.Action); c.Status != target { SetStatus(…) }`）。没有修，没有测试。
    - **怎么发现的**：彩排测试 `TestARehearsalSolvesEveryChallengeWithTheSwitchesOfTheProposalOnAndOff` 偶发失败，失败的那一行是 `the range completed every challenge, but the board counts 6 of 7 solved 10s later`。都带竞态检测。不限制 CPU 时跑了 8 轮（整树 1 轮、单独 7 轮），失败 1 次；把 CPU 限制成 2 个（`-cpu 2`）时跑了 7 轮，失败 3 次。
-   - **原因**：蜂后处理一道题时手里拿的是这一拍开头读到的状态，决定之后直接写回，写之前不再读一遍。在这中间这道题被蜂解出、黑板上写成 `solved`，蜂后按手里的旧状态把 `swarm` 写了回去。加诊断行后看到的就是这一句：`queen writes pwn-01 -> swarm (in hand solved, the board says solved)`。
-   - **后果**：这道题在黑板上停在蜂群阶段。蜂后每 45 秒给它再定一份计划、再派蜂去打一道已经解出的题；Flag 已经交给平台，分数不受影响；运行结束的报告里它算未解出，引擎也不会因为「全部解出」而提前收工。
-   - **对真实运行的影响**：触发条件是「蜂后处理一道题的中途这道题被解出」。脚本模型一次调用只要几毫秒，真实模型要几秒到几十秒，所以**真实运行里更容易碰到**。
-   - **怎么修**（没有动手，只是方向）：写回状态之前再读一次黑板，题目已经是 `solved` 或 `parked` 就不写。先写一个会失败的测试，再改。
-   - **相关的一点**：`SwarmRunner.markSolved` 里黑板写入的错误被丢掉了（`_ = sr.board.MarkSolved(…)`），写入失败时不会有任何日志。
+   - **看到的**：加了一行诊断（写回之前另读一次黑板，把「蜂后手里的状态」和「黑板上此刻的状态」都打出来），失败的那一次留下的是这一句：`queen writes pwn-01 -> swarm (in hand solved, the board says solved)`。也就是蜂后把一道已经解出的题写成了「蜂群」。
+   - **还没有弄清的**：这一句里蜂后手里的状态也是 `solved`，而按「决定」它不该再往蜂群阶段写。所以不能照「蜂后手里是旧状态」来解释，真实的交错顺序还没有查到；要查的是 `Tick` 里 `dec` 是在哪一步算出来的、`c.Status` 在哪一步被换成重读到的值。动手前先把这一次失败重演出来，在 `dec` 算出的地方和写回的地方各打一行。
+   - **后果**（从代码读出来的，没有单独验证）：这道题在黑板上停在蜂群阶段。蜂后给它再定计划、再派蜂去打一道已经解出的题；Flag 已经交给平台，分数不受影响；运行结束的报告里它算未解出，引擎也不会因为「全部解出」而提前收工。
+   - **多久碰到一次**：只知道脚本彩排里的次数（见上一条）。真实模型一次调用比脚本模型慢得多，但窗口有多大、是不是因此更容易碰到，**没有测过**，不要当作已知。
+   - **怎么修**（没有动手）：先把上面的交错顺序查清，再写一个会失败的测试，然后改。可能的方向是写回状态时只在这道题确实还停在别的阶段时才写（按黑板上此刻的状态判断，而不是按手里的）。
 2. **空板截图没有重拍。** 上面说的 42 张是在三个修复之前拍的，而且当时引擎正在每秒空派蜂。修复之后没有重新拍过，也没有在浏览器里看过总览的靶场卡片和运行设置页的四行在真实页面上的样子（只有页面脚本的测试）。
 3. **整树测试没有一次是对着停下时的代码全部通过的。** 最后一次整树带竞态检测（2026-12-15 12:32）里上面那个彩排测试失败了 1 次，其余包通过。停下之前（13:15）把除这个彩排以外的全部测试带竞态检测又跑了一遍：21 个有测试的包全部通过，没有数据竞争。
 4. **文档没有同步完**：这份文件开头的日期和「21 个有测试的包，412 个测试」还是 12 月 14 日的数；子计划 01 / 02 / 03 / 05 里改过的函数的代码块没有替换（`Wire`、`SyncChallenges`、`syncThroughCoordinator`、`rangeView`、`CheckRange`、`Session` 的循环和 `SessionConfig`、`launchBee`、`beeOutcome`、`Scope`、`Queen.SetPlanner` / `SetAutonomy` / `SetVerification` / `SetTakesFlags`、规划器的 `Plan`、工蜂的提示词、`Console.Handler`、`Router.Available`）；`config.example.yaml` 里没有带 `forbidden` 的范围文件示例；镜像的编号还是 12 月 10 日的。
