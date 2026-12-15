@@ -459,3 +459,29 @@ func TestScriptedRehearsalWithEachSwitchOff(t *testing.T) {
 		})
 	}
 }
+
+// A configuration with models but none of the fast tier is refused before the
+// engine exists. The scout of every challenge is sent with that tier, and no
+// request of it can fall back to another: with such a configuration every
+// scout ended at once and the queen sent the next, a bee every second and
+// nothing ever done.
+func TestModelsButNoneOfTheFastTierRefuseTheEngine(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Models = []config.ModelProfile{{ID: "only-code", Tier: "code", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "HIVESTRIKE_TEST_KEY"}}
+	_, err := Wire(Options{Config: cfg, CatalogPath: "../../arsenal/no-catalog.yaml", Logf: func(string, ...any) {}})
+	if err == nil || !strings.Contains(err.Error(), "no model profile of the fast tier") {
+		t.Fatalf("a configuration with no model of the fast tier is refused and says why: %v", err)
+	}
+	// A rehearsal on the scripted model has no model profile at all and is
+	// wired as it always was.
+	if _, err := Wire(Options{Config: cfg, Local: true, Scripted: true, CatalogPath: "../../arsenal/no-catalog.yaml", Logf: func(string, ...any) {}}); err != nil {
+		t.Fatalf("a rehearsal needs no model of any tier: %v", err)
+	}
+	// A profile of each tier is wired.
+	cfg.Models = append(cfg.Models, config.ModelProfile{ID: "a-fast", Tier: "fast", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "HIVESTRIKE_TEST_KEY"})
+	app, err := Wire(Options{Config: cfg, CatalogPath: "../../arsenal/no-catalog.yaml", Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatalf("a configuration with a model of the fast tier is wired: %v", err)
+	}
+	_ = app.Finish()
+}

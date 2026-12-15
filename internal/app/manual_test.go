@@ -43,7 +43,9 @@ targets:
 `
 
 // manualConfig is a configuration of the manual range whose model profile
-// names no endpoint: the tests of this file make no model call.
+// names no endpoint: the tests of this file make no model call. Its tier is
+// fast, the tier every request can fall to: a configuration without it is
+// refused (TestModelsButNoneOfTheFastTierRefuseTheEngine).
 func manualConfig(t *testing.T) *config.Config {
 	t.Helper()
 	cfg := testConfig(t)
@@ -52,7 +54,7 @@ func manualConfig(t *testing.T) *config.Config {
 	if err := os.WriteFile(cfg.Manual.ScopeFile, []byte(manualScope), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Models = []config.ModelProfile{{ID: "test", Model: "test", Tier: "code"}}
+	cfg.Models = []config.ModelProfile{{ID: "test", Model: "test", Tier: "fast"}}
 	return cfg
 }
 

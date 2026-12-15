@@ -189,6 +189,9 @@ func Wire(opts Options) (*App, error) {
 	// The first bee of every challenge is a scout of the fast tier, and no
 	// request of that tier can fall back to another: without a fast profile
 	// every scout would end at once, and the queen would send the next.
+	if !opts.Scripted && len(cfg.Models) > 0 && !hasFastModel(cfg) {
+		return nil, errors.New("no model profile of the fast tier: the scout of every challenge is sent with it. Add a profile with tier: fast under `models:` in the YAML (see config.example.yaml)")
+	}
 	a := &App{
 		cfg: cfg, opts: opts, logf: logf, start: time.Now(),
 		guard: make(chan guardEvent, guardQueueLen), guardStop: make(chan struct{}),

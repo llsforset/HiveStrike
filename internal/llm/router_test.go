@@ -303,3 +303,51 @@ func TestTruncatedStreamIsNotReplayed(t *testing.T) {
 		t.Fatalf("a stream that already delivered content must not be replayed, got %d calls", calls.Load())
 	}
 }
+
+// The queen asks the router whether a bee can be sent at all, and holds the
+// ladder while the answer is no. The answer must be about the tiers bees are
+// sent with: a request falls to a lower tier (reason to code to fast, code to
+// fast) and never to a higher one, so the fast tier is where every request
+// can be served, and the only one it cannot be served without.
+//
+// A configuration with models but none of the fast tier is refused at
+// start-up (internal/app). What is left is a profile of the fast tier that
+// is cooling down while the others are well: the queen was told a bee could
+// be sent, sent a scout, and the scout ended at once with no profile for its
+// tier; the next tick sent another. The bees of a challenge go out by
+// hundreds and nothing is ever done.
+func TestTheRouterIsAvailableOnlyWhenTheFastTierCanTakeARequest(t *testing.T) {
+	router := NewRouter([]config.ModelProfile{
+		{ID: "code-1", Tier: "code", Model: "x", BaseURL: "http://127.0.0.1:1"},
+		{ID: "reason-1", Tier: "reason", Model: "y", BaseURL: "http://127.0.0.1:1"},
+	}, nil)
+	// No profile of the fast tier: no request of that tier has anywhere to go.
+	if router.Available() {
+		t.Fatal("with no profile of the fast tier the router is not available: a scout cannot be sent")
+	}
+
+	router = NewRouter([]config.ModelProfile{
+		{ID: "fast-1", Tier: "fast", Model: "x", BaseURL: "http://127.0.0.1:1"},
+		{ID: "code-1", Tier: "code", Model: "x", BaseURL: "http://127.0.0.1:1"},
+	}, nil)
+	if !router.Available() {
+		t.Fatal("with a profile of the fast tier that can take a request the router is available")
+	}
+	// The fast profile is cooling down and the code profile is well: a scout
+	// still has nowhere to go, and a request of the code tier can only fall
+	// to the fast tier, where nothing takes it either.
+	router.tripCircuit("fast-1", time.Minute)
+	if router.Available() {
+		t.Fatal("while every profile of the fast tier is cooling down the router is not available")
+	}
+	// Only the code profile is cooling down: every request can still be
+	// served, by the fast one.
+	router = NewRouter([]config.ModelProfile{
+		{ID: "fast-1", Tier: "fast", Model: "x", BaseURL: "http://127.0.0.1:1"},
+		{ID: "code-1", Tier: "code", Model: "x", BaseURL: "http://127.0.0.1:1"},
+	}, nil)
+	router.tripCircuit("code-1", time.Minute)
+	if !router.Available() {
+		t.Fatal("a request of the code tier falls to the fast tier, so the router is available while that one is well")
+	}
+}

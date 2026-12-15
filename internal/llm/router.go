@@ -62,12 +62,25 @@ func (r *Router) WindowForTier(tier, pinnedProfileID string) int {
 	return win
 }
 
-// Available reports whether at least one profile can take a request right now.
+// Available reports whether a bee can be sent right now. It is what the
+// queen asks before it decides, and while it is false the queen holds the
+// ladder: bees sent into an outage only burn every challenge's active budget.
+//
+// The answer is about the fast tier. A request falls to a lower tier (reason
+// to code to fast, code to fast) and never to a higher one, and the scout of
+// every challenge is sent with the fast tier. So a profile of the fast tier
+// that can take a request means every request can be served, and without one
+// the scouts cannot be served at all: while any other profile was well the
+// answer used to be yes, and the queen sent a scout a second, each of which
+// ended at once with no profile for its tier.
 func (r *Router) Available() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
 	for _, p := range r.profiles {
+		if p.Tier != "fast" {
+			continue
+		}
 		if until, ok := r.cooldown[p.ID]; !ok || now.After(until) {
 			return true
 		}

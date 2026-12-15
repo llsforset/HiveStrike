@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/llsforset/HiveStrike/internal/board"
@@ -274,6 +275,10 @@ type SwarmRunner struct {
 	perChallenge map[string]int
 	done         int
 	panics       int
+
+	// named counts every bee the runner has given a name to: it is the number
+	// at the end of each name.
+	named atomic.Int64
 }
 
 func NewSwarmRunner(b *board.Board, router *llm.Router, filter *rtk.Filter, obs *observer.Observer, val *validator.Validator, extraTools []runtime.Tool, mcpMgr *mcp.Manager, scope *firewall.Scope, workRoot, proxyURL, socksURL string, maxBees int) *SwarmRunner {
@@ -836,6 +841,16 @@ func stepsOf(sess *runtime.Session, n int) string {
 	return s
 }
 
+// beeName is the name of a bee about to leave: the id of its run on the board.
+// It is the challenge, the role and the angle, and a number the runner counts:
+// one number for each bee it launches, for the whole life of the engine. The
+// number is not taken from the clock: bees of one challenge, role and angle
+// leave round after round and many at once, and two that left in the same
+// microsecond had one name, so the second run was not written.
+func (sr *SwarmRunner) beeName(challengeID, role, angle string) string {
+	return fmt.Sprintf("%s_%s_%s_%d", safeDirName(challengeID), role, angle, sr.named.Add(1))
+}
+
 // LooksLikeFinalJSON reports whether a text reply carries the contract JSON.
 func LooksLikeFinalJSON(text string) bool {
 	var probe map[string]any
@@ -843,7 +858,7 @@ func LooksLikeFinalJSON(text string) bool {
 }
 
 func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role BeeRole, tier, pinnedProfile, angle, preferSignal, mission string) {
-	beeID := fmt.Sprintf("%s_%s_%s_%d", safeDirName(ch.ID), role, angle, time.Now().UnixNano()%1000000)
+	beeID := sr.beeName(ch.ID, string(role), angle)
 	sr.mu.Lock()
 	sr.running[ch.ID]++
 	if role == RoleScout {
