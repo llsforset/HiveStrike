@@ -558,3 +558,11 @@ targets:
 - **现在**：`App.Close()` 只释放 `Wire` 建起来的东西（就是 `Finish` 末尾的 `close()`），不取报告、不写报告、不写运行结束的那几行日志；可以重复调用，运行结束之后调用也不改变什么。`-check` 的三个出口（凭据泄露、靶场用不了、检查通过）都调用它。`Finish` 和 `Shutdown` 没有改动。
 - **检查仍然会建数据目录和黑板**：`hivestrike.db`、`artifacts/`、`workspaces/` 是 `Wire` 建引擎时产生的，每个靶场上都一样，检查的最后一项（读黑板上的题目）要靠它。这部分没有改，也不丢任何东西。
 - **测试**：`cmd/hivestrike/check_test.go` 的 `TestACheckLeavesTheReportOfTheEarlierRunAndWritesNothing`——检查之前放一份带记号的报告，检查之后它原样还在，日志里没有「report written」「stopped:」。撤回修复时它失败在「the check replaced the report of the earlier run」这一行。
+
+**同一天补：蜂后在决定期间被解出的题，不再被写回蜂群阶段**（`queen.Tick`；测试 `TestAChallengeSolvedWhileTheQueenDecidesOnItIsNotWrittenBack`）
+
+- **缺陷**（早于 `8f14e7d`）：蜂后在每一拍里先给一道题算出阶段（`DecideStage`），再问引擎的闸门（`SetSpawnGate` 给的函数，靶场上它负责把靶标启动起来），然后把这道题**按黑板此刻的样子重读一遍**，最后按算出的阶段把状态写回去。启动靶标要时间，这段时间里这道题可能已经被蜂解出。重读之后蜂后手里的状态是 `solved`，而它手里的决定还是刚才按「侦察中」算出来的 `swarm`，于是写了回去。写回之后这一拍还照旧起蜂。
+- **看到的**：彩排测试偶发失败，失败的那一行是 `the range completed every challenge, but the board counts 6 of 7 solved 10s later`。带竞态检测时，不限制 CPU 跑 8 轮失败 1 次，限制成 2 个 CPU（`-cpu 2`）跑 7 轮失败 3 次。加诊断行后看到 `queen writes pwn-01 -> swarm (in hand solved, the board says solved)`。
+- **现在**：重读之后，题目已经是 `solved` 或 `parked` 的话，这一拍对它不再写任何东西、也不起蜂（`continue`）。下一拍一开头它会被当作已解出的题处理：取消它的蜂，需要的话下调难度。
+- **测试**：`internal/queen/prepare_test.go`，20 毫秒、确定性的复现——闸门被问到时把这道题写成已解出。断言三件事：状态仍是 `solved`、没有起蜂、解出它的 Flag 没有被覆盖。撤回修复（让新加的条件永假）时它失败在 `it was written back as swarm` 这一行。
+- **没有改的一处**：决定写回之后，蜂后还会调模型定计划（`planFor`，真实模型下要几秒到几十秒），然后起蜂。如果题目是在定计划的这段时间里被解出的，这一拍仍会给它起蜂；下一拍一开头这些蜂就会被取消，题目的状态不受影响。这一处没有测试，也没有改，记在 `docs/STATUS.md` 的待办里。
