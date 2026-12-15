@@ -230,6 +230,10 @@ type SwarmRunner struct {
 	features   config.Features
 	maxBees    int
 	autoSubmit bool
+	// noFlags says the range takes no flag, as in a penetration test. The
+	// bee is then not offered submit_flag, told in its prompt that there is
+	// none, and a flag of its report is not sent.
+	noFlags bool
 	// maxNotes is how many findings and notes a bee may post in one run; 0 is
 	// the default.
 	maxNotes int
@@ -314,6 +318,20 @@ func (sr *SwarmRunner) SetLogf(fn func(format string, args ...any)) {
 // SetAutoSubmit turns the capture path on or off. When it is off, only the
 // model's own submit_flag call and its final JSON send anything to the platform.
 func (sr *SwarmRunner) SetAutoSubmit(on bool) { sr.autoSubmit = on }
+
+// SetNoFlags says whether the range takes no flag, as in a penetration test.
+// The capture path is switched off with it: nothing is sent anywhere. The
+// switch is set while the swarm is wired, before any bee leaves.
+func (sr *SwarmRunner) SetNoFlags(on bool) {
+	sr.noFlags = on
+	if on {
+		sr.autoSubmit = false
+	}
+}
+
+// TakesFlags says whether the range the swarm works on takes flags. The page
+// and the report say so, so that an operator sees why nothing is submitted.
+func (sr *SwarmRunner) TakesFlags() bool { return !sr.noFlags }
 
 // CapturePath reports whether the capture path is on. The page and the report
 // say so, so that an operator sees why a flag that was seen was not sent.
@@ -562,7 +580,11 @@ func (sr *SwarmRunner) SpawnForStage(ctx context.Context, ch board.Challenge, de
 		})
 	case queen.ActionBlitz:
 		sr.goRun(func() {
-			sr.launchBee(chalCtx, ch, RoleBlitz, dec.Tier, "", "primary", "", "Bootstrap fast-path: solve directly and capture the flag.")
+			mission := "Bootstrap fast-path: solve directly and capture the flag."
+			if sr.noFlags {
+				mission = "Bootstrap fast-path: reach the goals of the target directly, as its Description names them."
+			}
+			sr.launchBee(chalCtx, ch, RoleBlitz, dec.Tier, "", "primary", "", mission)
 		})
 	default:
 		// A swarm stage follows the plan in force for this challenge: the one
@@ -993,9 +1015,13 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	if sr.mcp != nil {
 		tools = append(tools, sr.mcp.DeferredTools(filter, ch.ID, onFlags)...)
 	}
-	tools = append(tools, submitFlagTool{v: sr.validator, chal: ch.ID, onAccepted: func(flag, artifactID string) {
-		sr.markSolved(ch, beeID, flag, artifactID, stepsOf(sess, 12))
-	}})
+	// On a range that takes no flag there is no flag to hand in, and the bee
+	// is not offered the tool for it.
+	if !sr.noFlags {
+		tools = append(tools, submitFlagTool{v: sr.validator, chal: ch.ID, onAccepted: func(flag, artifactID string) {
+			sr.markSolved(ch, beeID, flag, artifactID, stepsOf(sess, 12))
+		}})
+	}
 	// The room of this challenge, and the board as it is now.
 	tools = append(tools, sr.sharedTools(ch, beeID, role)...)
 	// A bee that chooses its lead takes it with this tool. The lead is held
@@ -1047,7 +1073,7 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		BeeID:           beeID,
 		Tier:            tier,
 		PinnedProfileID: pinnedProfile,
-		SystemPrompt:    BuildSystemPrompt(role),
+		SystemPrompt:    BuildPromptFor(role, !sr.noFlags),
 		MaxTurns:        spec.MaxTurns,
 		RunBudget:       spec.RunBudget,
 		ConcludeBudget:  spec.ConcludeBudget,
@@ -1058,6 +1084,7 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		IsFinalText:     LooksLikeFinalJSON,
 		Inbox:           sr.inboxFor(beeID, ch.ID),
 		OnToolCall:      calls.record,
+		Guard:           sr.forbiddenGuard(ch.ID, beeID),
 		OnTurnComplete: func(turn int, trace []runtime.TraceEvent) {
 			if !sr.features.Observer || sr.observer == nil || turn%4 != 0 {
 				return
@@ -1135,7 +1162,9 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		ch.ID, beeID, role, res.Turns, res.TerminatedBy, res.Nudges, tokens, elapsed.Round(time.Millisecond), solved, clip(errText(runErr), 200))
 	// A report that puts nothing on the board after hardly any run time is the
 	// sign of a bee that cannot work: the next one on this challenge waits.
-	sr.noteBeeEnd(ch.ID, !solved && runErr == nil && written == 0 && elapsed < spec.RunBudget/10, emptyBeePause)
+	// Not a bee that cannot work: one that was ended on a forbidden technique
+	// did its little on purpose, and the next bee is not held back for it.
+	sr.noteBeeEnd(ch.ID, !solved && runErr == nil && res.TerminatedBy != "forbidden" && written == 0 && elapsed < spec.RunBudget/10, emptyBeePause)
 
 	if role == RoleScout {
 		sr.afterScout(ch, beeID, workDir)
@@ -1310,6 +1339,39 @@ func lastJSONObject(s string) string {
 		}
 	}
 	return last
+}
+
+// forbiddenGuard is the guard of a bee's session on one challenge: every
+// tool call that carries a command is read against the techniques the
+// operator forbade on this test, before it runs. A call that uses one is
+// refused, the refusal is recorded with the other refusals of the fences,
+// and the bee is ended with the turn. It answers nil when the engine has no
+// scope or nothing is forbidden: the session then runs as it always did.
+//
+// This is a best effort. It reads the command of a tool call as the model
+// wrote it; a tool that takes no command, and the same tool named another
+// way, are not seen here.
+func (sr *SwarmRunner) forbiddenGuard(challengeID, beeID string) func(llm.ToolCall) (string, bool) {
+	if sr.scope == nil || len(sr.scope.Forbidden()) == 0 {
+		return nil
+	}
+	return func(call llm.ToolCall) (string, bool) {
+		var in struct {
+			Command string `json:"command"`
+		}
+		if json.Unmarshal([]byte(call.Arguments), &in) != nil || in.Command == "" {
+			return "", false
+		}
+		pattern := sr.scope.Refusal(in.Command)
+		if pattern == "" {
+			return "", false
+		}
+		what := "forbidden technique " + pattern + " by " + beeID + ": " + clip(in.Command, 200)
+		_ = sr.board.RecordGuardEvent(context.Background(), "forbidden_technique", challengeID, what)
+		sr.logf("[guard] forbidden technique chal=%s bee=%s pattern=%q command=%q", challengeID, beeID, pattern, clip(in.Command, 200))
+		return "[HIVESTRIKE_FORBIDDEN: the operator forbade this technique on this test] " + what +
+			". The call did not run, and this bee is ended on it.", true
+	}
 }
 
 func clip(s string, n int) string {

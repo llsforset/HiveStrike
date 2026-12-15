@@ -27,6 +27,7 @@ import (
 	"github.com/llsforset/HiveStrike/internal/console"
 	"github.com/llsforset/HiveStrike/internal/firewall"
 	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/HiveStrike/internal/manual"
 	"github.com/llsforset/HiveStrike/internal/mcp"
 	"github.com/llsforset/HiveStrike/internal/observer"
 	"github.com/llsforset/HiveStrike/internal/queen"
@@ -291,6 +292,13 @@ func Wire(opts Options) (*App, error) {
 		rng = opts.Range
 	case opts.Local && (cfg.Target == "" || cfg.Target == config.TargetLocal):
 		rng = a.testbed
+	case cfg.Target == config.TargetManual:
+		// The penetration test of the scope file. It is built here and not
+		// by rangeFor: whether a goal was reached is read from the board,
+		// which is open by now. It answers no platform: there is no flag.
+		if rng, err = manualRange(cfg, b); err != nil {
+			return fail(fmt.Errorf("config: %w", err))
+		}
 	default:
 		rng, a.arena = rangeFor(cfg)
 	}
@@ -352,19 +360,45 @@ func Wire(opts Options) (*App, error) {
 	// A range that starts and closes its targets is spoken to through the
 	// coordinator: it alone makes those calls, and the addresses of a target
 	// belong to its challenge only while the target runs.
-	if rng != nil && rng.Capabilities().HasLifecycle {
+	//
+	// A range that says of its targets how far they are, and starts none
+	// (a penetration test), is spoken to through it as well: the
+	// coordinator then reads the list onto the board and nothing more, and
+	// the sync acts on what the list says is complete.
+	if rng != nil && (rng.Capabilities().HasLifecycle || rng.Capabilities().TracksProgress) {
 		a.coord = arena.NewCoordinator(rng, b)
 		a.coord.SetHosts = func(id string, hosts []string) { scope.SetChallengeHosts(id, hosts) }
 		a.coord.Logf = logf
 		// A target the bees left unusable is closed and started again, at
 		// most this many times per challenge. The setting is named for the
 		// TSecBench range, the one range today whose targets are started by
-		// the engine; it holds for any range with a lifecycle.
+		// the engine; it holds for any range with a lifecycle. A range that
+		// starts nothing holds no target to reset.
 		a.coord.MaxResets = cfg.TSecBench.ResetsPerChallenge
-		if a.coord.MaxResets > 0 {
+		if a.coord.MaxResets > 0 && rng.Capabilities().HasLifecycle {
 			logf("[hivestrike] a challenge's target is reset at most %d times after its bees leave it unusable", a.coord.MaxResets)
-		} else {
+		} else if rng.Capabilities().HasLifecycle {
 			logf("[hivestrike] a challenge's target is never reset (tsecbench.resets_per_challenge is 0)")
+		}
+	}
+	// The addresses of a penetration test's targets are the operator's own,
+	// in the scope file: they are reachable from the start and for the whole
+	// run. Nothing else is, and nothing is started for them.
+	if mr, ok := rng.(*manual.Range); ok {
+		for _, t := range mr.Scope().Targets {
+			if err := scope.Add(endpointHosts(t.Addresses), nil); err != nil {
+				return fail(fmt.Errorf("scope: %w", err))
+			}
+		}
+		// What the operator forbade on this test is told to every bee (it is
+		// in the description of each target) and read against every command
+		// before it runs: a command that uses a forbidden technique is not
+		// run, and the bee that asked for it is ended.
+		if invalid := scope.Forbid(mr.Scope().Forbidden...); len(invalid) > 0 {
+			return fail(fmt.Errorf("config: scope file %s: these forbidden techniques are not valid regular expressions: %q", cfg.Manual.ScopeFile, invalid))
+		}
+		if n := len(mr.Scope().Forbidden); n > 0 {
+			logf("[hivestrike] %d technique(s) are forbidden on this test: a bee that uses one is ended", n)
 		}
 	}
 	a.ledger = arena.NewFlagLedger(b, a.arena)
@@ -436,8 +470,21 @@ func Wire(opts Options) (*App, error) {
 	_, penalises := rng.(arena.Penalises)
 	capture := cfg.CapturePath(penalises)
 	a.spawner.SetAutoSubmit(capture)
+	if rng != nil && rng.Capabilities().NoFlags {
+		// A penetration test has no flag: no bee is offered submit_flag or
+		// told to look for one, and nothing is sent anywhere, whatever the
+		// YAML chose for the capture path.
+		a.spawner.SetNoFlags(true)
+		capture = false
+		a.logf("[hivestrike] this range takes no flag: no bee is offered submit_flag, and nothing is submitted anywhere")
+	}
 	if !capture {
-		a.logf("[hivestrike] the capture path is off: a flag seen in a tool output is not submitted on its own; only what a bee hands in through submit_flag")
+		// The second sentence speaks of submit_flag only where a bee has it.
+		if rng != nil && rng.Capabilities().NoFlags {
+			a.logf("[hivestrike] the capture path is off: nothing is taken from a tool output on its own")
+		} else {
+			a.logf("[hivestrike] the capture path is off: a flag seen in a tool output is not submitted on its own; only what a bee hands in through submit_flag")
+		}
 	}
 	a.spawner.SetLogf(logf)
 	// The management page shows the last lines of the engine's log. It is
@@ -484,6 +531,11 @@ func Wire(opts Options) (*App, error) {
 	a.queen.SetDisputes(cfg.Features.Disputes)
 	// The difficulty of a challenge is corrected as the work goes.
 	a.queen.SetAdaptiveDifficulty(cfg.Features.Difficulty)
+	// On a range that takes no flag the queen's question says that a target
+	// is done by its goals.
+	if rng != nil && rng.Capabilities().NoFlags {
+		a.queen.SetTakesFlags(false)
+	}
 	a.queen.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
 	if a.coord != nil {
 		// No bee is sent at a challenge before its target is started. The
@@ -745,7 +797,9 @@ func (a *App) SyncChallenges(ctx context.Context) error {
 	a.mu.Lock()
 	a.syncs++
 	a.mu.Unlock()
-	if a.arena == nil {
+	if a.arena == nil && a.coord == nil {
+		// No platform and no range that is read through the coordinator:
+		// there is nothing to sync.
 		return nil
 	}
 	if a.coord != nil {
@@ -835,7 +889,11 @@ func (a *App) syncThroughCoordinator(ctx context.Context) error {
 			// earlier one. What closed it is the range's word, not a flag
 			// in hand, so no flag is written as the one that solved it.
 			_ = a.board.SetStatus(ctx, c.ID, board.StatusSolved)
-			a.logf("[range] %s is complete on the range (%d of %d flags)", c.ID, ci.FlagsAccepted, ci.FlagCount)
+			if ci.FlagCount > 0 {
+				a.logf("[range] %s is complete on the range (%d of %d)", c.ID, ci.FlagsAccepted, ci.FlagCount)
+			} else {
+				a.logf("[range] %s is complete on the range", c.ID)
+			}
 		}
 		if relErr := a.coord.Release(ctx, c.ID); relErr != nil && !errors.Is(relErr, arena.ErrTaskOver) {
 			a.logf("[range] could not release %s: %v", c.ID, relErr)
@@ -1144,6 +1202,9 @@ func (a *App) Finish() error {
 	a.mu.Lock()
 	a.report = report
 	a.mu.Unlock()
+	// The report of a penetration test is read off the board, so it is
+	// written before the board is closed.
+	a.writePentestReport()
 	a.close()
 	a.logf("[hivestrike] stopped: %s", report.headline())
 	if a.opts.ReportPath != "" {

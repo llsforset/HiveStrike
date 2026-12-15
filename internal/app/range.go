@@ -2,11 +2,15 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/llsforset/HiveStrike/internal/arena"
 	"github.com/llsforset/HiveStrike/internal/arena/tsecbench"
+	"github.com/llsforset/HiveStrike/internal/board"
 	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/HiveStrike/internal/manual"
 )
 
 // rangeFor builds the range the configuration names, and the platform the
@@ -34,6 +38,57 @@ func rangeFor(cfg *config.Config) (arena.Range, arena.Client) {
 	return c, c
 }
 
+// ErrNotManual is what manualRange answers for a configuration that does not
+// name the manual range.
+var ErrNotManual = errors.New("this is not the manual range")
+
+// manualRange builds the manual range: the penetration test of the scope
+// file. It is built in Wire and not by rangeFor because whether a goal was
+// reached is read from the board, which has to be open by then. No platform
+// takes its flags: there are none.
+func manualRange(cfg *config.Config, b *board.Board) (arena.Range, error) {
+	if cfg.Target != config.TargetManual {
+		return nil, ErrNotManual
+	}
+	scope, err := manual.Load(cfg.Manual.ScopeFile)
+	if err != nil {
+		return nil, err
+	}
+	return manual.New(scope, goalReader(b, cfg.Features.Verification)), nil
+}
+
+// goalReader answers whether a goal of a target was reached, by what the
+// board holds.
+//
+// With verification on, a goal counts as reached when a bee wrote that it
+// was and another bee checked it: that is what the engine asks of every
+// conclusion, and a report should claim nothing less. A goal nobody checked
+// yet stays open until a bee checks it.
+//
+// A check counts as one whatever it found: the board knows that a
+// verification rests on a goal and by whom, and not whether it said the goal
+// holds. So a goal a checker found not to be reached counts as reached all
+// the same. That is a limit of what a verification says today, the same for
+// every conclusion of the board, and not of the goals alone.
+//
+// With verification off no bee is ever sent to check a conclusion, so a
+// waiting goal would wait for ever: a fact that says it was reached, with
+// its evidence, is then all there is, and it counts.
+func goalReader(b *board.Board, verifiedOnly bool) manual.Reached {
+	return func(target, goal string) (bool, error) {
+		goals, err := b.GoalsReached(context.Background(), target)
+		if err != nil {
+			return false, err
+		}
+		for _, g := range goals {
+			if g.ID == goal {
+				return g.Checked || !verifiedOnly, nil
+			}
+		}
+		return false, nil
+	}
+}
+
 // RangeStatus is what one read of a range's list says. It is what -check
 // prints before a run is left alone on a range.
 type RangeStatus struct {
@@ -51,36 +106,73 @@ type RangeStatus struct {
 	Slots   int
 	// Running is what the range says about the targets it runs, by challenge.
 	Running []string
+	// Goals says the range counts a target by its goals and takes no flag,
+	// as in a penetration test. Challenges is then how many targets it lists
+	// and Completed how many of them have every goal reached and checked,
+	// and nothing is counted as a flag.
+	Goals bool
+	// Targets names each target of a range that counts goals, as its list
+	// reads: the id, and whether every goal of it is reached and checked.
+	Targets []string
 }
 
 // String is the one line -check prints.
 func (s *RangeStatus) String() string {
+	if s.Goals {
+		return fmt.Sprintf("range answers: %d targets, %d with every goal reached and checked | nothing is started%s",
+			s.Challenges, s.Completed, s.targetLines())
+	}
 	return fmt.Sprintf("range answers: %d challenges, %d complete, %d of %d flags taken | targets running %d of %d slots",
 		s.Challenges, s.Completed, s.FlagsTaken, s.Flags, s.Started, s.Slots)
 }
 
+// targetLines is what the one line says of each target, after a new line
+// each, when the range counts goals; nothing on a range that counts flags.
+func (s *RangeStatus) targetLines() string {
+	if len(s.Targets) == 0 {
+		return ""
+	}
+	return "\n  " + strings.Join(s.Targets, "\n  ")
+}
+
 // CheckRange reads the range's list once. Nothing is started and nothing is
 // written: it is a look, taken before a run is left alone on a range, at
-// what the range would offer it. A range without a lifecycle, or none at
-// all, has nothing to read here: its list is read by the first sync.
+// what the range would offer it. A range with a lifecycle, or one whose list
+// says how far each target is, is asked for its list; a range without either,
+// or none at all, has nothing to read here, and its list is read by the first
+// sync.
 //
 // The errors are the range's own: ErrNoTask when the token is not known,
 // ErrTaskOver when the task ended, and a transport error when nothing
 // answered. The command ends with 2 on each of them, so the watchdog does
 // not restart what the same token would fail the same way.
 func (a *App) CheckRange(ctx context.Context) (*RangeStatus, error) {
-	if a.rng == nil || !a.rng.Capabilities().HasLifecycle {
+	if a.rng == nil {
+		return nil, nil
+	}
+	caps := a.rng.Capabilities()
+	if !caps.HasLifecycle && !caps.TracksProgress {
 		return nil, nil
 	}
 	chals, err := a.rng.List(ctx)
 	if err != nil {
 		return nil, err
 	}
-	st := &RangeStatus{Slots: a.rng.Capabilities().MaxStarted}
+	st := &RangeStatus{Slots: caps.MaxStarted, Goals: caps.NoFlags}
 	for _, ci := range chals {
 		st.Challenges++
 		if ci.Completed {
 			st.Completed++
+		}
+		if st.Goals {
+			// The count of a range that takes flags would read here as the
+			// goals of a target; nothing is counted as a flag.
+			word := "goals not all reached and checked"
+			if ci.Completed {
+				word = "every goal reached and checked"
+			}
+			st.Targets = append(st.Targets, fmt.Sprintf("%s: %s", ci.ID, word))
+			continue
 		}
 		st.Flags += ci.FlagCount
 		st.FlagsTaken += ci.FlagsAccepted

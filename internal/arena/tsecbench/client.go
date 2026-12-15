@@ -66,6 +66,9 @@ func (c *Client) Capabilities() arena.Capabilities {
 		// The task ends at its deadline: every call after it answers
 		// invalid_state.
 		Timed: true,
+		// The platform says of each challenge how many of its flags were
+		// taken, and when it is complete.
+		TracksProgress: true,
 	}
 }
 

@@ -26,6 +26,8 @@ type requestBeeTool struct {
 	logf      func(format string, args ...any)
 	// asked says the bee has asked in this run.
 	asked bool
+	// noFlags says the range takes no flag, as chatSendTool has it.
+	noFlags bool
 }
 
 func (t *requestBeeTool) Def() llm.ToolDef {
@@ -69,6 +71,9 @@ func (t *requestBeeTool) Execute(ctx context.Context, argsJSON string) (string, 
 		reason = string([]rune(reason)[:800])
 	}
 	if flagIn(reason) {
+		if t.noFlags {
+			return "that reason carries a word shaped like a flag. This range has no flag and nothing is submitted: say what you found without such words.", nil
+		}
 		return "that reason carries a flag. A flag is never posted to the room: call submit_flag with it and the artifact_id it came from.", nil
 	}
 	if _, _, err := t.board.PostMessage(ctx, board.ChatMessage{

@@ -66,7 +66,7 @@
   const NODE = { target: "目标", bee: "工蜂", fact: "事实", signal: "线索", dead: "死路", flag: "Flag", chat: "讨论" };
   const EDGE = { launched: "打这道题时第一个出发", wrote: "写下", observer: "Observer 以它的名义记下", evidence: "它的工具调用产出了这条记录的证据", read: "出发时读到了", claimed: "认领", captured: "拿到 Flag", based_on: "基于", replies: "回答" };
   const MSG_KIND = { finding: "发现", help: "求助", reply: "回复", plan: "分工", note: "运营者", system: "系统" };
-  const OUTCOME = { completed: "正常结束", concluded: "得出结论", cancelled: "被打断", failed: "出错", panic: "崩溃", timeout: "超时" };
+  const OUTCOME = { completed: "正常结束", concluded: "得出结论", cancelled: "被打断", failed: "出错", panic: "崩溃", timeout: "超时", forbidden: "用了被禁的手法，被引擎终止" };
   const HELP = { open: "待回应", answered: "已回应", closed: "已收下" };
 
   // ------------------------------------------------------------ 状态

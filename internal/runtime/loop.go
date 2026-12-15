@@ -93,6 +93,13 @@ type SessionConfig struct {
 	// result. It is what lets the engine keep a record of a bee's calls
 	// without reading its transcript afterwards.
 	OnToolCall func(ev TraceEvent)
+	// Guard is asked of every tool call before it runs. It answers why the
+	// call is refused, or "" to let it run. A refused call is not run: the
+	// model is told why, as the tool's answer. When stop is true the bee is
+	// ended with the turn, and what it was doing is not summarized: it is
+	// for a technique the operator forbade, and the model is not asked for
+	// a last word. A nil Guard lets every call through.
+	Guard func(call llm.ToolCall) (refusal string, stop bool)
 }
 
 type Session struct {
@@ -417,8 +424,16 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 			}
 			continue
 		}
-		results := s.executeToolBatch(runCtx, turn, resp.ToolCalls)
-		for i, tc := range resp.ToolCalls {
+		toRun, ended := s.refuseForbidden(resp.ToolCalls)
+		if ended {
+			// A technique the operator forbade. The calls of this turn were
+			// answered and not run, and the bee is ended with the turn: it is
+			// not asked for a last word.
+			res.TerminatedBy = "forbidden"
+			return res, nil
+		}
+		results := s.executeToolBatch(runCtx, turn, toRun)
+		for i, tc := range toRun {
 			s.appendMsg(llm.Message{Role: "tool", ToolCallID: tc.ID, Content: results[i]})
 		}
 		if s.cfg.OnTurnComplete != nil {
@@ -497,6 +512,44 @@ func (s *Session) appendTruncated(resp *llm.CompletionResponse) {
 	for _, tc := range resp.ToolCalls {
 		s.appendMsg(llm.Message{Role: "tool", ToolCallID: tc.ID, Content: truncateNotice})
 	}
+}
+
+// refuseForbidden asks the guard of every call of one turn before any of
+// them runs, and answers each refused call with why, as its tool result: a
+// call the model made is always answered, and a refused one is never run.
+// It answers the calls to run, without the refused ones.
+//
+// When it says true the bee is to be ended on this turn. Then no call of the
+// turn runs, whatever the guard said of the others: they were asked for by
+// the same turn as a forbidden one, and each is answered as not run.
+func (s *Session) refuseForbidden(calls []llm.ToolCall) (run []llm.ToolCall, ended bool) {
+	if s.cfg.Guard == nil {
+		return calls, false
+	}
+	refused := make([]bool, len(calls))
+	for i, tc := range calls {
+		refusal, end := s.cfg.Guard(tc)
+		ended = ended || end
+		if refusal == "" {
+			continue
+		}
+		refused[i] = true
+		s.appendMsg(llm.Message{Role: "tool", ToolCallID: tc.ID, Content: refusal})
+	}
+	if ended {
+		for i, tc := range calls {
+			if !refused[i] {
+				s.appendMsg(llm.Message{Role: "tool", ToolCallID: tc.ID, Content: "[NOT RUN] the bee was ended in this turn, before this call ran."})
+			}
+		}
+	}
+	run = make([]llm.ToolCall, 0, len(calls))
+	for i, tc := range calls {
+		if !refused[i] {
+			run = append(run, tc)
+		}
+	}
+	return run, ended
 }
 
 func (s *Session) executeToolBatch(ctx context.Context, turn int, calls []llm.ToolCall) []string {

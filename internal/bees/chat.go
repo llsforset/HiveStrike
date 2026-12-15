@@ -36,6 +36,10 @@ type chatSendTool struct {
 	said *int
 	// limit is how many notes the bee may post in this run; 0 is maxNotes.
 	limit int
+	// noFlags says the range takes no flag: a message that carries a word
+	// shaped like one is refused as everywhere, and the bee is not sent at
+	// a tool it does not have.
+	noFlags bool
 }
 
 // noteLimit is how many findings and notes this bee may post in one run.
@@ -134,6 +138,9 @@ func (t *chatSendTool) Execute(ctx context.Context, argsJSON string) (string, er
 		return fmt.Sprintf("not posted: this bee has already said %d things in the rooms. The room is for what changes the others' work; put the rest into your final report, where the board keeps it.", t.noteLimit()), nil
 	}
 	if flagIn(in.Body) {
+		if t.noFlags {
+			return "that message carries a word shaped like a flag. This range has no flag and nothing is submitted: leave such words out of the room, name the artifact that holds them and go by the goals of the target.", nil
+		}
 		return "that message carries a flag. A flag is never posted to the room: call submit_flag with it and the artifact_id it came from.", nil
 	}
 	channel := t.challenge
@@ -304,14 +311,14 @@ func firstLine(s string) string {
 func (sr *SwarmRunner) sharedTools(ch board.Challenge, beeID string, role BeeRole) []runtime.Tool {
 	notes := new(int)
 	tools := []runtime.Tool{
-		&chatSendTool{board: sr.board, challenge: ch.ID, beeID: beeID, role: string(role), logf: sr.logf, said: notes, limit: sr.maxNotes},
+		&chatSendTool{board: sr.board, challenge: ch.ID, beeID: beeID, role: string(role), logf: sr.logf, said: notes, limit: sr.maxNotes, noFlags: sr.noFlags},
 		&chatReadTool{board: sr.board, challenge: ch.ID, beeID: beeID},
 	}
 	if sr.features.BoardRead {
 		tools = append(tools, &boardReadTool{board: sr.board, challenge: ch.ID, beeID: beeID})
 	}
 	if sr.features.RequestBees {
-		tools = append(tools, &requestBeeTool{board: sr.board, challenge: ch.ID, beeID: beeID, role: string(role), logf: sr.logf})
+		tools = append(tools, &requestBeeTool{board: sr.board, challenge: ch.ID, beeID: beeID, role: string(role), logf: sr.logf, noFlags: sr.noFlags})
 	}
 	if sr.features.Votes {
 		tools = append(tools, &recordVoteTool{board: sr.board, challenge: ch.ID, beeID: beeID, logf: sr.logf})
@@ -421,6 +428,10 @@ func beeOutcome(runErr, ctxErr error, res *runtime.RunResult) string {
 		return "concluded"
 	case res.TimedOut:
 		return "timeout"
+	case res.TerminatedBy == "forbidden":
+		// Ended by the engine on a technique the operator forbade: not a bee
+		// that finished its work.
+		return "forbidden"
 	}
 	return "completed"
 }

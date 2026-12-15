@@ -106,6 +106,17 @@ type Capabilities struct {
 	// Lifecycle: targets are started and stopped. Without it the list carries
 	// the addresses and nothing is ever started.
 	HasLifecycle bool
+	// TracksProgress: the range says of each challenge how far it is, in
+	// FlagCount and FlagsAccepted, and Completed when nothing is left to do.
+	// The engine reads the list and marks a challenge the range says is
+	// complete as solved. A range with a lifecycle tracks progress; so does a
+	// penetration test, where what is counted is the goals of a target.
+	TracksProgress bool
+	// NoFlags: the range has no flag. Nothing is submitted anywhere, no bee
+	// is offered submit_flag, and what ends a challenge is what the range
+	// says of it. The zero value says the range takes flags, as every range
+	// did before this field.
+	NoFlags bool
 	// MultiFlag: a challenge has several flags and is complete only when the
 	// range says so.
 	MultiFlag   bool

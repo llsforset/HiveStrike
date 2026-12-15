@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -25,7 +26,9 @@ type Scope struct {
 	cidrs          []*net.IPNet
 	denyCIDRs      []*net.IPNet
 	protected      []string
-	onDeny         DenialFunc
+	// forbidden is what the operator forbade on this test, one rule each.
+	forbidden []forbiddenRule
+	onDeny    DenialFunc
 
 	dnsMu    sync.Mutex
 	dnsCache map[string]dnsEntry
@@ -83,6 +86,67 @@ func (s *Scope) report(kind, host, detail string) {
 	if fn != nil {
 		fn(kind, host, detail)
 	}
+}
+
+// forbiddenRule is one forbidden technique as the operator wrote it, with the
+// expression it is matched by.
+type forbiddenRule struct {
+	re   *regexp.Regexp
+	text string
+}
+
+// Forbid lists the techniques the bees may not use on this test. Each is a
+// regular expression looked for in every command a bee runs, without regard
+// to case; the operator writes them in the words of the tools they fear,
+// such as "dos", "sqlmap" or "DROP TABLE". The list replaces the one before.
+//
+// It answers the patterns that are not valid expressions: they are answered
+// rather than dropped quietly, so that a typo is told at start-up.
+//
+// The rules are told to every bee in its prompt, and a command that matches
+// one is refused before it runs. This is a best effort: the same tool can be
+// named another way in a command. What holds the boundary of the targets is
+// the address check of the command fence and the egress proxy.
+func (s *Scope) Forbid(patterns ...string) (invalid []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.forbidden = nil
+	for _, p := range patterns {
+		if p = strings.TrimSpace(p); p == "" {
+			continue
+		}
+		re, err := regexp.Compile(`(?i)` + p)
+		if err != nil {
+			invalid = append(invalid, p)
+			continue
+		}
+		s.forbidden = append(s.forbidden, forbiddenRule{re: re, text: p})
+	}
+	return invalid
+}
+
+// Forbidden is what was forbidden on this test, as it was written.
+func (s *Scope) Forbidden() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]string, 0, len(s.forbidden))
+	for _, r := range s.forbidden {
+		out = append(out, r.text)
+	}
+	return out
+}
+
+// Refusal says of a command whether it uses a technique forbidden on this
+// test. It answers the pattern that matched, or "" when none did.
+func (s *Scope) Refusal(command string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, r := range s.forbidden {
+		if r.re.MatchString(command) {
+			return r.text
+		}
+	}
+	return ""
 }
 
 // ProtectPaths lists file paths that model-driven commands and tools must not

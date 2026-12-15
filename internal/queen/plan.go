@@ -110,7 +110,15 @@ type Planner interface {
 type ModelPlanner struct {
 	completer Completer
 	autonomy  bool
-	last      string
+	// noFlags says the range takes no flag, as a penetration test: the
+	// question then says that a target is done by its goals. A planner told
+	// nothing works a range that takes flags, as every range did before.
+	noFlags bool
+	// verification says whether the queen sends a bee to check a conclusion
+	// no other bee checked; on a range that takes no flag it decides how a
+	// goal counts (SetVerification).
+	verification bool
+	last         string
 }
 
 // NewModelPlanner builds a planner over a model gateway.
@@ -123,6 +131,13 @@ func NewModelPlanner(completer Completer) *ModelPlanner {
 type ErrNoPlan struct{ Reason string }
 
 func (e *ErrNoPlan) Error() string { return "no usable plan: " + e.Reason }
+
+// planOpening is how the queen's question opens, on a range that takes
+// flags.
+const planOpening = `You are the queen of a swarm of worker bees that solve one capture-the-flag challenge together.`
+
+// planOpeningNoFlags is the same opening on a range that takes no flag.
+const planOpeningNoFlags = `You are the queen of a swarm of worker bees that work on one target of a penetration test together.`
 
 const planSystemPrompt = `You are the queen of a swarm of worker bees that solve one capture-the-flag challenge together.
 You do not solve the challenge yourself. You read what the bees have found so far and you decide who goes next: which role, how many bees, what each one is sent at, and what it must come back with.
@@ -156,7 +171,13 @@ func (p *ModelPlanner) Plan(ctx context.Context, req PlanRequest) (*PlanWithRole
 	if p.autonomy {
 		system = planAutonomyPrompt
 	}
+	if p.noFlags {
+		system = forNoFlags(system)
+	}
 	question := planUserPrompt(req)
+	if p.noFlags {
+		question += planGoalsNote(p.verification)
+	}
 	p.last = system + "\n" + question
 	resp, err := p.completer.Complete(ctx, llm.CompletionRequest{
 		ChallengeID: req.Challenge.ID,
@@ -477,6 +498,47 @@ func clipRunes(s string, n int) string {
 // is asked for a direction and a question per line, and the rule plan sends
 // no bee at a lead. The bees choose their leads themselves.
 func (p *ModelPlanner) SetAutonomy(on bool) { p.autonomy = on }
+
+// SetTakesFlags says whether the range takes flags. On one that takes none
+// the question calls the work a penetration test, says nothing of flags, and
+// tells the queen that a target is done by its goals.
+func (p *ModelPlanner) SetTakesFlags(on bool) { p.noFlags = !on }
+
+// SetVerification says whether the queen sends a bee to check a conclusion,
+// which decides how a goal counts on a range that takes no flag.
+func (p *ModelPlanner) SetVerification(on bool) { p.verification = on }
+
+// planFlagRule is the rule of a question that keeps the queen from writing a
+// flag, and planGoalRule what stands in its place on a range that takes none.
+const (
+	planFlagRule = "never write a flag in your answer"
+	planGoalRule = "a target is done when each of its goals is reached and checked by another bee, as its Description says; divide the work so that the goals not reached are worked on and the ones reported are checked"
+)
+
+// forNoFlags rewrites a system prompt for a range that takes no flag: the
+// opening and the rule about flags differ, and nothing else.
+func forNoFlags(system string) string {
+	system = strings.Replace(system, planOpening, planOpeningNoFlags, 1)
+	return strings.Replace(system, planFlagRule, planGoalRule, 1)
+}
+
+// planGoalsNote is added to the question on a range that takes no flag.
+// The goals are in the description of the challenge; this says how they
+// count. With verification on, a goal counts when another bee checked the
+// fact that says it was reached, and the question asks for a bee to check
+// one that was reported and not checked. With verification off no bee is
+// ever sent to check a conclusion, and a goal counts as soon as it is
+// reported.
+func planGoalsNote(verification bool) string {
+	if verification {
+		return `
+This is a penetration test: nothing is submitted anywhere. A goal of the target counts as reached when a bee reported it and another bee checked the report; the Description marks each goal REACHED or not reached. Send bees at the goals that are not reached, and send one to check a goal that was reported and not checked.
+`
+	}
+	return `
+This is a penetration test: nothing is submitted anywhere. A goal of the target counts as reached when a bee reported it with evidence; the Description marks each goal REACHED or not reached. Send bees at the goals that are not reached.
+`
+}
 
 // lastPrompt is what the planner asked the model last: its system prompt and
 // the question.

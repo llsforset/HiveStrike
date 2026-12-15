@@ -148,6 +148,11 @@ func (r *Report) Markdown() string {
 
 	fmt.Fprintf(&b, "\n## Fence\n\nCommand guard: %d · scope dial: %d · SOCKS: %d",
 		r.Guard["cmd_guard"], r.Guard["scope_dial"], r.Guard["socks_deny"])
+	if r.Guard["forbidden_technique"] > 0 {
+		// A technique the operator forbade on a penetration test; each one
+		// ended the bee that asked for it.
+		fmt.Fprintf(&b, " · forbidden technique: %d", r.Guard["forbidden_technique"])
+	}
 	if r.GuardDropped > 0 {
 		fmt.Fprintf(&b, " (%d refusals arrived faster than the audit table could take them)", r.GuardDropped)
 	}

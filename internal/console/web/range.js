@@ -29,20 +29,30 @@ window.makeRangePage = function (k) {
     const body = el("div", "card-pad");
     c.appendChild(body);
 
-    // Flag 进度：这一场一共要拿几面，已经拿了几面。一道题可能有多面。
+    // 渗透测试按目标计：每个目标达成并经检查才算完成，这里没有 Flag。
+    // 一场夺旗按 Flag 计：这一场一共要拿几面，已经拿了几面。一道题可能有多面。
+    const goals = !!r.goals;
+    const got = goals ? r.completed : r.flags_taken;
+    const all = goals ? r.challenges : r.flags;
+    const unit = goals ? " 个目标" : " 面";
     const flagLine = el("div", "range-flags");
     const flagNum = el("div", "range-num");
-    flagNum.appendChild(el("b", null, String(r.flags_taken)));
-    flagNum.appendChild(el("span", null, " / " + r.flags + " 面"));
+    flagNum.appendChild(el("b", null, String(got)));
+    flagNum.appendChild(el("span", null, " / " + all + unit));
     flagLine.appendChild(flagNum);
     const flagMeter = el("div", "meter");
-    const fill = el("i", r.flags_taken >= r.flags && r.flags > 0 ? "done" : "");
-    fill.style.width = (r.flags > 0 ? Math.round(r.flags_taken / r.flags * 100) : 0) + "%";
+    const fill = el("i", got >= all && all > 0 ? "done" : "");
+    fill.style.width = (all > 0 ? Math.round(got / all * 100) : 0) + "%";
     flagMeter.appendChild(fill);
     flagLine.appendChild(flagMeter);
-    // 两个数口径不同，都是实情：Flag 是引擎已被接受的，完成是靶场清单上的。
-    // 清单隔一阵才同步，所以刚拿到的 Flag 还不算在「完成」里。
-    flagLine.appendChild(el("div", "range-sub", "靶场判定完成 " + r.completed + " / " + r.challenges + " 道（清单隔一阵同步，刚接受的 Flag 稍后才算进去）"));
+    if (goals) {
+      // 每个目标的目标都达成、经另一只工蜂检查，这个目标才算完成。
+      flagLine.appendChild(el("div", "range-sub", r.completed + " / " + r.challenges + " 个目标的目标全部达成并经过检查"));
+    } else {
+      // 两个数口径不同，都是实情：Flag 是引擎已被接受的，完成是靶场清单上的。
+      // 清单隔一阵才同步，所以刚拿到的 Flag 还不算在「完成」里。
+      flagLine.appendChild(el("div", "range-sub", "靶场判定完成 " + r.completed + " / " + r.challenges + " 道（清单隔一阵同步，刚接受的 Flag 稍后才算进去）"));
+    }
     body.appendChild(flagLine);
 
     // 槽位：同时最多开几个目标。
@@ -75,9 +85,17 @@ window.makeRangePage = function (k) {
 
     // 规矩：这三个读数说明引擎在这个靶场上怎么行事。
     const rules = el("div", "range-rules");
-    rules.appendChild(el("span", "chip", r.penalises ? "错交或重复提交按扣分处理" : "提交不扣分"));
-    rules.appendChild(el("span", "chip", r.capture_path ? "工具输出里见到 Flag 就提交" : "只由工蜂主动提交 Flag"));
-    rules.appendChild(el("span", "chip", r.hints === "never" ? "不读靶场提示" : "提示只在最后关头读"));
+    if (goals) {
+      // 渗透测试：没有 Flag、没有提交、没有靶场提示。有被禁的手法时列出来。
+      rules.appendChild(el("span", "chip", "不取 Flag：目标达成并经另一只工蜂检查才算完成"));
+      const forbidden = r.forbidden || [];
+      for (const word of forbidden) rules.appendChild(el("span", "chip bad-ink", "禁止：" + word));
+      rules.appendChild(el("span", "chip", forbidden.length ? "用了被禁手法的工蜂会被终止" : "范围文件里没有写禁止的手法"));
+    } else {
+      rules.appendChild(el("span", "chip", r.penalises ? "错交或重复提交按扣分处理" : "提交不扣分"));
+      rules.appendChild(el("span", "chip", r.capture_path ? "工具输出里见到 Flag 就提交" : "只由工蜂主动提交 Flag"));
+      rules.appendChild(el("span", "chip", r.hints === "never" ? "不读靶场提示" : "提示只在最后关头读"));
+    }
     body.appendChild(rules);
 
     // 开着的每个目标一行：题目、状态、地址。点题目进它的详情。排队的不占行：

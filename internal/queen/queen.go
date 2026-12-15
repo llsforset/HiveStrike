@@ -74,6 +74,10 @@ type Queen struct {
 	// verification says the queen sends a bee to check a conclusion no other
 	// bee checked.
 	verification bool
+	// takesFlags says whether the range takes flags; it is told to whichever
+	// planner is set, as autonomy is. It is true until the queen is told
+	// otherwise, as every range took flags before.
+	takesFlags bool
 	// bounties says the unclaimed bounties of a challenge are put to the
 	// queen as directions.
 	bounties bool
@@ -112,16 +116,40 @@ func (q *Queen) SetBounties(on bool) { q.bounties = on }
 
 // SetVerification says whether the queen sends a bee to check what another
 // bee concluded.
-func (q *Queen) SetVerification(on bool) { q.verification = on }
+func (q *Queen) SetVerification(on bool) {
+	q.verification = on
+	q.tellPlanner()
+}
+
+// SetTakesFlags says whether the range takes flags. On one that takes none,
+// a penetration test, the queen's question says that a target is done by
+// its goals and says nothing of flags.
+func (q *Queen) SetTakesFlags(on bool) {
+	q.takesFlags = on
+	q.tellPlanner()
+}
+
+// TakesFlags says whether the range the queen works on takes flags.
+func (q *Queen) TakesFlags() bool { return q.takesFlags }
+
+// tellPlanner hands the planner the says that are kept on the queen, so
+// that they hold whatever planner is set and whenever it was set.
+func (q *Queen) tellPlanner() {
+	p, ok := q.planner.(*ModelPlanner)
+	if !ok {
+		return
+	}
+	p.SetAutonomy(q.autonomy)
+	p.SetTakesFlags(q.takesFlags)
+	p.SetVerification(q.verification)
+}
 
 // SetAutonomy says whether plans name directions instead of leads. It is
 // what the model is asked for, and what the rule plan writes; the bees take
 // the leads themselves (bees.SwarmRunner.SetFeatures, Autonomy).
 func (q *Queen) SetAutonomy(on bool) {
 	q.autonomy = on
-	if p, ok := q.planner.(*ModelPlanner); ok {
-		p.SetAutonomy(on)
-	}
+	q.tellPlanner()
 }
 
 func New(b *board.Board, arenaClient arena.Client, spawner BeeSpawner, cfg QueenConfig) *Queen {
@@ -141,6 +169,9 @@ func New(b *board.Board, arenaClient arena.Client, spawner BeeSpawner, cfg Queen
 		cfg:       cfg,
 		seenOps:   make(map[string]struct{}),
 		plannedAt: make(map[string]time.Time),
+		// Every range took flags before there were others: a queen told
+		// nothing works one that does.
+		takesFlags: true,
 
 		roundOpen: make(map[string]bool),
 	}
@@ -148,7 +179,7 @@ func New(b *board.Board, arenaClient arena.Client, spawner BeeSpawner, cfg Queen
 
 // SetPlanner gives the queen a model to divide the work with. Without one the
 // work is divided by rule.
-func (q *Queen) SetPlanner(p Planner) { q.planner = p; q.SetAutonomy(q.autonomy) }
+func (q *Queen) SetPlanner(p Planner) { q.planner = p; q.tellPlanner() }
 
 func (q *Queen) BindFlagRetry(fn func(context.Context) error) { q.retryFlags = fn }
 

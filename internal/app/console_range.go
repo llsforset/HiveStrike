@@ -8,6 +8,7 @@ import (
 	"github.com/llsforset/HiveStrike/internal/board"
 	"github.com/llsforset/HiveStrike/internal/config"
 	"github.com/llsforset/HiveStrike/internal/console"
+	"github.com/llsforset/HiveStrike/internal/manual"
 )
 
 // What the management page reads of the range the engine fights on. All of it
@@ -62,8 +63,19 @@ func (a *App) rangeView(ctx context.Context) console.RangeView {
 			// The same count the queen closes a challenge by, and the one the
 			// page shows beside each challenge.
 			taken, total, _, _ := a.flagProgress(id)
+			if caps.NoFlags {
+				// A penetration test counts its goals where a range counts
+				// its flags: the view says nothing of flags at all.
+				total, taken = 0, 0
+			}
 			v.Flags += total
 			v.FlagsTaken += taken
+		}
+		if caps.NoFlags {
+			v.Goals = true
+			if mr, ok := a.rng.(interface{ Scope() *manual.Scope }); ok {
+				v.Forbidden = append([]string(nil), mr.Scope().Forbidden...)
+			}
 		}
 		for _, id := range started {
 			v.Started++
@@ -113,7 +125,15 @@ func (s consoleState) Range(ctx context.Context) console.RangeView {
 // FlagProgress is what the engine holds about the flags of one challenge. It
 // is the count the queen closes a challenge by, so the page shows what will
 // happen and not a second count of its own.
+//
+// A range that takes no flag counts goals where another counts flags, for
+// its own word on whether a target is complete. The page is told of no
+// flags there: it shows the challenge as solved or not, and the range card
+// says that the range counts goals.
 func (s consoleState) FlagProgress(ctx context.Context, id string) (taken, total int, listed bool) {
+	if s.app.rng != nil && s.app.rng.Capabilities().NoFlags {
+		return 0, 0, false
+	}
 	taken, total, listed, _ = s.app.flagProgress(id)
 	return taken, total, listed
 }

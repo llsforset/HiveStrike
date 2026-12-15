@@ -62,6 +62,16 @@ type RangeView struct {
 	CapturePath bool   `json:"capture_path"`
 	// Penalises says a wrong or repeated flag lowers the score here.
 	Penalises bool `json:"penalises"`
+	// Goals says the range has no flag and counts a target by its goals, as
+	// in a penetration test. Challenges is then how many targets it lists
+	// and Completed how many of them have every goal reached and checked;
+	// Flags and FlagsTaken are then 0, whatever the count stands for inside
+	// the engine. The chips about submissions, score and hints are not for
+	// such a range.
+	Goals bool `json:"goals"`
+	// Forbidden is what the operator forbade on this test, as written in the
+	// scope file. A bee that uses one is ended.
+	Forbidden []string `json:"forbidden"`
 }
 
 // RangeReader is what an engine on a range that starts its targets offers the
@@ -96,6 +106,9 @@ func (c *Console) apiRange(w http.ResponseWriter, r *http.Request) {
 		if v.Targets[i].Addresses == nil {
 			v.Targets[i].Addresses = []string{}
 		}
+	}
+	if v.Forbidden == nil {
+		v.Forbidden = []string{}
 	}
 	// Every text of the view goes through the gate like every other text a
 	// page reads: a title, a challenge id and an address are text of the

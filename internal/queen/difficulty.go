@@ -64,7 +64,13 @@ func (q *Queen) correctDifficulty(ctx context.Context, c board.Challenge) board.
 			log.Printf("[queen] %s could not have its difficulty set to %s: %v", c.ID, next, err)
 			return c
 		}
-		log.Printf("[queen] %s: a round of the swarm ended without a flag; difficulty %s -> %s", c.ID, c.Difficulty, next)
+		// On a range that takes no flag the round ends without every goal of
+		// the target reached, and the log says that.
+		ended := "without a flag"
+		if !q.takesFlags {
+			ended = "without every goal of the target reached"
+		}
+		log.Printf("[queen] %s: a round of the swarm ended %s; difficulty %s -> %s", c.ID, ended, c.Difficulty, next)
 		c.Difficulty = next
 	}
 	q.mu.Lock()

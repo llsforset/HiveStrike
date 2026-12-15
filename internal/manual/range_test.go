@@ -1,0 +1,205 @@
+package manual
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/llsforset/HiveStrike/internal/arena"
+)
+
+func scopeOf(t *testing.T) *Scope {
+	t.Helper()
+	s, err := Load(write(t, goodScope))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// The range of a scope lists every target as a challenge, with its
+// addresses and what the operator said of it. There is nothing to start, no
+// flag to take and no hint to read.
+func TestTheRangeListsTheTargetsOfTheScope(t *testing.T) {
+	s := scopeOf(t)
+	r := New(s, func(target, goal string) (bool, error) { return false, nil })
+	list, err := r.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].ID != "web-01" || list[1].ID != "db-01" {
+		t.Fatalf("every target is a challenge: %+v", list)
+	}
+	web := list[0]
+	if web.Title != "Portal" || len(web.Endpoints) != 2 || web.Endpoints[1] != "10.0.0.11:80" {
+		t.Fatalf("the challenge carries the addresses of the target: %+v", web)
+	}
+	if !strings.Contains(web.Description, "Command execution on the web server.") || !strings.Contains(web.Description, "Public portal with a login.") {
+		t.Fatalf("the description says what the target is and what is to be reached on it: %q", web.Description)
+	}
+	// The rules of the test and what is forbidden are in it too: every bee
+	// reads the description of its challenge before its first step.
+	for _, told := range []string{"Rules of the test:", "Test only what is listed here.", "Forbidden on this test", "denial of service", "changing data"} {
+		if !strings.Contains(web.Description, told) {
+			t.Fatalf("the description tells %q: %q", told, web.Description)
+		}
+	}
+	// The goals of a target are counted where a challenge counts its flags:
+	// two here, none reached yet.
+	if web.Completed || web.FlagCount != 2 || web.FlagsAccepted != 0 {
+		t.Fatalf("nothing is reached yet: %+v", web)
+	}
+	if web.State != arena.ChRunning {
+		t.Fatalf("the addresses are always there: %s", web.State)
+	}
+	db := list[1]
+	if db.Completed || db.FlagCount != 0 {
+		t.Fatal("a target with no goal is never complete by its goals")
+	}
+	// The rules are told for every target, and the one with no goal is told
+	// that none is named instead of a list of goals.
+	if strings.Contains(db.Description, "(not reached)") || !strings.Contains(db.Description, "No goal is named for this target") || !strings.Contains(db.Description, "Test only what is listed here.") {
+		t.Fatalf("a target with no goal names none, and is told the rules: %q", db.Description)
+	}
+	caps := r.Capabilities()
+	if caps.HasLifecycle || caps.HasHints || caps.HasMessages || caps.Timed || caps.MultiFlag {
+		t.Fatalf("the range starts nothing, has no hints, no messages and no deadline: %+v", caps)
+	}
+	// And it says the two things the engine acts on: nothing here takes a
+	// flag, and the list says of each target how far it is.
+	if !caps.NoFlags || !caps.TracksProgress {
+		t.Fatalf("the range takes no flag and tracks the progress of its targets: %+v", caps)
+	}
+}
+
+// A target with goals is complete when each of its goals is reached; one
+// that has no goal is never complete on that ground.
+func TestATargetIsCompleteWhenAllItsGoalsAreReached(t *testing.T) {
+	s := scopeOf(t)
+	reached := map[string]bool{"web-01/shell": true}
+	r := New(s, func(target, goal string) (bool, error) { return reached[target+"/"+goal], nil })
+	done := func() bool {
+		list, err := r.List(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return list[0].Completed
+	}
+	if done() {
+		t.Fatal("one goal of two reached does not complete the target")
+	}
+	reached["web-01/data"] = true
+	if !done() {
+		t.Fatal("both goals reached complete the target")
+	}
+	// What the next bee reads of it: each goal says whether it is reached,
+	// so no bee works on one that is done.
+	list, _ := r.List(context.Background())
+	if !strings.Contains(list[0].Description, "goal shell (REACHED)") || !strings.Contains(list[0].Description, "goal data (REACHED)") {
+		t.Fatalf("a reached goal is named as reached in the description: %q", list[0].Description)
+	}
+	// A goal id that the scope does not name is not a goal reached: the range
+	// asks about the goals of the scope and no other.
+	reached["web-01/nope"] = true
+	if list, _ := r.List(context.Background()); list[0].FlagCount != 2 {
+		t.Fatalf("the range counts the goals of the scope, two: %+v", list[0])
+	}
+}
+
+// When the board cannot say whether a goal was reached, the range does not
+// say the target is complete: nothing that could not be read counts as done.
+func TestAGoalTheBoardCouldNotSpeakOfIsNotReached(t *testing.T) {
+	s := scopeOf(t)
+	s.Targets = s.Targets[:1]
+	failing := errors.New("the board is closed")
+	answers := map[string]bool{"web-01/shell": true}
+	r := New(s, func(target, goal string) (bool, error) {
+		if goal == "data" {
+			return answers[target+"/"+goal], failing
+		}
+		return answers[target+"/"+goal], nil
+	})
+	list, err := r.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list[0].Completed {
+		t.Fatal("a goal the board could not speak of does not complete the target")
+	}
+	// Even when the answer that came with the error says yes.
+	answers["web-01/data"] = true
+	if list, _ := r.List(context.Background()); list[0].Completed || list[0].FlagsAccepted != 1 {
+		t.Fatalf("an answer the board could not vouch for is not counted: %+v", list[0])
+	}
+}
+
+// A range told nothing of what was reached lists its targets with nothing
+// reached, and does not fail.
+func TestARangeThatIsToldNothingSeesNothingReached(t *testing.T) {
+	r := New(scopeOf(t), nil)
+	list, err := r.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ci := range list {
+		if ci.Completed || ci.FlagsAccepted != 0 {
+			t.Fatalf("nothing is reached when the range is told nothing: %+v", ci)
+		}
+	}
+	if !strings.Contains(list[0].Description, "goal shell (not reached)") {
+		t.Fatalf("the description says of each goal that it is not reached: %q", list[0].Description)
+	}
+}
+
+// The range takes no flag: there is none to take, and a flag a bee thinks
+// it found is not sent anywhere.
+func TestTheRangeTakesNoFlagAndOffersNoHint(t *testing.T) {
+	r := New(scopeOf(t), nil)
+	if _, err := r.Submit(context.Background(), "web-01", "flag{x}"); !errors.Is(err, arena.ErrUnsupported) {
+		t.Fatalf("a flag is not taken on this range: %v", err)
+	}
+	if _, err := r.UnlockHint(context.Background(), "web-01"); !errors.Is(err, arena.ErrUnsupported) {
+		t.Fatalf("there is no hint: %v", err)
+	}
+	if _, err := r.PollOperatorMessages(context.Background()); !errors.Is(err, arena.ErrUnsupported) {
+		t.Fatalf("there are no operator messages: %v", err)
+	}
+}
+
+// Nothing is started or stopped: the targets are the operator's.
+func TestNothingIsStartedOrStopped(t *testing.T) {
+	r := New(scopeOf(t), nil)
+	addrs, err := r.StartChallenge(context.Background(), "web-01")
+	if err != nil || len(addrs) != 2 {
+		t.Fatalf("starting answers the addresses and does nothing: %v %v", addrs, err)
+	}
+	if err := r.StopChallenge(context.Background(), "web-01"); err != nil {
+		t.Fatalf("stopping does nothing: %v", err)
+	}
+	if _, err := r.StartChallenge(context.Background(), "nope"); err == nil || !strings.Contains(err.Error(), "nope") {
+		t.Fatalf("a target the scope does not name is an error that names it: %v", err)
+	}
+	// And the addresses answered are those of the target that was asked for.
+	if addrs, _ := r.StartChallenge(context.Background(), "db-01"); len(addrs) != 1 || addrs[0] != "10.0.0.21:3306" {
+		t.Fatalf("starting answers the addresses of that target alone: %v", addrs)
+	}
+}
+
+// A scope whose file is gone when the range is asked again is still the
+// scope it was: the file is read once, before the engine runs.
+func TestTheScopeFileIsReadOnce(t *testing.T) {
+	path := write(t, goodScope)
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	r := New(s, nil)
+	if list, err := r.List(context.Background()); err != nil || len(list) != 2 {
+		t.Fatalf("the range answers from the scope it was built with: %v %v", list, err)
+	}
+}
