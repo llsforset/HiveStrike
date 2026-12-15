@@ -456,6 +456,15 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			if fresh, err := q.board.GetChallenge(ctx, c.ID); err == nil {
 				c = *fresh
 			}
+			// Starting the target took time, and in that time the challenge
+			// may have been solved or parked. The decision was made before
+			// that, for a challenge that still had work: nothing of it is
+			// written and no bee is sent. Without this the solved challenge
+			// was written back into the stage just decided on, and every
+			// tick after it planned for it again.
+			if c.Status == board.StatusSolved || c.Status == board.StatusParked {
+				continue
+			}
 		}
 		if dec.Action == ActionPark {
 			// One thing is tried before the challenge is given up on, and

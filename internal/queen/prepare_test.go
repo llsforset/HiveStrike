@@ -148,3 +148,38 @@ func TestAScoutNeedsNoTarget(t *testing.T) {
 		t.Fatalf("a solver is held back by the gate: asked=%d spawned=%v", asked, s.spawned)
 	}
 }
+
+// A challenge can be solved while the queen is deciding on it: the gate it
+// asks before a spawn starts the target, and that takes time. The queen then
+// reads the challenge again, as the board holds it now, and went on to write
+// the stage it had decided on before. A challenge that had just been solved
+// was written back into the swarm stage: no bee was cancelled, the next ticks
+// planned for it again and sent bees at a challenge that was done, and the
+// report of the run counted it unsolved.
+func TestAChallengeSolvedWhileTheQueenDecidesOnItIsNotWrittenBack(t *testing.T) {
+	q, s := newGatedQueen(t)
+	readyChallenge(q.board, "c1", 100)
+	// The gate is where the target is started; that is when the flag of the
+	// challenge is accepted and the bee's side marks it solved.
+	q.SetSpawnGate(func(_ context.Context, id string) error {
+		_ = q.board.MarkSolved(context.Background(), id, "flag{c1}")
+		return nil
+	})
+	if err := q.Tick(context.Background(), time.Now(), 0); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	c1, err := q.board.GetChallenge(context.Background(), "c1")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if c1.Status != board.StatusSolved {
+		t.Fatalf("a challenge solved while the queen decided on it must stay solved, it was written back as %s", c1.Status)
+	}
+	if s.spawned["c1"] != 0 {
+		t.Fatalf("no bee may be sent at a challenge that is solved: spawned=%v", s.spawned)
+	}
+	// What the board keeps as the flag that solved it is not overwritten.
+	if c1.FlagSubmitted != "flag{c1}" {
+		t.Fatalf("the flag that solved the challenge is kept, the board holds %q", c1.FlagSubmitted)
+	}
+}
