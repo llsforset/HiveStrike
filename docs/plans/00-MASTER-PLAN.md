@@ -394,7 +394,7 @@ const (
 - `tsecbench.hints` 取 `never` 或 `last_resort`（默认）。`last_resort` 是一条规则（`internal/app/hint.go` 的 `lastResort`），四条都要满足才读一次提示：① 任务已过去三分之二（`hintLateShare`）；② 这道题一面 Flag 都没拿到；③ 这道题没取过提示，也没有完成（靶场或黑板上都没有说它完成）；④ 任务里**另有**别的题被解出——这说明蜂能解这个任务的题，问题在这道题；一道都没解出时，提示多半不是缺的那样东西。没有截止时间的任务永远到不了「最后手段」。蜂后经 `Queen.SetHintGate` 在读提示之前问这个问题。
 - `stuck_after`（默认 5 分钟）和 `-stuck` 旗标：一拍卡了这么久，引擎认为自己挂住了并退出，交给 `entrypoint.sh` 重启。启动失败时，清理代码不再吞掉真正的原因（`ef4555f`）。
 - **磁盘将满时**（`internal/app/disk.go`，2026-12-14 补）：数据目录所在的文件系统剩余空间低于 `disk_min_free_mb`（默认 1024 MB；`0` 关掉，负数拒绝启动）时，引擎每分钟最多看一次磁盘，在蜂后的一拍之后处理（`watchTheDisk`）。板子回答哪些原件可以清（`Board.TrimmableArtifacts(ctx, keepRecent, olderThan)`）：**已解出的题**里，没有 Flag 账本行、事实、线索以它为证据，不在每题最新的 `keepRecent`（40）个里，并且早于一小时。处理是把文件的内容换成一行说明（`trimNote`）：路径留着，黑板上的行不删，所以线索图按文件名取的时间、账本指着的证明都不受影响。一次最多 `trimBatch`（200）个，文件读不到或写不了就跳过并记日志。**未解出的题的原件一个都不碰**：Flag 的门禁要在它们最近的原件里找证据。不清工作区里蜂下载的文件。
-- **尚未实现**：`manual` 靶场（渗透测试）。`config.Manual` 的两个键 `scope_file`、`report_file` 和类型已经在配置里，配置校验也会要求 `scope_file`（`-target manual -check` 没有它时以 2 退出，提示 `target manual needs manual.scope_file`）。但还没有实现 `Range` 的包，`internal/app` 里也没有装配它。
+- `manual` 靶场（渗透测试）见 6.12：`config.Manual` 的两个键 `scope_file`、`report_file` 和类型在配置里，配置校验要求 `scope_file`（`-target manual -check` 没有它时以 2 退出，提示 `target manual needs manual.scope_file`）。
 
 ### 6.11 2026-12-14 实现增补：工蜂的自主权与讨论机制（落地时新增，均有测试）
 
@@ -454,3 +454,107 @@ const (
 
 - 脚本模型不调用 `record_vote`、不调用 `request_bee`，不写核实事实，不写悬赏，也不写反驳。所以彩排证明了：这些开关开着和关着，引擎都照常解题；它**没有**证明一只真实的蜂会怎样使用这些工具。它们的板子函数和规划规则各有单元测试（投票的读写和排序、求蜂与答复、核实与未核实的结论、悬赏的认领、没回应的求助和没了的争议），页面上的样子是用一份按引擎的写法种出来的数据看过截图的。
 - 真实模型的彩排（提案的批次 0）还没有跑：没有可用的真实模型密钥。
+
+### 6.12 2026-12-15 实现增补：渗透测试靶场、被禁的手法、管理页面的口令（落地时新增，均有测试）
+
+整体架构不变。`manual` 靶场是 `Range` 后面的又一个靶场，和别的靶场只有两处不同：**没有 Flag 可交**，完成与否由范围文件里的目标说了算；**靶标是运营者自己的**，引擎不启动也不关闭任何东西。还有两项不是靶场自己的事，放在这里一起记：范围文件里禁止的手法怎样被执行，以及管理页面怎样从别的机器打开。
+
+**范围文件**（`internal/manual/scope.go`，配置键 `manual.scope_file`）
+
+```yaml
+title: Portal test            # 报告的标题
+client: Example Ltd.          # 报告里的客户
+rules:                        # 这次测试的规则，写给每一只蜂
+  - Test only what is listed here.
+forbidden:                    # 禁止的手法，每一条是一个正则表达式
+  - denial of service
+targets:
+  - id: web-01                # 字母、数字、- 和 .；不以 . 开头；两个目标不能同名
+    name: Portal              # 省略时就是 id
+    address: [10.0.0.11:8443] # 至少一个；只有这些地址可达
+    role: Public portal with a login.
+    goals:
+      - id: shell             # 同一道题里两个目标不能同名
+        text: Command execution on the web server.
+  - id: db-01                 # 没有目标（goals）的靶标
+    address: [10.0.0.21:3306]
+```
+
+- `manual.Load(path) (*Scope, error)` 读它。没有靶标、靶标没有 id 或地址、id 不是安全的名字、id 重复、目标没有写要达成什么，都是错误，引擎在启动时拒绝（`Wire` 回答这个错误）。
+- `Scope{Title, Client, Rules, Forbidden, Targets}`、`Target{ID, Name, Addresses, Role, Goals}`、`Goal{ID, Text}`；`Scope.Target(id)`、`Target.Goal(id)`、`Target.HasGoals()`。
+- 靶标的地址从引擎启动起就可达，整个运行期间都是；别的地址都不可达（`scope.Add(endpointHosts(t.Addresses), nil)`）。
+
+**靶场**（`internal/manual/range.go`，`manual.New(s *Scope, reached Reached) *Range`）
+
+- `Capabilities()` 回答 `{TracksProgress: true, NoFlags: true}`。`TracksProgress` 是这次新增的：靶场对每道题说出它的进度（`FlagCount` 是目标的数目，`FlagsAccepted` 是达成的数目），`Completed` 在**有目标并且每一个都达成**时为真。**没有目标的靶标永远不会因此算完成。** `NoFlags` 也是新增的：靶场没有 Flag。
+- 靶标的地址永远在列表里，状态是 `running`；`StartChallenge` 只回答地址，`StopChallenge` 什么都不做；`Submit`、`UnlockHint`、`PollOperatorMessages` 都回答 `ErrUnsupported`。
+- 一个没有生命周期、但说出进度的靶场，也经协调器和引擎说话（`app.Wire`：`HasLifecycle || TracksProgress` 时建协调器）：协调器只把列表读到黑板上，同步时按列表说的「已完成」把题目标成已解出。
+
+**一个目标算不算达成**（`internal/board/goals.go`，`internal/app/range.go` 的 `goalReader`）
+
+- 工蜂用一条种类为 `goal_met` 的事实（`board.FactKindGoalMet`）说某个目标达成了。它的标题是 `GoalFactTitle(id)`（`goal <id>`），并且和每条工蜂报告的事实一样，**必须落在一件原件上**。
+- `GoalsReached(ctx, challengeID) ([]GoalReached, error)` 列出黑板上有着目标事实的每一个目标，各一次，最早的在前；`GoalReached{ID, Checked}`。它不问这个目标是不是范围文件里的：范围文件没写的目标也会被列出，靶场数的时候不数它。
+- **核实开着时**（`features.verification`，默认开），一个目标要**另一只工蜂检查过**才算达成：另一只蜂写下一条 `verification` 事实，并以 `based_on` 挂在这个目标的一条事实上。自己检查自己不算，什么都不挂的检查也不算。没人检查之前，靶标一直开着，不管有多少只蜂说它达成了。
+- **核实关着时**，没有蜂会被派去检查结论，一个目标就会永远等着：这时一条写着「已达成」的事实连同它的证据就算数。
+- **检查无论查到了什么都算一次检查。** 黑板知道一次核实落在哪个目标上、是谁做的，不知道它说的是「成立」还是「不成立」。所以一只蜂检查后认为目标没有达成，这个目标照样算达成。这是今天一条核实所能说的事情的限制，对黑板上的每一条结论都一样，不只是对目标。**没有放宽它。**
+- 报告里每个目标写明「已报告」和「已检查」两栏，并写明检查查到了什么没有被记下来。
+
+**靶场上没有 Flag 时，引擎各处跟着变**
+
+- 工蜂：`SwarmRunner.SetNoFlags(true)`、`TakesFlags()`。不提供 `submit_flag`，取 Flag 的那条路（`CapturePath`）关掉，没有任何东西被接到平台上。六个角色的提示词和蜂后规划模型的提示词里，取 Flag 的那些话与 `b552b61` 的父提交逐字相同；在不要 Flag 的靶场上，它们换成说目标的话。
+- 蜂后：`Queen.SetTakesFlags(false)`。规划的问题改成「一个靶标由它的目标决定做没做完」；一轮蜂群结束时，日志写 `a round of the swarm ended without every goal of the target reached`。
+- 页面：靶场卡的大读数是「每一个目标都达成并经过检查的靶标数」，并写明「不取 Flag：目标达成并经另一只工蜂检查才算完成」；关于提交、扣分、提示的标记不显示。题目的那一行被告知没有 Flag。
+- `-check`（`RangeStatus`，`app.CheckRange`）读一个说出进度的靶场，对每个靶标说它的目标是不是全部达成并经过检查。
+- **脚本模型不能在 `manual` 靶场上跑**：它只会解内置靶场的题。
+
+**禁止的手法**（范围文件的 `forbidden`，每一条是一个正则表达式）
+
+用户选的是「提示词 + 观察器拦截」：**尽力而为，不是硬保证。**
+
+- 规则和禁止的清单写在每个靶标的描述里（`manual.Range.description`），所以每一只蜂在第一条提示里就读到它们，蜂后在每一次规划里也读到。不要 Flag 的靶场上，提示词的第 3 条规则（`goalRule`）末尾要蜂只做描述允许的事、永不用描述禁止的东西；清单本身只在描述里，提示词不重复它。
+- **每次工具调用运行之前**，引擎用这些规则（不区分大小写）去对这次调用的 `command` 字段：`Scope.Forbid(patterns...) (invalid []string)`、`Scope.Forbidden() []string`、`Scope.Refusal(command string) string`。
+- 会话循环多了一个可选的钩子：`SessionConfig.Guard func(call llm.ToolCall) (refusal string, stop bool)`。回答一段拒绝的话时，这次调用**不运行**，模型收到这段话作为它的回答；回答 `stop` 时，**这只蜂随这一轮结束**，没有最后的总结，同一轮里别的调用也不运行（但每一次调用都得到回答）。`RunResult.TerminatedBy` 是 `forbidden`。
+- 这次拒绝记成一条种类为 `forbidden_technique` 的围栏事件（`RecordGuardEvent`）；这只蜂在黑板上的结局是 `forbidden`，页面写「用了被禁的手法，被引擎终止」。**因被禁手法结束的蜂不触发「空蜂」的暂停。**
+- 一条不是合法正则表达式的规则，让引擎在启动时停下，并说出是哪一条（`config: scope file …: these forbidden techniques are not valid regular expressions`）。启动日志写出禁止了多少种手法。
+- **它管不到的地方**（所以是尽力而为）：没有 `command` 字段的工具调用（MCP 工具、`write_file` 等）不被读取；同一个工具换个写法就看不到；模型可以把一条命令拆开或改写。`CheckCommand` 没有改动。
+
+**渗透报告**（`internal/app/pentest_report.go`）
+
+- 运行结束时（`app.Finish`，在黑板关闭之前），报告从黑板上读出来，写成 Markdown：写到 `manual.report_file`，没有配置时是 `<数据目录>/pentest-report.md`。写不成时在日志里说，照常停机；黑板上仍然留着全部内容。模板是固定的：
+  - 摘要：靶标数、其中每一个目标都达成并经过检查的数目；达成并经过检查的目标数 / 目标总数；有证据的发现数；因被禁手法被拒绝的命令数。
+  - 每个靶标一节：角色；「每一个目标都已达成并经过检查」/「不都是」/「这个靶标没有写目标，所以不标记任何目标为达成」；目标表（已报告、已检查两栏）；发现（种类不是 `goal_met` / `verification` 的事实，带证据原件和写下它的蜂）；走进死路的地方。
+  - 测试的规则；禁止的手法和被拒绝的次数；结尾一句说明「已检查」是什么意思、检查查到了什么没有被记下来。
+- 黑板为此多了两个读取器：`AllFacts(ctx, id) ([]Fact, error)`、`AllDeadEnds(ctx, id) ([]DeadEnd, error)`。原因是 `ListFacts(…, 0)` 的意思是 40 条，`ListDeadEnds` 最多 64 条，报告会漏掉后面的。
+
+**管理页面的口令**（`internal/console/password.go`、`web/gate.js`；旗标 `-ui-password-env`）
+
+用户允许页面从别的机器打开，前提是加口令。
+
+- **没有口令时，页面只听回环地址**：`-ui-listen` 只读端口，接口固定是 `127.0.0.1`（`App.ConsoleAddr()`）。这不只是为了兼容，也是安全上必须的：控制路由对跨站请求的防线（`internal/console/control.go` 的 `fromTheConsole`）把**不说明自己来源的请求**当成运营者自己的工具，因为控制台只听回环地址。
+- **口令来自环境变量，不是一个旗标的值**：`hivestrike -mode ui -ui-listen 0.0.0.0:8080 -ui-password-env HIVESTRIKE_UI_PASSWORD`。旗标的值谁都能从进程列表里读到，所以 `-ui-password-env` 给的是**变量的名字**。口令不写进任何日志或文件。
+- **有口令时，`-ui-listen` 按写的听**（`consoleListenAddress`），并且每一条读取和每一条控制路由在没有口令时都回答 401（`Console.Handler` 里的 `authorized`）：`Authorization: Bearer <口令>`。比较所用的时间与口令对不对无关（`subtle.ConstantTimeCompare`）。被拒的回答带着 `WWW-Authenticate: Bearer realm="HiveStrike"`。
+- **页面自己的文件不要口令**：页面的标记、脚本和样式（`/`、`/app.js`、`/pages.js`、`/graph.js`、`/detail.js`、`/range.js`、`/gate.js`、`/style.css`）。它们都在二进制里，不带任何一次运行的信息；而问口令的框是它们之一，浏览器必须先取到它们才画得出口令框。只有**方法与路径都正好是其中之一**时才算：`POST /app.js`、`/app.js/x`、`/APP.JS`、`/gate.js/../api/overview` 都和别的路径一样要口令。
+- 口令至少 `MinPasswordRunes`（12）个字符，太短的拒绝启动。带口令时地址必须有主机名：`":8080"` 和 `"8080"` 被拒绝，要在所有接口上听必须写明 `0.0.0.0:8080`；`localhost` 换成 `127.0.0.1`。`-ui-password-env` 用在不是 `ui` 的模式上，或者指的变量没有设置、是空的，命令以 2 退出。这些都是「配置不能跑」的错误，看门狗不重启。
+- **没有会话，也没有 cookie**：口令随每一个请求原样发送。所以它只能用在可信的网络或隧道里；启动日志里写着这句话。页面把口令只放在内存里（`gate.js` 闭包里的一个变量），不写 `localStorage`，不进地址栏，刷新后要重新输入。
+- **页面的做法**（`app.js`，`gate.js`）：页面一加载就取数据；引擎答 401 时，页面**停止轮询**，画出口令框，焦点落在输入框上，顶栏写「等待输入口令」。提交口令后页面记住它，重新开始轮询，每次读取和每次控制请求都带上 `Authorization: Bearer <口令>`。口令不对时口令框回来，写「口令不对，再试一次。」。运行中引擎不再认这个口令时，正在轮询的页面同样回到口令框并停下。
+- **收尾时说一句**（`app.Finish`）：`N requests to the management page came without the right password`，只在设了口令时写。不在每次口令不对时写：有人在猜口令时，那样会把日志写满。
+- **仍然没有做的**：从页面上建一个任务。页面能做的控制还是原来的几个（暂停和恢复蜂后、发提示、重新派蜂、对全场说话）。
+
+**2026-12-15 补：三个在空板上暴露的缺陷**（引擎在跑、板子上只有靶标的时候，约三分钟里派出了 390 只蜂，用了 0 个 token）
+
+- **只配了 `code` 或 `reason` 档的配置被拒绝**（`app.Wire`）。每道题的第一只蜂是侦察蜂，用 `fast` 档发出；路由器让请求往低处落（`reason` → `code` → `fast`，`code` → `fast`），不让它往高处落，所以 `fast` 档的请求没有 `fast` 档的模型就无处可去。以前这样的配置能通过校验，然后每只侦察蜂一起来就结束，蜂后下一拍再派。现在它和「没有配置任何模型」一样是配置错误（以 2 退出），脚本彩排不受影响。
+- **蜂后的健康探针按 `fast` 档问**（`Router.Available()`）。它以前回答「有没有任何一个模型不在冷却里」。`fast` 档的模型全在冷却里、别的档位还好时，它照样说可以派蜂。现在它回答「有没有一个 `fast` 档的模型能接请求」：有，则每个档位的请求都有路；没有，则侦察蜂无处可去，蜂后停下并停表，等它恢复。`Available()` 只有蜂后的探针一个调用者。
+- **蜂的名字用引擎自己数的序号**（`SwarmRunner.beeName(challengeID, role, angle)`）。名字是 `<题目>_<角色>_<角度>_<序号>`，是这只蜂在黑板上的运行记录的编号。序号以前取自时钟的微秒，同一微秒出发的两只蜂名字相同，黑板拒绝写下第二次运行（上面那次运行里派出的 390 只蜂中有 33 只的运行记录没有写下来）。现在序号由 `SwarmRunner` 里的一个计数器给出，每次运行从 1 起，引擎的一生里不重复。页面只读名字里的角色一段，不受影响。
+
+**同一天补：页面上渗透测试的读数**
+
+- 总览的靶场卡片以前只给有生命周期的靶场画；渗透测试没有生命周期，所以靶场卡片在真实的渗透测试上根本不出现（卡片自己的测试是直接画它，绕过了这个判断）。现在有生命周期**或者**按目标计数（`goals`）的靶场都画。
+- 运行设置页同理，以前对没有生命周期的靶场一行也不加。现在渗透测试有四行：靶场、目标（`完成 / 总数 个靶标的目标全部达成并经过检查`）、完成的标准、禁止的手法；它没有的东西（Flag、排队的题目、时限、提交、提示）不写。
+- 总览标题下的一句（「对阵：…」）以前只写引擎对自己模式的说法，不是内置靶场的靶场一律被叫做 `arena`。现在页面知道靶场时写靶场自己的名字（`range.js` 的 `name()`：人工渗透、TSecBench 靶场、竞赛平台、内置靶场）；引擎的 `mode` 没有改动，日志和报告里的话不变。
+
+**同一天补：检查配置不该换掉上一次运行的报告**（`app.Close()`；命令行 `-check` 的三个出口）
+
+- **缺陷**（`8f14e7d` 带进来的）：`-check` 收尾时调用的是 `App.Shutdown`，而它就是 `App.Finish`——一次运行结束时做的事它都做，包括在 `manual` 靶场上把渗透测试报告写到 `pentest-report.md`。于是在两次运行之间看一眼配置，上一次运行的报告就被换成一份「0 个目标、0 条发现」的空报告。`docs/STATUS.md` 里说的「不写任何东西」与实际不符。
+- **现在**：`App.Close()` 只释放 `Wire` 建起来的东西（就是 `Finish` 末尾的 `close()`），不取报告、不写报告、不写运行结束的那几行日志；可以重复调用，运行结束之后调用也不改变什么。`-check` 的三个出口（凭据泄露、靶场用不了、检查通过）都调用它。`Finish` 和 `Shutdown` 没有改动。
+- **检查仍然会建数据目录和黑板**：`hivestrike.db`、`artifacts/`、`workspaces/` 是 `Wire` 建引擎时产生的，每个靶场上都一样，检查的最后一项（读黑板上的题目）要靠它。这部分没有改，也不丢任何东西。
+- **测试**：`cmd/hivestrike/check_test.go` 的 `TestACheckLeavesTheReportOfTheEarlierRunAndWritesNothing`——检查之前放一份带记号的报告，检查之后它原样还在，日志里没有「report written」「stopped:」。撤回修复时它失败在「the check replaced the report of the earlier run」这一行。
