@@ -132,16 +132,29 @@ window.makeRangePage = function (k) {
     return c;
   }
 
-  // 运行设置页里靶场的几行读数；没有靶场的引擎一行也不加。
+  // 运行设置页里靶场的几行读数；没有靶场的引擎一行也不加。渗透测试按目标计数，
+  // 它没有 Flag、排队的题目和时限，所以只有它有的那几行。
   function intoSettings(dl, row) {
     const r = state.range;
-    if (!r || !r.lifecycle) return;
+    if (!r || !r.lifecycle && !r.goals) return;
     row("靶场", RANGE_NAME[r.name] || r.name || "—");
+    if (r.goals) {
+      row("目标", r.completed + " / " + r.challenges + " 个靶标的目标全部达成并经过检查");
+      row("完成", "一个靶标的目标达成并经另一只工蜂检查才算完成；不取 Flag");
+      if (r.forbidden && r.forbidden.length) row("禁止的手法", r.forbidden.join("；") + "（用了的工蜂会被终止）");
+      return;
+    }
     row("Flag", "已接受 " + r.flags_taken + " / " + r.flags + " 面，靶场判定完成 " + r.completed + " / " + r.challenges + " 道");
     row("目标", r.started + " 个在开，" + r.waiting + " 道题在排队，最多同时开 " + r.slots + " 个");
     row("任务时限", r.deadline_sec > 0 ? (r.over ? "靶场说已经结束" : "还剩 " + howLong(r.seconds_left)) : "没有时限");
     row("提交", r.penalises ? "错交或重复按扣分处理" : "提交不扣分");
     row("提示", r.hints === "never" ? "不读靶场提示" : "只在工作过三分之二之后、一道题一面 Flag 都没拿到时读一次");
   }
-  return { rangeCard, intoSettings };
+  // 靶场在页面上的名字；没有靶场的引擎回答空字符串。
+  function name() {
+    const r = state.range;
+    if (!r) return "";
+    return RANGE_NAME[r.name] || r.name || "";
+  }
+  return { rangeCard, intoSettings, name };
 };

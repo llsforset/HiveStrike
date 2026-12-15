@@ -74,7 +74,10 @@ window.makeBasePages = function (k) {
     const o = state.overview;
     root.replaceChildren();
     if (!o) { root.appendChild(emptyCard("还没有数据", "等引擎回答一次。")); return; }
-    const head = pageHead("蜂群总览", o.mode ? "对阵：" + o.mode + " · 已运行 " + howLong(o.now - o.started) : "");
+    // 标题下的一句说出在对阵什么。靶场有自己的名字时用它：引擎把不是内置靶场的靶场
+    // 一律叫做 arena，这一句要对使用者说出是哪一个。内置靶场没有靶场读数，用引擎的话。
+    const against = rangePage.name() || o.mode;
+    const head = pageHead("蜂群总览", against ? "对阵：" + against + " · 已运行 " + howLong(o.now - o.started) : "");
     if (o.help_open > 0) head.appendChild(el("span", "chip stuck", "有 " + o.help_open + " 条求助待回应"));
     root.appendChild(head);
 
@@ -91,8 +94,9 @@ window.makeBasePages = function (k) {
     kpis.appendChild(tile("蜂后", o.queen === "paused" ? "已暂停" : "在调度", o.queen === "paused" ? "不再派蜂，在飞的蜂跑完为止" : "每一步都有阶段判断"));
     root.appendChild(kpis);
 
-    // 靶场：只有靶场自己开关目标时才有这一张卡。其余的靶场没有可读的进度。
-    if (state.range && state.range.lifecycle) root.appendChild(rangePage.rangeCard(o, state.range));
+    // 靶场：靶场自己开关目标时，或者按目标计数时（渗透测试），才有这一张卡。
+    // 内置靶场没有可读的进度，所以没有这张卡。
+    if (state.range && (state.range.lifecycle || state.range.goals)) root.appendChild(rangePage.rangeCard(o, state.range));
 
     const two = el("div", "grid two");
     // 按状态的题目数：排行横条，一种颜色。
