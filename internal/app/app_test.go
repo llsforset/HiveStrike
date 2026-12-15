@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -305,9 +306,17 @@ func TestWireRefusesWhatCannotRun(t *testing.T) {
 
 // Arena mode without a platform: the wiring holds, a failing sync is counted
 // and not fatal, and the platform and gateway hosts are closed to the bees.
+// The platform is a local server that never answers. The test used to name an
+// address on the public Internet and to wait for the connection to fail
+// within twenty seconds, which it does not do on every network: one day the
+// packets were dropped and not refused, and the test failed on its clock.
 func TestArenaModeWiringAndCredentialHosts(t *testing.T) {
+	mute := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(mute.Close)
 	cfg := testConfig(t)
-	cfg.ArenaBaseURL = "http://93.184.216.34:8080"
+	cfg.ArenaBaseURL = mute.URL
 	cfg.Models = []config.ModelProfile{
 		{ID: "a", Tier: "fast", Model: "x", BaseURL: "http://1.2.3.4:9000/v1"},
 		{ID: "b", Tier: "code", Model: "y", BaseURL: "http://1.2.3.4:9000/v1"},
@@ -318,14 +327,18 @@ func TestArenaModeWiringAndCredentialHosts(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
 	// One host is named once however many profiles sit on it.
-	if denied := app.credentialHosts(); len(denied) != 2 || denied[0] != "93.184.216.34" || denied[1] != "1.2.3.4" {
+	platform, err := url.Parse(mute.URL)
+	if err != nil {
+		t.Fatalf("parse %s: %v", mute.URL, err)
+	}
+	if denied := app.credentialHosts(); len(denied) != 2 || denied[0] != platform.Hostname() || denied[1] != "1.2.3.4" {
 		t.Fatalf("credential hosts: %v", denied)
 	}
 	if app.Mode() != "arena" || app.Testbed() != nil {
 		t.Fatalf("mode=%s", app.Mode())
 	}
 	scope := app.Scope()
-	if scope.Allows("93.184.216.34", nil) || scope.Allows("1.2.3.4", nil) {
+	if scope.Allows(platform.Hostname(), nil) || scope.Allows("1.2.3.4", nil) {
 		t.Fatal("the platform and the gateway must be closed to the bees")
 	}
 	_ = scope.Add([]string{"target.example.com"}, []string{"10.0.1.0/24"})
@@ -338,16 +351,25 @@ func TestArenaModeWiringAndCredentialHosts(t *testing.T) {
 	if scope.Allows("other.example.com", []net.IP{net.ParseIP("10.0.2.6").To4()}) {
 		t.Fatal("an address outside the challenge CIDR must be refused")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	// A call to the platform gives up after fifteen seconds, and a tick that
+	// finds the sync due makes two: the sync itself, and the queen's question
+	// about operator messages. Each waits in turn, so the tick is given time
+	// for both and more.
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	if err := app.SyncChallenges(ctx); err == nil {
 		t.Fatal("an unreachable platform must report a sync error")
 	}
+	// The first call above spent fifteen seconds of the clock. The tick is
+	// given its own, so that it is not judged on the time another call took.
+	cancel()
+	ctx, cancel = context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
 	if err := app.Tick(ctx, time.Now(), 0); err != nil {
 		t.Fatalf("a failed sync must not fail the tick: %v", err)
 	}
-	if r := app.Report(); r.SyncErrors != r.Syncs || r.Syncs < 1 || len(r.Challenges) != 0 || !strings.Contains(r.Markdown(), "No challenge was ever synced") || r.Tokens.Calls != 0 {
-		t.Fatalf("report should show one failed sync and no challenge: %+v", r)
+	if r := app.Report(); r.SyncErrors != r.Syncs || r.Syncs < 2 || len(r.Challenges) != 0 || !strings.Contains(r.Markdown(), "No challenge was ever synced") || r.Tokens.Calls != 0 {
+		t.Fatalf("report should show the failed syncs and no challenge: %+v", r)
 	}
 }
 

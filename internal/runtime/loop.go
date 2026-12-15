@@ -501,17 +501,18 @@ func (s *Session) complete(ctx context.Context, withTools bool) (*llm.Completion
 	}
 }
 
-// appendTruncated keeps a cut-off answer out of the work: its tool calls are
-// answered but never run, and the model is told to say less.
+// appendTruncated keeps a cut-off answer out of the work: none of it is run,
+// and the model is told to say less.
+//
+// None of it is kept in the history either. A tool call cut off by max_tokens
+// ends in the middle of its JSON, and a gateway refuses a request that holds
+// such a call: with 400, and every request after it as long as the call stays
+// in the history. So the answer is not sent back to the gateway at all. What
+// the model did before it is still in the history, and the notice goes to it
+// as a user message.
 func (s *Session) appendTruncated(resp *llm.CompletionResponse) {
-	s.appendMsg(llm.Message{Role: "assistant", Content: resp.Content, ToolCalls: resp.ToolCalls})
-	if len(resp.ToolCalls) == 0 {
-		s.appendMsg(llm.Message{Role: "user", Content: truncateNotice})
-		return
-	}
-	for _, tc := range resp.ToolCalls {
-		s.appendMsg(llm.Message{Role: "tool", ToolCallID: tc.ID, Content: truncateNotice})
-	}
+	_ = resp
+	s.appendMsg(llm.Message{Role: "user", Content: truncateNotice})
 }
 
 // refuseForbidden asks the guard of every call of one turn before any of

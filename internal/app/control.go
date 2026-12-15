@@ -97,7 +97,7 @@ func (o *operator) Redispatch(challengeID string) error {
 	// unfreezing does (the bonus puts it back into the swarm stage); one that
 	// is already in the swarm keeps its clocks.
 	if ch.Status == board.StatusParked {
-		_ = o.app.board.AddBudgetBonus(ctx, challengeID, 20*60)
+		o.app.queen.GiveBudget(ctx, challengeID)
 	}
 	o.app.logf("[operator] redispatch asked for %s from the management page; %d bees stopped", challengeID, stopped)
 	return nil

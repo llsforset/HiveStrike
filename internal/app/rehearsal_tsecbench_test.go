@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/llsforset/HiveStrike/internal/arena"
 	"github.com/llsforset/HiveStrike/internal/board"
@@ -34,6 +35,9 @@ type rehearsalTSecBench struct {
 	// accepted counts, per challenge, the flags the range took.
 	accepted map[string]int
 	started  map[string]bool
+	// startedNS is when each challenge's target was started, in nanoseconds
+	// of the same clock the bees' runs are stamped with.
+	startedNS map[string]int64
 	// wrong counts refused submissions, and dupes the repeats.
 	mu      sync.Mutex
 	wrong   int
@@ -56,7 +60,7 @@ type rehearsalTSecBench struct {
 func newRehearsalTSecBench(tb *testbed.Testbed, maxStarts int) *rehearsalTSecBench {
 	return &rehearsalTSecBench{
 		tb: tb, maxStarts: maxStarts,
-		accepted: map[string]int{}, started: map[string]bool{},
+		accepted: map[string]int{}, started: map[string]bool{}, startedNS: map[string]int64{},
 		starts: map[string]int{}, stops: map[string]int{}, hintFor: map[string]int{}, stubborn: map[string]bool{},
 	}
 }
@@ -142,8 +146,23 @@ func (r *rehearsalTSecBench) StartChallenge(_ context.Context, id string) ([]str
 	if !r.started[id] && r.startedCount() >= r.maxStarts {
 		return nil, arena.ErrQueueFull
 	}
+	if !r.started[id] {
+		r.startedNS[id] = time.Now().UnixNano()
+	}
 	r.started[id] = true
 	return r.endpointsOf(tg), nil
+}
+
+// startedAt is when the target of each challenge was started, on the clock
+// the bees' runs are stamped with (board.BeeRun.StartedNS).
+func (r *rehearsalTSecBench) startedAt() map[string]int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string]int64, len(r.startedNS))
+	for id, at := range r.startedNS {
+		out[id] = at
+	}
+	return out
 }
 
 func (r *rehearsalTSecBench) StopChallenge(_ context.Context, id string) error {

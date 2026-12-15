@@ -32,6 +32,9 @@ type claimLeadTool struct {
 	// settles it when the bee ends.
 	onClaimed func(lead string)
 	logf      func(format string, args ...any)
+	// leaseTTL is how long the lease on the lead it takes lasts. The runner
+	// says, from the budget of the bees.
+	leaseTTL time.Duration
 	// held is the lead this bee took through this tool.
 	held string
 }
@@ -81,7 +84,7 @@ func (t *claimLeadTool) Execute(ctx context.Context, argsJSON string) (string, e
 	if !ok {
 		return fmt.Sprintf("lead %s is not an open lead of this challenge. Call claim_lead without signal_id to see the open leads, or open a lead of your own (signals of your final report).", id), nil
 	}
-	claimed, err := t.board.ClaimSignalLease(ctx, id, t.beeID, t.angle, signalLeaseTTL, time.Now())
+	claimed, err := t.board.ClaimSignalLease(ctx, id, t.beeID, t.angle, t.leaseTTL, time.Now())
 	if err != nil {
 		return "the lead could not be taken: " + err.Error(), nil
 	}

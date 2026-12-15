@@ -10,6 +10,7 @@ import (
 
 	"github.com/llsforset/HiveStrike/internal/board"
 	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/HiveStrike/internal/queen"
 )
 
 // A challenge the bees cannot solve, on a range that starts its targets:
@@ -18,10 +19,12 @@ import (
 // the queen asks, the coordinator closes and the range answers, and the next
 // bee sent at the challenge starts a new target.
 
-// wornOut brings a challenge to the line where the ladder parks it.
+// wornOut brings a challenge to the line where the ladder parks it. The line
+// is read from the configuration the engine runs with, so that the challenge
+// stands there whatever the challenge budget is.
 func wornOut(t *testing.T, app *App, id string) {
 	t.Helper()
-	if err := app.Board().SetActiveElapsed(context.Background(), id, int64((31 * time.Minute).Seconds())); err != nil {
+	if err := app.Board().SetActiveElapsed(context.Background(), id, int64((queen.ChallengeBudget(app.cfg.ChallengeBudget) + time.Minute).Seconds())); err != nil {
 		t.Fatalf("set the active time of %s: %v", id, err)
 	}
 }

@@ -114,9 +114,11 @@ func TestAChallengeWaitsWhenTheRangeHasNoSlot(t *testing.T) {
 	}
 }
 
-// A scout needs no target: it reads the description of the challenge and
-// nothing of the target. So the gate is not asked for a scout, and an
-// unclassified challenge is scouted while its target waits for a slot.
+// A scout needs no target on a range whose list carries the addresses: it
+// reads that target and starts nothing. So the gate is not asked for a scout,
+// and an unclassified challenge is scouted while a target that is not
+// running waits for a slot. On a range that starts its targets the scout
+// waits for the target (TestAScoutWaitsForATargetTheRangeStarts).
 func TestAScoutNeedsNoTarget(t *testing.T) {
 	q, s := newGatedQueen(t)
 	// A challenge nobody has classified yet goes to the scouts first.
@@ -147,6 +149,75 @@ func TestAScoutNeedsNoTarget(t *testing.T) {
 	if asked != 1 || s.spawned["c1"] != 1 {
 		t.Fatalf("a solver is held back by the gate: asked=%d spawned=%v", asked, s.spawned)
 	}
+}
+
+// A range that starts its targets has no address for a challenge until the
+// target is running. A scout sent before that is told "Targets: " and nothing
+// else, and looks for a target where there is none: in the first real run two
+// scouts spent eight turns each looking for one on the engine's own machine.
+// So on such a range the scout is sent through the gate like every other bee:
+// the target is started first, and the scout is given its address.
+func TestAScoutWaitsForATargetTheRangeStarts(t *testing.T) {
+	q, s := newGatedQueen(t)
+	q.SetStartsTargets(true)
+	unstartedChallenge(q.board, "c1")
+	var asked int
+	q.SetSpawnGate(func(_ context.Context, id string) error {
+		asked++
+		// The gate starts the target, and the board is told where it is.
+		return q.board.SetTargetEndpoints(context.Background(), id, []string{"10.0.167.224:80"})
+	})
+	if err := q.Tick(context.Background(), time.Now(), 0); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if asked != 1 || s.spawned["c1"] != 1 {
+		t.Fatalf("a scout of a challenge whose target is not started is sent once the target is: asked=%d spawned=%v", asked, s.spawned)
+	}
+	// The address the gate wrote is on the board: it is what the bee is given.
+	c1, err := q.board.GetChallenge(context.Background(), "c1")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if len(c1.TargetEndpoints) != 1 || c1.TargetEndpoints[0] != "10.0.167.224:80" {
+		t.Fatalf("the challenge must hold the address of its target: %v", c1.TargetEndpoints)
+	}
+}
+
+// On a range that starts its targets, a scout waits when the range has no
+// slot for the target: nothing is sent at a challenge whose target is not
+// running. The challenge loses nothing by waiting, and is not parked for it.
+func TestAScoutIsHeldWhileItsTargetHasNoSlot(t *testing.T) {
+	q, s := newGatedQueen(t)
+	q.SetStartsTargets(true)
+	unstartedChallenge(q.board, "c1")
+	var asked int
+	q.SetSpawnGate(func(_ context.Context, id string) error {
+		asked++
+		return errors.New("every target slot is taken")
+	})
+	for i := 0; i < 4; i++ {
+		if err := q.Tick(context.Background(), time.Now(), time.Second); err != nil {
+			t.Fatalf("tick %d: %v", i, err)
+		}
+	}
+	if asked == 0 || s.spawned["c1"] != 0 {
+		t.Fatalf("no scout is sent while the target of its challenge has no slot: asked=%d spawned=%v", asked, s.spawned)
+	}
+	c1, err := q.board.GetChallenge(context.Background(), "c1")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if c1.Status != board.StatusPending || c1.ActiveElapsedSec != 0 {
+		t.Fatalf("a challenge waiting for its target stays as it was: status=%s active=%d", c1.Status, c1.ActiveElapsedSec)
+	}
+}
+
+// unstartedChallenge is one of a range that starts its targets, before the
+// target is started: nobody has classified it, and it has no address.
+func unstartedChallenge(b *board.Board, id string) {
+	_ = b.UpsertChallenge(context.Background(), board.Challenge{
+		ID: id, Title: "unclassified", Status: board.StatusPending, BasePoints: 100,
+	})
 }
 
 // A challenge can be solved while the queen is deciding on it: the gate it

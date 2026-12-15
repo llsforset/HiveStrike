@@ -148,7 +148,7 @@ func swarmChallenge(t *testing.T, b *board.Board) {
 	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c1", Title: "Console", Track: board.TrackWeb, Difficulty: board.DiffHard, BasePoints: 300, Status: board.StatusSwarm}); err != nil {
 		t.Fatal(err)
 	}
-	_ = b.AddActiveElapsed(ctx, "c1", 11*60)
+	_ = b.AddActiveElapsed(ctx, "c1", int64(inTheSwarm.Seconds()))
 	if _, err := b.EmitSignal(ctx, board.Signal{ChallengeID: "c1", Kind: board.SigVulnLead, Title: "sqli in /login", PheromoneBase: 4, CreatorBee: "scout"}); err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestQueenPlansASwarmStageOnce(t *testing.T) {
 	}
 	// The scout classifies the challenge; past its window the ladder swarms it.
 	_ = b.SetClassification(ctx, "c1", board.TrackWeb, board.DiffHard)
-	_ = b.AddActiveElapsed(ctx, "c1", 11*60)
+	_ = b.AddActiveElapsed(ctx, "c1", int64(inTheSwarm.Seconds()))
 	if err := q.Tick(ctx, time.Now(), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -212,6 +212,69 @@ func TestQueenPlansASwarmStageOnce(t *testing.T) {
 	if withPlan != 1 {
 		t.Fatalf("only the tick that made the plan carries it: %d of %d decisions", withPlan, len(sp.decisions))
 	}
+}
+
+// A thinking model's reasoning counts toward max_tokens, so a plan can be
+// cut off while the model is still thinking: the answer holds no JSON at all.
+// The reason then says the answer was cut off, and not that it is not a plan,
+// which sent the operator looking for a fault in the model's plan. In the
+// first real run this is what the plan of the only challenge said: "the
+// answer is not a plan: unexpected end of JSON input".
+func TestACutOffPlanIsSaidToBeCutOff(t *testing.T) {
+	req := planFixture()
+	model := &cutOffPlanModel{}
+	_, err := NewModelPlanner(model).Plan(context.Background(), req)
+	var no *ErrNoPlan
+	if !errors.As(err, &no) || !strings.Contains(no.Reason, "cut off") {
+		t.Fatalf("a plan cut off by max_tokens is said to be cut off: %v", err)
+	}
+	if strings.Contains(err.Error(), "is not a plan") {
+		t.Fatalf("a cut-off answer is not reported as a bad plan: %v", err)
+	}
+}
+
+// cutOffPlanModel answers like a gateway whose max_tokens ran out during the
+// model's reasoning: the finish reason is "length" and there is no JSON.
+type cutOffPlanModel struct{ planModel }
+
+func (m *cutOffPlanModel) Complete(_ context.Context, _ llm.CompletionRequest) (*llm.CompletionResponse, error) {
+	m.calls.Add(1)
+	return &llm.CompletionResponse{Content: "", Reasoning: "The login is the way in, so an exploit bee should", FinishReason: "length"}, nil
+}
+
+// The queen's plan asks for at most 8192 output tokens unless the
+// configuration names another number. A thinking model's reasoning counts
+// toward them, so a number too small cuts every plan off: at the 900 that
+// was asked before, the reasoning of the first real model was cut off every
+// time. The numbers here are written out and do not read the constant, so
+// that a change of the default is seen.
+func TestThePlanAsksForTheConfiguredAnswerLength(t *testing.T) {
+	var asked int
+	recording := &recordingPlanModel{text: `{"rationale":"one way in","roles":[{"role":"exploit","count":1,"focus":"the login form","goal":"prove the injection"}]}`, asked: &asked}
+	for _, tc := range []struct {
+		set, want int
+	}{{-1, 8192}, {0, 8192}, {16384, 16384}} {
+		p := NewModelPlanner(recording)
+		p.SetMaxTokens(tc.set)
+		if _, err := p.Plan(context.Background(), planFixture()); err != nil {
+			t.Fatalf("plan with max tokens %d: %v", tc.set, err)
+		}
+		if asked != tc.want {
+			t.Fatalf("a plan is asked with %d output tokens, got %d", tc.want, asked)
+		}
+	}
+}
+
+// recordingPlanModel answers with one text and notes the answer length each
+// request asks for.
+type recordingPlanModel struct {
+	text  string
+	asked *int
+}
+
+func (m *recordingPlanModel) Complete(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
+	*m.asked = req.MaxTokens
+	return &llm.CompletionResponse{Content: m.text, FinishReason: "stop"}, nil
 }
 
 // Without a model plan the queen divides the work by rule, and the plan says

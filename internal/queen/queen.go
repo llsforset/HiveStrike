@@ -31,6 +31,11 @@ type QueenConfig struct {
 	// MaxBeesPerChallenge is how many bees a plan may name for one challenge.
 	// It is the limit the swarm enforces; 0 means 3.
 	MaxBeesPerChallenge int
+	// ChallengeBudget is how much active time a challenge is given before
+	// the ladder parks it. The stages of the ladder divide it in the
+	// proportion they always had. Zero means the default, which
+	// ChallengeBudget names.
+	ChallengeBudget time.Duration
 }
 
 type Queen struct {
@@ -47,6 +52,10 @@ type Queen struct {
 	// starts its targets answers here whether the challenge's target is
 	// running; nil means nothing has to be started.
 	gate func(ctx context.Context, challengeID string) error
+	// startsTargets says whether the range starts the targets of its
+	// challenges, as opposed to listing their addresses. See
+	// SetStartsTargets.
+	startsTargets bool
 	// hintGate is asked before a hint is read for a challenge. Nil means the
 	// queen decides by its own rule on the challenge's points; otherwise the
 	// gate decides, and no hint is read when it says no.
@@ -187,8 +196,17 @@ func (q *Queen) BindFlagRetry(fn func(context.Context) error) { q.retryFlags = f
 // a challenge: is its target ready? An error from the gate means "not yet":
 // nothing is spawned for the challenge on this tick, nothing of its state
 // moves, and it is asked again on the next tick. A scout is not sent through
-// the gate: it reads the challenge and not its target.
+// the gate when the challenge has an address: it reads that target and starts
+// nothing. A challenge with no address has no target to read, and its scout
+// is asked about the gate like every other bee.
 func (q *Queen) SetSpawnGate(fn func(ctx context.Context, challengeID string) error) { q.gate = fn }
+
+// SetStartsTargets says whether the range starts the targets of its
+// challenges. On such a range a challenge has no address until its target is
+// running, so a scout is sent through the gate like every other bee. Left
+// unsaid, the range is one whose list carries the addresses, and a scout is
+// sent without the gate.
+func (q *Queen) SetStartsTargets(on bool) { q.startsTargets = on }
 
 // SetHintGate gives the queen the question to ask before a hint is read:
 // may this challenge have one? A range where a hint costs a share of the
@@ -379,10 +397,12 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			}
 		}
 		if best >= 0 {
-			_ = q.board.AddBudgetBonus(ctx, challenges[best].ID, 20*60)
+			// The parked challenge is given a share of a challenge budget
+			// again, so that it has a stage or two and not a few minutes.
+			bonus := q.GiveBudget(ctx, challenges[best].ID)
 			challenges[best].Status = board.StatusSwarm
-			challenges[best].BudgetBonusSec += 20 * 60
-			log.Printf("[queen] endgame: unfreezing %s for 20 more minutes", challenges[best].ID)
+			challenges[best].BudgetBonusSec += int64(bonus.Seconds())
+			log.Printf("[queen] endgame: unfreezing %s for %s more", challenges[best].ID, bonus)
 		}
 	}
 
@@ -434,7 +454,7 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			_ = q.board.SetClassification(ctx, c.ID, track, diff)
 			c.Track, c.Difficulty = track, diff
 		}
-		dec := DecideStage(c, elapsed, easyQueueEmpty, reasonShare, q.cfg.ReasonBudgetRatio)
+		dec := q.decideStage(c, elapsed, easyQueueEmpty, reasonShare)
 		if q.cfg.DisableFastPath && dec.Action == ActionBlitz {
 			dec = StageDecision{Action: ActionSwarm, Tier: "code", Note: "fast path disabled"}
 		}
@@ -445,9 +465,16 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		} else if q.spawner.RunningBees(c.ID) == 0 && q.spawner.ActiveSolveChallenges() >= q.cfg.MaxConcurrentChallenges {
 			continue
 		}
-		if q.gate != nil && dec.Action != ActionScout {
+		if q.gate != nil && (dec.Action != ActionScout || q.startsTargets) {
 			// Nothing is written for a challenge whose target is not ready:
 			// it waits as it is, and loses no time by waiting.
+			//
+			// On a range that starts its targets a scout is asked about the
+			// gate too: the challenge has no address until the target is
+			// running, and a scout sent before that is told no target and
+			// looks for one where there is none. Elsewhere a scout reads the
+			// address the list carries and starts nothing, so it does not
+			// wait for a slot.
 			if err := q.gate(ctx, c.ID); err != nil {
 				continue
 			}
@@ -484,12 +511,14 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		if dec.Action == ActionPark {
 			mayHaveHint := q.hintGate != nil && q.hintGate(c.ID)
 			if q.hintGate == nil {
-				mayHaveHint = ShouldUnlockHint(c, elapsed, easyQueueEmpty, 0.35, 10)
+				mayHaveHint = ShouldUnlockHintOn(c, elapsed, easyQueueEmpty, 0.35, 10, q.cfg.ChallengeBudget)
 			}
 			if q.arena != nil && mayHaveHint {
 				if hint, err := q.arena.UnlockHint(ctx, c.ID); err == nil && hint != "" {
 					_ = q.board.MarkHintUnlocked(ctx, c.ID)
-					_ = q.board.SetActiveElapsed(ctx, c.ID, int64((18 * time.Minute).Seconds()))
+					// The challenge goes back to where the code tier works
+					// alone, with the rest of its budget ahead of it.
+					_ = q.board.SetActiveElapsed(ctx, c.ID, int64(CodeUntil(q.cfg.ChallengeBudget).Seconds()))
 					_ = q.board.SetStatus(ctx, c.ID, board.StatusSwarm)
 					p, _ := json.Marshal(map[string]string{"hint_chest": hint})
 					_, _ = q.board.EmitSignal(ctx, board.Signal{
@@ -521,6 +550,24 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		_ = q.spawner.SpawnForStage(ctx, c, dec)
 	}
 	return nil
+}
+
+// GiveBudget adds to the active time of a challenge the share of a challenge
+// budget that a parked challenge is given when it is taken out of the park,
+// as the endgame does and as the management page may ask. It is the one place
+// that says how much that is, and it answers how much it gave. A bonus the
+// board could not write is not reported: the challenge is read again on the
+// next tick, with whatever the board holds.
+func (q *Queen) GiveBudget(ctx context.Context, challengeID string) time.Duration {
+	bonus := EndgameTime(q.cfg.ChallengeBudget)
+	_ = q.board.AddBudgetBonus(ctx, challengeID, int64(bonus.Seconds()))
+	return bonus
+}
+
+// decideStage is the ladder of this queen: the stages are laid out on the
+// challenge budget the configuration named.
+func (q *Queen) decideStage(c board.Challenge, elapsed time.Duration, easyQueueEmpty bool, reasonShare float64) StageDecision {
+	return DecideStageOn(c, elapsed, easyQueueEmpty, reasonShare, q.cfg.ReasonBudgetRatio, q.cfg.ChallengeBudget)
 }
 
 // planFor is the division of labour of a swarm stage. The ladder has said when

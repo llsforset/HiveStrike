@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -146,6 +147,23 @@ func TestRehearsalOnARangeThatStartsItsTargets(t *testing.T) {
 	if completeOn(rng) != total {
 		t.Fatalf("%d of %d challenges complete on the range", completeOn(rng), total)
 	}
+	// No bee is sent at a challenge before its target is started. On such a
+	// range the challenge has no address until then, and a bee sent earlier
+	// is told no target: in the first real run the two scouts of the only
+	// challenge were sent before its target was started and spent their
+	// turns looking for one on the engine's own machine.
+	startedAt := rng.startedAt()
+	for id, runs := range r.runs {
+		started, ok := startedAt[id]
+		if !ok {
+			t.Fatalf("%d bees were sent at %s, whose target the range never started", len(runs), id)
+		}
+		for _, run := range runs {
+			if run.StartedNS < started {
+				t.Fatalf("%s was sent %d ns before the target of %s was started", run.ID, started-run.StartedNS, id)
+			}
+		}
+	}
 	if held, over := rng.atMostStarted(3); over {
 		t.Fatalf("the range held %d targets at once, and allows 3", held)
 	}
@@ -169,6 +187,22 @@ func TestRehearsalOnARangeThatStartsItsTargets(t *testing.T) {
 	}
 	if r.report.Solved != total {
 		t.Fatalf("the report must count the completed challenges: solved=%d of %d", r.report.Solved, total)
+	}
+}
+
+// The report says whether the capture path was on, so that an operator sees
+// why a flag that was seen was not sent. On a range where a wrong submission
+// costs score the capture path is off unless the YAML chose otherwise. The
+// report used to read the YAML alone: left unchosen, it said "on" of a run
+// that sent nothing on its own.
+func TestTheReportSaysTheCapturePathIsOffOnARangeThatPenalises(t *testing.T) {
+	rng := newRehearsalTSecBench(nil, 3)
+	r := rehearseOnRange(t, rng, func(cfg *config.Config) { cfg.AutoSubmitFlags = nil })
+	if r.report.AutoSubmit {
+		t.Fatalf("the report must say the capture path is off: the range penalises a wrong submission and the YAML chose nothing")
+	}
+	if md := r.report.Markdown(); !strings.Contains(md, "Auto-submit: off") {
+		t.Fatalf("the written report says the capture path is off:\n%s", md)
 	}
 }
 
@@ -264,6 +298,78 @@ func TestARunStopsBeforeTheTaskEnds(t *testing.T) {
 	for _, c := range listed {
 		if c.State != arena.ChStopped {
 			t.Fatalf("%s is still %s on the range after the run ended", c.ID, c.State)
+		}
+	}
+}
+
+// The budgets the configuration names are the budgets the run keeps: the
+// whole engine is wired with a bee budget scale that is not the default, and
+// every bee it sends is sent with it. The scale is read when a bee is sent,
+// so what proves that the setting reached the engine is the start line of a
+// bee the engine itself sent, on a challenge whose target the range started.
+func TestTheConfiguredBeeBudgetReachesTheBees(t *testing.T) {
+	rng := newRehearsalTSecBench(nil, 3)
+	cfg := testConfig(t)
+	// Three times the base budget, where the default is twice.
+	cfg.BeeBudgetScale = 3
+	app, err := Wire(Options{
+		Config: cfg, Local: true, Scripted: true, Range: rng,
+		TickInterval: 250 * time.Millisecond, CatalogPath: "../../arsenal/catalog.yaml",
+	})
+	if err != nil {
+		t.Fatalf("wire: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
+	// The lines of the bees are kept as they are written, from the engine's
+	// own goroutines.
+	var mu sync.Mutex
+	var starts []string
+	app.spawner.SetLogf(func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		starts = append(starts, fmt.Sprintf(format, args...))
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- app.Run(ctx) }()
+	// The engine is left to run until a scout and a blitz bee have been sent.
+	saw := func(role string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, line := range starts {
+			if strings.HasPrefix(line, "[bee] start chal=") && strings.Contains(line, " role="+role+" ") {
+				return line
+			}
+		}
+		return ""
+	}
+	deadline := time.Now().Add(120 * time.Second)
+	for saw("scout") == "" || saw("blitz") == "" {
+		select {
+		case err := <-done:
+			t.Fatalf("the run ended before a scout and a blitz bee were sent: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no scout and blitz bee were sent in 120s; the start lines so far:\n%s", strings.Join(starts, "\n"))
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(40 * time.Second):
+		t.Fatal("the run did not stop within 40s")
+	}
+	// At a scale of three a scout has 24 turns and six minutes, where the
+	// default gives it 16 and four; a blitz bee has 84 turns and 27 minutes,
+	// where the default gives it 56 and eighteen.
+	for role, want := range map[string]string{
+		"scout": "max_turns=24 budget=6m0s",
+		"blitz": "max_turns=84 budget=27m0s",
+	} {
+		if line := saw(role); !strings.Contains(line, want) {
+			t.Errorf("the %s was not sent with the configured budget: its start line does not hold %q:\n%s", role, want, line)
 		}
 	}
 }

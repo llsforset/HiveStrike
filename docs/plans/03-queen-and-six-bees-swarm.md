@@ -29,6 +29,14 @@
 > - **辩论**（新文件 `internal/bees/record_vote.go`、`rebuttal.go`）：工具 `record_vote`（`recordVoteTool`，必须带证据）；`postRebuttals` / `postRebuttal` 把最终报告里的反驳贴进房间并标记（`MarkRebuttal`），`inboxFor` 把它作为「对你的消息的反驳」交给被反驳的蜂。`maxNotes`（默认 4，配置 `max_notes`）只数 finding / note；`chatSendTool.noteLimit`。
 > - **蜂后这一轮新增的声明**（`internal/queen/plan.go`、`difficulty.go`）：`RulePlanWith`、`withRequestedBees`、`withVerification`、`answerRequests`、`noteRound`、`correctDifficulty`、`lowerDifficultyWhenSolvedFast`、`beesFor`、`nextDifficulty`，开关的设置函数 `SetAutonomy`、`SetRequestBees`、`SetVerification`、`SetBounties`、`SetVotes`、`SetDisputes`、`SetAdaptiveDifficulty`，以及靶场层的 `SetSpawnGate`、`SetHintGate`、`SetResetter`、`SetHealthProbe`。
 
+> **2026-12-15 实现后说明（第一次真实运行之后）：** 上面「Goal」一行里的阶梯（`0/3/10/18/30m`）和各角色的回合数、时间上限，现在都是按比例算出来的，起点是三个配置项；默认值比原来宽一倍。契约见总方案 6.13。**下面的代码块还没有按这一轮替换**，凡是有出入的地方以源文件为准：
+>
+> - **阶梯**（`internal/queen/roi.go`）：`DecideStage` 按默认预算回答，新的 `DecideStageOn` 按给定的预算回答。界线不再是写死的分钟数：突击阶段到 `BlitzUntil`（预算的三分之一），代码档单独解题到 `CodeUntil`（预算的五分之三），预算用完（`ChallengeBudget`）后搁置。默认预算 `challenge_budget` 是 60 分钟，所以界线落在 3 / 20 / 36 / 60 分钟。`ScoutWindow`（3 分钟）没有变。
+> - **终局加时**：`Queen.GiveBudget` 给 `challenge_budget` 的三分之二（默认 40 分钟，原先是写死的 `AddBudgetBonus(20*60)`）；管理页面的重新派蜂也走它。
+> - **工蜂的预算**（`internal/bees/registry.go`）：`RoleRegistry` 里是基准，`BudgetFor(role, scale)` 给出某个倍数下的回合数和时间。默认倍数 `bee_budget_scale` 是 2：侦察蜂 16 回合 / 4 分钟，突击蜂 56 回合 / 18 分钟，漏洞利用蜂 72 回合 / 24 分钟。`signalLeaseTTL`（16 分钟）没有了，换成 `SwarmRunner.leaseTTL()`（最长的蜂加一分钟）。`SpawnForStage` 里侦察蜂的任务说明写的是它实际拿到的时间。
+> - **靶标没启动就不派蜂**：`Queen.SetStartsTargets`、`SwarmRunner.SetStartsTargets`、`SwarmRunner.targetRunning`、`Scope.ChallengeHosts`。
+> - **蜂后的计划**（`internal/queen/plan.go`）：`ModelPlanner.SetMaxTokens`（默认 8192，原先是写死的 900）、`ModelPlanner.SetTimeout`（`PlanCallTimeout`，默认 180 秒，原先是 40 秒）。
+
 **Architecture:** `Queen` 按纯数学状态机推进跨题资源分配；`bees.Runner` 作为唯一黑板写入者（吸收 Cairn Dispatcher）解析工蜂结构化输出并回写 `Fact/Signal/DeadEnd`；赛道专用武器通过 `internal/mcp` 延迟解锁。
 
 **Tech Stack:** Go 1.24+, `encoding/json`, stdio JSON-RPC 2.0.

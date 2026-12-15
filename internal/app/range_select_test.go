@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -83,5 +84,39 @@ func TestNoAddressMeansNoPlatform(t *testing.T) {
 	rng, client := rangeFor(&config.Config{})
 	if rng != nil || client != nil {
 		t.Fatalf("without an address there is no range and no platform, got %T and %T", rng, client)
+	}
+}
+
+// A run can be told to work on some challenges of the Tencent range only:
+// the first run on a range of dozens is made on one challenge, to see how
+// the swarm behaves on a real target. The list then holds those, the ledger
+// submits to those only, and the range is still one where a wrong submission
+// costs score.
+func TestTheTSecBenchRangeCanBeSeenThroughSelectedChallenges(t *testing.T) {
+	srv, asks, auth := countingPlatform(t)
+	cfg := &config.Config{Target: config.TargetTSecBench, BenchmarkBaseURL: srv.URL, BenchmarkToken: "TOKEN-1"}
+	cfg.TSecBench.Only = []string{"a-05"}
+	rng, client := rangeFor(cfg)
+	if rng == nil || client == nil {
+		t.Fatalf("the range and its ledger client must both be built: rng=%v client=%v", rng, client)
+	}
+	if _, err := rng.List(context.Background()); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if p, ok := rng.(arena.Penalises); !ok || !p.WrongSubmissionsCost() {
+		t.Fatal("through the selection the range still says a wrong submission costs score")
+	}
+	if _, err := rng.StartChallenge(context.Background(), "a-01"); !errors.Is(err, arena.ErrNotSelected) {
+		t.Fatalf("an unselected challenge is not started: %v", err)
+	}
+	if _, _, err := client.SubmitFlag(context.Background(), "a-01", "flag{x}"); !errors.Is(err, arena.ErrNotSelected) {
+		t.Fatalf("a flag of an unselected challenge is not submitted on the ledger's way: %v", err)
+	}
+	if got := auth.Load(); got != "TOKEN-1" || asks.Load() != 1 {
+		t.Fatalf("the selection adds no call to the platform and keeps its token: asks=%d auth=%v", asks.Load(), got)
+	}
+	// What was refused never reached the platform.
+	if asks.Load() != 1 {
+		t.Fatalf("nothing of an unselected challenge reaches the platform, which was asked %d times", asks.Load())
 	}
 }

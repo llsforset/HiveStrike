@@ -14,6 +14,12 @@ import (
 // was taken to be, and a solve that came fast says it was easier. How many
 // bees a plan may name follows the difficulty.
 
+// inTheSwarm is how much active time a challenge is given in the tests to
+// stand in the swarm stage: past the line where an easy challenge still has
+// its blitz bee, and inside the stages the code tier works alone. It is read
+// from the ladder, so it holds whatever the challenge budget is.
+var inTheSwarm = BlitzUntil(0) + time.Minute
+
 // easyChallenge is a challenge in the swarm stage, graded easy, with one
 // round of bees written down as ended.
 func gradedChallenge(t *testing.T, b *board.Board, diff board.Difficulty, endedRounds int) {
@@ -22,7 +28,7 @@ func gradedChallenge(t *testing.T, b *board.Board, diff board.Difficulty, endedR
 	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c1", Title: "Console", Track: board.TrackWeb, Difficulty: diff, BasePoints: 300, Status: board.StatusSwarm, FirstStartedAt: time.Now().Add(-30 * time.Minute).Unix()}); err != nil {
 		t.Fatal(err)
 	}
-	_ = b.AddActiveElapsed(ctx, "c1", 11*60)
+	_ = b.AddActiveElapsed(ctx, "c1", int64(inTheSwarm.Seconds()))
 	// Four leads, so that the limit of the plan and not the number of leads
 	// says how many bees are named.
 	for i, title := range []string{"sqli in /login", "xss in the search box", "the token is predictable", "the upload takes a web shell"} {

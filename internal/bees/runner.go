@@ -231,6 +231,13 @@ type SwarmRunner struct {
 	features   config.Features
 	maxBees    int
 	autoSubmit bool
+	// startsTargets says the range starts the targets of its challenges, as
+	// opposed to listing their addresses: a challenge has no target until
+	// its target is running. See SetStartsTargets.
+	startsTargets bool
+	// budgetScale is how many times the base budget of its role a bee may
+	// spend. Zero means the default; see SetBudgetScale.
+	budgetScale float64
 	// noFlags says the range takes no flag, as in a penetration test. The
 	// bee is then not offered submit_flag, told in its prompt that there is
 	// none, and a flag of its report is not sent.
@@ -257,6 +264,12 @@ type SwarmRunner struct {
 	wg sync.WaitGroup
 
 	emptyEnds map[string]emptyBee
+	// unstarted holds the challenges whose bee was refused because their
+	// target is not running, and whose refusal was written to the log. It is
+	// written once per challenge, and again after a bee of it was sent: a
+	// refusal repeated on every tick of an hour hides the one line that says
+	// why.
+	unstarted map[string]bool
 
 	mu sync.Mutex
 	// launchedOf is how many bees of the plan in force were sent on a
@@ -300,6 +313,7 @@ func NewSwarmRunner(b *board.Board, router *llm.Router, filter *rtk.Filter, obs 
 		perChallenge: make(map[string]int),
 		finalized:    make(map[string]bool),
 		emptyEnds:    make(map[string]emptyBee),
+		unstarted:    make(map[string]bool),
 		launchedOf:   make(map[string]planProgress),
 	}
 }
@@ -323,6 +337,34 @@ func (sr *SwarmRunner) SetLogf(fn func(format string, args ...any)) {
 // SetAutoSubmit turns the capture path on or off. When it is off, only the
 // model's own submit_flag call and its final JSON send anything to the platform.
 func (sr *SwarmRunner) SetAutoSubmit(on bool) { sr.autoSubmit = on }
+
+// SetStartsTargets says the range starts the targets of its challenges, as
+// opposed to listing their addresses. From then on no bee is sent at a
+// challenge whose target is not running: such a bee is told no target and
+// looks for one where there is none. The target of a challenge is running
+// when the scope holds its address (firewall.Scope.SetChallengeHosts). The
+// switch is set while the swarm is wired, before any bee leaves.
+func (sr *SwarmRunner) SetStartsTargets(on bool) { sr.startsTargets = on }
+
+// SetBudgetScale says how many times the base budget of its role a bee may
+// spend, in turns and in time: 2 gives a bee twice the turns and twice the
+// time, 0.5 half of each. Left unsaid, or given nothing, a bee spends the
+// default scale, which DefaultBudgetScale names. It is read when a bee is
+// sent, so bees already at work keep the budget they were sent with.
+func (sr *SwarmRunner) SetBudgetScale(scale float64) { sr.budgetScale = scale }
+
+// BudgetScale is the scale the swarm was told, or the default.
+func (sr *SwarmRunner) BudgetScale() float64 { return BudgetScale(sr.budgetScale) }
+
+// targetRunning says whether the target of a challenge may be reached now:
+// the scope holds one of its addresses. A range that starts no targets is
+// never asked, and a swarm without a scope is one in a test: both answer yes.
+func (sr *SwarmRunner) targetRunning(challengeID string) bool {
+	if sr.scope == nil {
+		return true
+	}
+	return len(sr.scope.ChallengeHosts(challengeID)) > 0
+}
 
 // SetNoFlags says whether the range takes no flag, as in a penetration test.
 // The capture path is switched off with it: nothing is sent anywhere. The
@@ -563,6 +605,27 @@ func (sr *SwarmRunner) claimNext(ctx context.Context, ch board.Challenge, angle,
 }
 
 func (sr *SwarmRunner) SpawnForStage(ctx context.Context, ch board.Challenge, dec queen.StageDecision) error {
+	if sr.startsTargets && !sr.targetRunning(ch.ID) {
+		// The last fence behind the queen's gate: no bee is sent at a
+		// challenge whose target is not running. Whoever asks, the bee would
+		// be told no target. The challenge is asked about again on the next
+		// tick, and loses nothing by waiting.
+		//
+		// The queen's gate is what starts the target, before a bee is asked
+		// for. When nothing starts it, no bee ever leaves: the refusal is
+		// written once, and says where to look.
+		sr.mu.Lock()
+		said := sr.unstarted[ch.ID]
+		sr.unstarted[ch.ID] = true
+		sr.mu.Unlock()
+		if !said {
+			sr.logf("[bee] not sent chal=%s: %s has no target to work on, its target is not running. Nothing is sent at it until the target is started, which the queen asks for before every bee (the spawn gate)", ch.ID, ch.ID)
+		}
+		return nil
+	}
+	sr.mu.Lock()
+	delete(sr.unstarted, ch.ID)
+	sr.mu.Unlock()
 	running := sr.RunningBees(ch.ID)
 	if running == 0 && sr.holdingAfterEmptyBee(ch.ID) {
 		return nil
@@ -580,8 +643,16 @@ func (sr *SwarmRunner) SpawnForStage(ctx context.Context, ch board.Challenge, de
 	chalCtx := sr.challengeCtx(ctx, ch.ID)
 	switch dec.Action {
 	case queen.ActionScout:
+		// The mission says how long the scout has, so that it spends the time
+		// it was given and does not hurry at the end of what a scout had at
+		// a scale of one.
+		scoutFor := BudgetFor(RoleScout, sr.budgetScale).RunBudget.Round(time.Minute)
+		if scoutFor < time.Minute {
+			scoutFor = time.Minute
+		}
 		sr.goRun(func() {
-			sr.launchBee(chalCtx, ch, RoleScout, dec.Tier, "", "primary", "", "Perform a 2-minute recon, classify track and difficulty, and emit leads.")
+			sr.launchBee(chalCtx, ch, RoleScout, dec.Tier, "", "primary", "",
+				fmt.Sprintf("Perform a %s recon, classify track and difficulty, and emit leads.", scoutFor))
 		})
 	case queen.ActionBlitz:
 		sr.goRun(func() {
@@ -925,6 +996,10 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	// it chooses with claim_lead, or opens one of its own. With the switch off
 	// it takes the strongest lead that is free when it leaves, as such a line
 	// always did.
+	//
+	// The lease is taken for longer than any bee may work, whichever role
+	// this one turns out to have.
+	lease := sr.leaseTTL()
 	claimed = ""
 	named := false
 	// choosing says the bee leaves without a lead and chooses one while it
@@ -933,7 +1008,7 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	var sig board.RankedSignal
 	if role != RoleScout && role != RoleBlitz {
 		if preferSignal != "" {
-			if ok, err := sr.board.ClaimSignalLease(ctx, preferSignal, beeID, angle, signalLeaseTTL, time.Now()); err == nil && ok {
+			if ok, err := sr.board.ClaimSignalLease(ctx, preferSignal, beeID, angle, lease, time.Now()); err == nil && ok {
 				claimed, named = preferSignal, true
 			}
 		}
@@ -946,7 +1021,7 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		}
 		if claimed == "" && !choosing && !checking {
 			var ok bool
-			if sig, ok = sr.claimNext(ctx, ch, angle, beeID, signalLeaseTTL); ok {
+			if sig, ok = sr.claimNext(ctx, ch, angle, beeID, lease); ok {
 				claimed = sig.ID
 			}
 		}
@@ -985,11 +1060,13 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		})
 	}
 	// The role decides the budget, so the lease must cover it from here on.
+	// What a bee of the role may spend is the base budget of the registry,
+	// times the scale the configuration named.
 	spec, ok := RoleRegistry[role]
 	if !ok {
-		spec = RoleRegistry[RoleExploit]
 		role = RoleExploit
 	}
+	spec = BudgetFor(role, sr.budgetScale)
 	if tier == "" {
 		tier = spec.DefaultTier
 	}
@@ -1044,7 +1121,7 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	// bee's try at it is counted from the bee's own beginning.
 	if choosing {
 		tools = append(tools, &claimLeadTool{
-			board: sr.board, challenge: ch.ID, beeID: beeID, role: string(role), angle: angle,
+			board: sr.board, challenge: ch.ID, beeID: beeID, role: string(role), angle: angle, leaseTTL: lease,
 			onClaimed: func(lead string) {
 				claimed = lead
 				attemptID, _ = sr.board.OpenAttempt(context.Background(), board.Attempt{
@@ -1138,8 +1215,12 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	}
 	prompt := fmt.Sprintf("%s\n\n### MISSION (%s)\n%s\nWORKSPACE: %s (shared by every bee on this challenge; earlier downloads and wordlist.txt are there)\nFind leads go only into the final JSON.",
 		boardView, angleLabel, mission, workDir)
-	sr.logf("[bee] start chal=%s bee=%s role=%s tier=%s profile=%s signal=%s mission=%q",
-		ch.ID, beeID, role, tier, orDefault(pinnedProfile, "any"), orDefault(claimed, "none"), clip(mission, 160))
+	// The budget is in the line, so that a bee that ended on its turns can be
+	// told from one that ended on its time: turns=28 says one thing next to
+	// max_turns=28 and another next to max_turns=56.
+	sr.logf("[bee] start chal=%s bee=%s role=%s tier=%s profile=%s signal=%s max_turns=%d budget=%s mission=%q",
+		ch.ID, beeID, role, tier, orDefault(pinnedProfile, "any"), orDefault(claimed, "none"),
+		spec.MaxTurns, spec.RunBudget, clip(mission, 160))
 
 	// The run is written down before the bee leaves, with the mission and the
 	// signal it took, and what the board told it. These rows outlive the lease,
@@ -1272,9 +1353,12 @@ func (t submitFlagTool) Execute(ctx context.Context, args string) (string, error
 	return reason, nil
 }
 
-// signalLeaseTTL covers the longest bee budget, so a lease never expires
-// under a bee that is still working on its signal.
-const signalLeaseTTL = 16 * time.Minute
+// leaseTTL is how long a lease on a lead is taken for: longer than any bee
+// may work at the budget scale the swarm was given, its last word included,
+// so a lease never runs out under a bee that is still at work on its lead.
+func (sr *SwarmRunner) leaseTTL() time.Duration {
+	return LongestBudget(sr.budgetScale) + time.Minute
+}
 
 func safeDirName(id string) string {
 	out := make([]rune, 0, len(id))

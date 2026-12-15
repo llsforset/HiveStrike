@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +20,10 @@ const maxCooldownWait = 3 * time.Minute
 type Router struct {
 	profiles []config.ModelProfile
 	recorder TokenRecorder
+	// logf receives a line for each call the gateway did not serve and for
+	// each moment a profile is put into cooldown. Nil means nothing is
+	// written. SetLogf sets it while the engine is wired.
+	logf func(format string, args ...any)
 
 	mu       sync.Mutex
 	cooldown map[string]time.Time
@@ -34,6 +39,32 @@ func NewRouter(profiles []config.ModelProfile, recorder TokenRecorder) *Router {
 		streaks:  make(map[string]int),
 		sems:     make(map[string]chan struct{}),
 	}
+}
+
+// SetLogf says where the router writes why a call failed. A failed call is in
+// no other record: the token ledger holds the calls that were served, and the
+// bee's own log says only that its profiles are exhausted.
+func (r *Router) SetLogf(fn func(format string, args ...any)) {
+	if fn != nil {
+		r.logf = fn
+	}
+}
+
+// noteFailure writes one line about a call the gateway did not serve: which
+// tier and profile, for which bee, and what the gateway answered. The answer
+// is cut, for a gateway's error can carry the whole request back.
+func (r *Router) noteFailure(p config.ModelProfile, req CompletionRequest, err error, attempt int) {
+	if r.logf == nil {
+		return
+	}
+	body := err.Error()
+	if n := strings.IndexAny(body, "\n"); n >= 0 {
+		body = body[:n]
+	}
+	if len(body) > 300 {
+		body = body[:300] + "…"
+	}
+	r.logf("[llm] a call of tier %s was not served: profile=%s bee=%s attempt=%d: %s", req.Tier, p.ID, req.BeeID, attempt+1, body)
 }
 
 func (r *Router) Profiles() []config.ModelProfile {
@@ -185,6 +216,7 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (*Completi
 				return resp, nil
 			}
 			lastErr = err
+			r.noteFailure(p, req, err, attempt)
 			ae, ok := isAPIError(err)
 			if ok && ae.QuotaExhausted {
 				r.tripCircuit(p.ID, 30*time.Minute)
@@ -278,8 +310,11 @@ func (r *Router) inCooldown(id string) bool {
 
 func (r *Router) tripCircuit(id string, d time.Duration) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.cooldown[id] = time.Now().Add(d)
+	r.mu.Unlock()
+	if r.logf != nil {
+		r.logf("[llm] profile %s is cooling down for %s: its quota is spent", id, d)
+	}
 }
 
 func (r *Router) recordSuccess(id string) {
@@ -290,10 +325,17 @@ func (r *Router) recordSuccess(id string) {
 
 func (r *Router) recordFailure(id string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.streaks[id]++
-	if r.streaks[id] >= 3 {
-		r.cooldown[id] = time.Now().Add(2 * time.Minute)
-		r.streaks[id] = 0
+	if r.streaks[id] < 3 {
+		r.mu.Unlock()
+		return
+	}
+	r.cooldown[id] = time.Now().Add(2 * time.Minute)
+	r.streaks[id] = 0
+	r.mu.Unlock()
+	// A profile in cooldown takes the queen's ladder with it when it is of
+	// the fast tier, so the moment is written to the log.
+	if r.logf != nil {
+		r.logf("[llm] profile %s is cooling down for %s after three failed calls in a row", id, 2*time.Minute)
 	}
 }

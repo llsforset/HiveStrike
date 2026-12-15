@@ -48,6 +48,25 @@ const DefaultDiskMinFreeMB = 1024
 // rebuttal are not counted.
 const DefaultMaxNotes = 4
 
+// How long a challenge and its bees may work, unless the YAML says otherwise.
+// Each is twice what it was when the numbers were fixed in the code. On the
+// first real run a blitz bee ended on its turn limit while it was still
+// working through what it had found on the target, and the challenge ran out
+// of its thirty minutes with two bees still at work on what the earlier ones
+// had found.
+const (
+	// DefaultBeeBudgetScale is how many times the base budget of its role a
+	// bee may spend, in turns and in time.
+	DefaultBeeBudgetScale = 2
+	// DefaultChallengeBudget is the active time a challenge is given before
+	// the ladder parks it.
+	DefaultChallengeBudget = 60 * time.Minute
+	// DefaultPlanTimeout bounds one call the queen makes for a plan. A plan
+	// may take sixteen thousand tokens of reasoning, at about a hundred
+	// tokens a second.
+	DefaultPlanTimeout = 180 * time.Second
+)
+
 // DefaultFlagRegex is the shape of a flag where nothing else is said. The
 // TSecBench document does not say what its flags look like; a run on that
 // range is told to confirm the shape until one is chosen.
@@ -70,6 +89,11 @@ type TSecBenchSettings struct {
 	// ResetsPerChallenge is how many times the target of a challenge is
 	// closed and started again after the bees damaged it. Zero means never.
 	ResetsPerChallenge int `yaml:"resets_per_challenge"`
+	// Only names the challenges the run works on, by their unique_code on
+	// the platform. Empty means every challenge the task lists. A first run
+	// on a task of dozens is made on one or two: nothing of any other is
+	// started or submitted to.
+	Only []string `yaml:"only"`
 }
 
 // ManualSettings are the choices of the manual range.
@@ -87,6 +111,18 @@ func (c *Config) rangeDefaults() {
 	if c.TaskDeadline <= 0 {
 		c.TaskDeadline = DefaultTaskDeadline
 	}
+	// The budgets are filled when they were left out, which is zero. A
+	// negative one is a mistake and not a default: it is left for Validate
+	// to refuse, and to name.
+	if c.BeeBudgetScale == 0 {
+		c.BeeBudgetScale = DefaultBeeBudgetScale
+	}
+	if c.ChallengeBudget == 0 {
+		c.ChallengeBudget = DefaultChallengeBudget
+	}
+	if c.PlanTimeout == 0 {
+		c.PlanTimeout = DefaultPlanTimeout
+	}
 	if c.TSecBench.Hints == "" {
 		c.TSecBench.Hints = HintsLastResort
 	}
@@ -101,6 +137,27 @@ func (c *Config) validateRange() error {
 	}
 	if c.TaskDeadline < 0 {
 		problems = append(problems, "task_deadline must not be negative")
+	}
+	if c.PlanMaxTokens < 0 {
+		problems = append(problems, "plan_max_tokens must not be negative: write 0 for the default")
+	}
+	if c.PlanTimeout < 0 {
+		problems = append(problems, "plan_timeout must not be negative: write 0s for the default")
+	}
+	if c.BeeBudgetScale < 0 {
+		problems = append(problems, "bee_budget_scale must not be negative: write 0 for the default")
+	}
+	if c.BeeBudgetScale > 0 && c.BeeBudgetScale < 0.01 {
+		problems = append(problems, "bee_budget_scale must be at least 0.01: below it a bee is given one turn and one second")
+	}
+	if c.ChallengeBudget < 0 {
+		problems = append(problems, "challenge_budget must not be negative: write 0s for the default")
+	}
+	// The stages of the ladder are shares of the challenge budget, and the
+	// scout window is three minutes on its own. A budget that does not reach
+	// past the scout window would park a challenge before it was classified.
+	if c.ChallengeBudget > 0 && c.ChallengeBudget < 3*time.Minute {
+		problems = append(problems, "challenge_budget must be at least 3m: the scout window alone is that long")
 	}
 	if c.DiskMinFreeMB < 0 {
 		problems = append(problems, "disk_min_free_mb must not be negative: write 0 to switch the check off")

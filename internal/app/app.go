@@ -480,6 +480,23 @@ func Wire(opts Options) (*App, error) {
 	)
 	a.spawner.SetFeatures(cfg.Features)
 	a.spawner.SetMaxNotes(cfg.MaxNotes)
+	// What a bee may spend is the base budget of its role times this.
+	a.spawner.SetBudgetScale(cfg.BeeBudgetScale)
+	// The budgets of the run are written once, so that a bee seen to end on
+	// its turns can be read against the limit it was sent with, and a
+	// challenge seen parked against the time it was given.
+	var budget strings.Builder
+	for _, role := range []bees.BeeRole{bees.RoleScout, bees.RoleBlitz, bees.RoleExploit} {
+		spec := bees.BudgetFor(role, cfg.BeeBudgetScale)
+		fmt.Fprintf(&budget, " %s %d turns / %s,", role, spec.MaxTurns, spec.RunBudget)
+	}
+	planTimeout := cfg.PlanTimeout
+	if planTimeout <= 0 {
+		planTimeout = queen.PlanCallTimeout
+	}
+	logf("[hivestrike] budgets: a bee spends %v times the base budget of its role (%s); a challenge is worked for %s before it is parked; a plan is waited for up to %s",
+		a.spawner.BudgetScale(), strings.TrimSuffix(budget.String(), ","),
+		queen.ChallengeBudget(cfg.ChallengeBudget), planTimeout)
 	// On a range where a wrong submission costs score, the capture path is
 	// off unless the YAML chose otherwise: only the flags a bee hands in are
 	// sent there. The log says so, because a run that sends nothing on its
@@ -525,6 +542,13 @@ func Wire(opts Options) (*App, error) {
 		}
 		a.spawner.SetLogf(a.logf)
 	}
+	// A call the gateway did not serve is in no other record. The log says
+	// which profile, for which bee, and what the gateway answered: it is how
+	// a profile that was put into cooldown is told from a model that is down.
+	// The runner's log was set above, after the page's own writer replaced
+	// the engine's; the router's is set here for the same reason, so that its
+	// lines reach the page too.
+	a.router.SetLogf(a.logf)
 
 	a.sealFile(opts.ConfigPath, a.cfg.TokenInFile)
 	a.sealCredentials(dbPath, dbPath+"-wal", dbPath+"-shm")
@@ -536,10 +560,17 @@ func Wire(opts Options) (*App, error) {
 		DisableFastPath:         !cfg.Features.FastPath,
 		// A plan names no more bees than the swarm would run on one challenge.
 		MaxBeesPerChallenge: cfg.MaxBeesPerChallenge,
+		// How much active time a challenge is given before it is parked.
+		ChallengeBudget: cfg.ChallengeBudget,
 	})
 	// The queen asks a model how to divide the work of a swarm stage. When no
 	// profile answers, or the answer is not usable, it divides by rule.
-	a.queen.SetPlanner(queen.NewModelPlanner(a.router))
+	planner := queen.NewModelPlanner(a.router)
+	// How long the plan may be is the configuration's to say: a thinking
+	// model's reasoning counts toward it, and so does the time it takes.
+	planner.SetMaxTokens(cfg.PlanMaxTokens)
+	planner.SetTimeout(cfg.PlanTimeout)
+	a.queen.SetPlanner(planner)
 	// Plans name directions, and each bee chooses its lead, when the autonomy
 	// switch is on; the same switch is told to the bees below.
 	a.queen.SetAutonomy(cfg.Features.Autonomy)
@@ -571,6 +602,15 @@ func Wire(opts Options) (*App, error) {
 			_, err := a.coord.EnsureStarted(ctx, id)
 			return err
 		})
+		// A range that starts its targets gives a challenge no address until
+		// its target is running. So a scout is sent through the gate as well,
+		// and it is told where the target is instead of being sent to look for
+		// one. The runner refuses on its own to send a bee at a challenge
+		// whose target is not running.
+		if rng != nil && rng.Capabilities().HasLifecycle {
+			a.queen.SetStartsTargets(true)
+			a.spawner.SetStartsTargets(true)
+		}
 		// A challenge with several flags stays open until every flag of it
 		// was taken. What counts is the range's own count, and what this run
 		// had accepted so far when the range's list is older than that.
@@ -1385,7 +1425,10 @@ func (a *App) Report() *Report {
 	} else {
 		r.PrivilegeSeparation = "none"
 	}
-	r.AutoSubmit = a.cfg.AutoSubmit()
+	// What the runner was told is what the run did. The YAML alone does not
+	// say: on a range where a wrong submission costs score the capture path
+	// is off unless the YAML chose otherwise.
+	r.AutoSubmit = a.spawner.CapturePath()
 	r.QueenPaused = a.queen.Paused()
 	for _, p := range a.router.Profiles() {
 		r.Models = append(r.Models, p.ID)

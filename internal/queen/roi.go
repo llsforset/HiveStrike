@@ -1,6 +1,7 @@
 package queen
 
 import (
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -32,6 +33,57 @@ type StageDecision struct {
 // active seconds, so a challenge only leaves it once bees have actually run.
 const ScoutWindow = 3 * time.Minute
 
+// DefaultChallengeBudget is the active time a challenge is given before the
+// ladder parks it, when the configuration says nothing. It is twice what the
+// ladder gave at first: on a real target the bees that reached it were still
+// working through what they had found when their challenge ran out of time.
+const DefaultChallengeBudget = 60 * time.Minute
+
+// EndgameBonus is the active time the endgame gives a parked challenge when
+// nothing else is left to work on, as a share of its challenge budget.
+const EndgameBonus = 2.0 / 3.0
+
+// The stages of the ladder divide the challenge budget as they always did
+// when it was thirty minutes: the blitz stage until ten minutes, and the code
+// tier alone until eighteen. Named as shares, they follow the budget wherever
+// the configuration puts it.
+const (
+	blitzShare = 10.0 / 30.0
+	codeShare  = 18.0 / 30.0
+)
+
+// ChallengeBudget is the active time a challenge is given before the ladder
+// parks it. Zero or a negative value means the default.
+func ChallengeBudget(budget time.Duration) time.Duration {
+	if budget <= 0 {
+		return DefaultChallengeBudget
+	}
+	return budget
+}
+
+// BlitzUntil is when the blitz stage ends for a challenge: until then an easy
+// or a medium challenge goes to a single blitz bee.
+func BlitzUntil(budget time.Duration) time.Duration {
+	return scaleStage(ChallengeBudget(budget), blitzShare)
+}
+
+// CodeUntil is when a challenge stops being a job for the code tier alone and
+// may have the reason tier as well.
+func CodeUntil(budget time.Duration) time.Duration {
+	return scaleStage(ChallengeBudget(budget), codeShare)
+}
+
+// EndgameTime is how much active time the endgame gives a parked challenge.
+func EndgameTime(budget time.Duration) time.Duration {
+	return scaleStage(ChallengeBudget(budget), EndgameBonus)
+}
+
+// scaleStage is the part of a challenge budget that a stage takes, rounded to
+// the nearest second.
+func scaleStage(budget time.Duration, share float64) time.Duration {
+	return time.Duration(math.Round(float64(budget)*share/float64(time.Second))) * time.Second
+}
+
 // DecideStage maps active elapsed time to the next move. The scouts are the
 // quick-screen channel for challenges that are waiting to be classified: a
 // challenge that has never been started goes there, and so does one that is
@@ -39,21 +91,30 @@ const ScoutWindow = 3 * time.Minute
 // reported, the challenge leaves the channel at once instead of being scouted
 // again until the window runs out. After that the ladder is driven by time
 // alone, so a challenge always advances even when no scout ever reported.
+//
+// The ladder is drawn on the default challenge budget. A queen configured
+// with another budget decides with DecideStageOn.
 func DecideStage(ch board.Challenge, elapsed time.Duration, easyQueueEmpty bool, reasonShare float64, reasonCap float64) StageDecision {
+	return DecideStageOn(ch, elapsed, easyQueueEmpty, reasonShare, reasonCap, 0)
+}
+
+// DecideStageOn is DecideStage with the challenge budget the configuration
+// named. Zero means the default.
+func DecideStageOn(ch board.Challenge, elapsed time.Duration, easyQueueEmpty bool, reasonShare float64, reasonCap float64, budget time.Duration) StageDecision {
 	classified := known(string(ch.Track), string(board.TrackUnknown)) && known(string(ch.Difficulty), string(board.DiffUnknown))
 	if !classified && ((ch.Status == board.StatusPending && ch.FirstStartedAt == 0) || elapsed < ScoutWindow) {
 		return StageDecision{Action: ActionScout, Tier: "fast", Note: "0-3m scout classify & sibling check"}
 	}
-	if elapsed < 10*time.Minute && (ch.Difficulty == board.DiffEasy || ch.Difficulty == board.DiffMedium) {
-		return StageDecision{Action: ActionBlitz, Tier: "fast", Note: "3-10m Cairn bootstrap fast-path"}
+	if elapsed < BlitzUntil(budget) && (ch.Difficulty == board.DiffEasy || ch.Difficulty == board.DiffMedium) {
+		return StageDecision{Action: ActionBlitz, Tier: "fast", Note: "until a third of the budget: Cairn bootstrap fast-path"}
 	}
-	if elapsed < 18*time.Minute {
-		return StageDecision{Action: ActionSwarm, Tier: "code", Note: "10-18m stigmergy swarm fresh-eyes"}
+	if elapsed < CodeUntil(budget) {
+		return StageDecision{Action: ActionSwarm, Tier: "code", Note: "until three fifths of the budget: stigmergy swarm fresh-eyes"}
 	}
-	parkAfter := 30*time.Minute + time.Duration(ch.BudgetBonusSec)*time.Second
+	parkAfter := ChallengeBudget(budget) + time.Duration(ch.BudgetBonusSec)*time.Second
 	if elapsed < parkAfter {
 		if easyQueueEmpty && reasonShare < reasonCap {
-			return StageDecision{Action: ActionDualHetero, Tier: "reason", Note: "18-30m dual heterogeneous flagship escalation"}
+			return StageDecision{Action: ActionDualHetero, Tier: "reason", Note: "the rest of the budget: dual heterogeneous flagship escalation"}
 		}
 		return StageDecision{Action: ActionSwarm, Tier: "code", Note: "reason tier gated; continue code tier"}
 	}
@@ -79,11 +140,21 @@ func statusFor(a StageAction) board.ChallengeStatus {
 	}
 }
 
+// ShouldUnlockHint says whether a hint is worth its cost for a challenge, on
+// a range where the queen weighs it against the challenge's points. No hint
+// is read before the challenge has had the stages that cost nothing: the
+// code tier works alone until CodeUntil on the default budget.
 func ShouldUnlockHint(ch board.Challenge, elapsed time.Duration, easyQueueEmpty bool, deltaSolveProb float64, tokenPenaltyPts float64) bool {
+	return ShouldUnlockHintOn(ch, elapsed, easyQueueEmpty, deltaSolveProb, tokenPenaltyPts, 0)
+}
+
+// ShouldUnlockHintOn is ShouldUnlockHint with the challenge budget the
+// configuration named. Zero means the default.
+func ShouldUnlockHintOn(ch board.Challenge, elapsed time.Duration, easyQueueEmpty bool, deltaSolveProb float64, tokenPenaltyPts float64, budget time.Duration) bool {
 	if ch.HintUnlocked || ch.HintCost <= 0 || ch.BasePoints <= 0 {
 		return false
 	}
-	if elapsed < 18*time.Minute || !easyQueueEmpty {
+	if elapsed < CodeUntil(budget) || !easyQueueEmpty {
 		return false
 	}
 	expectedGain := deltaSolveProb * float64(ch.BasePoints)

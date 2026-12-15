@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -368,6 +369,21 @@ func (s *Scope) SetChallengeHosts(challengeID string, hosts []string) {
 	if len(set) > 0 {
 		s.challengeHosts[challengeID] = set
 	}
+}
+
+// ChallengeHosts is the addresses a challenge may reach now, as
+// SetChallengeHosts was given them. Empty when the challenge holds none: its
+// target is not running, or it never had one.
+func (s *Scope) ChallengeHosts(challengeID string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	set := s.challengeHosts[challengeID]
+	out := make([]string, 0, len(set))
+	for h := range set {
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // challengeHoldsLocked reports whether any challenge holds host. The caller

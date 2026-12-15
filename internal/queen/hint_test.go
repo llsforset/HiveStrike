@@ -45,13 +45,14 @@ func (h *hintPlatform) asked() int {
 }
 
 // parkedChallenge is one that is about to be parked: it has run for longer
-// than its active budget, and nothing solved it.
+// than its active budget, and nothing solved it. The line is read from the
+// ladder, so that the challenge stands there whatever the budget is.
 func parkedChallenge(b *board.Board, id string) {
 	_ = b.UpsertChallenge(context.Background(), board.Challenge{
 		ID: id, Title: "web " + id, Track: board.TrackWeb, Difficulty: board.DiffHard,
 		Status: board.StatusSwarm, BasePoints: 300, HintCost: 30,
 	})
-	_ = b.SetActiveElapsed(context.Background(), id, int64((35 * time.Minute).Seconds()))
+	_ = b.SetActiveElapsed(context.Background(), id, int64((ChallengeBudget(0) + 5*time.Minute).Seconds()))
 }
 
 // The queen reads a hint for a challenge that is about to be parked, as it

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/HiveStrike/internal/config"
 )
 
 type recordSpawner struct {
@@ -30,17 +31,75 @@ func TestEscalationLadderAndQuotaGuard(t *testing.T) {
 	if d0.Action != ActionScout || d0.Tier != "fast" {
 		t.Fatalf("0-3m want scout/fast, got %+v", d0)
 	}
-	dBlocked := DecideStage(ch, 22*time.Minute, false, 0.1, 0.25)
+	dBlocked := DecideStage(ch, 44*time.Minute, false, 0.1, 0.25)
 	if dBlocked.Tier == "reason" {
 		t.Fatalf("must forbid Tier-Reason while easy queue non-empty: %+v", dBlocked)
 	}
-	dReason := DecideStage(ch, 22*time.Minute, true, 0.1, 0.25)
+	dReason := DecideStage(ch, 44*time.Minute, true, 0.1, 0.25)
 	if dReason.Action != ActionDualHetero || dReason.Tier != "reason" {
 		t.Fatalf("want dual hetero reason escalation, got %+v", dReason)
 	}
-	dPark := DecideStage(ch, 35*time.Minute, true, 0.1, 0.25)
+	dPark := DecideStage(ch, 70*time.Minute, true, 0.1, 0.25)
 	if dPark.Action != ActionPark {
-		t.Fatalf("want park after 30m, got %+v", dPark)
+		t.Fatalf("want park after the budget, got %+v", dPark)
+	}
+}
+
+// The ladder gives a challenge its budget of active time before it parks the
+// challenge, and divides that budget between its stages in the proportion it
+// always had. The default is sixty minutes: on a real target the bees were
+// still working through what they had found when thirty ran out.
+func TestTheLadderLaysItsStagesOnTheChallengeBudget(t *testing.T) {
+	hard := board.Challenge{ID: "c1", Difficulty: board.DiffHard, BasePoints: 300, HintCost: 30}
+	easy := board.Challenge{ID: "c2", Difficulty: board.DiffEasy, BasePoints: 300, HintCost: 30}
+	cases := []struct {
+		name     string
+		budget   time.Duration
+		at       time.Duration
+		ch       board.Challenge
+		want     StageAction
+		wantTier string
+	}{
+		// The default budget: sixty minutes.
+		{"default: a hard challenge works the code tier at 20m", 0, 20 * time.Minute, hard, ActionSwarm, "code"},
+		{"default: a hard challenge may have the reason tier at 40m", 0, 40 * time.Minute, hard, ActionDualHetero, "reason"},
+		{"default: a hard challenge is parked at 60m", 0, 60 * time.Minute, hard, ActionPark, "fast"},
+		{"default: an easy challenge still has its blitz bee at 19m", 0, 19 * time.Minute, easy, ActionBlitz, "fast"},
+		{"default: an easy challenge joins the swarm at 20m", 0, 20 * time.Minute, easy, ActionSwarm, "code"},
+		// Thirty minutes, the budget the ladder had before it was made a
+		// setting: the stages fall where they used to.
+		{"30m: an easy challenge has its blitz bee at 9m", 30 * time.Minute, 9 * time.Minute, easy, ActionBlitz, "fast"},
+		{"30m: an easy challenge joins the swarm at 10m", 30 * time.Minute, 10 * time.Minute, easy, ActionSwarm, "code"},
+		{"30m: the reason tier is allowed at 18m", 30 * time.Minute, 18 * time.Minute, hard, ActionDualHetero, "reason"},
+		{"30m: parked at 30m", 30 * time.Minute, 30 * time.Minute, hard, ActionPark, "fast"},
+		// Another budget: the stages follow it.
+		{"90m: an easy challenge has its blitz bee at 29m", 90 * time.Minute, 29 * time.Minute, easy, ActionBlitz, "fast"},
+		{"90m: the reason tier is allowed at 54m", 90 * time.Minute, 54 * time.Minute, hard, ActionDualHetero, "reason"},
+		{"90m: parked at 90m", 90 * time.Minute, 90 * time.Minute, hard, ActionPark, "fast"},
+	}
+	for _, c := range cases {
+		d := DecideStageOn(c.ch, c.at, true, 0.1, 0.25, c.budget)
+		if d.Action != c.want || d.Tier != c.wantTier {
+			t.Errorf("%s: at %s got %+v, want %s/%s", c.name, c.at, d, c.want, c.wantTier)
+		}
+	}
+	// A bonus carries a challenge past its budget, as it always did.
+	given := hard
+	given.BudgetBonusSec = 40 * 60
+	if d := DecideStageOn(given, 70*time.Minute, true, 0.1, 0.25, 0); d.Action != ActionDualHetero {
+		t.Fatalf("a challenge with a bonus of 40m is still working at 70m of 100m, got %+v", d)
+	}
+}
+
+// The endgame gives a parked challenge a share of a budget again, so that it
+// has a stage or two ahead of it whatever the budget is: with the default
+// budget that is forty minutes, where it was twenty of thirty.
+func TestTheEndgameGivesAParkedChallengeAShareOfTheBudget(t *testing.T) {
+	if got := EndgameTime(0); got != 40*time.Minute {
+		t.Fatalf("the endgame bonus on the default budget = %s, want 40m", got)
+	}
+	if got := EndgameTime(30 * time.Minute); got != 20*time.Minute {
+		t.Fatalf("the endgame bonus on a budget of 30m = %s, want 20m", got)
 	}
 }
 
@@ -74,19 +133,29 @@ func TestScoutStageEndsAsSoonAsTheChallengeIsClassified(t *testing.T) {
 
 func TestHintChestROI(t *testing.T) {
 	ch := board.Challenge{ID: "c2", BasePoints: 300, HintCost: 30, HintUnlocked: false}
-	if ShouldUnlockHint(ch, 10*time.Minute, true, 0.4, 15) {
-		t.Fatalf("must not unlock hint before 18m")
+	// The stages that cost nothing come first: on the default budget the
+	// code tier works alone until thirty-six minutes, and no hint is read
+	// before that.
+	if ShouldUnlockHint(ch, 35*time.Minute, true, 0.4, 15) {
+		t.Fatalf("must not unlock hint before the code tier has had its stages")
 	}
-	if ShouldUnlockHint(ch, 22*time.Minute, false, 0.4, 15) {
+	if ShouldUnlockHint(ch, 44*time.Minute, false, 0.4, 15) {
 		t.Fatalf("must not unlock hint while easy queue non-empty")
 	}
-	if !ShouldUnlockHint(ch, 22*time.Minute, true, 0.35, 10) {
+	if !ShouldUnlockHint(ch, 44*time.Minute, true, 0.35, 10) {
 		t.Fatalf("expected positive ROI to unlock hint")
 	}
 	chExp := ch
 	chExp.HintCost = 250
-	if ShouldUnlockHint(chExp, 22*time.Minute, true, 0.35, 10) {
+	if ShouldUnlockHint(chExp, 44*time.Minute, true, 0.35, 10) {
 		t.Fatalf("expected negative ROI to reject hint")
+	}
+	// On the budget the ladder had at first, the line is where it was.
+	if ShouldUnlockHintOn(ch, 17*time.Minute, true, 0.35, 10, 30*time.Minute) {
+		t.Fatalf("on a budget of 30m no hint is read before 18m")
+	}
+	if !ShouldUnlockHintOn(ch, 18*time.Minute, true, 0.35, 10, 30*time.Minute) {
+		t.Fatalf("on a budget of 30m a hint may be read from 18m")
 	}
 }
 
@@ -181,11 +250,14 @@ func TestChallengeAdvancesThroughTheWholeLadder(t *testing.T) {
 			}
 		}
 	}
-	ticks(6)  // classified: blitz at once, with no second scout
-	ticks(14) // rest of the blitz window
-	ticks(16) // swarm window
-	ticks(24) // up to the 30 minute park
-	ticks(1)  // endgame unfreeze
+	// Each tick is half a minute of work. The challenge is walked to the
+	// line where the ladder parks it and one tick past it: the number of
+	// ticks is read from the budget, so the walk follows it wherever it is.
+	step := 30 * time.Second
+	toPark := int(ChallengeBudget(q.cfg.ChallengeBudget)/step) + 2
+	ticks(6) // classified: blitz at once, with no second scout
+	ticks(toPark - 6)
+	ticks(1) // endgame unfreeze
 
 	want := []string{"scouting", "blitz", "swarm", "parked", "swarm"}
 	if strings.Join(seq, ">") != strings.Join(want, ">") {
@@ -208,8 +280,8 @@ func TestChallengeAdvancesThroughTheWholeLadder(t *testing.T) {
 		t.Fatalf("a classified challenge must not be scouted again, scouts=%d actions=%v", scouts, sp.actions)
 	}
 	got, _ := b.GetChallenge(ctx, "c1")
-	if got.BudgetBonusSec != 20*60 {
-		t.Fatalf("the unfrozen challenge must carry a 20 minute bonus, got %d", got.BudgetBonusSec)
+	if got.BudgetBonusSec != int64((40 * time.Minute).Seconds()) {
+		t.Fatalf("the unfrozen challenge must carry the 40 minute bonus of a 60 minute budget, got %d seconds", got.BudgetBonusSec)
 	}
 }
 
@@ -242,7 +314,9 @@ func TestParkedEasyChallengeDoesNotLockReasonTier(t *testing.T) {
 	b := openQueenBoard(t)
 	_ = b.UpsertChallenge(ctx, board.Challenge{ID: "easy", Title: "stuck easy", Track: board.TrackWeb, Difficulty: board.DiffEasy, Status: board.StatusParked, BasePoints: 100})
 	_ = b.UpsertChallenge(ctx, board.Challenge{ID: "hard", Title: "flagship", Track: board.TrackWeb, Difficulty: board.DiffHard, Status: board.StatusSwarm, BasePoints: 300})
-	_ = b.AddActiveElapsed(ctx, "hard", 22*60)
+	// The hard challenge stands where the reason tier may be spent: past the
+	// stages the code tier works alone, and short of its budget.
+	_ = b.AddActiveElapsed(ctx, "hard", int64((CodeUntil(0) + 8*time.Minute).Seconds()))
 	sp := &ladderSpawner{}
 	q := New(b, nil, sp, QueenConfig{})
 	if err := q.Tick(ctx, time.Now(), 0); err != nil {
@@ -385,5 +459,17 @@ func TestOperatorHoldIsNotTheGateways(t *testing.T) {
 	tick()
 	if q.Paused() {
 		t.Fatalf("the return of the gateway must let the ladder move")
+	}
+}
+
+// The ladder's default challenge budget is the one the configuration names.
+// It is written in two packages because the queen keeps a default of its own
+// for a queen built in code; this holds the two to one number.
+func TestTheQueensDefaultBudgetIsTheConfigurations(t *testing.T) {
+	if ChallengeBudget(0) != config.DefaultChallengeBudget {
+		t.Fatalf("the queen parks a challenge after %s by default, the configuration says %s", ChallengeBudget(0), config.DefaultChallengeBudget)
+	}
+	if PlanCallTimeout != config.DefaultPlanTimeout {
+		t.Fatalf("the queen waits %s for a plan by default, the configuration says %s", PlanCallTimeout, config.DefaultPlanTimeout)
 	}
 }

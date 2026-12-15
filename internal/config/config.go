@@ -116,6 +116,27 @@ type Config struct {
 	// TaskDeadline is how long a scoring task lasts. It bounds the time a
 	// challenge may take, so that a hosted run reaches every challenge.
 	TaskDeadline time.Duration `yaml:"task_deadline"`
+	// PlanMaxTokens is the most output tokens the queen's plan may take,
+	// reasoning included. A thinking model's reasoning counts toward it, so
+	// a number too small cuts every plan off while the model is still
+	// thinking. Zero or left out means the default of the queen.
+	PlanMaxTokens int `yaml:"plan_max_tokens"`
+	// PlanTimeout bounds one call the queen makes for a plan. A thinking
+	// model may reason for a long time before it writes the plan; a call
+	// cut off by the clock ends with no plan and the work is divided by
+	// rule. Zero or a negative value means the default, which the queen's
+	// PlanCallTimeout names.
+	PlanTimeout time.Duration `yaml:"plan_timeout"`
+	// BeeBudgetScale is how many times the base budget of its role a bee may
+	// spend, in turns and in time: 2 gives a bee twice the turns and twice
+	// the time. Zero or a negative value means the default, which
+	// DefaultBeeBudgetScale names.
+	BeeBudgetScale float64 `yaml:"bee_budget_scale"`
+	// ChallengeBudget is how much active time a challenge is given before
+	// the ladder parks it; the stages of the ladder divide it in the
+	// proportion they always had. Zero or a negative value means the
+	// default, which DefaultChallengeBudget names.
+	ChallengeBudget time.Duration `yaml:"challenge_budget"`
 	// DiskMinFreeMB is how much room the data disk must keep. Below it the
 	// engine empties the artifacts of solved challenges that nothing on the
 	// board rests on (a row of the flag ledger, a fact, a lead), oldest

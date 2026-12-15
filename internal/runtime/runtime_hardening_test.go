@@ -489,8 +489,9 @@ func TestRefusalToServeIsNotSentAgain(t *testing.T) {
 }
 
 // max_tokens cuts a thinking model first: its reasoning counts as output. A
-// cut-off answer is not executed, not kept as final, and the model is asked to
-// say less.
+// cut-off answer is not executed, not kept as final, not kept in the history,
+// and the model is asked to say less. The notice reaches it as a user message.
+// Why the cut-off call is not kept is TestACutOffToolCallIsNotSentBackToTheGateway.
 func TestTruncatedAnswerIsNotExecuted(t *testing.T) {
 	var runs int
 	c := CompleterFunc(func(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
@@ -517,13 +518,16 @@ func TestTruncatedAnswerIsNotExecuted(t *testing.T) {
 	}
 	validatePairing(t, s.messages)
 	var told bool
-	for _, m := range s.messages {
-		if m.Role == "tool" && m.ToolCallID == "tc1" && strings.Contains(m.Content, "[TRUNCATED]") {
+	for i, m := range s.messages {
+		if len(m.ToolCalls) > 0 && i > 1 {
+			t.Fatalf("a cut-off answer stays out of the history, message %d holds tool calls: %+v", i, m.ToolCalls)
+		}
+		if m.Role == "user" && strings.Contains(m.Content, "[TRUNCATED]") {
 			told = true
 		}
 	}
 	if !told {
-		t.Fatalf("the cut-off call must be answered with the notice: %+v", s.messages)
+		t.Fatalf("the model must be told with the notice that its answer was cut off: %+v", s.messages)
 	}
 
 	// Without a tool call the notice goes to the model as a user message.
@@ -540,6 +544,100 @@ func TestTruncatedAnswerIsNotExecuted(t *testing.T) {
 	validatePairing(t, s.messages)
 	if last := s.messages[len(s.messages)-2]; last.Role != "user" || !strings.Contains(last.Content, "[TRUNCATED]") {
 		t.Fatalf("the notice must reach the model as a user message: %+v", last)
+	}
+}
+
+// A gateway checks what it is sent. It refuses a conversation that holds a
+// tool call whose arguments are not valid JSON, as one cut off by max_tokens
+// is: the whole request is answered with 400, and every request after it, for
+// the cut-off call stays in the history. The bee is asked to say less, and
+// that request is refused too. In the first real run an exploit bee ended
+// this way after fifteen turns, with the fault written as the gateway's.
+//
+// So a cut-off tool call is not kept in the history at all. The model is told
+// in a user message that its answer was cut off, and nothing else of that
+// answer is sent again.
+func TestACutOffToolCallIsNotSentBackToTheGateway(t *testing.T) {
+	var mu sync.Mutex
+	var refused int
+	var asked int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role      string `json:"role"`
+				ToolCalls []struct {
+					Function struct {
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("the request does not decode: %v", err)
+			return
+		}
+		mu.Lock()
+		asked++
+		n := asked
+		mu.Unlock()
+		for _, m := range req.Messages {
+			for _, tc := range m.ToolCalls {
+				if !json.Valid([]byte(tc.Function.Arguments)) {
+					// What a gateway does with a tool call it cannot read.
+					mu.Lock()
+					refused++
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, `{"error":{"message":"Assistant tool call function.arguments must be valid JSON"}}`)
+					return
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			// A long command cut off in the middle of its string.
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"cat > oracle.py <<'PY'\\nimport sys\\n\"}}]},\"finish_reason\":null}]}\n\n"+
+				"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")
+			return
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":true}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	router := llm.NewRouter([]config.ModelProfile{{ID: "m", Tier: "fast", Model: "x", BaseURL: srv.URL}}, nil)
+	s := NewSession(SessionConfig{
+		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+		MaxTurns: 10, RunBudget: 20 * time.Second, Completer: router, Tools: []Tool{echoTool{}},
+		IsFinalText: looksLikeFinalJSON,
+	})
+	res, err := s.Run(context.Background(), "solve it")
+	if err != nil {
+		t.Fatalf("the bee ended on its own cut-off answer: %v", err)
+	}
+	if res.FinalText != `{"done":true}` || res.Truncations != 1 {
+		t.Fatalf("res=%+v", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if refused != 0 {
+		t.Fatalf("the gateway refused %d of %d requests: a cut-off tool call was sent back to it", refused, asked)
+	}
+	for _, m := range s.messages {
+		for _, tc := range m.ToolCalls {
+			if !json.Valid([]byte(tc.Arguments)) {
+				t.Fatalf("a tool call that is not valid JSON is in the history: %q", tc.Arguments)
+			}
+		}
+	}
+	var told bool
+	for _, m := range s.messages {
+		if m.Role == "user" && strings.Contains(m.Content, "[TRUNCATED]") {
+			told = true
+		}
+	}
+	if !told {
+		t.Fatalf("the model must be told that its answer was cut off: %+v", s.messages)
 	}
 }
 

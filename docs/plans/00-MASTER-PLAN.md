@@ -213,7 +213,7 @@ const (
 
 ---
 
-## 6. 修订契约（2026-12-09 制定，2026-12-10、2026-12-11 增补；子计划代码必须与此一致）
+## 6. 修订契约（2026-12-09 制定，2026-12-10 起逐日增补，最近一次是 2026-12-15 的 6.13；子计划代码必须与此一致）
 
 这些函数名是跨计划接口。子计划里的旧代码块已经按此改写；若实现时发现残留旧写法，改代码，不要改回旧写法。代码已经落地：与代码不一致的地方以代码为准，并回来改这一节。
 
@@ -271,15 +271,15 @@ const (
 ### 6.5 蜂后与工蜂
 
 - `Queen.Tick(ctx, now, delta)`。`delta` 只加到**当前有工蜂在跑**的题目的 `active_elapsed_sec`。`DecideStage` 读取这个累计值，不读取 `now-first_started_at`。
-- 快筛：未定级的题使用独立名额 `MaxScoutConcurrency`（默认 6），`Scout` 预算 120 秒，不占用 `MaxConcurrentChallenges`。
+- 快筛：未定级的题使用独立名额 `MaxScoutConcurrency`（默认 6），不占用 `MaxConcurrentChallenges`。`Scout` 的预算是 120 秒乘以 `bee_budget_scale`（2026-12-15 起，默认 2，即 240 秒；见 6.13）。
 - `DecideStage` 只在「未定级，并且（从未开始，或 `active_elapsed_sec` < `ScoutWindow` 的 3 分钟）」时派侦察蜂。定级一经写入，下一拍就离开快筛通道，不再把窗口剩余的时间耗在重复侦察上。满 3 分钟仍然没有定级时，`Tick` 用 `InferTrack` 从题面推断赛道、难度记 `medium`，阶梯照常推进。`Track`、`Difficulty` 的空字符串和显式的 `unknown` 算同一回事。
 - `Tick` 对一道题做决定之前，如果它当前没有工蜂在跑，就重新 `GetChallenge` 读一次这一行。`ListChallenges` 的快照可能早于刚结束的侦察蜂写下的报告，不重读就会在同一拍里再派一只侦察蜂。
 - 没有任何模型档位可用时（`SetHealthProbe` 返回 false），`Tick` 不升级阶梯、不给任何题累计时间，直到有档位恢复；这段时间不计入题目的活跃预算。
-- 一只蜂几乎没跑（不到预算的十分之一）就以空报告结束时，这道题的下一只蜂等 15 秒再派；连续如此每次翻倍，最多 120 秒。有产出的蜂、解出题的蜂、或跑满时间的蜂把这个计数清零。不设这一条，一个立刻回空报告的模型会每拍被重派一次，只烧 token，黑板上什么也不多。
+- 一只蜂几乎没跑（不到它被派出时拿到的预算的十分之一）就以空报告结束时，这道题的下一只蜂等 15 秒再派；连续如此每次翻倍，最多 120 秒。有产出的蜂、解出题的蜂、或跑满时间的蜂把这个计数清零。不设这一条，一个立刻回空报告的模型会每拍被重派一次，只烧 token，黑板上什么也不多。
 - `ActionScout`/`ActionBlitz` 每题 1 只。`ActionSwarm` 可到 `MaxBeesPerChallenge`，每只 `ClaimSignalLease` 不同信号。租约失败就试下一条。退出时未解题且没写对应 `DeadEnd`，则 `DecaySignalPheromone(id, 0.4)`；写了则 `ResolveSignal`。
 - `ActionDualHetero` 的角色来自 `SelectRoleForSignal` / 赛道，不写死 `RoleExploit`。两个 profile 的 `Family` 必须不同；同信号用 `angle_a/angle_b`，存在第二条高权信号时第二路改打第二条。
-- 开箱成功：`MarkHintUnlocked` + `SetActiveElapsed(18*60)` + `SetStatus(swarm)`，不要改写 `first_started_at` 来伪造时间。
-- `parked` 不是终态。人工 Hint 到达时 `SetStatus(swarm)`。若没有任何可跑的非挂起题，按 `base_points` 解冻一道 `parked` 题，`AddBudgetBonus(20*60)`，进入终局。
+- 开箱成功：`MarkHintUnlocked` + `SetActiveElapsed(CodeUntil(challenge_budget))` + `SetStatus(swarm)`，不要改写 `first_started_at` 来伪造时间。`CodeUntil` 在默认预算下是 36 分钟（以前写死 18 分钟；见 6.13）。
+- `parked` 不是终态。人工 Hint 到达时 `SetStatus(swarm)`。若没有任何可跑的非挂起题，按 `base_points` 解冻一道 `parked` 题，给它 `challenge_budget` 的三分之二（`Queen.GiveBudget`；默认预算下是 40 分钟，以前写死 20 分钟；见 6.13），进入终局。
 - `ApplyBeeOutput` 用 `SetClassification` / `MarkSolved`，禁止拿循环开始时的 `Challenge` 副本整行写回。
 - 解题成功后调用 `evolution.DistillSolved` 写入 `campaign_memory`。Scout 定级后调用 `FindSiblingPlaybook`，把命中的打法写进后续 mission。
 - Scout 结束时（`afterScout`）用 `evolution.WordlistForChallenge(题名, 靶标地址, 年份)` 生成口令表，写到该题工作目录 `wordlist.txt`，并作为 `Signal` 发出。实体由 `ChallengeEntities` 从题名和靶标地址里取；`GenerateContextualWordlist` 仍是底层的那一个函数。
@@ -331,7 +331,7 @@ const (
 **蜂后的模型编排**（`internal/queen/plan.go`）
 
 - 阶梯决定**什么时候**给一道题加蜂，模型决定**派谁去**。`Queen` 持有一个 `Planner`；`ModelPlanner.Plan(ctx, PlanRequest)` 把题目、事实、线索、死路、已有的蜂和上一份计划交给模型，要它按赛道给出分工。没有可用模型时退回 `RulePlan`（按权重顺序取线索，角色由赛道决定），阶梯照常走。
-- 计划逐行校验（`planFromAnswer`）：角色必须在 `planRoles` 里，`signal_id` 必须是这道题上存在的线索，数量不得超过 `MaxBees`。任何一行不合格，整份计划作废，退回规则计划，原因写进计划（`source: rule`）。模型不决定围栏、预算、档位和并发，这些仍由阶梯和配置决定。
+- 计划逐行校验（`planFromAnswer`）：角色必须在 `planRoles` 里，`signal_id` 必须是这道题上存在的线索，数量不得超过 `MaxBees`。任何一行不合格，整份计划作废，退回规则计划，原因写进计划（`source: rule`）。模型不决定围栏、预算、档位和并发，这些仍由阶梯和配置决定（预算的配置项见 6.13）。
 - 一份计划连同它的角色存进 `plans` / `plan_roles`，由 `SavePlan` 写入，`LatestPlan(challengeID)` 取最新一份。蜂群阶段不会每一拍都重新计划：上一份计划还不到 `PlanMinInterval`（45 秒）、或者这道题还有蜂在跑时，沿用已有的一份（要派的蜂里还没出发的那些照派）；过了这个间隔且没有蜂在跑时才重新计划，并把上一份交给模型作参考。计划写进这道题的讨论室（`tellRoom`，一条 `plan` 消息）；房间拒收重复的话就不留第二行，计划本身照存。
 - 蜂后把每个角色写进 `launchBee` 的 `mission`，图上和题目详情里看到的是蜂后的原话。
 
@@ -566,3 +566,69 @@ targets:
 - **现在**：重读之后，题目已经是 `solved` 或 `parked` 的话，这一拍对它不再写任何东西、也不起蜂（`continue`）。下一拍一开头它会被当作已解出的题处理：取消它的蜂，需要的话下调难度。
 - **测试**：`internal/queen/prepare_test.go`，20 毫秒、确定性的复现——闸门被问到时把这道题写成已解出。断言三件事：状态仍是 `solved`、没有起蜂、解出它的 Flag 没有被覆盖。撤回修复（让新加的条件永假）时它失败在 `it was written back as swarm` 这一行。
 - **没有改的一处**：决定写回之后，蜂后还会调模型定计划（`planFor`，真实模型下要几秒到几十秒），然后起蜂。如果题目是在定计划的这段时间里被解出的，这一拍仍会给它起蜂；下一拍一开头这些蜂就会被取消，题目的状态不受影响。这一处没有测试，也没有改，记在 `docs/STATUS.md` 的待办里。
+
+### 6.13 2026-12-15 实现增补：第一次真实运行带来的修复，以及预算成为配置项（落地时新增，均有测试）
+
+整体架构不变。2026-12-15 第一次用真实模型对着真实的 TSecBench 平台跑了一道题（`a-05`，19 分 38 秒，没有解出；经过见 `docs/STATUS.md` 的「2026-12-15 第一次真实运行」）。那次运行暴露了引擎一侧的五个问题，下面是它们的修法；末尾是随后把预算做成配置项的契约。
+
+**靶标没启动就派蜂**（`queen.SetStartsTargets`、`SwarmRunner.SetStartsTargets`、`Scope.ChallengeHosts`）
+
+- **缺陷**：在会启动靶标的靶场（TSecBench）上，题目只有等靶标运行起来才有地址。蜂后派蜂之前问一道闸门（`SetSpawnGate`，它把靶标启动起来并把地址写到黑板上），但侦察蜂不经过这道闸门。于是每道题的侦察蜂都是空着手出发的：任务里 `Targets:` 一栏是空的。第一次真实运行里两只侦察蜂各用掉 8 个回合，在引擎自己的机器上找靶标。
+- **蜂后**：`Queen.SetStartsTargets(on bool)`。打开时，侦察蜂也先问闸门；闸门说「还不行」（比如靶场没有空位）时这道题什么都照旧、也不计时间，下一拍再问。没有打开时（题目自带地址的靶场）侦察蜂照旧不经过闸门。`app.Wire` 在靶场的 `Capabilities().HasLifecycle` 为真时打开它。
+- **派出函数**（最后一道防线，不问是谁要的蜂）：`SwarmRunner.SetStartsTargets(on bool)`、`SwarmRunner.targetRunning(challengeID)`。打开时，靶标的地址不在围栏的范围里（`Scope.ChallengeHosts(challengeID) []string` 为空）就不派蜂。这道拒绝对同一道题只写一次日志，并写明要先做的事；靶标启动之后，这道题的记录被清掉，下一次又会被写下来。
+- **两层要一起看**：只撤掉蜂后那一层时，彩排不是回到原来的毛病，而是**一只蜂都派不出去**——侦察蜂被派出函数拦住，而只有侦察蜂之后才会有人去启动靶标。撤回验证时要把每一层单独撤掉各跑一次（见 `docs/STATUS.md` 里记下的方法）。
+- **测试**：`internal/queen/prepare_test.go`（`TestAScoutWaitsForATargetTheRangeStarts`、`TestAScoutIsHeldWhileItsTargetHasNoSlot`）、`internal/bees/e2e_test.go`（`TestNoBeeIsSentAtAChallengeWhoseTargetIsNotRunning`）、`internal/app/range_rehearsal_test.go`（`TestRehearsalOnARangeThatStartsItsTargets`：每只蜂的出发时间都不早于它的靶标被启动的时间）。修复前，前两个包里的测试都失败在「闸门没被问到、蜂却被派出」。
+
+**被截断的回答不再留在对话历史里**（`runtime.Session.appendTruncated`）
+
+- **缺陷**：回答被 `max_tokens` 截断时，内核照旧把这段回答写进对话历史，只是不执行其中的工具调用。这段回答里的工具调用参数不是完整的 JSON；网关拒绝任何带着它的请求（HTTP 400，`Assistant tool call function.arguments must be valid JSON`），于是这只蜂的每一次后续调用都被拒绝，蜂就此结束。第一次真实运行里的一只漏洞利用蜂就是这样结束的。
+- **现在**：被截断的回答一段也不留。对话历史里只多一条 user 消息（`[TRUNCATED] …`），告诉模型上一段被截断了、要说少一点。连续两次之后按普通回答处理，这一点不变。
+- **测试**：`internal/runtime/runtime_hardening_test.go` 的 `TestACutOffToolCallIsNotSentBackToTheGateway`——一个会检查参数的假网关，先流出一段被截断的工具调用，再流出一段完整的回答。修复前它失败在那次运行的原话上。
+
+**蜂后的计划**（`ModelPlanner.SetMaxTokens`、`ModelPlanner.SetTimeout`）
+
+- 回答的长度上限原来写死 900 个 token。思考型模型的思考算在这 900 里，第一次真实运行里模型的每一次回答都在想完之前被截断，蜂后只能按固定规则分工。
+- **现在**：`ModelPlanner.SetMaxTokens(n int)`，默认 `queen.planMaxTokens`（8192）；`ModelPlanner.SetTimeout(d time.Duration)`，默认 `queen.PlanCallTimeout`（180 秒，以前是 40 秒）。回答被截断时，退回规则计划的原因写明「回答被 `max_tokens` 截断」，而不是「这不是一份计划」。
+- **测试**：`internal/queen/plan_test.go` 的 `TestACutOffPlanIsSaidToBeCutOff`、`TestThePlanAsksForTheConfiguredAnswerLength`。后者的期望值是写在测试里的数字，不读被测的常量：读常量的话，把默认值改回 900 时测试照样通过。
+
+**失败的模型调用写进日志**（`Router.SetLogf`）
+
+- 以前 token 账本只记被服务的调用，一次失败的调用哪里都不留痕迹。第一次真实运行里 `fast` 档进入过两分钟冷却，原因从已有数据里查不出来。
+- **现在**：`Router.SetLogf(fn)`。每次失败的调用写一行 `[llm] a call of tier <档位> was not served: profile=<模型> bee=<蜂> attempt=<第几次>: <网关的原话>`；一个 profile 因连续三次失败或配额用完而冷却时各写一行。装配层把它接在页面替换之后的日志函数上，所以这些行也到页面。装配层记下调用失败的日志（`noteFailure`）。
+- **测试**：`internal/llm/router_test.go` 的 `TestAFailedCallIsWrittenToTheLog`。
+- **没有改的一处**：`Router.Available()` 只回答 `fast` 档有没有能接请求的模型。这是有意的（见 6.12 的「健康探针按 `fast` 档问」），不是缺陷。那次冷却的原因至今没有查清。
+
+**报告里的「自动提交」**（`app.Report`）：读派出函数实际使用的开关（`SwarmRunner.CapturePath()`），不再读配置文件。在错交会扣分的靶场上捕获路径默认是关的，报告以前却说开着。测试：`TestTheReportSaysTheCapturePathIsOffOnARangeThatPenalises`。
+
+**只选一部分题目**（`arena.Only`，配置键 `tsecbench.only`）
+
+- `arena.Only(rng arena.Range, ids []string) arena.Range`：`ids` 为空时原样回答 `rng`；不为空时靶场只认这些题目，别的题目的启动、关闭、提交、取提示一律回答「没有这道题」，列表里也只有它们。`app.Wire` 按配置包上它。第一次真实运行用它只打 `a-05`。
+- **测试**：`internal/arena/only_test.go`、`internal/app/range_select_test.go`。
+
+**预算成为配置项**（用户的话：工蜂的 token 限制也提高一些，预算不要限制得那么死，蜂后的预算也提高）
+
+第一次真实运行的记录说明了限制在哪里：突击蜂在 28 个回合处因回合数用完而结束，当时还在往下做；漏洞利用蜂跑了 27 个回合、7 分 50 秒，时间还宽裕。所以卡住蜂的是**回合数和时间**，不是 token（工蜂没有 token 总量上限，只有每次调用的 `max_tokens`，那是每个模型档位自己的配置）。这三项以前写死在代码里：
+
+| 配置键 | 类型 | 默认值 | 以前写死的值 | 含义 |
+|---|---|---|---|---|
+| `bee_budget_scale` | 浮点数 | `config.DefaultBeeBudgetScale`（2） | 1 | 每只工蜂的回合数和时间上限是它角色的基准乘以这个数 |
+| `challenge_budget` | 时长 | `config.DefaultChallengeBudget`（60m） | 30m | 一道题总共能做多久（只算有工蜂在跑的时间），做满后搁置 |
+| `plan_timeout` | 时长 | `config.DefaultPlanTimeout`（180s） | 40s | 向模型要一份计划最多等多久 |
+
+- **工蜂**（`internal/bees/registry.go`）：`RoleRegistry` 保存每个角色的**基准**（不变：侦察蜂 8 回合 / 2 分钟，突击蜂 28 回合 / 9 分钟，漏洞利用蜂 36 回合 / 12 分钟，等等）。`BudgetFor(role BeeRole, scale float64) RoleSpec` 回答某个倍数下的回合数、时间上限和最后总结的时间上限；`BudgetScale(scale float64) float64` 把 0 换成默认值；`LongestBudget(scale float64) time.Duration` 是所有角色里最长的一个（含最后的总结）。取整之后至少 1 个回合、至少 1 秒。倍数小于 1 是允许的（给又快又便宜的模型）。
+- `SwarmRunner.SetBudgetScale(scale float64)`、`SwarmRunner.BudgetScale()`。倍数在**派蜂的那一刻**读取，已经在跑的蜂保持它出发时的预算。
+- **线索的租约跟着预算走**（`SwarmRunner.leaseTTL()`）：租期是 `LongestBudget` 加一分钟（以前写死 16 分钟）。`claim_lead` 工具被告诉它的租期（`claimLeadTool.leaseTTL`），因为工具自己不知道这只蜂是什么角色。
+- **「几乎没跑」的判断**（空蜂暂停）：一只蜂的运行时间不到**它出发时拿到的**时间上限的十分之一，才算几乎没跑。
+- **侦察蜂的任务说明**写下它有多长时间（`Perform a 4-minute recon…`），以前写死「2 分钟」。
+- **日志**：每只蜂出发时的一行多写 `max_turns=<回合数> budget=<时间>`；引擎启动时写一行 `[hivestrike] budgets: …`，列出这次运行的各项预算。
+- **蜂后**（`internal/queen/roi.go`）：`QueenConfig.ChallengeBudget`。阶梯按**原来的比例**分这段时间，不再是写死的分钟数：`ChallengeBudget(budget)`（0 换成默认值）、`BlitzUntil(budget)`（预算的三分之一，突击阶段到此为止）、`CodeUntil(budget)`（预算的五分之三，代码档单独解题到此为止，之后可以动用推理档；没有闸门时取提示也从这个时间起）。`ScoutWindow`（3 分钟）和「解得快」的线（`fastSolve`，5 分钟）**不**跟着变：它们说的是分类，不是预算。
+- `DecideStage` 的签名没有变，它按默认预算回答；新的 `DecideStageOn(ch, elapsed, easyQueueEmpty, reasonShare, reasonCap, budget)` 按给定的预算回答。`ShouldUnlockHint` 同理，多了 `ShouldUnlockHintOn`。
+- **终局加时和管理页面的重新派蜂**走同一个函数：`Queen.GiveBudget(ctx, challengeID) time.Duration`，给 `challenge_budget` 的三分之二（默认预算下 40 分钟，以前写死 20 分钟），并回答给了多少。`internal/app/control.go` 不再自己写 20 分钟。
+- **校验**（`config.Validate`）：三个键都不能为负；`bee_budget_scale` 在 0 和 0.01 之间被拒绝；`challenge_budget` 小于 3 分钟被拒绝（侦察窗口就有这么长）。`Load` 只把**恰好为 0** 的值换成默认值，负数留给校验去拒绝。（`task_deadline` 没有跟着改：它把负数也换成默认值，校验里的那一条在从文件读入时实际上不会触发。这是原有的行为，没有动。）
+- **测试**：
+  - `internal/bees/budget_test.go`：`BudgetFor` 在默认、1、0.5、极小几个倍数下的数值（期望值写在测试里）；租约比任何一只蜂都长；默认倍数和 `config` 的一致。`internal/bees/e2e_test.go` 的 `TestABeeRunsOnTheScaledBudgetOfItsRole`：整只蜂跑一遍，数模型被调用了几次——默认倍数下是 56 个回合，倍数 1 时是 28 个。
+  - `internal/queen/queen_test.go` 的 `TestTheLadderLaysItsStagesOnTheChallengeBudget`：默认预算、30 分钟、90 分钟三种情况下阶梯的每个界线；`TestTheEndgameGivesAParkedChallengeAShareOfTheBudget`。
+  - `internal/config/ranges_test.go` 的 `TestTheBudgetsAreConfigurable`：读入、默认值、被拒绝的值。
+  - `internal/app/range_rehearsal_test.go` 的 `TestTheConfiguredBeeBudgetReachesTheBees`：整台引擎按倍数 3 装配，它自己派出的侦察蜂和突击蜂的出发那一行写着倍数 3 的预算。
+  - 每一项都是撤回修复时失败、恢复后通过。测试里把一道题放到「搁置线」上的地方（`parkedChallenge`、`wornOut`）和放到蜂群阶段的地方（`inTheSwarm`），现在都从阶梯读那个时间，不再写死分钟数。
+- **一个不稳的测试顺手改掉了**：`TestArenaModeWiringAndCredentialHosts` 以前对着公网上的一个地址，要求同步在 20 秒内失败。一拍里有两个各等 15 秒的请求（同步、读运营消息），只有在连接被立刻拒绝时才碰巧通过。现在它对着一个不回答的本地服务，并给足了时间。

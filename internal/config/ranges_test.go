@@ -104,6 +104,32 @@ func TestTaskDeadlineIsConfigurable(t *testing.T) {
 	}
 }
 
+// How long the queen's plan may be is the operator's to set: a thinking
+// model's reasoning counts toward it, and a number too small cuts every plan
+// off. Left out, it is the queen's default.
+func TestPlanMaxTokensIsConfigurable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	if err := os.WriteFile(path, []byte("plan_max_tokens: 16384\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil || cfg.PlanMaxTokens != 16384 {
+		t.Fatalf("plan_max_tokens = %d, err %v", cfg.PlanMaxTokens, err)
+	}
+	if err := os.WriteFile(path, []byte("plan_max_tokens: -1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The load reads the file; Validate is what refuses what cannot run.
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "plan_max_tokens must not be negative") {
+		t.Fatalf("a negative plan_max_tokens is refused and the reason names it: %v", err)
+	}
+}
+
 // The TSecBench block. A hint costs score, and the platform does not say how
 // much until the hint is read. So the default is to read one only as a last
 // resort: late in the task, for a challenge that has no flag at all. Reading
@@ -262,5 +288,76 @@ func TestATSecBenchRunIsToldToConfirmTheShapeOfAFlag(t *testing.T) {
 		if strings.Contains(w, "flag_regex") {
 			t.Fatalf("the rule is the TSecBench range's, warnings: %v", cfg.Warnings())
 		}
+	}
+}
+
+// The budgets of a challenge, of its bees and of the queen's planning call
+// are the configuration's to set. Each is read from the YAML, and each
+// refuses what cannot run. The defaults are written out here, and a test in
+// the packages that use them holds them to the same numbers.
+func TestTheBudgetsAreConfigurable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	write := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Left out: the defaults.
+	write("data_dir: /tmp/x\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BeeBudgetScale != 2 || cfg.ChallengeBudget != 60*time.Minute || cfg.PlanTimeout != 180*time.Second {
+		t.Fatalf("the defaults are a bee budget scale of 2, a challenge budget of 60m and a plan timeout of 180s, got %v, %s, %s", cfg.BeeBudgetScale, cfg.ChallengeBudget, cfg.PlanTimeout)
+	}
+	// Chosen: what the YAML says.
+	write("data_dir: /tmp/x\nbee_budget_scale: 3\nchallenge_budget: 2h\nplan_timeout: 4m\n")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a chosen budget is accepted: %v", err)
+	}
+	if cfg.BeeBudgetScale != 3 || cfg.ChallengeBudget != 2*time.Hour || cfg.PlanTimeout != 4*time.Minute {
+		t.Fatalf("the chosen budgets are read: scale %v, challenge %s, plan %s", cfg.BeeBudgetScale, cfg.ChallengeBudget, cfg.PlanTimeout)
+	}
+	// Smaller than the default is a choice too.
+	write("data_dir: /tmp/x\nbee_budget_scale: 0.5\nchallenge_budget: 30m\nplan_timeout: 40s\n")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a budget smaller than the default is accepted: %v", err)
+	}
+	// What cannot run is refused, and the reason names the setting.
+	for text, want := range map[string]string{
+		"bee_budget_scale: -1\n":    "bee_budget_scale must not be negative",
+		"bee_budget_scale: 0.001\n": "bee_budget_scale must be at least 0.01",
+		"challenge_budget: -5m\n":   "challenge_budget must not be negative",
+		"challenge_budget: 2m\n":    "challenge_budget must be at least 3m",
+		"plan_timeout: -1s\n":       "plan_timeout must not be negative",
+	} {
+		write("data_dir: /tmp/x\n" + text)
+		cfg, err = Load(path)
+		if err != nil {
+			t.Fatalf("%s: the file is read, err %v", text, err)
+		}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%q is refused and the reason names it; want it to hold %q, got %v", text, want, err)
+		}
+	}
+	// Zero is the default, not a mistake: it is how a YAML says nothing.
+	write("data_dir: /tmp/x\nbee_budget_scale: 0\nchallenge_budget: 0s\nplan_timeout: 0s\n")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("zero means the default and is accepted: %v", err)
 	}
 }

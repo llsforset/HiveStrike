@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -349,5 +350,58 @@ func TestTheRouterIsAvailableOnlyWhenTheFastTierCanTakeARequest(t *testing.T) {
 	router.tripCircuit("code-1", time.Minute)
 	if !router.Available() {
 		t.Fatal("a request of the code tier falls to the fast tier, so the router is available while that one is well")
+	}
+}
+
+// A profile that is put into cooldown takes the queen's ladder with it: while
+// every profile of the fast tier is cooling down no bee is sent. The run of
+// 2026-12-15 was held for two minutes and its log said only "no model profile
+// is available": not which profile, nor what the gateway had answered. The
+// calls that fail are not in the token ledger either, which holds the ones
+// that were served. So each failed call is written to the log, with what the
+// gateway said, and so is the moment a profile is put into cooldown.
+func TestAFailedCallIsWrittenToTheLog(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	logf := func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+	}))
+	defer srv.Close()
+	router := NewRouter([]config.ModelProfile{{ID: "fast-1", Tier: "fast", Model: "x", BaseURL: srv.URL}}, nil)
+	router.SetLogf(logf)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	// One call is three attempts; three calls trip the circuit.
+	for i := 0; i < 3; i++ {
+		_, _ = router.Complete(ctx, CompletionRequest{Tier: "fast", BeeID: "bee-7", ChallengeID: "c1",
+			Messages: []Message{{Role: "user", Content: "ping"}}})
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	joined := strings.Join(lines, "\n")
+	for _, want := range []string{
+		"status=429",       // what the gateway answered
+		"fast-1",           // which profile
+		"cooling down for", // that the profile was taken out, and for how long
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("the log says %q:\n%s", want, joined)
+		}
+	}
+	var cooled int
+	for _, line := range lines {
+		if strings.Contains(line, "cooling down for") {
+			cooled++
+		}
+	}
+	if cooled != 1 {
+		t.Fatalf("the cooldown is written once, when the profile is taken out, got %d times:\n%s", cooled, joined)
 	}
 }

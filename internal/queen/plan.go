@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,9 +29,12 @@ const (
 	// PlanMinInterval is how long the queen waits before it asks for a new
 	// plan for one challenge. A plan is not rewritten on every tick.
 	PlanMinInterval = 45 * time.Second
-	// planCallTimeout bounds one planning call, so a slow model cannot hold
-	// the ladder.
-	planCallTimeout = 40 * time.Second
+	// PlanCallTimeout bounds one planning call, so a slow model cannot hold
+	// the ladder, unless the configuration names another time
+	// (ModelPlanner.SetTimeout). It is four times what it was at first: a
+	// plan may now take sixteen thousand tokens of reasoning, and the model
+	// of the first real run writes about a hundred tokens a second.
+	PlanCallTimeout = 180 * time.Second
 	// planTier is the tier the queen plans on. A plan is a short answer read
 	// against a long board; the code tier is what the swarm stage runs on.
 	planTier = "code"
@@ -119,12 +123,41 @@ type ModelPlanner struct {
 	// goal counts (SetVerification).
 	verification bool
 	last         string
+	// maxTokens is the most output tokens a plan may take, reasoning
+	// included. SetMaxTokens sets it; until then it is planMaxTokens.
+	maxTokens int
+	// timeout bounds one planning call. SetTimeout sets it; until then it
+	// is PlanCallTimeout.
+	timeout time.Duration
 }
 
 // NewModelPlanner builds a planner over a model gateway.
 func NewModelPlanner(completer Completer) *ModelPlanner {
-	return &ModelPlanner{completer: completer}
+	return &ModelPlanner{completer: completer, maxTokens: planMaxTokens, timeout: PlanCallTimeout}
 }
+
+// SetTimeout bounds one planning call. A time below one second is left out:
+// the bound stays what it was.
+func (p *ModelPlanner) SetTimeout(d time.Duration) {
+	if d >= time.Second {
+		p.timeout = d
+	}
+}
+
+// SetMaxTokens sets the most output tokens a plan may take, reasoning
+// included. A number below 1 is left out: the limit stays what it was.
+func (p *ModelPlanner) SetMaxTokens(n int) {
+	if n > 0 {
+		p.maxTokens = n
+	}
+}
+
+// PlanMaxTokens is the most output tokens the queen's plan may take,
+// reasoning included, when the configuration names no other number. A plan
+// is a short JSON object; a thinking model spends many tokens on its
+// reasoning before it writes one. At 900 the reasoning of the first real
+// model was cut off every time and no plan came from it.
+const planMaxTokens = 8192
 
 // ErrNoPlan is returned when the answer cannot be used. The queen then divides
 // the work by its own rules.
@@ -165,7 +198,7 @@ func (p *ModelPlanner) Plan(ctx context.Context, req PlanRequest) (*PlanWithRole
 	if p == nil || p.completer == nil {
 		return nil, &ErrNoPlan{Reason: "no model to plan with"}
 	}
-	ctx, cancel := context.WithTimeout(ctx, planCallTimeout)
+	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	system := planSystemPrompt
 	if p.autonomy {
@@ -187,13 +220,22 @@ func (p *ModelPlanner) Plan(ctx context.Context, req PlanRequest) (*PlanWithRole
 			{Role: "system", Content: system},
 			{Role: "user", Content: question},
 		},
-		MaxTokens: 900,
+		MaxTokens: p.maxTokens,
 	})
 	if err != nil {
 		return nil, &ErrNoPlan{Reason: "model call failed: " + err.Error()}
 	}
 	if resp == nil {
 		return nil, &ErrNoPlan{Reason: "no answer"}
+	}
+	if resp.FinishReason == "length" {
+		// The model did not get to the end of its answer. With a thinking
+		// model the reasoning counts toward max_tokens, and a plan is cut off
+		// while the model is still thinking: there is no JSON to read. Said
+		// as it is, and not as a bad plan, which is a fault of the model's
+		// that the operator would go looking for.
+		return nil, &ErrNoPlan{Reason: "the answer was cut off by max_tokens (" + strconv.Itoa(p.maxTokens) +
+			") before the plan was complete; raise plan_max_tokens"}
 	}
 	out, why := planFromAnswer(req, resp.Content, p.autonomy)
 	if out == nil {

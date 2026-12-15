@@ -9,7 +9,7 @@
 > **2026-12-10 实现后说明：** 本计划的代码块已按实现同步（做法见子计划 01 顶部的说明），示例测试和真实测试文件一致。和设计相比变了的地方：
 >
 > - **上下文压缩**（`internal/runtime/loop.go`）：估算上下文（含工具定义，`llm.EstimateTokens`）超过窗口 70% 时折叠旧消息，保留 system、任务和最近 4 轮完整消息（一轮是一条 assistant 消息加回答它的全部 tool 结果），不足 8 条时保留 8 条；尾部不以失去请求的 tool 结果开头（网关会以 400 拒绝），上一次的摘要带入新摘要。
-> - **断流与截断**：丢了回答的请求由 `complete` 隔 2 秒、4 秒重发，最多 2 次；回答完整之前不执行任何工具。`finish_reason` 为 `length` 的回答不执行其中的工具调用，以 `[TRUNCATED]` 回填（`appendTruncated`），连续最多 2 次。
+> - **断流与截断**：丢了回答的请求由 `complete` 隔 2 秒、4 秒重发，最多 2 次；回答完整之前不执行任何工具。`finish_reason` 为 `length` 的回答不执行其中的工具调用，以 `[TRUNCATED]` 回填（`appendTruncated`），连续最多 2 次。**2026-12-15 改了**：被截断的回答一段也不留在对话历史里（截断的工具调用参数不是完整的 JSON，网关以 400 拒绝带着它的每一次请求，第一次真实运行里有一只蜂就这样结束了），只作为一条 user 消息告诉模型上一段被截断了。下面的代码块已换成现在的源码，契约见总方案 6.13。
 > - **对话记录**：每只蜂的对话逐条写到 `<工作目录>/.bees/<蜂 id>/transcript.jsonl`，目录由 `appendMsg` 创建。改造前这个目录没人建，记录从来没有写出来过。
 > - **权限分离**（新文件 `internal/runtime/exec.go`）：引擎是 root、系统里有 `bee` 用户和 `setpriv` 时，bash、后台进程、MCP 服务都经 `ExecWrap` 加上降权前缀启动（`InitExecDrop`、`DropActive`），并带上 `net_admin`、`net_raw`、`net_bind_service` 能力；子进程的环境由 `ScopedEnv(home, proxyURL, socksURL)` 给出，回环地址不走代理。
 > - **工具**：bash 超时默认 60 秒、上限 180 秒（`bashTimeout`），空命令直接返回，写出的文件属主交给 `bee`（`ownFile`）。后台进程改成一题一个 `BackgroundRegistry`（`NewBackgroundRegistry`），随题目取消，日志里出现的 Flag 也会被扫到并提交。
@@ -1778,19 +1778,19 @@ var lostAnswerPause = 2 * time.Second
 
 const truncateNotice = "[TRUNCATED] Your answer was cut off by max_tokens before it was complete. Nothing from it was kept or executed. Say less: think briefly, call at most one tool at a time with short arguments, and output ONLY the final JSON object when you are done."
 
-// appendTruncated keeps a cut-off answer out of the work: its tool calls are
-// answered but never run, and the model is told to say less.
+// appendTruncated keeps a cut-off answer out of the work: none of it is run,
+// and the model is told to say less.
+//
+// None of it is kept in the history either. A tool call cut off by max_tokens
+// ends in the middle of its JSON, and a gateway refuses a request that holds
+// such a call: with 400, and every request after it as long as the call stays
+// in the history. So the answer is not sent back to the gateway at all. What
+// the model did before it is still in the history, and the notice goes to it
+// as a user message.
 func (s *Session) appendTruncated(resp *llm.CompletionResponse) {
-	s.appendMsg(llm.Message{Role: "assistant", Content: resp.Content, ToolCalls: resp.ToolCalls})
-	if len(resp.ToolCalls) == 0 {
-		s.appendMsg(llm.Message{Role: "user", Content: truncateNotice})
-		return
-	}
-	for _, tc := range resp.ToolCalls {
-		s.appendMsg(llm.Message{Role: "tool", ToolCallID: tc.ID, Content: truncateNotice})
-	}
-}
-```
+	_ = resp
+	s.appendMsg(llm.Message{Role: "user", Content: truncateNotice})
+}```
 
 - [ ] **Step 4: 运行测试确认通过并提交**
 

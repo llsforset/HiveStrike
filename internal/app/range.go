@@ -27,7 +27,9 @@ func rangeFor(cfg *config.Config) (arena.Range, arena.Client) {
 	switch cfg.Target {
 	case config.TargetTSecBench:
 		c := tsecbench.New(cfg.BenchmarkBaseURL, cfg.BenchmarkToken)
-		return c, c
+		// With challenges selected, the engine sees the range through them
+		// and nothing of any other reaches the platform.
+		return buildThePlatformOf(arena.Only(c, cfg.TSecBench.Only))
 	}
 	if cfg.ArenaBaseURL == "" {
 		// No address was named: there is no platform to talk to, and the
@@ -36,6 +38,14 @@ func rangeFor(cfg *config.Config) (arena.Range, arena.Client) {
 	}
 	c := arena.NewHTTPClient(cfg.ArenaBaseURL, cfg.ArenaToken)
 	return c, c
+}
+
+// buildThePlatformOf answers a range and the platform the ledger submits
+// through. A range that is a platform is both; one that is not has no
+// platform, and the ledger submits nothing.
+func buildThePlatformOf(rng arena.Range) (arena.Range, arena.Client) {
+	client, _ := rng.(arena.Client)
+	return rng, client
 }
 
 // ErrNotManual is what manualRange answers for a configuration that does not
