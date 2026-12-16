@@ -153,11 +153,12 @@ func TestTheDeadMethodCheckIsOnUnlessTheFileTurnsItOff(t *testing.T) {
 	}
 }
 
-// The token caps are insurance, and generous: five to ten times what a run
-// costs. The second real run spent about seven and a half million tokens on
-// one challenge and solved nothing, so a challenge is allowed fifty million
-// and a run three hundred million before the engine stops and says so. Each
-// is a setting, and a value that cannot work is refused and named.
+// The token caps are insurance, and generous. The second real run spent
+// about seven and a half million tokens on one challenge and solved nothing.
+// The user raised the caps on 2026-12-16: a challenge is allowed five
+// hundred million and a run five thousand million before the engine stops
+// and says so. Each is a setting, and a value that cannot work is refused
+// and named.
 func TestTheTokenCapsHaveGenerousDefaultsAndRefuseWhatCannotWork(t *testing.T) {
 	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	write := func(text string) string {
@@ -172,8 +173,8 @@ func TestTheTokenCapsHaveGenerousDefaultsAndRefuseWhatCannotWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the file was refused: %v", err)
 	}
-	if cfg.ChallengeTokenCap != 50_000_000 || cfg.RunTokenCap != 300_000_000 {
-		t.Fatalf("a file that names no caps gives a challenge %d and a run %d, not 50,000,000 and 300,000,000", cfg.ChallengeTokenCap, cfg.RunTokenCap)
+	if cfg.ChallengeTokenCap != 500_000_000 || cfg.RunTokenCap != 5_000_000_000 {
+		t.Fatalf("a file that names no caps gives a challenge %d and a run %d, not 500,000,000 and 5,000,000,000", cfg.ChallengeTokenCap, cfg.RunTokenCap)
 	}
 	cfg, err = Load(write("challenge_token_cap: 8000000\nrun_token_cap: 25000000\n" + models))
 	if err != nil {
@@ -188,8 +189,9 @@ func TestTheTokenCapsHaveGenerousDefaultsAndRefuseWhatCannotWork(t *testing.T) {
 		"challenge_token_cap: -5\n" + models:     "challenge_token_cap must not be negative",
 		"challenge_token_cap: 999999\n" + models: "challenge_token_cap must be at least",
 		"run_token_cap: 9999999\n" + models:      "run_token_cap must be at least",
-		// One challenge allowed more than the whole run.
-		"challenge_token_cap: 400000000\n" + models: "challenge_token_cap must not be more than run_token_cap",
+		// One challenge allowed more than the whole run. Both are written, so
+		// that the case does not depend on what the default of a run is.
+		"challenge_token_cap: 6000000000\nrun_token_cap: 5000000000\n" + models: "challenge_token_cap must not be more than run_token_cap",
 	} {
 		cfg, err := Load(write(text))
 		if err == nil {

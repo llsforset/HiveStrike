@@ -73,13 +73,16 @@ const (
 	DefaultBeeHistoryRoom = 100_000
 	// DefaultChallengeTokenCap is how many tokens one challenge may spend in
 	// a run, and DefaultRunTokenCap how many the whole run may spend, before
-	// the engine stops and says so. They are insurance, set wide: the second
+	// the engine stops and says so. They are insurance, set wide. The second
 	// real run spent 7,502,184 tokens on its one challenge and solved
-	// nothing, and a bee's first request alone is up to 10,750. Fifty
-	// million is six times that run for one challenge, and three hundred
-	// million is forty times it for a run.
-	DefaultChallengeTokenCap = 50_000_000
-	DefaultRunTokenCap       = 300_000_000
+	// nothing; the caps were fifty million and three hundred million then,
+	// and the user raised them on 2026-12-16 to five hundred million for one
+	// challenge and five thousand million for a run, which is sixty-six times
+	// and six hundred and sixty-six times that run. The room a bee's request
+	// has was raised on the same day, so a run spends more on input than it
+	// did then.
+	DefaultChallengeTokenCap = 500_000_000
+	DefaultRunTokenCap       = 5_000_000_000
 	// The least a cap can be. Below it a cap would stop a challenge before
 	// its scout had reported: the scout of the second real run spent 162,800
 	// tokens in seventeen requests, and a challenge is given two blitz bees

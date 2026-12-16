@@ -204,7 +204,7 @@ docker run --rm -e BENCHMARK_TOKEN=... -e DEEPSEEK_API_KEY=... \
 | **三只突击蜂做同一件事。** | 两只突击蜂跑过而题目未解，蜂后不再派第三只，转而为这道题做规划。 | — |
 | **每一次请求都带着越来越长的历史。** | 一次请求带的历史有上限，超出的旧回合折叠进摘要；长输出只留开头和结尾。 | `bee_history_room`（默认 100000；2026-12-16 从 20000 改为 100000） |
 | **报告只写总数，看不出花费在历史重发上。** | 报告和管理页面按蜂写出请求数、输入合计、单次最大输入。 | — |
-| **花费没有上限。** | Token 上限作为保险：一道题花到上限，它的蜂被停下、题目被搁置；一局花到上限，这一局结束。日志和报告都写明。 | `challenge_token_cap`（默认 5000 万）、`run_token_cap`（默认 3 亿） |
+| **花费没有上限。** | Token 上限作为保险：一道题花到上限，它的蜂被停下、题目被搁置；一局花到上限，这一局结束。日志和报告都写明。 | `challenge_token_cap`（默认 5 亿）、`run_token_cap`（默认 50 亿；2026-12-16 从 5000 万和 3 亿抬高） |
 | **蜂去翻别的蜂的对话记录，想从中找出接口名和 Flag。** | 引擎自己的文件对蜂关闭：命令里写出这些路径就被拒绝，并告诉蜂用 `read_artifact` 和 `board_read`。题目自己的工作区不受影响。 | — |
 | **提示只能在引擎启动之后给，侦察蜂永远读不到。** | 配置里可以按题目给出提示文件；提示在题目上黑板之后、第一只蜂出发之前写进黑板。 | `operator_hints` |
 | **按方法拒绝命令**（2026-12-16 起默认开）。 | 一条用到了在这道题上已记为走不通的方法的命令被拒绝，并告诉蜂以前试过的范围。它是对命令文本的一次拦截：2026-12-15 按用户「只做最小化拦截」的要求默认关闭，2026-12-16 用户改为默认打开；写 `false` 或用 `HIVESTRIKE_DISABLE=deadmethodguard` 可以关掉。 | `features.deadmethodguard` |
@@ -284,19 +284,22 @@ docker run --rm -e BENCHMARK_TOKEN=... -e DEEPSEEK_API_KEY=... \
 **测试卫生**：带竞态检测整包跑 `internal/app` 时留下 3 组靶场的测试进程（21 个进程、3 个临时目录），原因已经查清并修掉（2026-12-16）。不是竞态检测的问题，也不是测试失败造成的：有三个测试各自启动了内置靶场却没有关，全量测试通过的那一轮同样留下 21 个。`TestModelsButNoneOfTheFastTierRefuseTheEngine` 把搭好的引擎直接丢掉，没有关；`TestThePageReadsTheRangeFromWhatTheEngineHolds` 和 `TestThePageIsToldNothingOfGoalsOnARangeThatTakesFlags` 自己建了一个靶场当作靶场交给引擎，引擎关闭时只关它自己建的那一个。现在三处都关了。修完之后两轮全量测试结束时的遗留进程都是 0 个。
 
 
-## 2026-12-16 两个默认值的改动
+## 2026-12-16 默认值的改动
 
-用户这一天定了两个默认值（经另一个会话转达，原话是「按方法拦截改成默认打开，历史上线改成10w token，跟他说改配置就行，不需要再跑测试」）。
+用户这一天定了三个默认值。前两个经另一个会话转达，原话是「按方法拦截改成默认打开，历史上线改成10w token，跟他说改配置就行，不需要再跑测试」；第三个是用户直接说的，原话是「整体token上限抬高一些，每道题5亿，每场50亿，修改就行，不用测试，改完直接提交」。
 
 | 改动 | 以前 | 现在 | 在哪里 |
 | --- | --- | --- | --- |
 | 按方法拒绝命令 | 默认关 | 默认开 | `config.DefaultFeatures`（`internal/config/config.go`）；示例配置 `features.deadmethodguard: true` |
 | 一只蜂一次请求最多带多少历史 | 20000 个 token | 100000 个 token | `config.DefaultBeeHistoryRoom`（`internal/config/ranges.go`）和引擎自己留的 `runtime.HistoryRoom`（`internal/runtime/loop.go`） |
+| Token 上限：一道题 | 5000 万 | 5 亿 | `config.DefaultChallengeTokenCap`（`internal/config/ranges.go`） |
+| Token 上限：一局 | 3 亿 | 50 亿 | `config.DefaultRunTokenCap`（`internal/config/ranges.go`） |
 
 - **按方法拒绝命令默认打开**：2026-12-15 它落地时是默认关的，因为用户当时要求只做最小化拦截。现在写 `features.deadmethodguard: false`，或者用环境变量 `HIVESTRIKE_DISABLE=deadmethodguard`，可以关掉（这个环境变量名是这次补上的，以前这个开关只能从配置文件关）。管理页面的「设置」一栏现在也列出这个开关和 `council`，以前这两个开关不在那一栏里。它检查的是命令的文本：蜂写下的识别词不准时，会拦下用了另一种方法的命令，蜂会被告知原因并被引到黑板上。
 - **历史上限改成 100000**：它不会超过模型窗口的 70%。窗口按 128000 估算时，实际从 89600 个 token 起折叠；以前默认是 20000。默认值改大之后，一局在输入上的花费会比以前多（每次请求都把整段历史重新发一遍），这一点已转告用户。要少花钱，在配置里把 `bee_history_room` 调小。
 - **因为上限变大而改的三条测试**（折叠的逻辑没有变）：`TestTheFoldedHistorySaysWhatTheBeeAlreadyDid` 改为显式给一个小的上限；`TestTheRoomHoldsWithOutputsAsLongAsARealCommands` 的界改为按折叠点计算，并多检查一句「历史确实被折叠过」；`TestTheHistoryRoomHasADefaultAndRefusesWhatCannotWork` 的期望值跟着新默认值走。新写的两条测试：`TestTheDeadMethodCheckIsOnUnlessTheFileTurnsItOff`（替换了原来断言默认关闭的那条）和 `TestTheDeadMethodCheckIsReadFromTheEnvironment`。
-- **验证**：按用户的话没有再跑全量测试。改完之后只跑了受影响的五个包（`internal/config`、`internal/runtime`、`internal/console`、`internal/bees`、`internal/app`）和 `go build ./...`、`go vet`，全部通过；把两个默认值分别撤回时，对应的测试会失败。全量测试的结果仍是上面「之后最近一次全量测试」里写的那一遍（22 个包、650 个测试），那是在这次改动之前跑的。
+- **Token 上限抬高到一道题 5 亿、一局 50 亿**：按第二次真实运行的 7,502,184 个 token 算，一道题是它的六十六倍，一局是它的六百六十多倍。最小值不变（100 万和 1000 万），一道题的上限仍不能超过一局的上限。`TestTheTokenCapsHaveGenerousDefaultsAndRefuseWhatCannotWork` 的期望值跟着改了，其中「一道题的上限超过一局」的那条用例改为把两个数都写明（60 亿和 50 亿），不再依赖一局的默认值。`internal/app/token_cap_test.go` 里的上限都是各条测试自己传入的，没有改动。
+- **验证**：按用户的话没有再跑全量测试。前两个默认值改完之后，只跑了受影响的五个包（`internal/config`、`internal/runtime`、`internal/console`、`internal/bees`、`internal/app`），全部通过，`go build ./...` 和 `go vet ./...` 也通过；把那两个默认值分别撤回时，对应的测试会失败。第三个默认值（Token 上限）按用户的话改完没有跑测试，只做了编译和 `go vet`。全量测试的结果仍是上面「之后最近一次全量测试」里写的那一遍（22 个包、650 个测试），那是在这次改动之前跑的。
 - **这两项在真实模型下还没有跑过**：拦截默认打开之后，会不会因为识别词不准而拦下不该拦的命令，要由下一次真实运行来检验。
 
 ## 文档和代码的对应（2026-12-10 晚补做）
