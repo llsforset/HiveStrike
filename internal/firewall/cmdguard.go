@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -123,10 +124,24 @@ func CheckCommand(cmd string, scope *Scope) error {
 			protected = append(protected, p...)
 		}
 	}
-	for _, p := range protected {
-		if strings.Contains(cmd, p) {
-			return denyCommand(scope, p, "reads an engine credential file", "")
+	// A credential file is refused by the paths the command names, not by
+	// its name appearing somewhere in the command: "echo hivestrike.db is not
+	// to be read" names no file.
+	for _, path := range scope.commandPaths(cmd) {
+		for _, p := range protected {
+			// A file and what lies beside its name: hivestrike.db-wal and
+			// -shm belong to hivestrike.db. A protected name without a
+			// directory (the built-in default) is looked for as the name of
+			// the file.
+			if strings.HasPrefix(path, p) || (!strings.Contains(p, "/") && strings.HasPrefix(filepath.Base(path), p)) {
+				return denyCommand(scope, p, "reads an engine credential file ("+engineFileRefusal+")", "")
+			}
 		}
+	}
+	// The engine's own directories: the records of other bees, the files of
+	// other challenges, the logs. What a bee works with is open inside them.
+	for _, p := range scope.enginePaths(cmd) {
+		return denyCommand(scope, p, "reads the engine's own files ("+engineFileRefusal+")", "")
 	}
 	if scope == nil {
 		return nil

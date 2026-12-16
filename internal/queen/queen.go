@@ -75,6 +75,16 @@ type Queen struct {
 	}
 	// plannedAt is when a challenge was last planned, by challenge id.
 	plannedAt map[string]time.Time
+	// met is the challenges whose meeting was held, by id. A meeting is held
+	// before the first plan of a challenge that comes from a model; a plan
+	// made by rule, because no model answered, does not count, so that the
+	// meeting is held when a model is there to be asked.
+	met map[string]bool
+	// toldUndermined is, by challenge id, the set of refuted leads the queen
+	// already told the room of when lines of the plan in force rested on them.
+	// A set is told once: the room would refuse the same line again, and the
+	// queen must go on to divide the work again.
+	toldUndermined map[string]string
 	// autonomy says plans name directions and the bees choose their leads.
 	autonomy bool
 	// requestBees says the queen reads the requests of bees for other bees
@@ -96,6 +106,9 @@ type Queen struct {
 	// disputes says the queen reads what the room left open before it
 	// plans: help requests no bee answered and disputes nobody settled.
 	disputes bool
+	// council says the queen holds a short meeting before the first plan of
+	// a challenge.
+	council bool
 	// adaptiveDifficulty says the difficulty is corrected as the work goes,
 	// and the number of bees follows it.
 	adaptiveDifficulty bool
@@ -114,6 +127,11 @@ func (q *Queen) SetAdaptiveDifficulty(on bool) { q.adaptiveDifficulty = on }
 // SetDisputes says whether the queen reads what the room left open before it
 // plans: help requests no bee answered and disputes nobody settled.
 func (q *Queen) SetDisputes(on bool) { q.disputes = on }
+
+// SetCouncil says whether the queen holds a short meeting before the first
+// plan of a challenge: bees of different roles are asked how they would go
+// on, and the queen divides the work with their proposals in hand.
+func (q *Queen) SetCouncil(on bool) { q.council = on }
 
 // SetVotes says whether the queen is told of the votes of the bees on the
 // board before it plans.
@@ -178,6 +196,9 @@ func New(b *board.Board, arenaClient arena.Client, spawner BeeSpawner, cfg Queen
 		cfg:       cfg,
 		seenOps:   make(map[string]struct{}),
 		plannedAt: make(map[string]time.Time),
+		met:       make(map[string]bool),
+
+		toldUndermined: make(map[string]string),
 		// Every range took flags before there were others: a queen told
 		// nothing works one that does.
 		takesFlags: true,
@@ -440,6 +461,10 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			_ = q.board.AddActiveElapsed(ctx, c.ID, sec)
 			c.ActiveElapsedSec += sec
 		}
+		// The room is read before anything is decided about the challenge: a
+		// request nobody answered and a dispute nobody settled are answered
+		// here, and what was open in it goes into the plan made below.
+		room := q.chairTheRoom(ctx, c)
 		elapsed := time.Duration(c.ActiveElapsedSec) * time.Second
 		if elapsed >= ScoutWindow && (c.Track == board.TrackUnknown || c.Difficulty == board.DiffUnknown) {
 			// The scout window is over and nobody classified the challenge. Guess
@@ -457,6 +482,15 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		dec := q.decideStage(c, elapsed, easyQueueEmpty, reasonShare)
 		if q.cfg.DisableFastPath && dec.Action == ActionBlitz {
 			dec = StageDecision{Action: ActionSwarm, Tier: "code", Note: "fast path disabled"}
+		}
+		if dec.Action == ActionBlitz && q.blitzBeesRun(ctx, c.ID) >= BlitzBeesPerChallenge {
+			// One approach gets one bee, and the blitz bee is one approach:
+			// it always leaves with the same mission and takes nothing along
+			// of what the bees before it found. After BlitzBeesPerChallenge of
+			// them the challenge is planned for, and the bees of the plan go
+			// with different tasks.
+			dec = StageDecision{Action: ActionSwarm, Tier: "code", Note: "two blitz bees ran on this challenge and it is unsolved: it is planned for"}
+			log.Printf("[queen] %s: two blitz bees have run on it and it is unsolved; the stage is planned for instead of a third", c.ID)
 		}
 		if dec.Action == ActionScout {
 			if q.spawner.RunningBees(c.ID) > 0 || q.spawner.ActiveScoutCount() >= q.cfg.MaxScoutConcurrency {
@@ -543,7 +577,7 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		if c.FirstStartedAt == 0 {
 			_, _ = q.board.DB().ExecContext(ctx, `UPDATE challenges SET first_started_at = ? WHERE id = ? AND first_started_at = 0`, now.Unix(), c.ID)
 		}
-		dec.Plan = q.planFor(ctx, c, dec, elapsed, now, easyQueueEmpty)
+		dec.Plan = q.planFor(ctx, c, dec, elapsed, now, easyQueueEmpty, room)
 		if q.adaptiveDifficulty && dec.Action == ActionSwarm {
 			q.noteRound(c.ID)
 		}
@@ -562,6 +596,30 @@ func (q *Queen) GiveBudget(ctx context.Context, challengeID string) time.Duratio
 	bonus := EndgameTime(q.cfg.ChallengeBudget)
 	_ = q.board.AddBudgetBonus(ctx, challengeID, int64(bonus.Seconds()))
 	return bonus
+}
+
+// BlitzBeesPerChallenge is how many blitz bees run on one challenge before the
+// queen stops sending them. The blitz bee always leaves with the same mission
+// and takes nothing along of what was found before it, so a third one does
+// what the first two did: in the second real run three ran, one after the
+// other, for 56 turns each.
+const BlitzBeesPerChallenge = 2
+
+// blitzBeesRun is how many blitz bees have run on a challenge, those still at
+// work among them. The board is asked and not the spawner: a bee that ended is
+// what counts, and the spawner knows only those at work.
+func (q *Queen) blitzBeesRun(ctx context.Context, challengeID string) int {
+	runs, err := q.board.BeeRunsOf(ctx, challengeID)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, r := range runs {
+		if r.Role == "blitz" {
+			n++
+		}
+	}
+	return n
 }
 
 // decideStage is the ladder of this queen: the stages are laid out on the
@@ -583,7 +641,7 @@ func (q *Queen) decideStage(c board.Challenge, elapsed time.Duration, easyQueueE
 // the rules, and the plan then says so. A plan is stored with its lines and
 // told to the room of the challenge, so the bees read what was decided for
 // them.
-func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecision, elapsed time.Duration, now time.Time, easyQueueEmpty bool) *PlanWithRoles {
+func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecision, elapsed time.Duration, now time.Time, easyQueueEmpty bool, room chaired) *PlanWithRoles {
 	if dec.Action != ActionSwarm && dec.Action != ActionDualHetero {
 		return nil
 	}
@@ -591,10 +649,22 @@ func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecisio
 	last := q.plannedAt[c.ID]
 	q.mu.Unlock()
 	running := q.spawner.RunningBees(c.ID)
-	if !runningDue(last, now, running) {
+	// A finding that changes the direction makes the queen decide again, even
+	// while bees are at work: when a line of the plan in force rests on a
+	// conclusion another bee refuted, sending bees on as before would build on
+	// nothing. The bees at work are left to finish; none is sent at the line
+	// again.
+	undermined, err := q.board.UnderminedLines(ctx, c.ID)
+	if err != nil {
+		log.Printf("[queen] the plan in force for %s could not be read for lines that rest on nothing: %v", c.ID, err)
+	}
+	if len(undermined) > 0 {
+		q.announceUndermined(ctx, c, undermined)
+	}
+	if len(undermined) == 0 && !runningDue(last, now, running) {
 		return nil
 	}
-	req := q.planRequest(ctx, c, dec, elapsed)
+	req := q.planRequest(ctx, c, dec, elapsed, room)
 	var plan *PlanWithRoles
 	if q.planner != nil {
 		p, err := q.planner.Plan(ctx, req)
@@ -606,6 +676,14 @@ func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecisio
 		}
 	} else {
 		plan = RulePlanWith(req, "no planner is set", q.autonomy)
+	}
+	// The challenge has had its meeting when a plan came out of it. A plan
+	// made by rule, because the model answered nothing usable, leaves the
+	// meeting to be held with the next plan.
+	if req.Council && plan.Plan.Source != PlanSourceRule {
+		q.mu.Lock()
+		q.met[c.ID] = true
+		q.mu.Unlock()
 	}
 	// A plan made by rule, and one made by a model that left a request out,
 	// sends a bee for a request when the challenge has room for one. A plan
@@ -625,6 +703,9 @@ func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecisio
 	q.mu.Unlock()
 	q.tellRoom(ctx, c, dec, plan)
 	log.Printf("[queen] plan for %s (%s, %s tier) by %s: %s", c.ID, dec.Action, dec.Tier, plan.Plan.Source, strings.Join(plan.Plan.Division, "; "))
+	if req.Council {
+		log.Printf("[queen] the meeting before the plan of %s heard %d proposals", c.ID, plannerProposals(q.planner))
+	}
 	q.answerRequests(ctx, c, plan, req)
 	return plan
 }
@@ -672,7 +753,11 @@ func runningDue(last time.Time, now time.Time, running int) bool {
 }
 
 // planRequest gathers what the queen knows about a challenge for the planner.
-func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDecision, elapsed time.Duration) PlanRequest {
+// room is what the queen found in the room of the challenge on this tick,
+// before it answered anything: the planner is told of a request the queen
+// answered in the room as of one nobody answered, because the answer says
+// that the request goes into the plan.
+func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDecision, elapsed time.Duration, room chaired) PlanRequest {
 	req := PlanRequest{
 		Challenge: c, Action: dec.Action, Tier: dec.Tier, Elapsed: elapsed,
 		MaxBees: q.beesFor(c),
@@ -690,9 +775,12 @@ func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDec
 		req.Votes, _ = q.board.VoteCounts(ctx, c.ID)
 	}
 	if q.disputes {
-		req.Help, _ = q.board.UnansweredHelp(ctx, c.ID)
-		req.Disputes, _ = q.board.OpenDisputesOf(ctx, c.ID)
+		req.Help, req.Disputes = room.Requests, room.Disputes
 	}
+	// The meeting is held before the first plan of a challenge.
+	q.mu.Lock()
+	req.Council = q.council && !q.met[c.ID]
+	q.mu.Unlock()
 	if q.verification {
 		if unchecked, err := q.board.UnverifiedConclusions(ctx, c.ID); err == nil && len(unchecked) > maxUnchecked {
 			req.Unverified = unchecked[:maxUnchecked]
@@ -701,13 +789,40 @@ func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDec
 		}
 	}
 	req.Facts, _ = q.board.ListFacts(ctx, c.ID, 40)
+	// How each fact stands with the swarm, and the conclusions that were
+	// refuted: they are no basis for the next step.
+	if len(req.Facts) > 0 {
+		ids := make([]string, len(req.Facts))
+		for i, f := range req.Facts {
+			ids[i] = f.ID
+		}
+		if states, err := q.board.ChecksOf(ctx, c.ID, ids); err == nil {
+			req.Checked = states
+			for _, f := range req.Facts {
+				if states[f.ID] == board.CheckRefutedState {
+					req.Refuted = append(req.Refuted, f)
+				}
+			}
+		}
+	}
 	req.Signals, _ = q.board.ActiveSignals(ctx, c.ID, time.Now(), 0.05)
+	req.Undermined = q.underminedLeads(ctx, c.ID, req.Signals)
 	req.DeadEnds, _ = q.board.ListDeadEnds(ctx, c.ID)
 	req.Bees, _ = q.board.BeeRunsOf(ctx, c.ID)
 	if p, roles, err := q.board.LatestPlan(ctx, c.ID); err == nil && p != nil {
 		req.Previous = &PlanWithRoles{Plan: *p, Roles: roles}
 	}
 	return req
+}
+
+// plannerProposals is how many proposals the planner heard at its last
+// meeting.
+func plannerProposals(p Planner) int {
+	m, ok := p.(*ModelPlanner)
+	if !ok {
+		return 0
+	}
+	return len(m.proposals)
 }
 
 // tellRoom writes the plan into the discussion room of the challenge. The

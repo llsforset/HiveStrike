@@ -377,6 +377,9 @@ table.data td.clip .clip-text { overflow: hidden; text-overflow: ellipsis; white
 .bee-row .tier, .bee-row .state, .bee-row .tok { font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .bee-row .tok { text-align: right; }
 .bee-row .aim { font-size: 13px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bee-row .aim .bee-seen { display: block; margin-top: 2px; font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; }
+.bee-row .aim .bee-seen.off { color: var(--critical-ink); }
+.bee-row .aim .aim-text { overflow: hidden; text-overflow: ellipsis; }
 .bee-head { display: grid; grid-template-columns: 112px 76px 88px minmax(0, 1fr) 62px; gap: 12px; padding: 10px 16px 8px; font-size: 12px; color: var(--ink-2); border-bottom: 1px solid var(--line); }
 
 .step { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--sunken); }
@@ -424,12 +427,25 @@ table.data td.clip .clip-text { overflow: hidden; text-overflow: ellipsis; white
 .msg-kind.reply { color: var(--amber-ink); border-color: color-mix(in srgb, var(--amber) 60%, transparent); }
 .msg-kind.plan { color: var(--amber-ink); border-color: color-mix(in srgb, var(--amber) 60%, transparent); }
 .msg-kind.system, .msg-kind.note { color: var(--ink-2); }
+/* 讨论室按对话排：一条回复放在它回答的消息下面，逐层缩进，左侧一道竖线把一段对话连起来。
+   一条消息是两列（头像、正文）；回复的框挂在消息行里面，要自己说明从正文那一列起、占满剩下的宽度，
+   否则它被排到下一行的头像那一列里，只有 34px 宽。 */
+.msg-children { grid-column: 2 / -1; min-width: 0; margin-top: 4px; padding-left: 14px; border-left: 2px solid var(--line); }
+.msg-children .msg { padding-left: 4px; }
+.msg-children .msg + .msg { border-top: 1px dashed var(--line); }
+.msg-av.q { background: var(--amber); color: var(--on-amber); }
+.msg-head .msg-of { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46%; }
 .msg-refs { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
-.msg-refs .chip { font-size: 11px; height: 20px; cursor: pointer; }
+.msg-refs .chip { font-size: 11px; height: 20px; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .msg-refs .chip:hover { border-color: var(--axis); }
 .composer { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); }
 .composer textarea { min-height: 68px; }
 .composer .foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 12px; color: var(--ink-2); }
+/* 一条记录下面，讨论室里靠在它上面的话。 */
+.r-said { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line); display: flex; flex-direction: column; gap: 4px; }
+.r-said-line { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 8px; font-size: 12.5px; line-height: 1.5; }
+.r-said-who { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.r-said-body { color: var(--ink); white-space: pre-wrap; word-break: break-word; }
 .help-list { display: flex; flex-direction: column; }
 .help-item { display: block; padding: 10px 14px; border-bottom: 1px solid var(--line); cursor: pointer; }
 .help-item:last-child { border-bottom: 0; border-radius: 0 0 12px 12px; overflow: hidden; }

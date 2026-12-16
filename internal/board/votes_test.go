@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -69,23 +70,39 @@ func TestALeadThatBeesDoubtRanksLower(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	weightOf := func(id string) float64 {
+	// standing is how the votes multiply the lead's weight against the
+	// other lead's. The weights themselves fade with time, so the lead is
+	// read against its rival, which fades the same way. Both are read from
+	// one ranking, at one moment.
+	//
+	// In one run of the whole tree under the race detector this ratio moved
+	// between two reads by a few millionths. It did not come again in 550
+	// repeats, and no creation time of the two leads was found that makes a
+	// ratio of that size; the cause is not known. A failure now says what
+	// the board held, so that the next one can be read.
+	standing := func() float64 {
 		ranked, err := b.RankedForClaim(ctx, "k1", time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
+		weights := map[string]float64{}
 		for _, r := range ranked {
-			if r.ID == id {
-				return r.ClaimWeight
+			weights[r.ID] = r.ClaimWeight
+		}
+		for _, id := range []string{lead.ID, rival} {
+			if _, ok := weights[id]; !ok {
+				t.Fatalf("%s is among the leads ranked: %+v", id, ranked)
 			}
 		}
-		t.Fatalf("%s is among the leads ranked: %+v", id, ranked)
-		return 0
+		return weights[lead.ID] / weights[rival]
 	}
-	// standing is how the votes multiply the lead's weight against the
-	// other lead's. The weights themselves fade with time, so the lead is
-	// read against its rival, which fades the same way.
-	standing := func() float64 { return weightOf(lead.ID) / weightOf(rival) }
+	// said is what the board holds of the two leads, for a failure to show.
+	said := func() string {
+		var leadAt, rivalAt int64
+		_ = b.DB().QueryRowContext(ctx, `SELECT created_at FROM signals WHERE id = ?`, lead.ID).Scan(&leadAt)
+		_ = b.DB().QueryRowContext(ctx, `SELECT created_at FROM signals WHERE id = ?`, rival).Scan(&rivalAt)
+		return fmt.Sprintf("lead %s created %d, rival %s created %d, now %d", lead.ID, leadAt, rival, rivalAt, time.Now().Unix())
+	}
 	first := standing()
 	if first <= 1 {
 		t.Fatalf("the test needs a lead stronger than its rival: %v", first)
@@ -95,7 +112,7 @@ func TestALeadThatBeesDoubtRanksLower(t *testing.T) {
 		t.Fatal(err)
 	}
 	if s := standing(); s < first*(1-1e-6) || s > first*(1+1e-6) {
-		t.Fatalf("a confirmed lead keeps its standing: %v before, %v after", first, s)
+		t.Fatalf("a confirmed lead keeps its standing: %v before, %v after. %s", first, s, said())
 	}
 	// One bee doubts it: it ranks lower than it did.
 	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, BeeID: "bee_c", Stance: VoteQuestion, Evidence: []RecordRef{{Kind: RecFact, ID: ids[0]}}}); err != nil {

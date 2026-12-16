@@ -65,13 +65,6 @@ func TestTheQueensQuestionOnAFlagRangeIsTheOneItWas(t *testing.T) {
 	}
 }
 
-func firstLine(s string) string {
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i]
-	}
-	return s
-}
-
 // What counts as a goal reached follows the switch on verification: with it
 // on, the queen is asked to send a bee to check a goal that was reported;
 // with it off no bee is ever sent to check a conclusion, so the question

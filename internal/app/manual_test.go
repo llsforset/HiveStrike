@@ -402,6 +402,8 @@ func TestThePageIsToldNothingOfGoalsOnARangeThatTakesFlags(t *testing.T) {
 	if err := tb.Start(context.Background()); err != nil {
 		t.Fatalf("start testbed: %v", err)
 	}
+	// Closed here: the engine closes the testbed of its own, not this one.
+	t.Cleanup(tb.Close)
 	app, err := Wire(Options{Config: rangeConfig(t, config.TargetTSecBench), Local: true, Scripted: true,
 		Range: newRehearsalTSecBench(tb, 3), TickInterval: time.Hour, CatalogPath: "../../arsenal/no-catalog.yaml", Logf: func(string, ...any) {}})
 	if err != nil {

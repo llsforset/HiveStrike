@@ -2,6 +2,8 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"strings"
 	"time"
 )
@@ -45,8 +47,9 @@ const DefaultDiskMinFreeMB = 1024
 
 // DefaultMaxNotes is how many findings and notes a bee may post in the rooms
 // in one run, unless the YAML says otherwise. A help request, an answer and a
-// rebuttal are not counted.
-const DefaultMaxNotes = 4
+// rebuttal are not counted. It is generous on purpose: the limit is there
+// for a bee that talks instead of working, not for one that finds much.
+const DefaultMaxNotes = 10
 
 // How long a challenge and its bees may work, unless the YAML says otherwise.
 // Each is twice what it was when the numbers were fixed in the code. On the
@@ -55,9 +58,35 @@ const DefaultMaxNotes = 4
 // of its thirty minutes with two bees still at work on what the earlier ones
 // had found.
 const (
-	// DefaultBeeBudgetScale is how many times the base budget of its role a
-	// bee may spend, in turns and in time.
+	// DefaultBeeBudgetScale is how many times the base time of its role a
+	// bee may spend.
 	DefaultBeeBudgetScale = 2
+	// DefaultBeeHistoryRoom is how much history one request of a bee carries
+	// at most, in tokens as the engine estimates them. In the second real
+	// run each blitz bee carried 25,000 to 47,000 tokens of history on its
+	// later requests and input was 99% of what the run spent. A bee's first
+	// request, its system prompt, the board, its mission and the
+	// definitions of its tools, cannot be folded away and was up to 10,750
+	// tokens; the room leaves as much again above it for the last few turns
+	// and the summary. The engine keeps its own copy of the number
+	// (runtime.HistoryRoom); TestTheEnginesRoomIsTheConfigurations holds
+	// the two together. runtime.HistoryRoom says how the number was chosen.
+	DefaultBeeHistoryRoom = 20000
+	// DefaultChallengeTokenCap is how many tokens one challenge may spend in
+	// a run, and DefaultRunTokenCap how many the whole run may spend, before
+	// the engine stops and says so. They are insurance, set wide: the second
+	// real run spent 7,502,184 tokens on its one challenge and solved
+	// nothing, and a bee's first request alone is up to 10,750. Fifty
+	// million is six times that run for one challenge, and three hundred
+	// million is forty times it for a run.
+	DefaultChallengeTokenCap = 50_000_000
+	DefaultRunTokenCap       = 300_000_000
+	// The least a cap can be. Below it a cap would stop a challenge before
+	// its scout had reported: the scout of the second real run spent 162,800
+	// tokens in seventeen requests, and a challenge is given two blitz bees
+	// and a swarm after that.
+	MinChallengeTokenCap = 1_000_000
+	MinRunTokenCap       = 10_000_000
 	// DefaultChallengeBudget is the active time a challenge is given before
 	// the ladder parks it.
 	DefaultChallengeBudget = 60 * time.Minute
@@ -120,8 +149,17 @@ func (c *Config) rangeDefaults() {
 	if c.ChallengeBudget == 0 {
 		c.ChallengeBudget = DefaultChallengeBudget
 	}
+	if c.BeeHistoryRoom == 0 {
+		c.BeeHistoryRoom = DefaultBeeHistoryRoom
+	}
 	if c.PlanTimeout == 0 {
 		c.PlanTimeout = DefaultPlanTimeout
+	}
+	if c.ChallengeTokenCap == 0 {
+		c.ChallengeTokenCap = DefaultChallengeTokenCap
+	}
+	if c.RunTokenCap == 0 {
+		c.RunTokenCap = DefaultRunTokenCap
 	}
 	if c.TSecBench.Hints == "" {
 		c.TSecBench.Hints = HintsLastResort
@@ -148,10 +186,49 @@ func (c *Config) validateRange() error {
 		problems = append(problems, "bee_budget_scale must not be negative: write 0 for the default")
 	}
 	if c.BeeBudgetScale > 0 && c.BeeBudgetScale < 0.01 {
-		problems = append(problems, "bee_budget_scale must be at least 0.01: below it a bee is given one turn and one second")
+		problems = append(problems, "bee_budget_scale must be at least 0.01: below it a bee is given one second")
+	}
+	if c.BeeHistoryRoom < 0 {
+		problems = append(problems, "bee_history_room must not be negative: write 0 for the default")
+	}
+	// A bee's first request is its system prompt, the board, its mission and
+	// the definitions of its tools, up to 10,750 tokens in the second real
+	// run, and none of it can be folded away. A room of 2,000 would be
+	// folded on every turn and never fit.
+	if c.BeeHistoryRoom > 0 && c.BeeHistoryRoom < 2000 {
+		problems = append(problems, "bee_history_room must be at least 2000: a bee's first request is longer than that")
 	}
 	if c.ChallengeBudget < 0 {
 		problems = append(problems, "challenge_budget must not be negative: write 0s for the default")
+	}
+	if c.ChallengeTokenCap < 0 {
+		problems = append(problems, "challenge_token_cap must not be negative: write 0 for the default")
+	}
+	if c.RunTokenCap < 0 {
+		problems = append(problems, "run_token_cap must not be negative: write 0 for the default")
+	}
+	if c.ChallengeTokenCap > 0 && c.ChallengeTokenCap < MinChallengeTokenCap {
+		problems = append(problems, fmt.Sprintf("challenge_token_cap must be at least %d: a scout alone spends 160,000", MinChallengeTokenCap))
+	}
+	if c.RunTokenCap > 0 && c.RunTokenCap < MinRunTokenCap {
+		problems = append(problems, fmt.Sprintf("run_token_cap must be at least %d", MinRunTokenCap))
+	}
+	if c.ChallengeTokenCap > c.RunTokenCap {
+		problems = append(problems, "challenge_token_cap must not be more than run_token_cap: one challenge cannot be allowed more than the run")
+	}
+	// A hint file that is not there would leave a challenge without the
+	// direction the operator meant to give it, and nothing would say so.
+	for id, path := range c.OperatorHints {
+		if strings.TrimSpace(id) == "" {
+			problems = append(problems, "operator_hints names a challenge by an empty id")
+		}
+		if strings.TrimSpace(path) == "" {
+			problems = append(problems, "operator_hints for "+id+" names no file")
+			continue
+		}
+		if _, err := os.Stat(path); err != nil {
+			problems = append(problems, "operator_hints for "+id+": "+path+" cannot be read: "+err.Error())
+		}
 	}
 	// The stages of the ladder are shares of the challenge budget, and the
 	// scout window is three minutes on its own. A budget that does not reach

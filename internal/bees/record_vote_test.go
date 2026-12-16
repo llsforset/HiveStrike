@@ -104,3 +104,33 @@ func TestTheVoteToolFollowsItsSwitch(t *testing.T) {
 		t.Fatalf("with the switch off the bee has no tool to vote with: %q", names(config.Features{}))
 	}
 }
+
+// A bee that writes a vote wrongly is told how to write it. In the second
+// real run a bee named the ids of two artifacts as the evidence of its vote;
+// the tool answered "give the ids of the records on the board it rests on
+// (not ids of records: art_..., art_...)", which says both that the ids are
+// of records and that they are not, and never shows a vote that would be
+// taken. The bee spent a second call on guessing.
+func TestABeeThatWritesAVoteWronglyIsShownHowToWriteIt(t *testing.T) {
+	tool, _, lead, fact := voteTool(t)
+	out := call(t, tool, map[string]any{"record_id": fact, "stance": "question", "evidence": []string{"art_f4807e0b1ac8", "art_63f72887ca8c"}})
+	for _, want := range []string{
+		"art_... is the id of an artifact, not of a record",
+		`"record_id": "` + fact + `"`,
+		`"stance": "question"`,
+		`"evidence": ["` + lead + `"]`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("the refusal does not say %q:\n%s", want, out)
+		}
+	}
+	// The words no longer say that the ids are records and are not.
+	if strings.Contains(out, "not ids of records") {
+		t.Fatalf("the refusal still contradicts itself:\n%s", out)
+	}
+	// What it shows is a vote the tool takes.
+	shown := map[string]any{"record_id": fact, "stance": "question", "evidence": []string{lead}}
+	if got := call(t, tool, shown); !strings.Contains(got, "your vote is recorded") {
+		t.Fatalf("the vote the refusal shows is refused when it is made: %q", got)
+	}
+}

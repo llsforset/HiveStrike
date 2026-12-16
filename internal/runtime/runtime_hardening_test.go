@@ -94,7 +94,7 @@ func TestHistoryStaysIntactWhileContextIsSmall(t *testing.T) {
 	rc := &recordingCompleter{stopAfter: 30, payload: "x"}
 	s := NewSession(SessionConfig{
 		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
-		MaxTurns: 40, RunBudget: 20 * time.Second, Completer: rc, Tools: []Tool{echoTool{}},
+		RunBudget: 20 * time.Second, Completer: rc, Tools: []Tool{echoTool{}},
 	})
 	if _, err := s.Run(context.Background(), "MISSION-MARKER solve it"); err != nil {
 		t.Fatal(err)
@@ -109,7 +109,7 @@ func TestCompactionKeepsMissionAndPairsTools(t *testing.T) {
 	rc := &recordingCompleter{stopAfter: 40, payload: strings.Repeat("data ", 300)}
 	s := NewSession(SessionConfig{
 		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
-		MaxTurns: 50, RunBudget: 20 * time.Second, ContextWindow: 1500, Completer: rc, Tools: []Tool{echoTool{}},
+		RunBudget: 20 * time.Second, ContextWindow: 1500, Completer: rc, Tools: []Tool{echoTool{}},
 	})
 	if _, err := s.Run(context.Background(), "MISSION-MARKER solve it"); err != nil {
 		t.Fatal(err)
@@ -188,7 +188,7 @@ func TestCompactionKeepsFourWholeRounds(t *testing.T) {
 	})
 	s := NewSession(SessionConfig{
 		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
-		MaxTurns: 50, RunBudget: 20 * time.Second, ContextWindow: 16000, Completer: c, Tools: []Tool{echoTool{}},
+		RunBudget: 20 * time.Second, ContextWindow: 16000, Completer: c, Tools: []Tool{echoTool{}},
 	})
 	if _, err := s.Run(context.Background(), "MISSION-MARKER solve it"); err != nil {
 		t.Fatal(err)
@@ -258,7 +258,7 @@ func TestChatterIsNudgedBackToWork(t *testing.T) {
 	})
 	s := NewSession(SessionConfig{
 		ChallengeID: "c01", BeeID: "scout", Tier: "fast", SystemPrompt: "bee",
-		MaxTurns: 8, RunBudget: 5 * time.Second, Completer: c, IsFinalText: looksLikeFinalJSON,
+		RunBudget: 5 * time.Second, Completer: c, IsFinalText: looksLikeFinalJSON,
 	})
 	res, err := s.Run(context.Background(), "go")
 	if err != nil {
@@ -278,7 +278,7 @@ func TestChatterStopsAfterMaxNudges(t *testing.T) {
 	})
 	s := NewSession(SessionConfig{
 		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
-		MaxTurns: 8, RunBudget: 5 * time.Second, Completer: c, IsFinalText: looksLikeFinalJSON,
+		RunBudget: 5 * time.Second, Completer: c, IsFinalText: looksLikeFinalJSON,
 	})
 	res, err := s.Run(context.Background(), "go")
 	if err != nil || res.Nudges != maxNudges || res.TerminatedBy != "completed" {
@@ -286,7 +286,11 @@ func TestChatterStopsAfterMaxNudges(t *testing.T) {
 	}
 }
 
-func TestMaxTurnsStillConcludes(t *testing.T) {
+// A bee that spends its time still hands over a summary: the model is asked
+// for its last word without its tools, and the leads it found reach the board.
+// A bee is bound by its time alone (TestABeeIsBoundByTimeAlone); this is the
+// other half of that change, that the time ending a bee is not a silent one.
+func TestABeeOutOfTimeStillConcludes(t *testing.T) {
 	c := CompleterFunc(func(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
 		for _, m := range req.Messages {
 			if strings.Contains(m.Content, "BUDGET EXHAUSTED") {
@@ -300,11 +304,11 @@ func TestMaxTurnsStillConcludes(t *testing.T) {
 	})
 	s := NewSession(SessionConfig{
 		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
-		MaxTurns: 4, RunBudget: 10 * time.Second, ConcludeBudget: time.Second, Completer: c, Tools: []Tool{echoTool{}},
+		RunBudget: 60 * time.Millisecond, ConcludeBudget: time.Second, Completer: c, Tools: []Tool{echoTool{}},
 	})
 	res, err := s.Run(context.Background(), "go")
-	if err != nil || !res.Concluded || res.TerminatedBy != "max_turns_concluded" || res.Turns != 4 {
-		t.Fatalf("running out of turns must still hand over a summary: %+v err=%v", res, err)
+	if err != nil || !res.Concluded || res.TerminatedBy != "timeout_concluded" || res.Turns < 1 {
+		t.Fatalf("running out of time must still hand over a summary: %+v err=%v", res, err)
 	}
 }
 
@@ -453,7 +457,7 @@ func TestStreamThatBreaksAfterItStartedIsSentAgain(t *testing.T) {
 	router := llm.NewRouter([]config.ModelProfile{{ID: "m", Tier: "fast", Model: "x", BaseURL: srv.URL}}, nil)
 	s := NewSession(SessionConfig{
 		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
-		MaxTurns: 10, RunBudget: 20 * time.Second, Completer: router, Tools: []Tool{echoTool{}},
+		RunBudget: 20 * time.Second, Completer: router, Tools: []Tool{echoTool{}},
 		IsFinalText: looksLikeFinalJSON,
 	})
 	res, err := s.Run(context.Background(), "solve it")
@@ -479,7 +483,7 @@ func TestRefusalToServeIsNotSentAgain(t *testing.T) {
 		calls.Add(1)
 		return nil, fmt.Errorf("%w: quota", llm.ErrExhausted)
 	})
-	s := NewSession(SessionConfig{ChallengeID: "c01", BeeID: "b", Tier: "fast", MaxTurns: 10, RunBudget: 5 * time.Second, Completer: c})
+	s := NewSession(SessionConfig{ChallengeID: "c01", BeeID: "b", Tier: "fast", RunBudget: 5 * time.Second, Completer: c})
 	if _, err := s.Run(context.Background(), "solve it"); !errors.Is(err, llm.ErrExhausted) {
 		t.Fatalf("the error must reach the bee as it is: %v", err)
 	}
@@ -506,7 +510,7 @@ func TestTruncatedAnswerIsNotExecuted(t *testing.T) {
 	})
 	s := NewSession(SessionConfig{
 		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
-		MaxTurns: 10, RunBudget: 5 * time.Second, Completer: c,
+		RunBudget: 5 * time.Second, Completer: c,
 		Tools: []Tool{countingTool{echoTool{}, &runs}}, IsFinalText: looksLikeFinalJSON,
 	})
 	res, err := s.Run(context.Background(), "solve it")
@@ -532,7 +536,7 @@ func TestTruncatedAnswerIsNotExecuted(t *testing.T) {
 
 	// Without a tool call the notice goes to the model as a user message.
 	s = NewSession(SessionConfig{ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
-		MaxTurns: 10, RunBudget: 5 * time.Second, Completer: CompleterFunc(func(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
+		RunBudget: 5 * time.Second, Completer: CompleterFunc(func(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
 			if len(req.Messages) > 3 {
 				return &llm.CompletionResponse{Content: `{"done":true}`, FinishReason: "stop"}, nil
 			}
@@ -608,7 +612,7 @@ func TestACutOffToolCallIsNotSentBackToTheGateway(t *testing.T) {
 	router := llm.NewRouter([]config.ModelProfile{{ID: "m", Tier: "fast", Model: "x", BaseURL: srv.URL}}, nil)
 	s := NewSession(SessionConfig{
 		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
-		MaxTurns: 10, RunBudget: 20 * time.Second, Completer: router, Tools: []Tool{echoTool{}},
+		RunBudget: 20 * time.Second, Completer: router, Tools: []Tool{echoTool{}},
 		IsFinalText: looksLikeFinalJSON,
 	})
 	res, err := s.Run(context.Background(), "solve it")
@@ -664,5 +668,42 @@ func TestTranscriptIsWrittenIntoItsOwnDirectory(t *testing.T) {
 	var first llm.Message
 	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil || first.Role != "system" {
 		t.Fatalf("each line is a message: %v %+v", err, first)
+	}
+}
+
+// A bee is bound by time alone. It used to be stopped by its number of turns,
+// while it was still in the middle of what it had found: in a real run every
+// bee of a challenge ended on its turns, none on its time, and none had
+// reached the step the challenge was about. A bee that keeps working now runs
+// until its time is spent, and the reason it ended never names its turns.
+func TestABeeIsBoundByTimeAlone(t *testing.T) {
+	c := CompleterFunc(func(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
+		for _, m := range req.Messages {
+			if strings.Contains(m.Content, "BUDGET EXHAUSTED") {
+				return &llm.CompletionResponse{Content: `{"facts":[]}`}, nil
+			}
+		}
+		// A turn that takes a little time, so that the budget is spent by
+		// the clock and not at once.
+		time.Sleep(20 * time.Millisecond)
+		return &llm.CompletionResponse{ToolCalls: []llm.ToolCall{{ID: "x", Name: "echo_tool", Arguments: `{"text":"p"}`}}}, nil
+	})
+	s := NewSession(SessionConfig{
+		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
+		// Two turns, as the smallest budget a bee could be sent with.
+		RunBudget: 700 * time.Millisecond, ConcludeBudget: time.Second, Completer: c, Tools: []Tool{echoTool{}},
+	})
+	res, err := s.Run(context.Background(), "go")
+	if err != nil || !res.Concluded {
+		t.Fatalf("a bee that spent its time must hand over a summary: %+v err=%v", res, err)
+	}
+	if strings.Contains(res.TerminatedBy, "turns") {
+		t.Fatalf("a bee is bound by time alone, and ended on %q after %d turns", res.TerminatedBy, res.Turns)
+	}
+	if !res.TimedOut || res.TerminatedBy != "timeout_concluded" {
+		t.Fatalf("a bee that spent its time ends on its time, got %+v", res)
+	}
+	if res.Turns <= 2 {
+		t.Fatalf("the bee was stopped by its number of turns: %d turns", res.Turns)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/llsforset/HiveStrike/internal/board"
 	"github.com/llsforset/HiveStrike/internal/llm"
@@ -79,7 +80,15 @@ func (t *recordVoteTool) Execute(ctx context.Context, argsJSON string) (string, 
 		return "", err
 	}
 	if refused != "" {
-		if len(unknown) > 0 {
+		if len(evidence) == 0 {
+			// Nothing that can be used as evidence was named. The bee is
+			// shown a vote the tool takes, on the records of this challenge:
+			// it read the evidence in an artifact, and the records that rest
+			// on it are what another bee can look up. In the second real run
+			// a bee named two artifacts as evidence, was told only that they
+			// were "not ids of records", and spent a second call on guessing.
+			refused += ". " + t.shownVote(record[0].ID, stance)
+		} else if len(unknown) > 0 {
 			refused += " (not ids of records: " + strings.Join(unknown, ", ") + ")"
 		}
 		return refused + ". Nothing was recorded.", nil
@@ -88,6 +97,52 @@ func (t *recordVoteTool) Execute(ctx context.Context, argsJSON string) (string, 
 		t.logf("[bee] %s voted %s on %s", t.beeID, stance, record[0].ID)
 	}
 	return fmt.Sprintf("your vote is recorded: you %s %s. Every bee reads it on the board.", stanceWord(stance), record[0].ID), nil
+}
+
+// shownVote answers the words that tell a bee which ids are evidence and how a
+// vote is written, with a vote the tool takes: the record voted on, the stance
+// the bee gave, and as the evidence a record of this challenge that rests on
+// what the bee saw. It is written for the ids a bee read in an output: an
+// artifact (art_...) is not a record of the board; the fact or the lead that
+// rests on it is.
+func (t *recordVoteTool) shownVote(recordID, stance string) string {
+	if stance != board.VoteConfirm && stance != board.VoteQuestion {
+		stance = board.VoteQuestion
+	}
+	shown := `{"record_id": "` + recordID + `", "stance": "` + stance + `", "evidence": ["<a fact_..., sig_..., dead_... or msg_... of this challenge>"]}`
+	where := "on the board of this challenge (board_read lists them)"
+	if example := t.evidenceExample(recordID); example != "" {
+		shown = `{"record_id": "` + recordID + `", "stance": "` + stance + `", "evidence": ["` + example + `"]}`
+		where = "for example the fact or the lead " + example + ", which is on the board of this challenge"
+	}
+	return "A record is a fact (fact_...), a lead (sig_...), a dead end (dead_...) or a message (msg_...); art_... is the id of an artifact, not of a record. " +
+		"Name the fact or the lead that rests on what you saw, " + where + ". A vote as the tool takes it: " + string(shown)
+}
+
+// evidenceExample answers a record of this challenge that can stand as the
+// evidence of a vote on recordID: a record the board says recordID rests on,
+// else the first lead of the challenge. Empty when there is none, and the bee
+// is then told where the records are listed.
+func (t *recordVoteTool) evidenceExample(recordID string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if links, err := t.board.ListLinks(ctx, t.challenge); err == nil {
+		for _, l := range links {
+			if l.SrcID == recordID && l.DstID != "" {
+				return l.DstID
+			}
+		}
+	}
+	leads, err := t.board.ActiveSignals(ctx, t.challenge, time.Now(), 0)
+	if err != nil {
+		return ""
+	}
+	for _, s := range leads {
+		if s.ID != recordID {
+			return s.ID
+		}
+	}
+	return ""
 }
 
 // evidenceIDs lists the ids of the records named as evidence, for a refusal.

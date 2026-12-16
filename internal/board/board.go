@@ -477,10 +477,20 @@ func (b *Board) RecordDeadEnd(ctx context.Context, d DeadEnd) (string, error) {
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(challenge_id, fingerprint) DO UPDATE SET reason=excluded.reason, created_at=excluded.created_at`,
 		d.ID, d.ChallengeID, strings.ToLower(strings.TrimSpace(d.Fingerprint)), d.Reason, d.CreatorBee, ts.Unix())
-	if err == nil {
-		b.bumpVersion(ctx, d.ChallengeID)
+	if err != nil {
+		return d.ID, err
 	}
-	return d.ID, err
+	// A dead end recorded again under the same name is the row that was
+	// already there. Its id is the one answered: the id made for the row
+	// that was never written belongs to nothing, and a link that named it
+	// pointed at nothing.
+	var id string
+	if err := b.db.QueryRowContext(ctx, `SELECT id FROM dead_ends WHERE challenge_id = ? AND fingerprint = ?`,
+		d.ChallengeID, strings.ToLower(strings.TrimSpace(d.Fingerprint))).Scan(&id); err == nil && id != "" {
+		d.ID = id
+	}
+	b.bumpVersion(ctx, d.ChallengeID)
+	return d.ID, nil
 }
 
 func (b *Board) ListDeadEnds(ctx context.Context, challengeID string) ([]DeadEnd, error) {
@@ -533,27 +543,46 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		sb.WriteString("\n")
 	}
 
-	sb.WriteString("### CONFIRMED FACTS (Title / Summary / EvidenceID)\n")
-	fRows, err := b.db.QueryContext(ctx, `SELECT id, kind, title, summary, evidence_artifact_id FROM facts WHERE challenge_id = ? ORDER BY created_at ASC LIMIT 80`, challengeID)
+	// The facts are listed with how each stands with the swarm: whether another
+	// bee checked it and what the check found. A refuted conclusion is no basis
+	// for the next step, and the bees read that here.
+	facts, err := b.factsOfView(ctx, challengeID)
 	if err != nil {
 		return "", err
 	}
-	for fRows.Next() {
-		var id, kind, title, summary, art string
-		if err := fRows.Scan(&id, &kind, &title, &summary, &art); err != nil {
-			_ = fRows.Close()
-			return "", err
-		}
-		fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s)\n", id, kind, title, summary, art)
-	}
-	if err := fRows.Err(); err != nil {
-		_ = fRows.Close()
+	states, err := b.ChecksOf(ctx, challengeID, factIDsOf(facts))
+	if err != nil {
 		return "", err
 	}
-	_ = fRows.Close()
+	sb.WriteString("### FACTS (Title / Summary / EvidenceID / how it stands: unchecked means no other bee checked it)\n")
+	for _, f := range facts {
+		mark := "unchecked"
+		switch states[f.ID] {
+		case CheckHoldsState:
+			mark = "confirmed"
+		case CheckRefutedState:
+			mark = "refuted (do not build on it)"
+		case CheckUnknownState:
+			mark = "checked, finding unclear"
+		}
+		fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s) [%s]\n", f.ID, f.Kind, f.Title, f.Summary, f.EvidenceArtifactID, mark)
+	}
+	if len(facts) == 0 {
+		sb.WriteString("(none)\n")
+	}
 
 	sb.WriteString("\n### HOT SIGNALS (Pheromone Ranked)\n")
 	sigs, err := b.ActiveSignals(ctx, challengeID, now, 0.05)
+	if err != nil {
+		return "", err
+	}
+	// The leads that grew out of a conclusion another bee refuted are marked:
+	// they are no direction for a bee.
+	leadIDs := make([]string, len(sigs))
+	for i, s := range sigs {
+		leadIDs[i] = s.ID
+	}
+	undermined, err := b.LeadsRestingOnRefuted(ctx, challengeID, leadIDs)
 	if err != nil {
 		return "", err
 	}
@@ -567,6 +596,9 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 			fmt.Fprintf(&sb, "- [%s][w=%.2f][bounty] %s takes a %s bee payload=%s\n", s.ID, s.EffectiveWeight, s.Title, bountyRoleName(s.PayloadJSON), s.PayloadJSON)
 		} else {
 			fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, s.Title, s.PayloadJSON)
+		}
+		if undermined[s.ID] {
+			sb.WriteString("  [rests on a refuted conclusion: no basis for work]\n")
 		}
 		sb.WriteString(b.triesLine(ctx, s.ID))
 		sb.WriteString(b.votesLine(ctx, challengeID, signalRef(s.ID)))
@@ -851,6 +883,25 @@ func (b *Board) BeeTokenTotal(ctx context.Context, beeID string) (int64, error) 
 	var n int64
 	err := b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger WHERE bee_id = ?`, beeID).Scan(&n)
 	return n, err
+}
+
+// Carried is what the requests of one bee were made of.
+type Carried struct {
+	// Requests is how many times the bee asked its model.
+	Requests int64 `json:"requests"`
+	// Input is what the requests carried in all, tokens of history and prompt.
+	Input int64 `json:"input"`
+	// Largest is what the biggest of the requests carried.
+	Largest int64 `json:"largest"`
+}
+
+// BeeCarried counts the requests of one bee, what they carried in all and in
+// the largest of them. Almost all of what a bee asks for is the history its
+// requests carry back, so this is where its tokens go.
+func (b *Board) BeeCarried(ctx context.Context, beeID string) (Carried, error) {
+	var c Carried
+	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(MAX(prompt_tokens), 0) FROM token_ledger WHERE bee_id = ?`, beeID).Scan(&c.Requests, &c.Input, &c.Largest)
+	return c, err
 }
 
 // RecordGuardEvent stores one refusal by the command or network fence so a run

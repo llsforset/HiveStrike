@@ -6,10 +6,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/llsforset/HiveStrike/internal/board"
 	"github.com/llsforset/HiveStrike/internal/runtime"
 )
+
+// view is a bee as the runner shows one to the observer when it is not at a
+// challenge the observer knows of, for the rules about repeats.
+func view(trace []runtime.TraceEvent) BeeView { return BeeView{Ran: time.Minute, Trace: trace} }
 
 func openBoard(t *testing.T) *board.Board {
 	t.Helper()
@@ -40,18 +45,18 @@ func TestALoopingBeeIsSteeredAskedForAndStopped(t *testing.T) {
 	obs := New(nil, b)
 	trace := sameCall(4)
 
-	d := obs.Inspect(ctx, "c01", "blitz-1", trace)
+	d := obs.Inspect(ctx, "c01", "blitz-1", view(trace))
 	if d.Action != "steer" {
 		t.Fatalf("the first strike must steer, got %+v", d)
 	}
-	d = obs.Inspect(ctx, "c01", "blitz-1", trace)
+	d = obs.Inspect(ctx, "c01", "blitz-1", view(trace))
 	if d.Action != "ask" || !strings.Contains(d.Guidance, "help request was posted") {
 		t.Fatalf("the second strike must ask the room, got %+v", d)
 	}
 	if dead, _ := b.ListDeadEnds(ctx, "c01"); len(dead) != 0 {
 		t.Fatalf("nothing is on the board before the bee is stopped: %+v", dead)
 	}
-	d = obs.Inspect(ctx, "c01", "blitz-1", trace)
+	d = obs.Inspect(ctx, "c01", "blitz-1", view(trace))
 	if d.Action != "kill" {
 		t.Fatalf("the third strike must stop the bee, got %+v", d)
 	}
@@ -70,14 +75,14 @@ func TestALoopingBeeIsSteeredAskedForAndStopped(t *testing.T) {
 func TestAStoppedStrikeDoesNotCountAgainstTheBee(t *testing.T) {
 	obs := New(nil, openBoard(t))
 	trace := sameCall(4)
-	if d := obs.Inspect(context.Background(), "c01", "b", trace); d.Action != "steer" {
+	if d := obs.Inspect(context.Background(), "c01", "b", view(trace)); d.Action != "steer" {
 		t.Fatalf("the first strike must steer, got %+v", d)
 	}
 	// The model said the bee is fine: its strike is forgotten.
-	if d := obs.Inspect(context.Background(), "c01", "b", []runtime.TraceEvent{}); d.Action != "ok" {
+	if d := obs.Inspect(context.Background(), "c01", "b", view([]runtime.TraceEvent{})); d.Action != "ok" {
 		t.Fatalf("a bee that is not looping is left alone, got %+v", d)
 	}
-	if d := obs.Inspect(context.Background(), "c01", "b", trace); d.Action != "steer" {
+	if d := obs.Inspect(context.Background(), "c01", "b", view(trace)); d.Action != "steer" {
 		t.Fatalf("a loop seen later is a first strike again, got %+v", d)
 	}
 }
@@ -96,7 +101,7 @@ func TestPagingThroughAFileIsNotALoop(t *testing.T) {
 		})
 	}
 	for i := 0; i < 3; i++ {
-		if d := obs.Inspect(ctx, "c01", "neuro_sym_a", trace); d.Action != "ok" {
+		if d := obs.Inspect(ctx, "c01", "neuro_sym_a", view(trace)); d.Action != "ok" {
 			t.Fatalf("paging read_file must stay ok, got %+v", d)
 		}
 	}
@@ -118,10 +123,10 @@ func TestShortManualEnumerationIsAllowedLongOneIsStopped(t *testing.T) {
 		}
 		return trace
 	}
-	if d := obs.Inspect(ctx, "c01", "blitz-1", build(4)); d.Action != "ok" {
+	if d := obs.Inspect(ctx, "c01", "blitz-1", view(build(4))); d.Action != "ok" {
 		t.Fatalf("four varied probes are not a loop, got %+v", d)
 	}
-	d := obs.Inspect(ctx, "c01", "blitz-1", build(6))
+	d := obs.Inspect(ctx, "c01", "blitz-1", view(build(6)))
 	if d.Action != "steer" || !strings.Contains(d.Reason, "manual enumeration") {
 		t.Fatalf("six varied probes should steer, got %+v", d)
 	}

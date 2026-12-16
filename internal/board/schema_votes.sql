@@ -27,6 +27,20 @@ CREATE TABLE IF NOT EXISTS rebuttals (
     challenge_id TEXT NOT NULL
 );
 
+-- A ruling is the queen's word on a message of a room: a dispute nobody
+-- settled, a conclusion a bee doubted. One row per message: the queen rules
+-- on a message once, whatever it has to say later. line_id is the queen's
+-- line in the room that says it, so that the bees read the ruling where the
+-- message stands.
+CREATE TABLE IF NOT EXISTS rulings (
+    message_id TEXT PRIMARY KEY,
+    challenge_id TEXT NOT NULL,
+    line_id TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rulings_chal ON rulings(challenge_id);
+
 -- The difficulty of a challenge is lowered for a solve that came fast once.
 -- The solved challenge and its short time stay the same on every tick of the
 -- queen, so the board keeps that the correction was made.

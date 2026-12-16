@@ -3,7 +3,7 @@
 window.makeDetailPages = function (k) {
   "use strict";
   const { state, $, el, svgEl, num, clock, howLong, flat, command, getJSON, postJSON, go, schedule, paint, toast,
-    ROLE, TIER, STATUS, DIFF, TRACK, FACT_KIND, SIG_KIND, NODE, EDGE, MSG_KIND, OUTCOME, HELP, graphPage } = k;
+    ROLE, TIER, STATUS, DIFF, TRACK, FACT_KIND, SIG_KIND, NODE, EDGE, MSG_KIND, OUTCOME, HELP, LOOK, graphPage } = k;
 
   const TABS = [["graph", "线索图"], ["bees", "工蜂"], ["records", "记录"], ["room", "讨论室"], ["plan", "计划"]];
 
@@ -190,7 +190,13 @@ window.makeDetailPages = function (k) {
       row.appendChild(el("span", "role", ROLE[b.role] || b.role || "工蜂"));
       row.appendChild(el("span", "tier", TIER[b.tier] || b.tier));
       row.appendChild(el("span", "state", b.ended_at ? (OUTCOME[b.outcome] || b.outcome || "结束") : "在工作"));
-      row.appendChild(el("span", "aim", b.mission || "—"));
+      // 任务下面的一行小字：观察器最后一次看到这只蜂在做什么、那是它跑了多久的时候。
+      // 不点开这只蜂也看得到谁在干活、谁跑偏了。没被看过的蜂没有这一行。
+      const aim = el("span", "aim");
+      aim.appendChild(el("span", "aim-text", b.mission || "—"));
+      const seen = lastSeen(b);
+      if (seen) aim.appendChild(el("span", "bee-seen" + (seen.off ? " off" : ""), "观察器最后看到（" + seen.ran + "）：" + seen.working));
+      row.appendChild(aim);
       row.appendChild(el("span", "tok", num(b.tokens)));
       // 展开这一只：它读到了什么、认领了什么、每一次工具调用。
       row.addEventListener("click", () => toggleBee(row, b, d, redraw));
@@ -205,6 +211,37 @@ window.makeDetailPages = function (k) {
     openBee = openBee === b.id ? null : b.id;
     redraw();
   }
+  // 观察器最后一次看到这只蜂在做什么：取最近一次说出了它在做什么的查看。
+  // 观察器在那之后（或同时）纠偏或停下了它，而此后没有再放着不管，这一行就是提醒色。
+  function lastSeen(b) {
+    const looks = b.looks || [];
+    let off = false;
+    for (let i = looks.length - 1; i >= 0; i--) {
+      const look = looks[i];
+      if (look.action === "ok") off = false;
+      if (look.action === "steer" || look.action === "kill" || look.action === "ask") off = true;
+      if (look.working) return { ran: look.ran || "—", working: look.working, off: off };
+    }
+    return null;
+  }
+  // 观察器对一只蜂的查看：什么时候看的、看了它当时在做什么、观察器做了什么。
+  // 蜂当时在做什么是模型写的字，只经 textContent 放进来。一只蜂没被看过时，这一节不画。
+  function lookList(b) {
+    const looks = b.looks || [];
+    if (!looks.length) return el("div");
+    const wrap = el("div", "looks");
+    wrap.appendChild(el("h3", "section-title", "观察器的查看"));
+    // 最近的一次在最上面：先看到观察器最后见它在做什么。
+    for (const look of looks.slice().reverse()) {
+      const step = el("div", "step" + (look.action === "kill" ? " refused" : look.action === "steer" || look.action === "ask" ? " failed" : ""));
+      step.appendChild(el("p", "step-note" + (look.action === "kill" ? " refused-note" : look.action === "steer" || look.action === "ask" ? "" : ""),
+        clock(look.at) + " · 蜂跑了 " + (look.ran || "—") + " · " + (look.by === "model" ? "模型" : "规则") + " · " + (LOOK[look.action] || look.action)));
+      if (look.working) step.appendChild(el("div", "step-head", "蜂当时在做：" + look.working));
+      if (look.reason) step.appendChild(el("div", "step-result", "→ " + flat(look.reason, 600)));
+      wrap.appendChild(step);
+    }
+    return wrap;
+  }
   function beeBox(row, b, d) {
     const box = el("div", "bee-open card-pad");
     const facts = el("div", "kv-wrap");
@@ -217,6 +254,7 @@ window.makeDetailPages = function (k) {
     if (b.started_at) row2("出发 / 结束", clock(b.started_at) + (b.ended_at ? " → " + clock(b.ended_at) + "（" + howLong(b.ended_at - b.started_at) + "）" : " → 还在工作"));
     facts.appendChild(dl);
     box.appendChild(facts);
+    box.appendChild(lookList(b));
     box.appendChild(el("h3", "section-title", "工具调用"));
     if (!b.calls || !b.calls.length) box.appendChild(el("p", "muted", "这只蜂没有留下工具调用。"));
     for (const call of b.calls || []) {
@@ -263,7 +301,9 @@ window.makeDetailPages = function (k) {
       // 这里再查一次页面自己的词表；查不到的只说是悬赏。
       if (kind === "signal" && r.kind === "bounty") words.appendChild(bountyLine(r.takes));
       if (kind === "signal" && r.votes) words.appendChild(votesLine(r.votes));
-      // 蜂的投票：几只质疑、几只确认。引擎只送来数量；没人投票的线索不写这一行。
+      // 讨论室里靠在这条记录上的话：谁说的、说了什么。蜂写的字只经 textContent 放进来。
+      const said = saidUnder(d, kind, r.id);
+      if (said) words.appendChild(said);
       row.appendChild(words);
       const side = el("div", "r-side");
       if (kind === "signal" && r.held_by) side.appendChild(el("span", "holder", "由 " + ROLE[r.held_by.split("_")[1]] + " 持有"));
@@ -275,6 +315,23 @@ window.makeDetailPages = function (k) {
     }
     card.appendChild(box);
     root.appendChild(card);
+  }
+
+  // 讨论室里靠在某条记录（事实、线索、死路）上的话，一条一行：谁说的、说了什么。
+  // 没有时不画这一块。最多列出几条，免得一条被议论得多的记录占满整页。
+  const MOST_SAID = 6;
+  function saidUnder(d, kind, id) {
+    if (!d || !d.room) return null;
+    const lines = d.room.filter((m) => (m.based_on || []).some((r) => r.kind === kind && r.id === id));
+    if (!lines.length) return null;
+    const box = el("div", "r-said");
+    for (const m of lines.slice(-MOST_SAID)) {
+      const line = el("div", "r-said-line");
+      line.appendChild(el("span", "r-said-who", m.author === "queen" ? "蜂后" : m.author === "operator" ? "运营者" : (ROLE[m.role] || m.author)));
+      line.appendChild(el("span", "r-said-body", m.body));
+      box.appendChild(line);
+    }
+    return box;
   }
 
   // 一条悬赏写明它要的角色。引擎只送来蜂群里有的角色名；没有的话只说是悬赏。
@@ -325,9 +382,7 @@ window.makeDetailPages = function (k) {
     const card = el("div", "card");
     card.appendChild(el("div", "card-title", "这道题的讨论室", "只有阶段性发现和求助才发到这里"));
     if (!d.room.length) card.appendChild(el("p", "muted card-pad", "还没有工蜂在这里说过话。"));
-    const msgs = el("div", "msgs");
-    for (const m of d.room) msgs.appendChild(message(m, d));
-    card.appendChild(msgs);
+    card.appendChild(roomThread(d));
     // 操作者可以在这里说话。
     const comp = el("div", "composer");
     const box = el("textarea");
@@ -360,9 +415,11 @@ window.makeDetailPages = function (k) {
     root.appendChild(card);
   }
 
-  // 一条消息。
+  // 一条消息。data-msg 是它在引擎里的编号：只用来把一条回复放到它回答的消息下面，
+  // 不显示在页面上。
   function message(m, d) {
     const row = el("div", "msg");
+    row.setAttribute("data-msg", m.id);
     const av = el("div", "msg-av" + (m.author === "queen" ? " queen-av" : ""), m.author === "queen" ? "" : (ROLE[m.author.split("_")[1]] ? m.author.split("_")[1].slice(0, 2) : (m.author || "?").slice(0, 2)));
     if (m.author === "queen") av.textContent = "后";
     row.appendChild(av);
@@ -374,7 +431,8 @@ window.makeDetailPages = function (k) {
     const asked = m.kind === "help" && /^BEE REQUEST \(([^)]*)\):/.exec(m.body || "");
     const kind = el("span", "msg-kind " + m.kind, asked ? "求蜂 · " + (ROLE[asked[1]] || asked[1] || "?") : (MSG_KIND[m.kind] || m.kind));
     line.appendChild(kind);
-    if (m.reply_to) line.appendChild(el("span", null, "回复 " + m.reply_to));
+    // 一条回复写明它回答的是哪一句：被回复消息的开头几个字，而不是引擎里的编号。
+    if (m.reply_to) line.appendChild(el("span", "msg-of", "回复：" + wordsOf(m.reply_to, d)));
     line.appendChild(el("span", null, clock(m.at)));
     body.appendChild(line);
     body.appendChild(el("div", "msg-body", m.body));
@@ -390,12 +448,64 @@ window.makeDetailPages = function (k) {
     return row;
   }
 
+  // 讨论室按对话来排：一条回复放在它回答的那条消息下面，回复的回复再放在下面，
+  // 不论几层。回答了别人的消息不留在顶层；它回答的消息不在这个房间里时（不在这一页
+  // 送来的消息里），它留在顶层，一条话也不丢。
+  function roomThread(d) {
+    const msgs = el("div", "msgs");
+    const byID = {};
+    for (const m of d.room) byID[m.id] = m;
+    // answered 是回答了房间里某条消息的消息；它们不站在顶层。
+    const answered = {};
+    for (const m of d.room) if (m.reply_to && m.reply_to !== m.id && byID[m.reply_to]) answered[m.id] = true;
+    // 顶层消息的下面挂上回答它的消息；along 记下走过的消息，数据有环时也不会绕个没完。
+    const hang = (row, of) => {
+      const along = alongOf(of);
+      const children = el("div", "msg-children");
+      for (const m of d.room) {
+        if (m.reply_to === of.id && !along[m.id]) {
+          const child = message(m, d);
+          hang(child, m);
+          children.appendChild(child);
+        }
+      }
+      if (children.children.length) row.appendChild(children);
+    };
+    // 每条消息往上到顶的路径，用来不走回头路。
+    const pathOf = {};
+    const alongOf = (m) => {
+      if (pathOf[m.id]) return pathOf[m.id];
+      const along = {};
+      for (let at = m, n = 0; at && n <= d.room.length; at = (at.reply_to ? byID[at.reply_to] : null), n++) along[at.id] = true;
+      pathOf[m.id] = along;
+      return along;
+    };
+    for (const m of d.room) {
+      if (answered[m.id]) continue;
+      const row = message(m, d);
+      hang(row, m);
+      msgs.appendChild(row);
+    }
+    return msgs;
+  }
+
+  // 一条回复回答的那句话的开头几个字。被回复的消息不在这一页里时，只说它回答了一条
+  // 早先的话；引擎里的编号不显示。
+  function wordsOf(id, d) {
+    const of = (d && d.room) ? d.room.find((m) => m.id === id) : null;
+    if (!of) return "一条早先的话";
+    const words = String(of.body == null ? "" : of.body).replace(/\s+/g, " ").trim();
+    return "「" + (words.length > 40 ? words.slice(0, 39) + "…" : words) + "」";
+  }
+
   // ------------------------------------------------------------ 标签：计划
   function tabPlan(root, d) {
     if (!d.plan) { root.appendChild(el("div", "empty", "蜂后还没有为这道题定过计划", "侦察和突击阶段只派一只蜂，不定计划。")); return; }
     const p = d.plan;
     const card = el("div", "card");
-    card.appendChild(el("div", "card-title", "蜂后的分工", clock(p.at) + " · " + (p.source === "model" ? "模型制定" : "规则制定")));
+    // 一份计划有三种来源：模型定的、模型没应答时按规则定的、开过会再定的。
+    const MADE = { model: "模型制定", rule: "规则制定", council: "开会制定" };
+    card.appendChild(el("div", "card-title", "蜂后的分工", clock(p.at) + " · " + (MADE[p.source] || "规则制定")));
     const box = el("div", "plan");
     box.appendChild(el("div", "why", p.rationale || "—"));
     const rows = el("div", "plan-rows");

@@ -1378,17 +1378,33 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		sb.WriteString("\n")
 	}
 
-	sb.WriteString("### CONFIRMED FACTS (Title / Summary / EvidenceID)\n")
-	fRows, err := b.db.QueryContext(ctx, `SELECT id, kind, title, summary, evidence_artifact_id FROM facts WHERE challenge_id = ? ORDER BY created_at ASC LIMIT 80`, challengeID)
+	// The facts are listed with how each stands with the swarm: whether another
+	// bee checked it and what the check found. A refuted conclusion is no basis
+	// for the next step, and the bees read that here.
+	facts, err := b.factsOfView(ctx, challengeID)
 	if err != nil {
 		return "", err
 	}
-	for fRows.Next() {
-		var id, kind, title, summary, art string
-		_ = fRows.Scan(&id, &kind, &title, &summary, &art)
-		fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s)\n", id, kind, title, summary, art)
+	states, err := b.ChecksOf(ctx, challengeID, factIDsOf(facts))
+	if err != nil {
+		return "", err
 	}
-	_ = fRows.Close()
+	sb.WriteString("### FACTS (Title / Summary / EvidenceID / how it stands: unchecked means no other bee checked it)\n")
+	for _, f := range facts {
+		mark := "unchecked"
+		switch states[f.ID] {
+		case CheckHoldsState:
+			mark = "confirmed"
+		case CheckRefutedState:
+			mark = "refuted (do not build on it)"
+		case CheckUnknownState:
+			mark = "checked, finding unclear"
+		}
+		fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s) [%s]\n", f.ID, f.Kind, f.Title, f.Summary, f.EvidenceArtifactID, mark)
+	}
+	if len(facts) == 0 {
+		sb.WriteString("(none)\n")
+	}
 
 	sb.WriteString("\n### HOT SIGNALS (Pheromone Ranked)\n")
 	sigs, err := b.ActiveSignals(ctx, challengeID, now, 0.05)

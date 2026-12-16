@@ -294,11 +294,11 @@ func TestAStartingEngineEndsTheChildrenOfAnEarlierRun(t *testing.T) {
 		}
 	})
 	cfg := testConfig(t)
-	var lines []string
+	lines := newLogLines()
 	app, err := Wire(Options{
 		Config: cfg, Local: true, Scripted: true, ProcRoot: proc,
 		CatalogPath: "../../arsenal/catalog.yaml",
-		Logf:        func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) },
+		Logf:        lines.logf,
 	})
 	if err != nil {
 		t.Fatalf("wire: %v", err)
@@ -310,14 +310,8 @@ func TestAStartingEngineEndsTheChildrenOfAnEarlierRun(t *testing.T) {
 		t.Fatalf("the child of the earlier run is still running after the engine started")
 	}
 	// The log says what was ended.
-	var said bool
-	for _, l := range lines {
-		if strings.Contains(l, "ended 1 processes left by an earlier run") {
-			said = true
-		}
-	}
-	if !said {
-		t.Fatalf("the log says that a process was ended, got %q", lines)
+	if !lines.has("ended 1 processes left by an earlier run") {
+		t.Fatalf("the log says that a process was ended, got:\n%s", lines.text())
 	}
 }
 
@@ -327,24 +321,19 @@ func TestAStartingEngineEndsTheChildrenOfAnEarlierRun(t *testing.T) {
 // would take in the engine's own processes, so that no command could start.
 func TestTheLimitsOfACommandAreWrittenAndTheCountOfProcessesOnlyWhereTheBeesHaveTheirOwnUser(t *testing.T) {
 	cfg := testConfig(t)
-	var lines []string
+	lines := newLogLines()
 	app, err := Wire(Options{
 		Config: cfg, Local: true, Scripted: true,
 		CatalogPath: "../../arsenal/catalog.yaml",
-		Logf:        func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) },
+		Logf:        lines.logf,
 	})
 	if err != nil {
 		t.Fatalf("wire: %v", err)
 	}
 	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
-	var said string
-	for _, l := range lines {
-		if strings.Contains(l, "a command of the bees may take") {
-			said = l
-		}
-	}
+	said := lines.last("a command of the bees may take")
 	if said == "" {
-		t.Fatalf("the log says what a command may take, got %q", lines)
+		t.Fatalf("the log says what a command may take, got:\n%s", lines.text())
 	}
 	limits := runtime.CommandLimits()
 	if limits.MemoryKB != 4096<<10 || limits.FileKB != 512<<10 || limits.CPUSec != 7200 {

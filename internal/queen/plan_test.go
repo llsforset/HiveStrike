@@ -664,6 +664,211 @@ func TestAModelPlanIsToldOfUncheckedConclusions(t *testing.T) {
 	}
 }
 
+// The queen reads of every fact how it stands with the swarm, and a conclusion
+// another bee refuted is put to it on its own: it is no basis for the next
+// step, and the work that rests on it has to be divided again.
+func TestTheQueenIsToldOfARefutedConclusion(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	sp := &capturingSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 3})
+	planner := NewModelPlanner(&planModel{text: `{"rationale":"one way","roles":[{"role":"exploit","count":1,"goal":"prove the injection"}]}`})
+	q.SetPlanner(planner)
+	q.SetVerification(true)
+	art, err := b.AddArtifact(ctx, board.Artifact{ChallengeID: "c1", Kind: "command_output", FilePath: t.TempDir() + "/a.log", SHA256: "00", SizeBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := func(title string) string {
+		id, err := b.AddFact(ctx, board.Fact{Kind: "vuln", ChallengeID: "c1", Title: title, Summary: "a quote breaks it", EvidenceArtifactID: art, CreatorBee: "bee_a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	plain := claim("the login form can be injected")
+	refuted := claim("the flag is in /flag.txt")
+	check := func(claim, bee, title string) {
+		t.Helper()
+		v, err := b.AddFact(ctx, board.Fact{Kind: board.FactKindVerification, ChallengeID: "c1", Title: title, Summary: "I sent it again and it answered 404", EvidenceArtifactID: art, CreatorBee: bee})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.AddLink(ctx, board.Link{SrcKind: board.RecFact, SrcID: claim, DstKind: board.RecFact, DstID: v, Kind: board.LinkBasedOn, ChallengeID: "c1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(refuted, "bee_b", board.CheckRefuted+" /flag.txt answers that there is no such file")
+
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	prompt := planner.lastPrompt()
+	// Every fact is listed with how it stands.
+	for id, mark := range map[string]string{plain: "unchecked", refuted: "refuted"} {
+		if !strings.Contains(prompt, "- ["+id+"][vuln] the") || !lineHasMark(t, prompt, id, mark) {
+			t.Errorf("the question lists %s as %s:\n%s", id, mark, prompt)
+		}
+	}
+	if !strings.Contains(prompt, "REFUTED CONCLUSIONS") || !strings.Contains(prompt, refuted) {
+		t.Errorf("the question names the refuted conclusion on its own:\n%s", prompt)
+	}
+}
+
+// lineHasMark says whether the line of the prompt that starts with the fact's
+// id carries mark.
+func lineHasMark(t *testing.T, prompt, id, mark string) bool {
+	t.Helper()
+	for _, line := range strings.Split(prompt, "\n") {
+		if strings.HasPrefix(line, "- ["+id+"]") {
+			return strings.Contains(line, mark)
+		}
+	}
+	return false
+}
+
+// A finding that changes the direction makes the queen decide again. The plan
+// in force sends a bee at a lead that grew out of a conclusion; another bee
+// checks that conclusion and refutes it. From then on the line of the plan
+// that goes by that lead rests on nothing. The queen does not wait for the
+// bees at work to end before it divides the work again, and says in the room
+// why: the bees read there that the lead was given up on.
+func TestAFindingThatChangesTheDirectionMakesTheQueenPlanAgain(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	sp := &capturingSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 3})
+	model := &planModel{text: `{"rationale":"one way","roles":[{"role":"exploit","count":1,"goal":"prove the injection"}]}`}
+	q.SetPlanner(NewModelPlanner(model))
+	art, err := b.AddArtifact(ctx, board.Artifact{ChallengeID: "c1", Kind: "command_output", FilePath: t.TempDir() + "/a.log", SHA256: "00", SizeBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := b.AddFact(ctx, board.Fact{Kind: "vuln", ChallengeID: "c1", Title: "the upload takes a jar", Summary: "s", EvidenceArtifactID: art, CreatorBee: "bee_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigs, err := b.ActiveSignals(ctx, "c1", time.Now(), 0.05)
+	if err != nil || len(sigs) != 1 {
+		t.Fatalf("the challenge has one open lead: %v %+v", err, sigs)
+	}
+	leadID := sigs[0].ID
+	if _, err := b.AddLink(ctx, board.Link{SrcKind: board.RecFact, SrcID: claim, DstKind: board.RecSignal, DstID: leadID, Kind: board.LinkBasedOn, ChallengeID: "c1"}); err != nil {
+		t.Fatal(err)
+	}
+	// The plan in force sends a bee at the lead.
+	if err := b.SavePlan(ctx, board.Plan{ID: "plan_0", Challenge: "c1", Action: "swarm", Tier: "code", Source: "model", CreatedAt: 1}, []board.PlanRole{
+		{Role: "exploit", Count: 1, Goal: "upload the jar", Signal: leadID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	q.plannedAt["c1"] = time.Now().Add(-time.Hour)
+	q.mu.Unlock()
+	sp.running = 1
+
+	// A bee at work holds the queen back from planning again, while nothing
+	// changed: the plan is not rewritten under working bees.
+	before := model.calls.Load()
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if after := model.calls.Load(); after != before {
+		t.Fatalf("with bees at work and nothing changed the queen planned again: %d calls, were %d", after, before)
+	}
+
+	// Another bee refutes the conclusion the lead grew out of.
+	v, err := b.AddFact(ctx, board.Fact{Kind: board.FactKindVerification, ChallengeID: "c1", Title: board.CheckRefuted + " the importer answers 415 to every jar", Summary: "I uploaded ten jars", EvidenceArtifactID: art, CreatorBee: "bee_b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.AddLink(ctx, board.Link{SrcKind: board.RecFact, SrcID: claim, DstKind: board.RecFact, DstID: v, Kind: board.LinkBasedOn, ChallengeID: "c1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Tick(ctx, time.Now(), 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if after := model.calls.Load(); after == before {
+		t.Fatalf("a refuted conclusion under the plan in force did not make the queen plan again")
+	}
+	said := roomText(t, b, "c1")
+	if !strings.Contains(said, chairWord) || !strings.Contains(said, leadID) {
+		t.Fatalf("the queen says in the room which lead was given up on:\n%s", said)
+	}
+}
+
+// roomText is all that was said in a room, one message a line.
+func roomText(t *testing.T, b *board.Board, channel string) string {
+	t.Helper()
+	msgs, err := b.MessagesOf(context.Background(), channel, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, m := range msgs {
+		out = append(out, m.AuthorBee+": "+m.Body)
+	}
+	return strings.Join(out, "\n")
+}
+
+// A lead that grew out of a refuted conclusion is no direction for a bee. The
+// queen's question marks it, and a plan made by rule sends no bee at it: the
+// bee would go by a conclusion another bee found not to stand.
+func TestALeadThatGrewOutOfARefutedConclusionIsNoDirection(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	// A second lead, on solid ground.
+	if _, err := b.EmitSignal(ctx, board.Signal{ChallengeID: "c1", Kind: board.SigVulnLead, Title: "sqli in the search box", PayloadJSON: `{}`, PheromoneBase: 3, CreatorBee: "bee_a"}); err != nil {
+		t.Fatal(err)
+	}
+	q := New(b, nil, &capturingSpawner{}, QueenConfig{MaxBeesPerChallenge: 3})
+	model := &planModel{err: errors.New("503 upstream")}
+	planner := NewModelPlanner(model)
+	q.SetPlanner(planner)
+	art, err := b.AddArtifact(ctx, board.Artifact{ChallengeID: "c1", Kind: "command_output", FilePath: t.TempDir() + "/a.log", SHA256: "00", SizeBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := b.AddFact(ctx, board.Fact{Kind: "vuln", ChallengeID: "c1", Title: "the upload takes a jar", Summary: "s", EvidenceArtifactID: art, CreatorBee: "bee_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead, err := b.EmitSignal(ctx, board.Signal{ChallengeID: "c1", Kind: board.SigVulnLead, Title: "upload a jar through the importer", PayloadJSON: `{"way":"jar"}`, PheromoneBase: 4, CreatorBee: "bee_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.AddLink(ctx, board.Link{SrcKind: board.RecFact, SrcID: claim, DstKind: board.RecSignal, DstID: dead, Kind: board.LinkBasedOn, ChallengeID: "c1"}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := b.AddFact(ctx, board.Fact{Kind: board.FactKindVerification, ChallengeID: "c1", Title: board.CheckRefuted + " the importer answers 415 to every jar", Summary: "I uploaded ten jars", EvidenceArtifactID: art, CreatorBee: "bee_b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.AddLink(ctx, board.Link{SrcKind: board.RecFact, SrcID: claim, DstKind: board.RecFact, DstID: v, Kind: board.LinkBasedOn, ChallengeID: "c1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatal(err)
+	}
+	prompt := planner.lastPrompt()
+	_, roles, err := b.LatestPlan(ctx, "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range roles {
+		if r.Signal == dead || strings.Contains(r.Goal, "upload a jar through the importer") {
+			t.Fatalf("a plan made by rule sends a bee at a lead that rests on a refuted conclusion: %+v", r)
+		}
+	}
+	if !strings.Contains(prompt, dead) || !strings.Contains(prompt, "rests on a refuted conclusion") {
+		t.Fatalf("the question tells the model which lead rests on a refuted conclusion:\n%s", prompt)
+	}
+}
+
 // A bounty no bee took is a direction the queen may send a bee in. The
 // model is told of the unclaimed bounties with the plan, and a plan made by
 // rule sends a bee towards the strongest one when the challenge has room.

@@ -221,16 +221,23 @@ func TestBlitzSolvesLocalTargetOnce(t *testing.T) {
 // is the turn limit it was sent with. At the default scale a blitz bee has
 // twice the turns it had at first (twenty-eight), which on a real target it
 // used up while it was still working through what it had found.
-func TestABeeRunsOnTheScaledBudgetOfItsRole(t *testing.T) {
+// A bee is bound by its time alone. It used to be stopped by its number of
+// turns, which was the base of its role times the budget scale: in the second
+// real run the scout ended on its sixteenth turn with half its time left,
+// and each blitz bee on its fifty-sixth. Here the model asks for its tool
+// ninety times, more turns than a blitz bee was ever given, and the bee must
+// get through all of them and end on its own last word. The line it leaves
+// on names its time, which is still the base of its role times the scale,
+// and no number of turns.
+func TestABeeRunsOnTheScaledTimeOfItsRole(t *testing.T) {
 	for _, c := range []struct {
-		name      string
-		scale     float64
-		wantTurns int
-		wantLine  string
+		name     string
+		scale    float64
+		wantLine string
 	}{
-		{"the default scale", 0, 56, "max_turns=56 budget=18m0s"},
-		{"the scale the swarm had at first", 1, 28, "max_turns=28 budget=9m0s"},
-		{"a scale of three", 3, 84, "max_turns=84 budget=27m0s"},
+		{"the default scale", 0, "budget=18m0s"},
+		{"the scale the swarm had at first", 1, "budget=9m0s"},
+		{"a scale of three", 3, "budget=27m0s"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var calls sync.Map
@@ -240,8 +247,13 @@ func TestABeeRunsOnTheScaledBudgetOfItsRole(t *testing.T) {
 				}
 				_ = json.NewDecoder(r.Body).Decode(&req)
 				n, _ := calls.LoadOrStore("n", new(int32))
-				atomic.AddInt32(n.(*int32), 1)
 				w.Header().Set("Content-Type", "application/json")
+				// Ninety tool calls, more turns than a blitz bee was ever given
+				// (28 at a scale of one, 84 at three), then its last word.
+				if atomic.AddInt32(n.(*int32), 1) > 90 {
+					fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"{\"track\":\"web\",\"difficulty\":\"easy\",\"facts\":[],\"signals\":[],\"dead_ends\":[],\"flags\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+					return
+				}
 				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"board_read","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
 			}))
 			defer llmSrv.Close()
@@ -279,21 +291,28 @@ func TestABeeRunsOnTheScaledBudgetOfItsRole(t *testing.T) {
 			if err := runner.WaitIdle(ctx); err != nil {
 				t.Fatalf("wait: %v", err)
 			}
-			n, _ := calls.Load("n")
-			asked := 0
-			if n != nil {
-				asked = int(atomic.LoadInt32(n.(*int32)))
-			}
-			// One model call a turn, and one for the bee's last word.
-			if asked != c.wantTurns+1 {
-				t.Fatalf("the model was asked %d times: a bee of %d turns and a last word would be asked %d times", asked, c.wantTurns, c.wantTurns+1)
-			}
-			if !strings.Contains(logged.String(), c.wantLine) {
-				t.Fatalf("the start line of the bee does not say %s:\n%s", c.wantLine, logged.String())
-			}
+			// The bee got through all ninety calls, and its last word is the
+			// ninety-first turn: no number of turns stopped it, and it ended
+			// on its own last word and not on its time.
 			runs, err := b.BeeRunsOf(ctx, "turns")
-			if err != nil || len(runs) != 1 || runs[0].Turns != c.wantTurns {
-				t.Fatalf("the board must hold one run of %d turns, got %+v (err %v)", c.wantTurns, runs, err)
+			if err != nil || len(runs) != 1 || runs[0].Turns != 91 || runs[0].Outcome != "completed" {
+				t.Fatalf("the board must hold one run of 91 turns that completed, got %+v (err %v)", runs, err)
+			}
+			if !strings.Contains(logged.String(), "reason=completed") {
+				t.Fatalf("the bee did not end on its own last word:\n%s", logged.String())
+			}
+			// The line the bee left on names its time, and no number of turns.
+			start := ""
+			for _, line := range strings.Split(logged.String(), "\n") {
+				if strings.Contains(line, "[bee] start") {
+					start = line
+				}
+			}
+			if !strings.Contains(start, c.wantLine) {
+				t.Fatalf("the start line of the bee does not say %s:\n%s", c.wantLine, start)
+			}
+			if strings.Contains(start, "max_turns") {
+				t.Fatalf("a bee is bound by its time alone; its start line still speaks of turns:\n%s", start)
 			}
 		})
 	}

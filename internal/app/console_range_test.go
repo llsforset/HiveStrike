@@ -63,6 +63,9 @@ func TestThePageReadsTheRangeFromWhatTheEngineHolds(t *testing.T) {
 	if err := tb.Start(context.Background()); err != nil {
 		t.Fatalf("start testbed: %v", err)
 	}
+	// This testbed stands for the range; the engine has one of its own, which
+	// it closes. This one is closed here, or its targets outlive the test.
+	t.Cleanup(tb.Close)
 	rng := newRehearsalTSecBench(tb, 3)
 	cfg := rangeConfig(t, config.TargetTSecBench)
 	cfg.TaskDeadline = 6 * time.Hour

@@ -53,7 +53,13 @@ func (t *chatSendTool) noteLimit() int {
 // maxNotes is how many findings and notes a bee may post in one run unless the
 // configuration says otherwise. A help request, an answer and a rebuttal are
 // not counted: they are what the room is for.
-const maxNotes = 4
+//
+// The limit is there for a bee that talks through its work instead of
+// working; it is not to keep a bee that finds much from telling the others.
+// It is generous on purpose: four was too few for a bee that works for many
+// minutes. It is the same number as config.DefaultMaxNotes, and
+// TestANoteLimitIsGenerousAndTheSameWhereverItIsNamed holds the two together.
+const maxNotes = 10
 
 func (t *chatSendTool) Def() llm.ToolDef {
 	return llm.ToolDef{

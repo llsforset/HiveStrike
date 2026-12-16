@@ -31,7 +31,7 @@ type boardReadTool struct {
 // The sections of the board a bee may read alone. The headings are those of
 // the compact board, so that one reading shows the same lines as the whole.
 var boardSections = map[string]string{
-	"facts":     "### CONFIRMED FACTS",
+	"facts":     "### FACTS",
 	"signals":   "### HOT SIGNALS",
 	"dead_ends": "### DEAD_ENDS",
 	"links":     "### HOW THE RECORDS ARE LINKED",
@@ -41,14 +41,14 @@ var boardSections = map[string]string{
 // boardSectionOrder is the order of the headings in the compact board. A
 // section runs from its own heading to the next one.
 var boardSectionOrder = []string{
-	"### SIBLING PLAYBOOKS", "### CONFIRMED FACTS", "### HOT SIGNALS", "### DEAD_ENDS",
+	"### SIBLING PLAYBOOKS", "### FACTS", "### HOT SIGNALS", "### DEAD_ENDS",
 	"### HOW THE RECORDS ARE LINKED", "### DISCUSSION ROOM",
 }
 
 func (t *boardReadTool) Def() llm.ToolDef {
 	return llm.ToolDef{
 		Name: "board_read",
-		Description: "Read the blackboard of this challenge as it is now: the confirmed facts, the leads (signals), the dead ends and how the records are linked. " +
+		Description: "Read the blackboard of this challenge as it is now: the facts (each with whether another bee checked it), the leads (signals), the dead ends and how the records are linked. " +
 			"You were shown it once when you started; the other bees have written to it since. " +
 			"Read it before you choose what to try next, and whenever a lead of yours runs out. " +
 			"section: facts | signals | dead_ends | links, to read one list alone; leave it out for the whole board.",

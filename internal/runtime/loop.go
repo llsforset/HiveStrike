@@ -72,20 +72,31 @@ type SessionConfig struct {
 	Tier            string
 	PinnedProfileID string
 	SystemPrompt    string
-	MaxTurns        int
 	RunBudget       time.Duration
 	ConcludeBudget  time.Duration
 	ContextWindow   int
-	Completer       Completer
-	Tools           []Tool
-	TranscriptPath  string
-	OnTurnComplete  func(turn int, trace []TraceEvent)
+	// HistoryRoom is how much history, in tokens as the engine estimates
+	// them, one request carries at most before its older turns are folded
+	// into the summary. Zero is HistoryRoom. It is a setting of its own and
+	// not the model's context window: the window says how much the model
+	// could take, the room how much a bee should carry.
+	HistoryRoom    int
+	Completer      Completer
+	Tools          []Tool
+	TranscriptPath string
+	OnTurnComplete func(turn int, trace []TraceEvent)
 	// Inbox is asked before every model call for what the bee has not been
 	// told yet, such as messages from the discussion room. Unlike a steer it
 	// does not skip the tool calls the model asked for: the text is appended
 	// as a user message before the request and the turn goes on as usual. A
 	// nil Inbox asks nothing.
 	Inbox func() string
+	// ConcludeNote is a sentence the one that runs the bee adds to the
+	// request for its last report, when its time runs out: what else that
+	// report is to hold. The runtime knows the facts, the leads, the dead
+	// ends and the flags; the runner may ask for more. Empty asks nothing
+	// more.
+	ConcludeNote string
 	// IsFinalText decides whether a reply without tool calls is the bee's final
 	// answer. A nil value accepts every such reply, which is what a plain agent expects.
 	IsFinalText func(text string) bool
@@ -127,7 +138,10 @@ var lostAnswerPause = 2 * time.Second
 
 const truncateNotice = "[TRUNCATED] Your answer was cut off by max_tokens before it was complete. Nothing from it was kept or executed. Say less: think briefly, call at most one tool at a time with short arguments, and output ONLY the final JSON object when you are done."
 
-const summaryHeader = "[COMPACTED earlier turns. You already ran these; do not run them again. Full tool output stays in the artifact files.]\n"
+const summaryHeader = "[COMPACTED earlier turns. You already ran these; do not run them again.\n" +
+	"Each result keeps its artifact id: read the whole output back with read_artifact. " +
+	"The facts you confirmed and the dead_ends you recorded are on the board (board_read): check them before you try a path again.]" +
+	"\n"
 
 // Messages that must stay complete: the system prompt, the mission, and the
 // most recent turns. Everything in between is folded into one summary. A turn
@@ -140,9 +154,6 @@ const (
 )
 
 func NewSession(cfg SessionConfig) *Session {
-	if cfg.MaxTurns <= 0 {
-		cfg.MaxTurns = 30
-	}
 	if cfg.RunBudget <= 0 {
 		cfg.RunBudget = 10 * time.Minute
 	}
@@ -242,15 +253,49 @@ func (s *Session) toolDefs(excludeBash bool) []llm.ToolDef {
 	return defs
 }
 
-// compactIfNeeded folds older turns into one summary once the estimated context
-// passes 70% of the window. The mission prompt and the last compactTail messages
+// HistoryRoom is how much history one request carries at most before its
+// older turns are folded into the summary, in tokens as the engine estimates
+// them.
+//
+// It used to be 70% of the model's context window, 89,600 tokens when the
+// window was the assumed 128,000. That says how much the model can take and
+// not how much a bee should carry: in the second real run each of three
+// blitz bees asked the model 57 times, carried 25,000 to 47,000 tokens of
+// history on the later requests, and spent 1.4 to 1.7 million tokens of
+// input to produce 11,000 to 19,000 of output. Input was 99% of the run.
+//
+// 20,000 is chosen from that run, by what cannot be folded away and by what
+// it saves. A bee's first request is its system prompt, the board, the
+// mission and the definitions of its tools, and nothing of it can be
+// folded: that was 3,200 tokens for the scout, 6,000 to 10,100 for a blitz
+// bee, and 10,500 to 10,750 for a bee sent on the queen's plan. A room
+// near the first request folds on every turn and leaves a bee none of its
+// last turns, so the room leaves as much again above the largest first
+// request: 20,000. On the later requests a bee then carries well under half
+// of the 42,000 to 47,000 it carried. A scout, at 14,400 at its most, never
+// meets the room. The room is a setting, bee_history_room, for a model
+// whose first request is of another size.
+const HistoryRoom = 20000
+
+// compactIfNeeded folds older turns into one summary once the history is
+// larger than the bee's room, or than 70% of the model's context window
+// when that is smaller. The mission prompt and the last compactTail messages
 // stay verbatim, and an earlier summary is carried over instead of being cut.
 func (s *Session) compactIfNeeded() {
 	window := s.cfg.ContextWindow
 	if window <= 0 {
 		window = 128000
 	}
-	if llm.EstimateTokens(s.messages, s.toolDefs(false)) < window*7/10 {
+	room := s.cfg.HistoryRoom
+	if room <= 0 {
+		room = HistoryRoom
+	}
+	// The room is never more than the window allows: a model with a small
+	// window folds at 70% of it, whatever room the bee was given.
+	if limit := window * 7 / 10; room > limit {
+		room = limit
+	}
+	if llm.EstimateTokens(s.messages, nil) < room {
 		return
 	}
 	keep := 1
@@ -261,9 +306,9 @@ func (s *Session) compactIfNeeded() {
 		return
 	}
 	tailStart := s.roundStart(keep)
-	// The kept turns themselves may fill most of a small window. Give them back
-	// until they fit in 40% of it.
-	for tailStart < len(s.messages)-2 && llm.EstimateTokens(s.messages[tailStart:], nil) > window*4/10 {
+	// The kept turns themselves may fill most of a small room. Give them back
+	// until they fit in two fifths of it.
+	for tailStart < len(s.messages)-2 && llm.EstimateTokens(s.messages[tailStart:], nil) > room*4/10 {
 		tailStart++
 	}
 	// The tail must not open on a tool result whose request was folded away.
@@ -288,9 +333,15 @@ func (s *Session) compactIfNeeded() {
 			digest.WriteString("- " + m.Role + ": " + clipLine(m.Content, 300) + "\n")
 		}
 	}
-	// The summary is allowed at most an eighth of the window, in runes: for CJK
-	// heavy text one rune is about one token.
+	// The summary is allowed at most an eighth of the window and a quarter
+	// of the room, in runes: for CJK heavy text one rune is about one token.
+	// At an eighth of the room the summary kept three or four results and cut
+	// the rest away, a quarter of them being the words that say where the
+	// whole of each is read back.
 	summaryCap := window / 8
+	if room/4 < summaryCap {
+		summaryCap = room / 4
+	}
 	if summaryCap > 12000 {
 		summaryCap = 12000
 	}
@@ -358,7 +409,9 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 	defer cancel()
 
 	res := RunResult{}
-	for turn := 1; turn <= s.cfg.MaxTurns; turn++ {
+	// One turn a step, for as long as the bee's time lasts: no bee is stopped
+	// by its number of turns.
+	for turn := 1; ; turn++ {
 		if ctx.Err() != nil {
 			res.TerminatedBy = "cancelled"
 			return res, ctx.Err()
@@ -400,7 +453,9 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 			continue
 		}
 		s.truncations = 0
-		s.appendMsg(llm.Message{Role: "assistant", Content: resp.Content, ToolCalls: resp.ToolCalls})
+		// The reasoning is kept with the answer it belongs to: a thinking
+		// model's gateway refuses the next request without it.
+		s.appendMsg(llm.Message{Role: "assistant", Content: resp.Content, Reasoning: resp.Reasoning, ToolCalls: resp.ToolCalls})
 		if len(resp.ToolCalls) == 0 {
 			// A reply that is neither a tool call nor the required final answer is
 			// the model thinking out loud. Nudge it back to work instead of ending the bee.
@@ -437,7 +492,10 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 			s.appendMsg(llm.Message{Role: "tool", ToolCallID: tc.ID, Content: results[i]})
 		}
 		if s.cfg.OnTurnComplete != nil {
-			s.cfg.OnTurnComplete(turn, s.RecentTrace(8))
+			// The whole trace, oldest first: the observer keeps the last of it
+			// for the model. It used to be given eight calls, which is less
+			// than a rule about repeats needs when a bee pages or reads.
+			s.cfg.OnTurnComplete(turn, s.RecentTrace(0))
 		}
 	}
 
@@ -446,19 +504,17 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 		res.TerminatedBy = "cancelled"
 		return res, ctx.Err()
 	}
-	// The bee spent its own budget, by time or by turns. Summarize while the
-	// parent is still alive so concrete leads reach the blackboard.
-	res.TerminatedBy = "max_turns"
-	if res.TimedOut {
-		res.TerminatedBy = "timeout"
-	}
+	// The bee spent its own time. Summarize while the parent is still alive
+	// so concrete leads reach the blackboard.
+	res.TerminatedBy = "timeout"
 	concludeCtx, cCancel := context.WithTimeout(ctx, s.cfg.ConcludeBudget)
 	defer cCancel()
 	s.compactIfNeeded()
 	s.appendMsg(llm.Message{
 		Role: "user",
 		Content: "[BUDGET EXHAUSTED — CONCLUDE PHASE]\n" +
-			"Execution tools are now disabled. Output strict JSON summarizing confirmed facts, hot signals, dead_ends, and any verbatim flag.",
+			"Execution tools are now disabled. Output strict JSON summarizing confirmed facts, hot signals, dead_ends, and any verbatim flag." +
+			concludeNote(s.cfg.ConcludeNote),
 	})
 	resp, err := s.complete(concludeCtx, false)
 	res.LostAnswers = s.lostAnswers
@@ -466,9 +522,18 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 		res.FinalText = resp.Content
 		res.Concluded = true
 		res.TerminatedBy = res.TerminatedBy + "_concluded"
-		s.appendMsg(llm.Message{Role: "assistant", Content: resp.Content})
+		s.appendMsg(llm.Message{Role: "assistant", Content: resp.Content, Reasoning: resp.Reasoning})
 	}
 	return res, nil
+}
+
+// concludeNote is what the one that runs the bee adds to the request for its
+// last report: a space and the sentence, or nothing.
+func concludeNote(note string) string {
+	if note == "" {
+		return ""
+	}
+	return " " + note
 }
 
 // complete calls the model and, when the answer is lost on the way, sends the

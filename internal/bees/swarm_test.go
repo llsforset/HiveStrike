@@ -100,6 +100,51 @@ func TestDeadEndSwitchSkipsWrite(t *testing.T) {
 	}
 }
 
+// A dead end a bee reports is told in three parts: the method, how much of it
+// was tried, and why it leads nowhere. One method is on the board of a
+// challenge once, however many bees report it and in whatever words. In the
+// second real run three bees each reported guessing file names under
+// /api/admin/, each under a name of its own, and the board held three dead
+// ends for one method.
+func TestADeadEndIsReportedAsAMethodAndIsOnTheBoardOnce(t *testing.T) {
+	ctx := context.Background()
+	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer b.Close()
+	ch := board.Challenge{ID: "c04", Title: "t", Track: board.TrackWeb, Status: board.StatusSwarm}
+	if err := b.UpsertChallenge(ctx, ch); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	first := `{"dead_ends":[{"method":"Guessing file names under /api/admin/","scope":"about 1500 common names","why":"every name answers 404 or 403"}]}`
+	second := `{"dead_ends":[{"method":"guessing file names under  /api/admin/","scope":"about 1500 common names and 395,000 generated ones","why":"every name answers 404 or 403"},
+		{"method":"Looking for a flag file at the root","scope":"/flag, /flag.txt, /flag.php","why":"all of them answer 404"}]}`
+	applyBeeOutput(ctx, b, nil, ch, "scout-1", first, time.Now(), true, true, nil)
+	applyBeeOutput(ctx, b, nil, ch, "blitz-1", second, time.Now(), true, true, nil)
+	deads, _ := b.AllDeadEnds(ctx, "c04")
+	if len(deads) != 2 {
+		t.Fatalf("two methods are two dead ends on the board, got %+v", deads)
+	}
+	var guessing string
+	for _, d := range deads {
+		if strings.Contains(d.Reason, "guessing file names") {
+			guessing = d.Reason
+		}
+	}
+	for _, want := range []string{"guessing file names under /api/admin/", "(tried: about 1500 common names and 395,000 generated ones)", "every name answers 404 or 403"} {
+		if !strings.Contains(guessing, want) {
+			t.Fatalf("the dead end does not say %q: %q", want, guessing)
+		}
+	}
+	// The report of a bee that writes a dead end the old way, by a name and a
+	// reason, is still taken.
+	applyBeeOutput(ctx, b, nil, ch, "exploit-1", `{"dead_ends":[{"fingerprint":"web:xss:/search","reason":"the page escapes quotes"}]}`, time.Now(), true, true, nil)
+	if deads, _ = b.AllDeadEnds(ctx, "c04"); len(deads) != 3 {
+		t.Fatalf("a dead end written the old way is taken too, got %+v", deads)
+	}
+}
+
 // Real models wrap the report in a code fence or in a sentence, and some write
 // another pair of braces after it. The report must still be found, and a text
 // that is not a report must still not pass for one.

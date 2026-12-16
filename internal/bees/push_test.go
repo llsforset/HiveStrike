@@ -202,3 +202,48 @@ func TestWithTheBoardReadSwitchOffAWorkingBeeIsToldNothingOfTheBoard(t *testing.
 		t.Fatalf("with the switch off no news of the board reaches the bee:\n%s", texts(requests[len(requests)-1]))
 	}
 }
+
+// What the board says of a bee's own work reaches it before its next step.
+// A bee works on a lead that grew out of a conclusion; another bee checks
+// that conclusion and refutes it. The working bee is told before its next
+// model call, and is told how it concerns its own work: that the lead it
+// holds grew out of the conclusion that was refuted. Before, it was told only
+// that something rests on something, when anything at all, and went on
+// following a lead that rests on nothing.
+func TestAWorkingBeeIsToldWhenTheConclusionUnderItsOwnLeadIsRefuted(t *testing.T) {
+	w := startBeeAtWork(t, nil)
+	ctx := context.Background()
+	art, err := w.b.AddArtifact(ctx, board.Artifact{ChallengeID: "c1", Kind: "command_output", FilePath: t.TempDir() + "/r.log", SHA256: "00", SizeBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := w.b.AddFact(ctx, board.Fact{ChallengeID: "c1", Kind: "vuln", Title: "the login form can be injected", Summary: "a quote breaks it", EvidenceArtifactID: art, CreatorBee: "bee_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.b.AddLink(ctx, board.Link{SrcKind: board.RecFact, SrcID: claim, DstKind: board.RecSignal, DstID: w.lead, Kind: board.LinkBasedOn, ChallengeID: "c1"}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := w.b.AddFact(ctx, board.Fact{ChallengeID: "c1", Kind: board.FactKindVerification, Title: board.CheckRefuted + " a quote is escaped by the WAF", Summary: "I sent fifty payloads", EvidenceArtifactID: art, CreatorBee: "bee_b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.b.AddLink(ctx, board.Link{SrcKind: board.RecFact, SrcID: claim, DstKind: board.RecFact, DstID: v, Kind: board.LinkBasedOn, ChallengeID: "c1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	requests := w.end(t)
+	if len(requests) != 3 {
+		t.Fatalf("the bee made three model calls, got %d", len(requests))
+	}
+	second := texts(requests[1])
+	for _, want := range []string{w.lead, "refuted", "The lead you hold"} {
+		if !strings.Contains(second, want) {
+			t.Errorf("before its next step the bee is not told %q:\n%s", want, second)
+		}
+	}
+	// It is told once.
+	if n := strings.Count(texts(requests[2]), "The lead you hold"); n != 1 {
+		t.Errorf("the third request carries the news %d times, it carries it once:\n%s", n, texts(requests[2]))
+	}
+}

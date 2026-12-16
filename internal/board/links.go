@@ -260,6 +260,46 @@ func (b *Board) EndBeeRun(ctx context.Context, id, outcome string, turns int) er
 	return err
 }
 
+// BeeLook is one look the observer took at a bee, kept for the page.
+type BeeLook struct {
+	BeeID       string `json:"bee_id"`
+	ChallengeID string `json:"challenge_id"`
+	At          int64  `json:"at"` // unix seconds
+	// Ran is how long the bee had run when it was looked at.
+	Ran     string `json:"ran"`
+	By      string `json:"by"`     // "rule" or "model"
+	Action  string `json:"action"` // ok, steer, ask or kill
+	Working string `json:"working"`
+	Reason  string `json:"reason"`
+}
+
+// KeepBeeLook keeps one look the observer took at a bee. It is not a record of
+// the challenge: it bumps no version and wakes nobody.
+func (b *Board) KeepBeeLook(ctx context.Context, l BeeLook) error {
+	_, err := b.db.ExecContext(ctx, `INSERT INTO bee_looks (bee_id, challenge_id, at, ran, by_who, action, working, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		l.BeeID, l.ChallengeID, l.At, clipRunes(l.Ran, 40), clipRunes(l.By, 40), clipRunes(l.Action, 40), clipRunes(l.Working, 600), clipRunes(l.Reason, 600))
+	return err
+}
+
+// BeeLooksOf returns the looks the observer took at one bee, in the order they
+// were taken.
+func (b *Board) BeeLooksOf(ctx context.Context, beeID string) ([]BeeLook, error) {
+	rows, err := b.db.QueryContext(ctx, `SELECT bee_id, challenge_id, at, ran, by_who, action, working, reason FROM bee_looks WHERE bee_id = ? ORDER BY id ASC`, beeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BeeLook
+	for rows.Next() {
+		var l BeeLook
+		if err := rows.Scan(&l.BeeID, &l.ChallengeID, &l.At, &l.Ran, &l.By, &l.Action, &l.Working, &l.Reason); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
 // BeeCall is one tool call of a bee run, as the board keeps it.
 type BeeCall struct {
 	Turn      int    `json:"turn"`

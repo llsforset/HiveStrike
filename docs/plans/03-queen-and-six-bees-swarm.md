@@ -1017,15 +1017,31 @@ func (sr *SwarmRunner) SpawnForStage(ctx context.Context, ch board.Challenge, de
 	return nil
 }
 
+// launchBee counts a bee as running on its challenge and runs it. The count
+// comes first and in the caller's own goroutine: from the moment this returns,
+// whoever asks is told a bee is at work there.
 func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role BeeRole, tier, pinnedProfile, angle, preferSignal, mission string) {
-	beeID := fmt.Sprintf("%s_%s_%s_%d", safeDirName(ch.ID), role, angle, time.Now().UnixNano()%1000000)
+	sr.countBee(ch.ID, role)
+	sr.runBee(ctx, ch, role, tier, pinnedProfile, angle, preferSignal, mission)
+}
+
+// countBee counts a bee that is about to run on a challenge: it is what
+// RunningBees and ActiveScoutCount answer, and what keeps a challenge from
+// being sent a bee while one is at work on it.
+func (sr *SwarmRunner) countBee(challengeID string, role BeeRole) {
 	sr.mu.Lock()
-	sr.running[ch.ID]++
+	sr.running[challengeID]++
 	if role == RoleScout {
-		sr.scouts[ch.ID]++
+		sr.scouts[challengeID]++
 	}
-	sr.perChallenge[ch.ID]++
+	sr.perChallenge[challengeID]++
 	sr.mu.Unlock()
+}
+
+// runBee is the run of one bee that was counted already (countBee). Its
+// deferred end takes the count away again.
+func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeRole, tier, pinnedProfile, angle, preferSignal, mission string) {
+	beeID := sr.beeName(ch.ID, string(role), angle)
 	started := time.Now()
 	// res and runErr are named so the deferred functions can read how the run
 	// ended, whatever way it ends. The same goes for what the bee came to

@@ -53,7 +53,6 @@ func TestSessionSteerAndTimeoutConclude(t *testing.T) {
 		BeeID:          "blitz-1",
 		Tier:           "fast",
 		SystemPrompt:   "You are a test bee.",
-		MaxTurns:       10,
 		RunBudget:      5 * time.Second,
 		ConcludeBudget: 2 * time.Second,
 		Completer:      &mockCompleter{},
@@ -103,7 +102,6 @@ func TestBudgetExhaustedConcludesAndCancelDoesNot(t *testing.T) {
 		BeeID:          "blitz-1",
 		Tier:           "fast",
 		SystemPrompt:   "bee",
-		MaxTurns:       20,
 		RunBudget:      50 * time.Millisecond,
 		ConcludeBudget: time.Second,
 		Completer:      toolLoop{},
@@ -123,7 +121,6 @@ func TestBudgetExhaustedConcludesAndCancelDoesNot(t *testing.T) {
 		ChallengeID:  "c01",
 		BeeID:        "blitz-1",
 		SystemPrompt: "bee",
-		MaxTurns:     5,
 		RunBudget:    time.Second,
 		Completer:    &mockCompleter{},
 		Tools:        []Tool{echoTool{}},
@@ -222,7 +219,7 @@ func TestInboxIsHandedOverBeforeEachModelCallWithoutSkippingTools(t *testing.T) 
 	}
 	s := NewSession(SessionConfig{
 		ChallengeID: "c01", BeeID: "b", SystemPrompt: "bee",
-		MaxTurns: 10, RunBudget: 5 * time.Second, Completer: model,
+		RunBudget: 5 * time.Second, Completer: model,
 		Tools: []Tool{echoTool{}, counted},
 		Inbox: inbox,
 	})
@@ -262,5 +259,53 @@ func TestInboxIsHandedOverBeforeEachModelCallWithoutSkippingTools(t *testing.T) 
 	}
 	if seen != 1 {
 		t.Fatalf("the inbox text must be in the history exactly once, it is there %d times", seen)
+	}
+}
+
+// A bee that ran out of time is asked for its last report. What that report
+// is to hold may be more than the runtime knows: the one that runs the bee
+// may have more to ask of it, such as where it is stuck and what it advises
+// as the next step. ConcludeNote is that, and it reaches the model with the
+// request for the report.
+type notingCompleter struct {
+	last string
+}
+
+// The first answer asks for the slow tool, so that the bee spends its time;
+// the answer to the request for the last report is an empty report.
+func (c *notingCompleter) Complete(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
+	c.last = req.Messages[len(req.Messages)-1].Content
+	if !strings.Contains(c.last, "BUDGET EXHAUSTED") {
+		return &llm.CompletionResponse{ToolCalls: []llm.ToolCall{{ID: "tc1", Name: "echo_tool", Arguments: `{"text":"probe"}`}}}, nil
+	}
+	return &llm.CompletionResponse{Content: `{}`, FinishReason: "stop"}, nil
+}
+
+func TestTheLastWordsAskedOfABeeAreThoseTheRunnerAsks(t *testing.T) {
+	c := &notingCompleter{}
+	s := NewSession(SessionConfig{
+		ChallengeID: "c01", BeeID: "blitz-1", Tier: "fast", SystemPrompt: "bee",
+		RunBudget: 10 * time.Millisecond, ConcludeBudget: time.Second, Completer: c,
+		Tools:        []Tool{slowEcho{}},
+		ConcludeNote: "Say too where you are stuck.",
+	})
+	if _, err := s.Run(context.Background(), "start"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(c.last, "Say too where you are stuck.") || !strings.Contains(c.last, "BUDGET EXHAUSTED") {
+		t.Fatalf("the request for the last report does not carry what the runner asks:\n%s", c.last)
+	}
+	// With no note the request is what it was.
+	c = &notingCompleter{}
+	s = NewSession(SessionConfig{
+		ChallengeID: "c01", BeeID: "blitz-1", Tier: "fast", SystemPrompt: "bee",
+		RunBudget: 10 * time.Millisecond, ConcludeBudget: time.Second, Completer: c,
+		Tools: []Tool{slowEcho{}},
+	})
+	if _, err := s.Run(context.Background(), "start"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(c.last, "stuck") {
+		t.Fatalf("with no note the runtime asks nothing of its own:\n%s", c.last)
 	}
 }

@@ -361,14 +361,15 @@ func TestTheConfiguredBeeBudgetReachesTheBees(t *testing.T) {
 	case <-time.After(40 * time.Second):
 		t.Fatal("the run did not stop within 40s")
 	}
-	// At a scale of three a scout has 24 turns and six minutes, where the
-	// default gives it 16 and four; a blitz bee has 84 turns and 27 minutes,
-	// where the default gives it 56 and eighteen.
+	// At a scale of three a scout has six minutes, where the default gives
+	// it four; a blitz bee has 27 minutes, where the default gives it
+	// eighteen. A bee is bound by its time alone: its line names no number
+	// of turns.
 	for role, want := range map[string]string{
-		"scout": "max_turns=24 budget=6m0s",
-		"blitz": "max_turns=84 budget=27m0s",
+		"scout": "budget=6m0s",
+		"blitz": "budget=27m0s",
 	} {
-		if line := saw(role); !strings.Contains(line, want) {
+		if line := saw(role); !strings.Contains(line, want) || strings.Contains(line, "max_turns") {
 			t.Errorf("the %s was not sent with the configured budget: its start line does not hold %q:\n%s", role, want, line)
 		}
 	}

@@ -2,7 +2,9 @@ package board
 
 import (
 	"context"
+	"database/sql"
 	"strings"
+	"time"
 )
 
 // What the queen is told of a room before it plans: the help requests no bee
@@ -94,4 +96,84 @@ func (b *Board) OpenDisputesOf(ctx context.Context, challengeID string) ([]Dispu
 		out = append(out, Dispute{Rebuttal: r, Disputed: disputed.AuthorBee})
 	}
 	return out, nil
+}
+
+// Ruling is what the queen said of one message of a room, and the line it
+// said it in.
+type Ruling struct {
+	ChallengeID string
+	MessageID   string
+	LineID      string
+	Body        string
+	CreatedAt   int64
+}
+
+// UnruledDisputes lists the open disputes of a challenge the queen said
+// nothing of yet, oldest first. A dispute the queen ruled on stays a dispute
+// (OpenDisputes lists it) until the author of the rebutted message answers;
+// it is only not put to the queen again.
+func (b *Board) UnruledDisputes(ctx context.Context, challengeID string) ([]Dispute, error) {
+	all, err := b.OpenDisputesOf(ctx, challengeID)
+	if err != nil {
+		return nil, err
+	}
+	var out []Dispute
+	for _, d := range all {
+		ruled, err := b.ruled(ctx, d.Rebuttal.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !ruled {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+// ruled says whether the queen ruled on a message.
+func (b *Board) ruled(ctx context.Context, messageID string) (bool, error) {
+	var n int
+	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM rulings WHERE message_id = ?`, messageID).Scan(&n)
+	return n > 0, err
+}
+
+// SaveRuling keeps what the queen said of a message. A message is ruled on
+// once: a second ruling on the same message is not written, and the first
+// one stays.
+func (b *Board) SaveRuling(ctx context.Context, r Ruling) error {
+	_, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO rulings (message_id, challenge_id, line_id, body, created_at)
+		VALUES (?, ?, ?, ?, ?)`, r.MessageID, r.ChallengeID, r.LineID, clipRunes(r.Body, 2000), time.Now().Unix())
+	return err
+}
+
+// RulingOf is the queen's ruling on a message, nil when there is none.
+func (b *Board) RulingOf(ctx context.Context, messageID string) (*Ruling, error) {
+	var r Ruling
+	err := b.db.QueryRowContext(ctx, `SELECT message_id, challenge_id, line_id, body, created_at FROM rulings WHERE message_id = ?`, messageID).
+		Scan(&r.MessageID, &r.ChallengeID, &r.LineID, &r.Body, &r.CreatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// RulingsOf is every ruling of a challenge, oldest first.
+func (b *Board) RulingsOf(ctx context.Context, challengeID string) ([]Ruling, error) {
+	rows, err := b.db.QueryContext(ctx, `SELECT message_id, challenge_id, line_id, body, created_at FROM rulings WHERE challenge_id = ? ORDER BY created_at, rowid`, challengeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Ruling
+	for rows.Next() {
+		var r Ruling
+		if err := rows.Scan(&r.MessageID, &r.ChallengeID, &r.LineID, &r.Body, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

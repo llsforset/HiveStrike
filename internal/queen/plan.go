@@ -69,6 +69,15 @@ type PlanRequest struct {
 	// Unverified are the conclusions of the challenge that no other bee
 	// checked yet, oldest first, at most three.
 	Unverified []board.Fact
+	// Checked says how each fact of Facts stands with the swarm, by its id:
+	// unchecked when no other bee checked it. Facts not in it are unchecked.
+	Checked map[string]board.CheckState
+	// Refuted are the conclusions another bee checked and found not to stand,
+	// oldest first. They are no basis for the next step.
+	Refuted []board.Fact
+	// Undermined are the ids of the leads that grew out of a conclusion
+	// another bee refuted. No bee is sent at them.
+	Undermined map[string]bool
 	// Bounties are the bounties of the challenge that no bee took yet,
 	// strongest first.
 	Bounties []board.RankedSignal
@@ -79,6 +88,10 @@ type PlanRequest struct {
 	// Disputes the rebuttals their author never answered; oldest first.
 	Help     []board.ChatMessage
 	Disputes []board.Dispute
+	// Council says the first plan of the challenge is being made, and that
+	// bees of other roles are to be asked how they would go on before the
+	// work is divided (holdCouncil). False for every plan made after.
+	Council bool
 }
 
 // PlanWithRoles is a plan with its lines.
@@ -94,6 +107,9 @@ const (
 	// PlanSourceRule: the queen's rules did, because no model answered or the
 	// answer was not usable.
 	PlanSourceRule = "rule"
+	// PlanSourceCouncil: a model divided the work after a meeting, reading
+	// the proposals bees of other roles made.
+	PlanSourceCouncil = "council"
 )
 
 // planRoles is what each role is for. It is the only thing the model is told
@@ -129,6 +145,9 @@ type ModelPlanner struct {
 	// timeout bounds one planning call. SetTimeout sets it; until then it
 	// is PlanCallTimeout.
 	timeout time.Duration
+	// proposals are what the roles answered at the meeting held before the
+	// last plan, for the log and for a test to read.
+	proposals []proposal
 }
 
 // NewModelPlanner builds a planner over a model gateway.
@@ -198,6 +217,14 @@ func (p *ModelPlanner) Plan(ctx context.Context, req PlanRequest) (*PlanWithRole
 	if p == nil || p.completer == nil {
 		return nil, &ErrNoPlan{Reason: "no model to plan with"}
 	}
+	// The meeting is held before the clock of the division is started, so
+	// that the division keeps the whole of its own time.
+	p.proposals = nil
+	councilled := false
+	if req.Council {
+		p.proposals = holdCouncil(ctx, p.completer, req, p.noFlags)
+		councilled = len(p.proposals) > 0
+	}
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	system := planSystemPrompt
@@ -211,6 +238,7 @@ func (p *ModelPlanner) Plan(ctx context.Context, req PlanRequest) (*PlanWithRole
 	if p.noFlags {
 		question += planGoalsNote(p.verification)
 	}
+	question += proposalsNote(p.proposals)
 	p.last = system + "\n" + question
 	resp, err := p.completer.Complete(ctx, llm.CompletionRequest{
 		ChallengeID: req.Challenge.ID,
@@ -241,7 +269,20 @@ func (p *ModelPlanner) Plan(ctx context.Context, req PlanRequest) (*PlanWithRole
 	if out == nil {
 		return nil, &ErrNoPlan{Reason: why}
 	}
+	if councilled {
+		out.Plan.Source = PlanSourceCouncil
+		out.Plan.Rationale = clipRunes("After a meeting with "+strings.Join(proposalRoles(p.proposals), ", ")+". "+out.Plan.Rationale, 2000)
+	}
 	return out, nil
+}
+
+// proposalRoles is the roles of the proposals, in order.
+func proposalRoles(proposals []proposal) []string {
+	out := make([]string, len(proposals))
+	for i, p := range proposals {
+		out[i] = p.Role
+	}
+	return out
 }
 
 // planUserPrompt writes the question: the challenge, its board, what was tried
@@ -264,9 +305,9 @@ func planUserPrompt(req PlanRequest) string {
 			fmt.Fprintf(&sb, "- %s %s signal=%s outcome=%s turns=%d mission=%q\n", r.Role, r.ProfileID, orEmpty(r.Claimed, "none"), orEmpty(r.Outcome, "running"), r.Turns, clipRunes(r.Mission, 200))
 		}
 	}
-	writeRecordList(&sb, "FACTS", len(req.Facts), func(i int) string {
+	writeRecordList(&sb, "FACTS (how each stands: unchecked means no other bee checked it)", len(req.Facts), func(i int) string {
 		f := req.Facts[i]
-		return fmt.Sprintf("- [%s][%s] %s — %s (by %s)", f.ID, f.Kind, f.Title, f.Summary, f.CreatorBee)
+		return fmt.Sprintf("- [%s][%s] %s — %s (by %s) [%s]", f.ID, f.Kind, f.Title, f.Summary, f.CreatorBee, factStateWord(req.Checked[f.ID]))
 	})
 	sb.WriteString("\nSIGNALS (leads, strongest first):\n")
 	for i, s := range req.Signals {
@@ -274,7 +315,11 @@ func planUserPrompt(req PlanRequest) string {
 			sb.WriteString("- ...\n")
 			break
 		}
-		fmt.Fprintf(&sb, "- [%s][%s] %s payload=%s (weight %.2f, by %s)\n", s.ID, s.Kind, s.Title, clipRunes(s.PayloadJSON, 200), s.EffectiveWeight, s.CreatorBee)
+		mark := ""
+		if req.Undermined[s.ID] {
+			mark = " [rests on a refuted conclusion: no basis for work]"
+		}
+		fmt.Fprintf(&sb, "- [%s][%s] %s payload=%s (weight %.2f, by %s)%s\n", s.ID, s.Kind, s.Title, clipRunes(s.PayloadJSON, 200), s.EffectiveWeight, s.CreatorBee, mark)
 	}
 	if len(req.Signals) == 0 {
 		sb.WriteString("(none open)\n")
@@ -299,6 +344,12 @@ func planUserPrompt(req PlanRequest) string {
 		sb.WriteString("\nUNCHECKED CONCLUSIONS (a bee says it found these and shows evidence; no other bee checked them. Send a bee to check one when the work rests on it):\n")
 		for _, u := range req.Unverified {
 			fmt.Fprintf(&sb, "- [%s] %s — %s (by %s)\n", u.ID, u.Title, u.Summary, u.CreatorBee)
+		}
+	}
+	if len(req.Refuted) > 0 {
+		sb.WriteString("\nREFUTED CONCLUSIONS (another bee did the work over and found these not to stand. They are no basis for the next step: do not build on them; if work rests on one, divide the work again):\n")
+		for _, r := range req.Refuted {
+			fmt.Fprintf(&sb, "- [%s] %s — %s (by %s)\n", r.ID, r.Title, r.Summary, r.CreatorBee)
 		}
 	}
 	if len(req.Votes) > 0 {
@@ -471,6 +522,8 @@ func newPlanID(challengeID string) string {
 // is chosen from the strongest open signal, and when there are enough leads
 // the second bee takes the next one with the role its kind calls for.
 func RulePlan(req PlanRequest, why string) *PlanWithRoles {
+	// A lead that grew out of a refuted conclusion is no direction for a bee.
+	req.Signals = standingLeads(req)
 	maxBees := req.MaxBees
 	if maxBees <= 0 || maxBees > PlanMaxBees {
 		maxBees = PlanMaxBees
@@ -759,4 +812,33 @@ func beesWord(n int, plural, singular string) string {
 		return fmt.Sprintf("1 bee %s", singular)
 	}
 	return fmt.Sprintf("%d bees %s", n, plural)
+}
+
+// standingLeads is the leads of a request but those that grew out of a
+// conclusion another bee refuted.
+func standingLeads(req PlanRequest) []board.RankedSignal {
+	if len(req.Undermined) == 0 {
+		return req.Signals
+	}
+	out := make([]board.RankedSignal, 0, len(req.Signals))
+	for _, s := range req.Signals {
+		if !req.Undermined[s.ID] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// factStateWord is how a fact stands with the swarm, in the words the bees
+// read on the compact board.
+func factStateWord(s board.CheckState) string {
+	switch s {
+	case board.CheckHoldsState:
+		return "confirmed"
+	case board.CheckRefutedState:
+		return "refuted"
+	case board.CheckUnknownState:
+		return "checked, finding unclear"
+	}
+	return "unchecked"
 }

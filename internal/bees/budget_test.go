@@ -7,45 +7,46 @@ import (
 	"github.com/llsforset/HiveStrike/internal/config"
 )
 
-// What a bee may spend is the base budget of its role times the budget
-// scale. The default scale is two: on a real target a blitz bee ended on its
+// What a bee may spend is the time of its role times the budget scale. The
+// default scale is two: on a real target a blitz bee ended on its
 // twenty-eighth turn while it was still working through what it had found,
 // and a bee that thinks before it acts spends several turns on one step.
+// A bee is bound by its time alone: in the second real run every bee of the
+// challenge ended on its number of turns, none on its time, and none had
+// reached the step the challenge was about.
 // The numbers here are written out, so that a change to the default or to a
 // base value is seen and not followed.
 func TestABeesBudgetIsItsRolesBaseTimesTheScale(t *testing.T) {
 	cases := []struct {
 		role         BeeRole
 		scale        float64
-		wantTurns    int
 		wantRun      time.Duration
 		wantConclude time.Duration
 	}{
 		// The default scale: twice the base.
-		{RoleScout, 0, 16, 4 * time.Minute, 40 * time.Second},
-		{RoleScout, 2, 16, 4 * time.Minute, 40 * time.Second},
-		{RoleBlitz, 0, 56, 18 * time.Minute, 90 * time.Second},
-		{RoleExploit, 0, 72, 24 * time.Minute, 90 * time.Second},
-		{RoleNeuroSym, 0, 80, 30 * time.Minute, 2 * time.Minute},
-		{RolePsychRedTeam, 0, 70, 24 * time.Minute, 90 * time.Second},
-		{RolePivot, 0, 64, 24 * time.Minute, 90 * time.Second},
+		{RoleScout, 0, 4 * time.Minute, 40 * time.Second},
+		{RoleScout, 2, 4 * time.Minute, 40 * time.Second},
+		{RoleBlitz, 0, 18 * time.Minute, 90 * time.Second},
+		{RoleExploit, 0, 24 * time.Minute, 90 * time.Second},
+		{RoleNeuroSym, 0, 30 * time.Minute, 2 * time.Minute},
+		{RolePsychRedTeam, 0, 24 * time.Minute, 90 * time.Second},
+		{RolePivot, 0, 24 * time.Minute, 90 * time.Second},
 		// The scale the swarm had at first, when the budget was not a setting.
-		{RoleScout, 1, 8, 2 * time.Minute, 20 * time.Second},
-		{RoleBlitz, 1, 28, 9 * time.Minute, 45 * time.Second},
-		{RoleExploit, 1, 36, 12 * time.Minute, 45 * time.Second},
+		{RoleScout, 1, 2 * time.Minute, 20 * time.Second},
+		{RoleBlitz, 1, 9 * time.Minute, 45 * time.Second},
+		{RoleExploit, 1, 12 * time.Minute, 45 * time.Second},
 		// Smaller, for a model that is fast and cheap: half the base.
-		{RoleExploit, 0.5, 18, 6 * time.Minute, 22500 * time.Millisecond},
-		// A scale so small that a turn would be rounded away still leaves
-		// the bee one turn; a time is rounded to what the scale makes of
+		{RoleExploit, 0.5, 6 * time.Minute, 22500 * time.Millisecond},
+		// A scale so small that a time is rounded to what the scale makes of
 		// it, and is never less than a second.
-		{RoleScout, 0.01, 1, 1200 * time.Millisecond, time.Second},
-		{RoleScout, 0.001, 1, time.Second, time.Second},
+		{RoleScout, 0.01, 1200 * time.Millisecond, time.Second},
+		{RoleScout, 0.001, time.Second, time.Second},
 	}
 	for _, c := range cases {
 		got := BudgetFor(c.role, c.scale)
-		if got.MaxTurns != c.wantTurns || got.RunBudget != c.wantRun || got.ConcludeBudget != c.wantConclude {
-			t.Errorf("%s at scale %v: turns=%d run=%s conclude=%s, want turns=%d run=%s conclude=%s",
-				c.role, c.scale, got.MaxTurns, got.RunBudget, got.ConcludeBudget, c.wantTurns, c.wantRun, c.wantConclude)
+		if got.RunBudget != c.wantRun || got.ConcludeBudget != c.wantConclude {
+			t.Errorf("%s at scale %v: run=%s conclude=%s, want run=%s conclude=%s",
+				c.role, c.scale, got.RunBudget, got.ConcludeBudget, c.wantRun, c.wantConclude)
 		}
 	}
 	// The tier and the MCP servers of a role are not part of the budget, and
@@ -55,7 +56,7 @@ func TestABeesBudgetIsItsRolesBaseTimesTheScale(t *testing.T) {
 		t.Fatalf("the tier and the servers of a role are not scaled: %+v", got)
 	}
 	// A role the swarm does not have is given the budget of an exploit bee.
-	if unknown := BudgetFor(BeeRole("no-such-role"), 1); unknown.MaxTurns != 36 || unknown.RunBudget != 12*time.Minute {
+	if unknown := BudgetFor(BeeRole("no-such-role"), 1); unknown.RunBudget != 12*time.Minute {
 		t.Fatalf("an unknown role is given the budget of an exploit bee, got %+v", unknown)
 	}
 }

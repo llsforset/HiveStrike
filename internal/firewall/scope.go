@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -27,6 +28,15 @@ type Scope struct {
 	cidrs          []*net.IPNet
 	denyCIDRs      []*net.IPNet
 	protected      []string
+	// closedDirs are the directories of the engine itself, which no bee is
+	// to read or write: openDirs are what lies inside them that a bee works
+	// with, the workspace of its challenge and the artifacts. workParent is
+	// the directory the workspaces are in: a command runs with a workspace
+	// as its working directory, so a relative path in it is read from
+	// workParent/<a challenge>/.
+	closedDirs []string
+	openDirs   []string
+	workParent string
 	// forbidden is what the operator forbade on this test, one rule each.
 	forbidden []forbiddenRule
 	onDeny    DenialFunc
@@ -166,6 +176,55 @@ func (s *Scope) ProtectedPaths() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return append([]string(nil), s.protected...)
+}
+
+// CloseToBees names a directory of the engine that no bee is to read or
+// write. What a bee works with inside it is opened by OpenToBees.
+func (s *Scope) CloseToBees(dir string) {
+	if dir = cleanDir(dir); dir == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.closedDirs {
+		if d == dir {
+			return
+		}
+	}
+	s.closedDirs = append(s.closedDirs, dir)
+}
+
+// OpenToBees names directories inside a closed one that a bee may read and
+// write: the workspace of its challenge and the directory of the artifacts.
+func (s *Scope) OpenToBees(dirs ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, dir := range dirs {
+		if dir = cleanDir(dir); dir != "" {
+			s.openDirs = append(s.openDirs, dir)
+		}
+	}
+}
+
+// WorkspacesAreIn tells the fence where the workspaces are, each of them a
+// directory inside dir. A command runs with the workspace of its challenge as
+// its working directory, so a relative path in a command reaches from there.
+func (s *Scope) WorkspacesAreIn(dir string) {
+	if dir = cleanDir(dir); dir != "" {
+		s.mu.Lock()
+		s.workParent = dir
+		s.mu.Unlock()
+	}
+}
+
+// cleanDir is a directory as the fence keeps it: absolute, cleaned, and
+// without a trailing separator.
+func cleanDir(dir string) string {
+	dir = filepath.Clean(strings.TrimSpace(dir))
+	if !filepath.IsAbs(dir) || dir == string(filepath.Separator) {
+		return ""
+	}
+	return dir
 }
 
 func (s *Scope) Add(hosts []string, cidrs []string) error {

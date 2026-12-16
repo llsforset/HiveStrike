@@ -98,6 +98,10 @@ func (o *operator) Redispatch(challengeID string) error {
 	// is already in the swarm keeps its clocks.
 	if ch.Status == board.StatusParked {
 		o.app.queen.GiveBudget(ctx, challengeID)
+		// A parked challenge is not told apart by why it was parked. When the
+		// token cap parked it, the operator's word releases it for this run:
+		// the next check would park it again before a bee left.
+		o.app.releaseCap(challengeID)
 	}
 	o.app.logf("[operator] redispatch asked for %s from the management page; %d bees stopped", challengeID, stopped)
 	return nil

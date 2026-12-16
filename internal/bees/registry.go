@@ -20,29 +20,34 @@ const (
 	RolePivot        BeeRole = "pivot"
 )
 
-// RoleSpec is what a bee of a role may spend: how many turns, how long, and
-// how long its last word may take. MaxTurns, RunBudget and ConcludeBudget
-// are the base values; see BudgetFor.
+// RoleSpec is what a bee of a role may spend: how long it may run, and how
+// long its last word may take. RunBudget and ConcludeBudget are the base
+// values; see BudgetFor.
+//
+// A bee is bound by its time alone. It used to be bound by its number of
+// turns as well, and that is what stopped it: in the second real run the
+// scout ended on its sixteenth turn with half of its time left, and every
+// blitz bee on its fifty-sixth, none of them at the step the challenge was
+// about.
 type RoleSpec struct {
 	Role           BeeRole
 	DefaultTier    string
-	MaxTurns       int
 	RunBudget      time.Duration
 	ConcludeBudget time.Duration
 	MCPServers     []string
 }
 
 // RoleRegistry is what a bee of each role may spend at a budget scale of one:
-// the turns, the time, and the time of its last word. A scout is small and
-// quick, a blitz bee is the fast path, and the roles of the swarm are larger;
+// the time, and the time of its last word. A scout is small and quick, a
+// blitz bee is the fast path, and the roles of the swarm are larger;
 // neuro_sym, which reads binaries and source, is the largest.
 var RoleRegistry = map[BeeRole]RoleSpec{
-	RoleScout:        {Role: RoleScout, DefaultTier: "fast", MaxTurns: 8, RunBudget: 2 * time.Minute, ConcludeBudget: 20 * time.Second},
-	RoleBlitz:        {Role: RoleBlitz, DefaultTier: "fast", MaxTurns: 28, RunBudget: 9 * time.Minute, ConcludeBudget: 45 * time.Second},
-	RoleExploit:      {Role: RoleExploit, DefaultTier: "code", MaxTurns: 36, RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second},
-	RoleNeuroSym:     {Role: RoleNeuroSym, DefaultTier: "code", MaxTurns: 40, RunBudget: 15 * time.Minute, ConcludeBudget: 60 * time.Second, MCPServers: []string{"gdb-mcp", "ast-audit-mcp"}},
-	RolePsychRedTeam: {Role: RolePsychRedTeam, DefaultTier: "code", MaxTurns: 35, RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second, MCPServers: []string{"redteam-mcp"}},
-	RolePivot:        {Role: RolePivot, DefaultTier: "code", MaxTurns: 32, RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second},
+	RoleScout:        {Role: RoleScout, DefaultTier: "fast", RunBudget: 2 * time.Minute, ConcludeBudget: 20 * time.Second},
+	RoleBlitz:        {Role: RoleBlitz, DefaultTier: "fast", RunBudget: 9 * time.Minute, ConcludeBudget: 45 * time.Second},
+	RoleExploit:      {Role: RoleExploit, DefaultTier: "code", RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second},
+	RoleNeuroSym:     {Role: RoleNeuroSym, DefaultTier: "code", RunBudget: 15 * time.Minute, ConcludeBudget: 60 * time.Second, MCPServers: []string{"gdb-mcp", "ast-audit-mcp"}},
+	RolePsychRedTeam: {Role: RolePsychRedTeam, DefaultTier: "code", RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second, MCPServers: []string{"redteam-mcp"}},
+	RolePivot:        {Role: RolePivot, DefaultTier: "code", RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second},
 }
 
 // DefaultBudgetScale is how many times the base budget a bee may spend when
@@ -60,17 +65,16 @@ func BudgetScale(scale float64) float64 {
 	return scale
 }
 
-// BudgetFor is what a bee of a role may spend at a budget scale: as many
-// turns and as much time as the base values, times the scale. A scale below
-// one gives a bee less than the base; a turn is never taken away by rounding,
-// so a bee always has at least one turn and one second.
+// BudgetFor is what a bee of a role may spend at a budget scale: as much
+// time as the base values, times the scale. A scale below one gives a bee
+// less than the base; a time is rounded to what the scale makes of it, and
+// is never less than a second.
 func BudgetFor(role BeeRole, scale float64) RoleSpec {
 	spec, ok := RoleRegistry[role]
 	if !ok {
 		spec = RoleRegistry[RoleExploit]
 	}
 	scale = BudgetScale(scale)
-	spec.MaxTurns = scaledCount(spec.MaxTurns, scale)
 	spec.RunBudget = scaledTime(spec.RunBudget, scale)
 	spec.ConcludeBudget = scaledTime(spec.ConcludeBudget, scale)
 	return spec
@@ -88,17 +92,6 @@ func LongestBudget(scale float64) time.Duration {
 		}
 	}
 	return longest
-}
-
-func scaledCount(n int, scale float64) int {
-	if n <= 0 {
-		return 0
-	}
-	out := int(math.Round(float64(n) * scale))
-	if out < 1 {
-		out = 1
-	}
-	return out
 }
 
 func scaledTime(d time.Duration, scale float64) time.Duration {

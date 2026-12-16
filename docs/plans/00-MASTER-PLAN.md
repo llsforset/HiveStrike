@@ -213,7 +213,7 @@ const (
 
 ---
 
-## 6. 修订契约（2026-12-09 制定，2026-12-10 起逐日增补，最近一次是 2026-12-15 的 6.13；子计划代码必须与此一致）
+## 6. 修订契约（2026-12-09 制定，2026-12-10 起逐日增补，最近一次是 2026-12-16 的 6.16；子计划代码必须与此一致）
 
 这些函数名是跨计划接口。子计划里的旧代码块已经按此改写；若实现时发现残留旧写法，改代码，不要改回旧写法。代码已经落地：与代码不一致的地方以代码为准，并回来改这一节。
 
@@ -348,7 +348,7 @@ const (
 
 - 每道题一个房间（频道名 = 题目 id），加一个全场房 `global`（`GlobalChannel`）。表 `chat_messages` 按频道有 `seq` 和 `dedup_key`；**同一个房间里同样的话只留一条**，谁发的都一样（`DedupKey`，`ErrDuplicateMessage`）。`help_requests` 的状态是 `open` / `answered` / `closed`。
 - 蜂的工具：`chat_send(kind: finding | help | note | reply)` 和 `chat_read`。房间不收 Flag：带 Flag 的消息被拒，并让它去 `submit_flag`。
-- **不是每件事都说**：一只蜂一次运行最多发 `maxNotes`（4）条 finding / note，超出的那一条被拒，并告诉它把内容放进最终报告；求助和回答不计。这样一只话多的蜂不会刷屏，阶段性的发现仍说得出来。
+- **不是每件事都说**：一只蜂一次运行最多发 `maxNotes`（10，2026-12-16 从 4 放宽）条 finding / note，超出的那一条被拒，并告诉它把内容放进最终报告；求助和回答不计。这样一只话多的蜂不会刷屏，阶段性的发现仍说得出来。
 - **全场房只收通用提示**：`chat_send` 带 `channel: "global"` 时只接受 `kind: note`，且不得带 `reply_to` 和 `based_on`。finding、求助、回答都属于某一道题，留在那道题的房间里。全场房的消息不关联任何记录。
 - **实时送达**：每次调模型之前，收件箱（`inboxFor` → `UnreadFor`）把这道题的房间和全场房间里这只蜂还没读到的消息交给它（`MarkBeeRead`），回答它自己求助的那条排在最前。蜂不打断手头的调用，读一遍就算读过。
 - **绕圈时求助**：`Observer.Inspect` 对绕圈的蜂分三步（`askStrike = 2`、`killStrike = 3`）：第一次 `steer`；第二次 `ask`，由运行器以这只蜂的名义在房间里发一条求助（`askRoomFor`，带它反复做的那个调用），并告诉它换个方向等回答；第三次 `kill`，并把这条路记成死路。蜂不再重复自己时它的 strike 清零。报告里 `observer_asks` 记求助的次数。
@@ -431,7 +431,7 @@ const (
 
 - **工蜂可以投票**（工具 `record_vote`，`recordVoteTool`，开关 `votes`）：对一条线索或一条事实说自己核实过它成立（`confirm`）还是怀疑它（`question`），并**必须**带上自己看到的证据（黑板上的记录 id）。没有证据、记录不在黑板上、证据不在黑板上，一律拒绝，什么都不记。一只蜂对一条记录只有一票，后来的取代先前的。板子上是 `Vote(ctx, v Vote) error`、`VotesOf(ctx, challengeID, record) (VoteCount, error)`、`VoteCounts(ctx, challengeID) ([]VoteCount, error)`（被怀疑最多的在前）。
 - **被怀疑的线索排后**：`leadStanding` 在尝试记录和依赖关系之后再乘一个系数——一只蜂怀疑乘 `0.6`，多只蜂怀疑乘 `0.4`，更多的怀疑不再多降。确认的票不加分：没有哪只蜂能把一条线索说上去。紧凑黑板上每条线索的下面写着一行的投票数（`votesLine`），每只蜂和蜂后都读得到；事实的下面没有这一行，投票数由 `VoteCounts` 交给蜂后。
-- **工蜂可以在结束前反驳**（开关 `rebuttals`）：最终报告里的 `rebuttals` 是对房间里某条消息的反驳，引擎把它作为对那条消息的回答贴出来（`postRebuttal`），并告诉板子这是一条反驳（`MarkRebuttal`）。被反驳的蜂在下一轮读到这里。反驳不计入 `maxNotes`（配置 `max_notes`，默认 4，它只限制工蜂一次运行里发的 finding / note 条数）。
+- **工蜂可以在结束前反驳**（开关 `rebuttals`）：最终报告里的 `rebuttals` 是对房间里某条消息的反驳，引擎把它作为对那条消息的回答贴出来（`postRebuttal`），并告诉板子这是一条反驳（`MarkRebuttal`）。被反驳的蜂在下一轮读到这里。反驳不计入 `maxNotes`（配置 `max_notes`，默认 10，它只限制工蜂一次运行里发的 finding / note 条数）。
 - **蜂后读得到房间里没解决的事**（开关 `disputes`）：规划之前，`UnansweredHelp(challengeID)` 列出没有人回应的求助（一条不是求蜂的 `help` 消息，它在 `help_requests` 里的状态仍是 `open`；有蜂答复的那一刻它就不再是 open，提问的蜂离开时它的求助被关闭，这些都不交给蜂后），`OpenDisputesOf(challengeID)` 列出没了的争议（一条反驳，被反驳的消息的作者从未回答它）。两者写进给规划模型的提示（`HELP NOBODY ANSWERED`、`DISPUTES NOBODY SETTLED`）。
 
 **E. 难度按进展修正**（开关 `difficulty`）
@@ -615,6 +615,8 @@ targets:
 | `challenge_budget` | 时长 | `config.DefaultChallengeBudget`（60m） | 30m | 一道题总共能做多久（只算有工蜂在跑的时间），做满后搁置 |
 | `plan_timeout` | 时长 | `config.DefaultPlanTimeout`（180s） | 40s | 向模型要一份计划最多等多久 |
 
+> 这一节写的是 2026-12-15 当时的状态。同一天稍后，按用户的决定**去掉了回合数上限**，蜂只受时间限制；下面凡是提到「回合数」「`max_turns`」的地方都已不再成立。现状见 6.15。
+
 - **工蜂**（`internal/bees/registry.go`）：`RoleRegistry` 保存每个角色的**基准**（不变：侦察蜂 8 回合 / 2 分钟，突击蜂 28 回合 / 9 分钟，漏洞利用蜂 36 回合 / 12 分钟，等等）。`BudgetFor(role BeeRole, scale float64) RoleSpec` 回答某个倍数下的回合数、时间上限和最后总结的时间上限；`BudgetScale(scale float64) float64` 把 0 换成默认值；`LongestBudget(scale float64) time.Duration` 是所有角色里最长的一个（含最后的总结）。取整之后至少 1 个回合、至少 1 秒。倍数小于 1 是允许的（给又快又便宜的模型）。
 - `SwarmRunner.SetBudgetScale(scale float64)`、`SwarmRunner.BudgetScale()`。倍数在**派蜂的那一刻**读取，已经在跑的蜂保持它出发时的预算。
 - **线索的租约跟着预算走**（`SwarmRunner.leaseTTL()`）：租期是 `LongestBudget` 加一分钟（以前写死 16 分钟）。`claim_lead` 工具被告诉它的租期（`claimLeadTool.leaseTTL`），因为工具自己不知道这只蜂是什么角色。
@@ -626,9 +628,126 @@ targets:
 - **终局加时和管理页面的重新派蜂**走同一个函数：`Queen.GiveBudget(ctx, challengeID) time.Duration`，给 `challenge_budget` 的三分之二（默认预算下 40 分钟，以前写死 20 分钟），并回答给了多少。`internal/app/control.go` 不再自己写 20 分钟。
 - **校验**（`config.Validate`）：三个键都不能为负；`bee_budget_scale` 在 0 和 0.01 之间被拒绝；`challenge_budget` 小于 3 分钟被拒绝（侦察窗口就有这么长）。`Load` 只把**恰好为 0** 的值换成默认值，负数留给校验去拒绝。（`task_deadline` 没有跟着改：它把负数也换成默认值，校验里的那一条在从文件读入时实际上不会触发。这是原有的行为，没有动。）
 - **测试**：
-  - `internal/bees/budget_test.go`：`BudgetFor` 在默认、1、0.5、极小几个倍数下的数值（期望值写在测试里）；租约比任何一只蜂都长；默认倍数和 `config` 的一致。`internal/bees/e2e_test.go` 的 `TestABeeRunsOnTheScaledBudgetOfItsRole`：整只蜂跑一遍，数模型被调用了几次——默认倍数下是 56 个回合，倍数 1 时是 28 个。
+  - `internal/bees/budget_test.go`：`BudgetFor` 在默认、1、0.5、极小几个倍数下的数值（期望值写在测试里）；租约比任何一只蜂都长；默认倍数和 `config` 的一致。`internal/bees/e2e_test.go` 的 `TestABeeRunsOnTheScaledTimeOfItsRole`：整只蜂跑一遍，数模型被调用了几次——默认倍数下是 56 个回合，倍数 1 时是 28 个。
   - `internal/queen/queen_test.go` 的 `TestTheLadderLaysItsStagesOnTheChallengeBudget`：默认预算、30 分钟、90 分钟三种情况下阶梯的每个界线；`TestTheEndgameGivesAParkedChallengeAShareOfTheBudget`。
   - `internal/config/ranges_test.go` 的 `TestTheBudgetsAreConfigurable`：读入、默认值、被拒绝的值。
   - `internal/app/range_rehearsal_test.go` 的 `TestTheConfiguredBeeBudgetReachesTheBees`：整台引擎按倍数 3 装配，它自己派出的侦察蜂和突击蜂的出发那一行写着倍数 3 的预算。
   - 每一项都是撤回修复时失败、恢复后通过。测试里把一道题放到「搁置线」上的地方（`parkedChallenge`、`wornOut`）和放到蜂群阶段的地方（`inTheSwarm`），现在都从阶梯读那个时间，不再写死分钟数。
 - **一个不稳的测试顺手改掉了**：`TestArenaModeWiringAndCredentialHosts` 以前对着公网上的一个地址，要求同步在 20 秒内失败。一拍里有两个各等 15 秒的请求（同步、读运营消息），只有在连接被立刻拒绝时才碰巧通过。现在它对着一个不回答的本地服务，并给足了时间。
+
+### 6.14 2026-12-15 实现增补：第二次真实运行带来的两个修复（落地时新增，均有测试）
+
+带着修好的引擎再打 `a-05`，蜂一个回合都跑不动：网关以 `The reasoning_content in the thinking mode must be passed back to the API`（HTTP 400）拒绝请求。顺着这条拒绝查下去，是两个缺陷。
+
+**思考内容跟着回答走**（`llm.Message.Reasoning`）
+
+- **缺陷**：思考型模型在调用工具之前会先思考，回答里带着 `reasoning_content`。对话内核把回答写进历史时只留下正文和工具调用，思考内容被丢掉；发请求的编码器也没有地方放它。第一次真实运行没有碰到：那天下午工具调用前的思考不多，蜂跑到一百个回合左右没有被拒过。到 16:40 以后，这个模型大约一半的工具调用前面带思考，蜂在第一个带思考的回答之后就结束了。
+- **现在**：`llm.Message` 多一个字段 `Reasoning string \`json:"reasoning,omitempty"\``。内核把回答写进历史时连同它的思考内容一起写（`runtime.Session.Run` 的两处：普通回答和最后的总结）；对话记录里也有这一项，所以一只蜂从记录恢复后，它之前的思考内容还在。`encodeMessages` 在发请求时把它作为 `reasoning_content` 带回去；没有思考内容的回答不带这个字段，请求和以前一样。
+- **压缩历史时**：被折叠的旧回合不再发回网关，它们的思考内容也一并不发；留下的最近几个回合是原样的。这是对的：网关只要求请求里**带着**的 assistant 回答不缺它的思考内容。
+- **测试**：
+  - `internal/runtime/reasoning_test.go`：一个照着这个网关的行为写的假网关，它在第一轮带着思考内容调用工具，之后的请求里缺了它就报同样的错。`TestTheReasoningOfAnAnswerTravelsWithItIntoTheNextRequest` 看下一次请求；`TestTheReasoningSurvivesTheCheckpointOfATranscript` 看对话记录和从记录恢复。
+  - `internal/llm/reasoning_test.go`：`TestTheReasoningIsSentBackWithTheAnswerItBelongsTo` 在一个真实的 HTTP 请求上看发出去的请求体；`TestAModelThatDidNotReasonIsAskedWithoutAReasoningField` 看没有思考内容时请求不多出空字段。
+  - 两层各自撤回时，各自的测试以网关的原话失败。
+
+**不认识的配置键被拒绝**（`config.Load`）
+
+- **缺陷**：配置文件按宽松方式解码，引擎不认识的键被悄悄放过。运行配置里把 `thinking_type` 写成了 `thinking`，引擎没有报任何错，三档仍然开着思考跑了一轮。对「一切都要可配置」来说这是最坏的一种失败：设置看起来写了，实际没有生效。
+- **现在**：`config.Load` 用 `yaml.Decoder` 解码并打开 `KnownFields`。文件里有一个引擎不认识的键时，`Load` 回答错误，错误里有那个键的名字和它在第几行（`line 5: field thinking not found in type config.ModelProfile`）。`-check` 因此会在这类文件上停下来。
+- **测试**：`internal/config/unknown_keys_test.go` 的 `TestASettingTheEngineDoesNotKnowIsRefused`（顶层、模型档位、靶场设置、功能开关、拼错的预算各一例）；`TestEveryKeyOfTheExampleIsKnown` 保证示例文件的每个键都是引擎认识的；`TestTheBudgetsAndTheThinkingSwitchAreReadUnderTheirNames` 用文档里写的键名读一遍。
+
+**没有改的一处，以及这次运行怎么躲开这条拒绝**
+
+带着思考内容发回去**并不能**躲开这个网关的拒绝。同一个请求原样重发，有时通过、有时被拒（实测 12 次里 3 次被拒），而被拒的那些次，请求里的回答本来就没有思考内容，无从带回。把思考关掉（`thinking_type: disabled`，这是已有的配置项）之后，同一个请求在同样的几分钟里重发 12 次，全部通过。所以这次的运行配置关掉了这个模型的思考；引擎没有为此增加任何重试或拦截。
+
+换一个思考型模型时，把 `thinking_type` 设回 `enabled` 或不写，第一个修复保证它的思考内容跟着回答走。
+
+### 6.15 2026-12-15 实现增补：蜂只受时间限制，观察器管方向，走不通的路按方法记（落地时新增，均有测试）
+
+第二次真实运行（只打 `a-05`，没有解出）的账本说明了花费在哪里：这一局用了 7,502,184 个 token，几乎全是输入——每只突击蜂后来每次请求带着 25,000 到 47,000 token 的历史，而每一回合都把整段历史重新发一遍。蜂把 Flag 当成文件去找（`/flag`、`/flag.txt` 都回答「文件不存在」），没有走到题目描述里指出的那一步；三只突击蜂带着**同一句任务**（`Bootstrap fast-path: solve directly and capture the flag.`）一只接一只地派出，各跑 56 个回合；还有 8 条命令去翻别的蜂的对话记录，想从里面找出接口的名字和 Flag。用户看到这个现象后要求引擎本身为此优化。
+
+**一、蜂只受时间限制**（用户的话：不要限制蜂的轮次，去掉蜂的轮次和上限，只有时间一个限制）
+
+- `bees.RoleSpec` 不再有回合数，只有 `RunBudget` 和 `ConcludeBudget`；`runtime.Session.Run` 一直跑到时间用完。`reason=max_turns_concluded` 这个结束原因不再存在。
+- 时间预算不变，并仍然是 `bee_budget_scale` 的倍数：侦察蜂 2 分钟，突击蜂 9 分钟，漏洞利用蜂 12 分钟（基准）；默认倍数 2。
+- 不是回合数上限的保护都保留：地址围栏、命令围栏、每条命令的资源限制、讨论室发言次数、观察器的纠偏和停蜂、Token 上限（见第四点）。
+
+**二、观察器真正管住方向**（`internal/observer`）
+
+- 观察器在**每一回合之后**看一眼蜂（`bees.SwarmRunner` 的回合回调，带着这只蜂的全部调用记录），不再等重复模式出现。
+- 它看到的是完整的蜂：`observer.BeeView{Ran, Challenge{Title, Description, Targets}, Mission, Role, Trace}`。题目描述从此交给观察器和蜂后（`a-05` 的描述里写着「为了方便集成测试，部分接口做了临时调整」，这是蜂没有跟上的线索）。
+- 重复的调用仍然由规则当场处理（同一条调用在最近 4 次里出现 3 次 → 纠偏；只有数字不同的同一调用出现 6 次 → 记一次；再犯则停下）。
+- 模型每 `LookEvery`（默认 2 分钟，`Observer.SetLookEvery` 可以改）被问一次；纠偏之后的那一眼问的是 `obeyed`；没有服从就停下这只蜂，并在黑板上记下「这条路不通」。向模型提问时带着题目、任务、角色和最近 24 次调用。
+- **每一次查看都写进黑板**（表 `bee_looks`：哪只蜂、哪道题、什么时候、蜂跑了多久、谁做的判断、动作、蜂当时在做什么、原因）。管理页面的题目详情里有一节「观察器的查看」，列表每一行写着「观察器最后看到（跑了多久）：<在做什么>」。
+- 测试：`internal/observer/progress_test.go`；`internal/bees/read_artifact_test.go` 的 `TestTheObserverIsShownTheBeeWithItsChallengeAndMission`；`internal/board/looks_test.go`；`internal/console/looks_api_test.go`、`looks_page_test.go`。
+
+**三、走不通的路按「方法」记**（`internal/board/dead_way.go`）
+
+- **缺陷**：以前走不通的路由每只蜂自己起名字（`fingerprint`），所以同一条路被记了好几遍：第二次运行里在 `/api/admin/` 下猜名字记了三次，`dirlist:/api/admin/` 记了两次（一处多一个空格）。后一只蜂读到的是一串说法不同的同一条路。
+- **现在**：一条走不通的路是 `board.DeadWay{ChallengeID, CreatorBee, Method, Scope, Why, Matches}`——方法、试过的范围、为什么不通。方法名归一化后（`methodKey`：不分大小写，折叠空白，去掉首尾的标点）作为唯一键：一道题上一种方法只有一行，再记一次就并到那一行上。
+- **蜂的报告**多一种写法：`"dead_ends":[{"method","scope","why","matches","based_on"}]`，旧的 `fingerprint` / `reason` 仍然接受。提示词（`bees.flagRule`）写明了 Flag 还没有出现时该做什么：跟着题目描述走到它指出的功能那里去；找名为 flag 的文件只是诸多方法中的一种。
+- **后一只蜂的任务**里写着前面的蜂在这道题上找到的走不通的方法（最多 6 条，`bees.deadWaysNote`），侦察蜂不带。
+- **按方法拒绝命令**（功能开关 `features.deadmethodguard`，**默认关**）：打开后，命令围栏拒绝一条用到了某种已记为走不通的方法的命令，回答「这个方法已经试过（范围是多少），换一个方法」。方法由发现它的蜂写下的词（`matches`）识别，所以它检查的是命令的文本。它默认关着：用户要求只做最小化拦截，蜂先从任务和黑板得知这些方法。
+- **突击蜂不再一只接一只地重复派出**（`queen.BlitzBeesPerChallenge = 2`）：两只突击蜂跑过而题目未解，蜂后不再派第三只，转而为它做规划（`[queen] <题>: two blitz bees have run on it and it is unsolved; the stage is planned for instead of a third`）。突击蜂的任务每次都一样，带不上前面的蜂找到的东西，第三只会做前两只做过的事。
+- **测试**：`internal/board/dead_way_test.go`；`internal/bees/swarm_test.go` 的 `TestADeadEndIsReportedAsAMethodAndIsOnTheBoardOnce`；`internal/bees/prompts_test.go`；`internal/bees/read_artifact_test.go` 的 `TestASecondBeeIsToldInItsMissionWhatTheBeesBeforeItFoundDead`、`TestABeeIsRefusedAMethodThatIsDeadOnItsChallengeWhenAsked`；`internal/runtime/dead_way_test.go`；`internal/queen/queen_test.go` 的 `TestAfterTwoBlitzBeesTheChallengeIsPlannedFor`。
+
+**四、每次请求带多少历史，以及 Token 上限**
+
+- **历史上限**（配置键 `bee_history_room`，默认 `config.DefaultBeeHistoryRoom` = 20000 个 token，按引擎的估算）：一次请求带的历史超过这个数，较早的回合就折叠进摘要；确认过的事实和试过的路径写进摘要，较长的输出只留开头和结尾。它限制的是花费，不是模型能接受的长度。`runtime.HistoryRoom` 是引擎自己留的那一份，`TestTheEnginesRoomIsTheConfigurations` 把两者连在一起。测试：`internal/runtime/history_cap_test.go`。
+- **每只蜂带了多少**（`board.BeeCarried` → `board.Carried{Requests, Input, Largest}`）：账本按蜂记下请求数、输入的 token 总数、单次最大的输入。管理页面的题目详情和运行报告（每道题下面的一张表：请求、输入合计、单次最大）都显示这三项。测试：`internal/board/carried_test.go`。
+- **Token 上限是保险**（配置键 `challenge_token_cap`，默认 5000 万；`run_token_cap`，默认 3 亿）。用户的话：跟额度相关的，上限设计得高一些、宽裕一些，五倍十倍都可以。默认值是按第二次运行的 7,502,184 定的：一道题是它的六倍多，一局是它的四十倍。最小值分别是 100 万和 1000 万（一只侦察蜂就要 162,800），一道题的上限不能超过一局的上限。
+  - 一道题在这一局里花到它的上限：引擎停下它的蜂（`SwarmRunner.CancelChallenge`）并把它搁置；日志和报告写明是哪道题、花了多少。
+  - 一局花到它的上限：这一局就此结束，报告写明。
+  - 检查在每一拍里、蜂后派完这一拍的蜂之后做（`app.holdTokenCaps`）。终局加时（蜂后在没有别的题可做时）会把搁置的题拿出来、管理页面也可以要求重新派蜂，两者都不会把 token 还给一道题：下一拍它会再次被搁置。操作员从管理页面对一道因上限被搁置的题要求重新派蜂时，这道题在这一局里不再因上限被停（`app.releaseCap`），一局的上限仍然有效。
+  - 没有填的上限不是零：`Load` 会填默认值；不经 `Load` 搭出来的配置（彩排就是这样）里它是 0，而 0 曾经被当成上限，让每一场彩排在第一拍就以「0 个 token 里的 0 个」结束。现在 0 表示没有上限。
+  - 测试：`internal/app/token_cap_test.go`（一道题被搁置、它的蜂被停下、一局结束、未到上限时什么都不动、上限未填、报告里的三项内容）；`internal/config/unknown_keys_test.go`。
+
+**五、开跑之前就交给蜂的操作员提示**（配置键 `operator_hints`，`app/operator_hint.go`）
+
+- **缺陷**：操作员的提示只有一种给法——引擎启动之后从管理页面写入。而蜂后在引擎启动约一秒后就派出侦察蜂，所以侦察蜂永远带着旧的方向出发。第二次运行里提示是启动一分钟之后写入的，侦察蜂是唯一没有读到它的蜂。
+- **现在**：配置里写「题目编号 → 一份文件的路径」。文件可以是一段文字，也可以是 `{"challenge": "…", "text": "…"}` 这样的 JSON。每一拍同步之后、蜂后决定之前，引擎把还没给过的提示写进黑板的讨论室和线索（走 `operator.Hint`，和页面写入是同一条路），每条只写一次。`config.Validate` 拒绝读不到的提示文件，并写明是哪道题。
+- **测试**：`internal/config/unknown_keys_test.go` 的 `TestAnOperatorsHintIsReadFromAFilePerChallenge`；`internal/app/operator_hint_test.go` 的两个：一道题的提示在它的紧凑黑板里（也就是每只蜂的第一次请求里），整台引擎的日志里「提示已写入」那一行在第一只蜂出发之前。
+
+**六、这一轮还没有解决的**
+
+- 第三只突击蜂的第一次请求里已经带着题目描述、提示、事实和走不通的路，它仍然去了 `/api/admin/`。提示词、任务说明和提示本身都改了之后是否足够，要由下一次运行来回答。
+
+### 6.16 2026-12-16 实现增补：讨论室改进的后三部分，以及同一轮的两个缺陷（落地时新增，均有测试）
+
+第二次真实运行里讨论室几乎没有人用（见 `docs/STATUS.md`「2026-12-15 到 12-16 讨论室的改进」）。蜂后主持讨论是第一步（`chairTheRoom` 等）。这一节是其余三部分。
+
+**一、先开会再分工**（`internal/queen/council.go`，开关 `council`，默认开）
+
+- 一道题第一次要定计划时，蜂后先请 `councilSize`（3）个角色各提一个方案：这个角色在这道题上会怎么下手。三次提问同时发出，整个开会最多等 `councilTimeout`（100 秒），每个提案最多 `councilMaxTokens`（4096）个输出 token。题目所属赛道用得上的角色一定在其中。
+- 蜂后随后定分工，问题里带着提案，并请它说出提案之间互相矛盾的地方。这样定出的计划来源是 `queen.PlanSourceCouncil`。
+- 开会每道题只开一次：只有从开会里得出过一份不是按规则定的计划（`PlanSourceRule`），才算开过（`Queen.met`）。计划回落到规则上时，下一份计划之前会再开一次。
+- 开会不拦计划：没有回来或读不懂的提案被略过；一个都不剩时，计划照没有开会的样子来定。
+- 测试：`internal/queen/council_test.go`。
+
+**二、结论带着它有没有被核对过**（`internal/board/checks.go`、`unverified.go`；开关 `verification`，默认开）
+
+- `board.CheckState`：`CheckNone`、`CheckHoldsState`、`CheckRefutedState`、`CheckUnknownState`。`ChecksOf(ctx, challengeID, factIDs)` 给出一批事实各自的状态；一次说不成立的核对优先于说成立的；一只蜂核对自己写的结论不算核对。
+- 一条核对是一条 `kind = board.FactKindVerification`（`verification`）的事实，以被核对的结论为 `based_on`；标题以 `board.CheckHolds`（`HOLDS:`）或 `board.CheckRefuted`（`REFUTED:`）开头。
+- 蜂后的 `PlanRequest` 多了 `Unverified`（没有核对过的结论，最多 `maxUnchecked` = 3 条）、`Checked`（每条事实的状态）和 `Refuted`（被核对否定的结论）。`withVerification` 在计划还没有核对的一行、且蜂数未满时，加一行核对。
+- 核对蜂的任务由引擎从黑板写出来（`SwarmRunner.checkMission`）：结论的标题和摘要、证据的编号；不给对方的推理。核对蜂不占线索、不开线索。它的核对由引擎在讨论室里说一遍（`sayCheckInTheRoom`）。
+- 被核对否定的结论不再是依据，四处一起管：紧凑黑板 `### FACTS` 一节每条事实带着状态，由它长出来的线索另有注明（`LeadsRestingOnRefuted`）；蜂后的问题带着状态和一节 `REFUTED CONCLUSIONS`，`RulePlan` 不把这样的线索当方向（`standingLeads`）；`claim_lead` 拒绝占这样的线索；占着这种线索的蜂在下一次请求模型之前被告知（`SwarmRunner.leadUnderminedSince`，用 `LeadHeldBy` 和 `LeadRestsOnRefutedSince`）。
+- 计划在执行中有哪一行建立在这种结论上时，蜂后不等这一轮结束就重新定计划（`UnderminedLines`，`Queen.announceUndermined`）。
+- 蜂后裁定反驳时会站边：被反驳的话所依据的事实已被核对过时，按结果站到对的一边（`Queen.sideOf`、`rulingBody`）。
+- 测试：`internal/board/checks_test.go`；`internal/queen/plan_test.go`、`chair_test.go`；`internal/bees/departure_check_test.go`、`check_room_test.go`、`autonomy_test.go`、`push_test.go`、`prompts_test.go`。
+
+**三、让蜂有理由开口，并及时看到别人的话**
+
+- 提示词第 8 条写明什么时候该发言、什么时候不该（`bees.sharedSafetyAndOutputContract`）。
+- 发言上限 `config.DefaultMaxNotes` 和 `bees.maxNotes` 都是 10（原为 4）；`TestANoteLimitIsGenerousAndTheSameWhereverItIsNamed` 把两者连在一起。
+- 蜂的最终报告可以带 `stuck` 和 `next_step`（`bees.beeHandover`）；引擎以它的名字写进讨论室（`postHandover`）。`runtime.SessionConfig` 多了 `ConcludeNote`：时间用完时向蜂要最后一份报告的那句话后面加上它。
+- 页面：讨论室按对话显示（`detail.js` 的 `roomThread`），记录下面列着说到它的话（`saidUnder`）。
+- 没有新增「专门挑毛病的蜂」这个角色：去核对的蜂就是它（见第二部分）。
+
+**四、同一轮的两个缺陷**
+
+- **一道题被派出两只侦察蜂。** `SwarmRunner.SpawnForStage` 先看 `RunningBees`，再把侦察蜂或突击蜂放进 `goRun` 启动，计数原来在 `launchBee` 里、要在那个执行流里才加上。现在计数是 `countBee`，在 `SpawnForStage` 里、放进 `goRun` 之前就加上；蜂的运行是 `runBee`。`launchBee` 仍是「计数加运行」，给计划里的蜂用。测试：`internal/bees/one_scout_test.go`。
+- **讨论室页面上的回复只有 34 像素宽。** 回复的框 `.msg-children` 落在消息行（两列的网格）里头像那一列。现在它 `grid-column: 2 / -1`。替身元素量不出宽度，所以 `internal/console/room_width_test.go` 在真实的浏览器里量；没有浏览器或 Node 时跳过并写明原因。
+
+**五、测试的卫生**
+
+- 三个测试启动了内置靶场却没有关，每轮全量测试留下 21 个靶场进程。现在都关了（`docs/STATUS.md`「测试卫生」）。
+- 全量测试：带竞态检测和不带各一遍，22 个有测试的包、650 个顶层测试全部通过。

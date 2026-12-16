@@ -43,10 +43,26 @@ func (sr *SwarmRunner) boardNewsFor(beeID, challengeID string) func() string {
 			return ""
 		}
 		grown, err := sr.board.GrownFrom(ctx, beeID, challengeID, toldTo)
-		if err != nil || len(grown) == 0 {
+		if err != nil {
 			return ""
 		}
-		toldTo = grown[len(grown)-1].Link
+		// What the board holds now. The cursor moves to it whatever is said:
+		// a link that is news of nobody is not news later either.
+		upto, err := sr.board.LastLinkID(ctx)
+		if err != nil {
+			return ""
+		}
+		if upto < toldTo {
+			upto = toldTo
+		}
+		// Whether the lead the bee holds came to rest on nothing since it was
+		// last told: another bee checked the conclusion the lead grew out of,
+		// and refuted it. That is news of its own work, said as such.
+		own, err := sr.leadUnderminedSince(ctx, beeID, challengeID, toldTo, upto)
+		if err != nil || (len(grown) == 0 && own == "") {
+			return ""
+		}
+		toldTo = upto
 		var sb strings.Builder
 		sb.WriteString("[BLACKBOARD. What was written since your last step that rests on a record you have read. Read the board (board_read) for the whole of it.]\n")
 		for _, g := range grown {
@@ -56,6 +72,24 @@ func (sr *SwarmRunner) boardNewsFor(beeID, challengeID string) func() string {
 			}
 			sb.WriteString("\n")
 		}
+		sb.WriteString(own)
 		return board.RedactFlags(sb.String())
 	}
+}
+
+// leadUnderminedSince is what a bee is told when, between two links of the
+// board, the lead it holds came to rest on a conclusion another bee refuted.
+// The check is a fact that rests on the conclusion, joined by a link of the
+// board; its id says when it was written. Nothing is said when the bee holds
+// no lead, or when the refutation was written before the bee's last step.
+func (sr *SwarmRunner) leadUnderminedSince(ctx context.Context, beeID, challengeID string, after, upto int64) (string, error) {
+	lead, err := sr.board.LeadHeldBy(ctx, beeID)
+	if err != nil || lead == "" {
+		return "", err
+	}
+	refuted, err := sr.board.LeadRestsOnRefutedSince(ctx, challengeID, lead, after, upto)
+	if err != nil || !refuted {
+		return "", err
+	}
+	return fmt.Sprintf("* The lead you hold (%s) grew out of a conclusion another bee checked and REFUTED. It is no basis for your work: do not go on following it. Record what you tried as a dead end, and take another lead or open one of your own.\n", lead), nil
 }

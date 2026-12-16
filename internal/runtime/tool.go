@@ -42,6 +42,9 @@ type BashTool struct {
 	filter      *rtk.Filter
 	challengeID string
 	onFlags     FlagsFunc
+	// deadWays is the check of methods recorded as dead on the challenge:
+	// nil when the operator did not turn it on.
+	deadWays DeadWaysFunc
 }
 
 func NewBashTool(workDir, proxyURL, socksURL string, scope *firewall.Scope, filter *rtk.Filter, challengeID string, onFlags FlagsFunc) *BashTool {
@@ -83,6 +86,9 @@ func (b *BashTool) Execute(ctx context.Context, argsJSON string) (string, error)
 	}
 	if err := firewall.CheckCommand(in.Command, b.scope); err != nil {
 		return err.Error(), nil
+	}
+	if why := b.deadWayRefusal(ctx, in.Command); why != "" {
+		return "HIVESTRIKE_CMD_GUARD: command not run. " + why, nil
 	}
 	timeout := bashTimeout(in.TimeoutSec)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)

@@ -13,10 +13,15 @@ import (
 // The guard of a session is asked of every tool call before it runs.
 
 // guardModel asks for the given calls on every turn until it sees the mark of
-// a budget that ran out, and keeps how many requests it answered.
+// a budget that ran out, and keeps how many requests it answered. A bee is
+// bound by its time alone, so a test that needs the bee to stop after a
+// number of turns gives the model a number of turns to ask for: after them
+// it answers with a final text, as a bee does when it is done.
 type guardModel struct {
-	calls []llm.ToolCall
-	asks  atomic.Int32
+	calls      []llm.ToolCall
+	asks       atomic.Int32
+	turnsLeft  atomic.Int32
+	hasTurnCap bool
 }
 
 func (g *guardModel) Complete(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
@@ -25,6 +30,10 @@ func (g *guardModel) Complete(_ context.Context, req llm.CompletionRequest) (*ll
 		if strings.Contains(m.Content, "BUDGET EXHAUSTED") {
 			return &llm.CompletionResponse{Content: `{"status":"concluded","summary":"wrap"}`, FinishReason: "stop"}, nil
 		}
+	}
+	if g.hasTurnCap && g.turnsLeft.Add(-1) < 0 {
+		// The turns it was given are spent: its last word.
+		return &llm.CompletionResponse{Content: `{"status":"done"}`, FinishReason: "stop"}, nil
 	}
 	return &llm.CompletionResponse{ToolCalls: g.calls}, nil
 }
@@ -54,7 +63,7 @@ func TestAForbiddenCallEndsTheBeeAndIsNotRun(t *testing.T) {
 		{ID: "fine", Name: "count", Arguments: `{"command":"nmap 10.0.0.5"}`},
 	}}
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", SystemPrompt: "bee", MaxTurns: 10, RunBudget: 5 * time.Second,
+		ChallengeID: "c01", BeeID: "b", SystemPrompt: "bee", RunBudget: 5 * time.Second,
 		Completer: model, Tools: []Tool{tool},
 		Guard: func(c llm.ToolCall) (string, bool) {
 			if strings.Contains(c.Arguments, "flood") {
@@ -100,8 +109,11 @@ func TestARefusedCallIsAnsweredAndTheOthersRun(t *testing.T) {
 		{Name: "count", Arguments: `{"command":"hping3 --flood 10.0.0.5"}`},
 		{Name: "count", Arguments: `{"command":"nmap 10.0.0.5"}`},
 	}}
+	// Three turns, then the model's last word.
+	model.hasTurnCap = true
+	model.turnsLeft.Store(3)
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", SystemPrompt: "bee", MaxTurns: 3, RunBudget: 5 * time.Second,
+		ChallengeID: "c01", BeeID: "b", SystemPrompt: "bee", RunBudget: 5 * time.Second,
 		Completer: model, Tools: []Tool{tool},
 		Guard: func(c llm.ToolCall) (string, bool) {
 			if strings.Contains(c.Arguments, "flood") {
@@ -134,8 +146,11 @@ func TestARefusedCallIsAnsweredAndTheOthersRun(t *testing.T) {
 func TestASessionWithoutAGuardRunsEveryCall(t *testing.T) {
 	tool := &ranTools{}
 	model := &guardModel{calls: []llm.ToolCall{{Name: "count", Arguments: `{}`}}}
+	// Two turns, then the model's last word.
+	model.hasTurnCap = true
+	model.turnsLeft.Store(2)
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", SystemPrompt: "bee", MaxTurns: 2, RunBudget: 5 * time.Second,
+		ChallengeID: "c01", BeeID: "b", SystemPrompt: "bee", RunBudget: 5 * time.Second,
 		Completer: model, Tools: []Tool{tool},
 	})
 	if _, err := s.Run(context.Background(), "start"); err != nil {

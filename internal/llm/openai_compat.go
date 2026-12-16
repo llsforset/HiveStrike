@@ -326,6 +326,12 @@ func encodeMessages(msgs []Message) []map[string]any {
 	out := make([]map[string]any, 0, len(msgs))
 	for _, m := range msgs {
 		obj := map[string]any{"role": m.Role, "content": m.Content}
+		if m.Reasoning != "" {
+			// What a thinking model thought before this message. Some gateways
+			// refuse a request that leaves it out (DeepSeek: 400, "The
+			// reasoning_content in the thinking mode must be passed back").
+			obj["reasoning_content"] = m.Reasoning
+		}
 		if m.ToolCallID != "" {
 			obj["tool_call_id"] = m.ToolCallID
 		}

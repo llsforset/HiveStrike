@@ -139,6 +139,11 @@ type App struct {
 
 	counts *arena.CountingClient
 	floor  board.LedgerFloor
+	// caps is what the token caps did in this run; see token_cap.go.
+	caps capState
+	// hintsGiven holds the challenges whose operator hint (OperatorHints)
+	// is on the board, so that it is put there once. See operator_hint.go.
+	hintsGiven map[string]bool
 
 	mu          sync.Mutex
 	lastSync    time.Time
@@ -287,6 +292,14 @@ func Wire(opts Options) (*App, error) {
 	}
 	a.scope = scope
 	scope.ProtectPaths(dbPath, dbPath+"-wal", dbPath+"-shm", opts.ConfigPath)
+	// The engine's own directory is closed to the bees: the records of other
+	// bees, the files of other challenges, the logs. Each bee has the
+	// workspace of its challenge and the artifacts opened when it is sent.
+	// (On a machine where the engine and the bees share a user, this is a
+	// check of the commands' text and not a boundary of the system; in the
+	// container that is the bee user.)
+	scope.CloseToBees(cfg.DataDir)
+	scope.WorkspacesAreIn(filepath.Join(cfg.DataDir, "workspaces"))
 
 	// Which range the engine talks to, and which platform takes its flags:
 	//   - a range the caller brought, in both roles. It is for a rehearsal
@@ -480,23 +493,33 @@ func Wire(opts Options) (*App, error) {
 	)
 	a.spawner.SetFeatures(cfg.Features)
 	a.spawner.SetMaxNotes(cfg.MaxNotes)
-	// What a bee may spend is the base budget of its role times this.
+	// What a bee may spend is the base time of its role times this.
 	a.spawner.SetBudgetScale(cfg.BeeBudgetScale)
-	// The budgets of the run are written once, so that a bee seen to end on
-	// its turns can be read against the limit it was sent with, and a
-	// challenge seen parked against the time it was given.
+	// How much history one request of a bee carries at most.
+	a.spawner.SetHistoryRoom(cfg.BeeHistoryRoom)
+	// The budgets of the run are written once, so that a bee seen to end can
+	// be read against the time it was sent with, and a challenge seen parked
+	// against the time it was given. A bee is bound by its time alone.
 	var budget strings.Builder
 	for _, role := range []bees.BeeRole{bees.RoleScout, bees.RoleBlitz, bees.RoleExploit} {
 		spec := bees.BudgetFor(role, cfg.BeeBudgetScale)
-		fmt.Fprintf(&budget, " %s %d turns / %s,", role, spec.MaxTurns, spec.RunBudget)
+		fmt.Fprintf(&budget, " %s %s,", role, spec.RunBudget)
 	}
 	planTimeout := cfg.PlanTimeout
 	if planTimeout <= 0 {
 		planTimeout = queen.PlanCallTimeout
 	}
-	logf("[hivestrike] budgets: a bee spends %v times the base budget of its role (%s); a challenge is worked for %s before it is parked; a plan is waited for up to %s",
-		a.spawner.BudgetScale(), strings.TrimSuffix(budget.String(), ","),
+	logf("[hivestrike] budgets: a bee is bound by its time alone and spends %v times the base time of its role (%s); one request of a bee carries at most %d tokens of history; a challenge is worked for %s before it is parked; a plan is waited for up to %s",
+		a.spawner.BudgetScale(), strings.TrimSuffix(budget.String(), ","), a.spawner.HistoryRoom(),
 		queen.ChallengeBudget(cfg.ChallengeBudget), planTimeout)
+	// The caps are repeated here as they were read. Zero is a configuration
+	// built without Load, which has no cap (holdTokenCaps says the same).
+	switch {
+	case cfg.ChallengeTokenCap > 0 && cfg.RunTokenCap > 0:
+		logf("[hivestrike] token caps, as insurance: challenge_token_cap %s, run_token_cap %s", thousands(cfg.ChallengeTokenCap), thousands(cfg.RunTokenCap))
+	default:
+		logf("[hivestrike] token caps: none, challenge_token_cap and run_token_cap were left at 0 in this configuration")
+	}
 	// On a range where a wrong submission costs score, the capture path is
 	// off unless the YAML chose otherwise: only the flags a bee hands in are
 	// sent there. The log says so, because a run that sends nothing on its
@@ -584,6 +607,8 @@ func Wire(opts Options) (*App, error) {
 	a.queen.SetVotes(cfg.Features.Votes)
 	// The queen reads what the room left open before it plans.
 	a.queen.SetDisputes(cfg.Features.Disputes)
+	// The first plan of a challenge is made after a short meeting.
+	a.queen.SetCouncil(cfg.Features.Council)
 	// The difficulty of a challenge is corrected as the work goes.
 	a.queen.SetAdaptiveDifficulty(cfg.Features.Difficulty)
 	// On a range that takes no flag the queen's question says that a target
@@ -1034,12 +1059,23 @@ func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) erro
 			a.logf("[arena] sync failed: %v", err)
 		}
 	}
+	// The operator's hints go on the board before the queen decides, so that
+	// no bee of this tick leaves without the one written for its challenge.
+	if err := a.giveOperatorHints(ctx); err != nil {
+		a.logf("[operator] %v", err)
+	}
 	if a.coord != nil {
 		if err := a.coord.Flush(ctx); err != nil && !errors.Is(err, arena.ErrQueueFull) {
 			a.logf("[range] %v", err)
 		}
 	}
 	err := a.queen.Tick(ctx, now, delta)
+	// The caps are looked at after the queen has sent its bees of this tick:
+	// nothing of this tick is spent before it is counted, and a challenge
+	// over its cap is parked before the next tick sends another bee.
+	if capErr := a.holdTokenCaps(ctx); capErr != nil {
+		a.logf("[hivestrike] the token caps could not be read: %v", capErr)
+	}
 	if summaryDue {
 		a.logf("[run] %s", a.summary())
 	}
@@ -1262,6 +1298,9 @@ func (a *App) Run(ctx context.Context) error {
 			a.logf("[hivestrike] stopping: every challenge on the board is solved")
 			return a.Finish()
 		}
+		if a.runCapped() {
+			return a.Finish()
+		}
 		select {
 		case <-runCtx.Done():
 			if ctx.Err() == nil {
@@ -1454,6 +1493,23 @@ func (a *App) Report() *Report {
 		if dead, err := a.board.CountDeadEnds(ctx, c.ID); err == nil {
 			cr.DeadEnds = int(dead)
 		}
+		// What each bee of the challenge was asked to carry, for the bees that
+		// are on the board for it. A bee of an earlier run is not named: its
+		// requests are not counted in this one.
+		runs, err := a.board.BeeRunsOf(ctx, c.ID)
+		if err != nil {
+			return nil
+		}
+		for _, run := range runs {
+			carried, err := a.board.BeeCarried(ctx, run.ID)
+			if err != nil {
+				return nil
+			}
+			if carried.Requests == 0 {
+				continue
+			}
+			cr.Carried = append(cr.Carried, CarriedReport{Bee: run.ID, Role: run.Role, Requests: carried.Requests, Input: carried.Input, Largest: carried.Largest})
+		}
 		r.Challenges = append(r.Challenges, cr)
 		if c.Status == board.StatusSolved {
 			r.Solved++
@@ -1478,6 +1534,12 @@ func (a *App) Report() *Report {
 	r.Warnings = append(r.Warnings, a.warnings...)
 	r.Syncs, r.SyncErrors = a.syncs, a.syncErrors
 	a.mu.Unlock()
+	// The caps the run was given, and whether it reached them.
+	r.ChallengeTokenCap, r.RunTokenCap = a.cfg.ChallengeTokenCap, a.cfg.RunTokenCap
+	r.Parked = append([]capNote(nil), a.caps.spent...)
+	if a.caps.runEnded {
+		r.Capped = "run"
+	}
 	return r
 }
 

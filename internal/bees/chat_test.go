@@ -199,7 +199,9 @@ func TestATalkativeBeeIsCutOffAfterAFewNotes(t *testing.T) {
 	_, b, _ := roomRunner(t, "")
 	said := new(int)
 	send := &chatSendTool{board: b, challenge: "c1", beeID: "bee_a", role: "exploit", said: said}
-	for i := 0; i < maxNotes; i++ {
+	// Ten notes are allowed, and the eleventh is not.
+	const allowed = 10
+	for i := 0; i < allowed; i++ {
 		if out := call(t, send, map[string]any{"kind": "finding", "body": fmt.Sprintf("Finding number %d of the run.", i)}); !strings.Contains(out, "posted as") {
 			t.Fatalf("note %d must be posted, got %q", i, out)
 		}
@@ -221,12 +223,12 @@ func TestATalkativeBeeIsCutOffAfterAFewNotes(t *testing.T) {
 	if out := call(t, send, map[string]any{"kind": "reply", "body": "Try a smaller file first.", "reply_to": last}); !strings.Contains(out, "posted as") {
 		t.Fatalf("an answer is never cut off, got %q", out)
 	}
-	if msgs, _ := b.MessagesOf(context.Background(), "c1", 0); len(msgs) != maxNotes+2 {
+	if msgs, _ := b.MessagesOf(context.Background(), "c1", 0); len(msgs) != allowed+2 {
 		t.Fatalf("the room holds the notes that were allowed, the request and the answer: %+v", msgs)
 	}
 	// A tool built without the counter, as the tests build one, is not cut off.
 	free := &chatSendTool{board: b, challenge: "c1", beeID: "bee_b", role: "scout"}
-	for i := 0; i < maxNotes+2; i++ {
+	for i := 0; i < allowed+2; i++ {
 		if out := call(t, free, map[string]any{"kind": "note", "body": fmt.Sprintf("Note %d of a bee with no counter.", i)}); !strings.Contains(out, "posted as") {
 			t.Fatalf("a tool without a counter is not cut off, note %d: %q", i, out)
 		}
@@ -476,10 +478,10 @@ func TestALoopingBeeIsAskedForAndAWorkingBeeReadsIt(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		loop = append(loop, runtime.TraceEvent{Turn: i + 1, ToolName: "bash", Arguments: `{"command":"curl -s http://127.0.0.1:1/?id=1"}`})
 	}
-	if d := obs.Inspect(ctx, ch.ID, "bee_loop", loop); d.Action != "steer" {
+	if d := obs.Inspect(ctx, ch.ID, "bee_loop", observer.BeeView{Ran: time.Minute, Trace: loop}); d.Action != "steer" {
 		t.Fatalf("the first strike steers, got %+v", d)
 	}
-	dec := obs.Inspect(ctx, ch.ID, "bee_loop", loop)
+	dec := obs.Inspect(ctx, ch.ID, "bee_loop", observer.BeeView{Ran: time.Minute, Trace: loop})
 	if dec.Action != "ask" {
 		t.Fatalf("the second strike asks the room, got %+v", dec)
 	}
@@ -511,10 +513,15 @@ func TestALoopingBeeIsAskedForAndAWorkingBeeReadsIt(t *testing.T) {
 	}
 }
 
-// The runner's own hand: a bee that repeats one call is steered at its fourth
-// turn and asked for in the room at its eighth, under its own name, and is told
-// to work on something else meanwhile. The observer never asks a model here, so
-// what it decides comes from the repetition alone.
+// The runner's own hand: a bee that repeats one call is steered as soon as
+// the window of the rules about repeats holds three of it, asked for in the
+// room the next time it repeats, under its own name, and told to work on
+// something else meanwhile. The observer never asks a model here, so what it
+// decides comes from the repetition alone.
+//
+// The observer is asked after each turn now, and not every fourth, so a bee
+// that repeats itself is dealt with in its first turns: it used to be steered
+// at its fourth turn and asked for at its eighth.
 func TestTheRunnerAsksTheRoomForABeeThatLoops(t *testing.T) {
 	var mu sync.Mutex
 	var requests [][]llm.Message
@@ -527,11 +534,22 @@ func TestTheRunnerAsksTheRoomForABeeThatLoops(t *testing.T) {
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		// The same call, every turn, until the observer steps in.
-		if n < 9 {
+		if n < 4 {
 			_ = json.NewEncoder(w).Encode(reply{
 				Choices: []replyChoice{{Finish: "tool_calls", Msg: replyMsg{Role: "assistant", Calls: []replyCall{{
 					ID: fmt.Sprintf("c%d", n), Type: "function",
 					Fn: replyFn{Name: "bash", Args: mustJSON(t, map[string]any{"command": "true"})},
+				}}}}},
+				Usage: replyUsage{P: 10, C: 5},
+			})
+			return
+		}
+		// It was told to change course, and does: a different call from here.
+		if n < 9 {
+			_ = json.NewEncoder(w).Encode(reply{
+				Choices: []replyChoice{{Finish: "tool_calls", Msg: replyMsg{Role: "assistant", Calls: []replyCall{{
+					ID: fmt.Sprintf("c%d", n), Type: "function",
+					Fn: replyFn{Name: "bash", Args: mustJSON(t, map[string]any{"command": fmt.Sprintf("echo changed-%d", n)})},
 				}}}}},
 				Usage: replyUsage{P: 10, C: 5},
 			})
@@ -596,8 +614,16 @@ func TestTheRunnerAsksTheRoomForABeeThatLoops(t *testing.T) {
 	if len(requests) < 10 {
 		t.Fatalf("the bee must go on working after the room was asked for it, it made %d model calls", len(requests))
 	}
-	if !strings.Contains(texts(requests[9]), "help request was posted to the discussion room") {
-		t.Fatalf("the looping bee must be told that the room was asked for it:\n%s", texts(requests[9]))
+	// The steer reached the bee: at least one request carries the words of
+	// the steer alone, which the help request does not carry.
+	var told int
+	for _, ms := range requests {
+		if strings.Contains(texts(ms), "Read the result you already have, change the approach") {
+			told++
+		}
+	}
+	if told == 0 {
+		t.Fatalf("the looping bee was never told to change course:\n%s", texts(requests[len(requests)-1]))
 	}
 }
 
@@ -869,5 +895,21 @@ func TestALineOfAPlanIsSentOnce(t *testing.T) {
 	runs = waitBees(t, sr, 4)
 	if runs[3].Claimed != s1 || !strings.Contains(runs[3].Mission, "one again") {
 		t.Fatalf("a new plan is sent from its first line: %+v", runs[3])
+	}
+}
+
+// How many notes a bee may post in one run is generous. The limit is there
+// for a bee that talks through its work instead of working; it is not to
+// keep a bee that finds much from telling the others. Four was too few for
+// a bee that works for many minutes: it ran out of things it was allowed to
+// say while it still had findings. The number is written here as it is
+// meant, not read from the code, so that a change to it is seen.
+func TestANoteLimitIsGenerousAndTheSameWhereverItIsNamed(t *testing.T) {
+	const meant = 10
+	if maxNotes != meant {
+		t.Errorf("a bee may post %d notes in one run by default, it is meant to post %d", maxNotes, meant)
+	}
+	if config.DefaultMaxNotes != meant {
+		t.Errorf("the configuration's default is %d notes, it is meant to be %d", config.DefaultMaxNotes, meant)
 	}
 }

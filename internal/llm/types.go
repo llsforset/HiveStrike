@@ -14,11 +14,17 @@ type ToolCall struct {
 	Arguments string `json:"arguments"`
 }
 
+// Message is one line of a conversation as it is sent to a model.
 type Message struct {
 	Role       string     `json:"role"`
 	Content    string     `json:"content"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	// Reasoning is what a thinking model thought before it wrote an assistant
+	// message. A gateway of that kind refuses the next request unless it is
+	// sent back with the message, so it travels with the message: into the
+	// next request, and into the transcript of the bee.
+	Reasoning string `json:"reasoning,omitempty"`
 }
 
 type CompletionRequest struct {

@@ -68,6 +68,8 @@
   const MSG_KIND = { finding: "发现", help: "求助", reply: "回复", plan: "分工", note: "运营者", system: "系统" };
   const OUTCOME = { completed: "正常结束", concluded: "得出结论", cancelled: "被打断", failed: "出错", panic: "崩溃", timeout: "超时", forbidden: "用了被禁的手法，被引擎终止" };
   const HELP = { open: "待回应", answered: "已回应", closed: "已收下" };
+  // 观察器对一只蜂做了什么：放着不管、纠偏、替它向讨论室求助、停下它。
+  const LOOK = { ok: "放着不管", steer: "纠偏", ask: "替它向讨论室求助", kill: "停下这只蜂" };
 
   // ------------------------------------------------------------ 状态
   const state = {
@@ -329,7 +331,7 @@
   // graph.js（线索图）、detail.js（题目详情、讨论室）。每个文件自带
   // 语法检查，这里只把它们接起来。
   const shared = { state, $, el, svgEl, num, compact, clock, howLong, flat, command, getJSON, postJSON, go, schedule, paint,
-    ROLE, TIER, STATUS, DIFF, TRACK, FACT_KIND, SIG_KIND, NODE, EDGE, MSG_KIND, OUTCOME, HELP };
+    ROLE, TIER, STATUS, DIFF, TRACK, FACT_KIND, SIG_KIND, NODE, EDGE, MSG_KIND, OUTCOME, HELP, LOOK };
   const rangePage = window.makeRangePage(shared);
   const base = window.makeBasePages(Object.assign({}, shared, { rangePage }));
   const graphPage = window.makeGraphPage(shared);

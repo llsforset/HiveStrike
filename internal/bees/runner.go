@@ -43,7 +43,14 @@ type BeeOutput struct {
 		ArtifactID string           `json:"artifact_id"`
 		BasedOn    []string         `json:"based_on"`
 	} `json:"signals"`
+	// A dead end is told as a method, how much of it was tried and why it
+	// leads nowhere. A report that names it by a fingerprint and a reason, the
+	// way it was written first, is still taken.
 	DeadEnds []struct {
+		Method      string   `json:"method"`
+		Scope       string   `json:"scope"`
+		Why         string   `json:"why"`
+		Matches     []string `json:"matches"`
 		Fingerprint string   `json:"fingerprint"`
 		Reason      string   `json:"reason"`
 		BasedOn     []string `json:"based_on"`
@@ -117,12 +124,24 @@ func applyBeeOutput(ctx context.Context, b *board.Board, val *validator.Validato
 	}
 	if recordDeadEnds {
 		for _, d := range out.DeadEnds {
-			if strings.TrimSpace(d.Fingerprint) == "" {
+			var id string
+			var err error
+			switch {
+			case strings.TrimSpace(d.Method) != "":
+				// Told as a method: one method is on the board once, however
+				// many bees report it and in whatever words.
+				id, err = b.RecordDeadWay(ctx, board.DeadWay{
+					ChallengeID: ch.ID, CreatorBee: beeID, Method: clip(d.Method, 300),
+					Scope: clip(d.Scope, 600), Why: clip(d.Why, 600), Matches: d.Matches,
+				})
+			case strings.TrimSpace(d.Fingerprint) != "":
+				id, err = b.RecordDeadEnd(ctx, board.DeadEnd{
+					ChallengeID: ch.ID, Fingerprint: clip(d.Fingerprint, 160), Reason: clip(d.Reason, 400), CreatorBee: beeID, CreatedAt: now,
+				})
+			default:
 				continue
 			}
-			if id, err := b.RecordDeadEnd(ctx, board.DeadEnd{
-				ChallengeID: ch.ID, Fingerprint: clip(d.Fingerprint, 160), Reason: clip(d.Reason, 400), CreatorBee: beeID, CreatedAt: now,
-			}); err == nil {
+			if err == nil {
 				written++
 				linkReport(ctx, b, logf, ch.ID, board.RecDead, id, d.BasedOn)
 			}
@@ -235,9 +254,12 @@ type SwarmRunner struct {
 	// opposed to listing their addresses: a challenge has no target until
 	// its target is running. See SetStartsTargets.
 	startsTargets bool
-	// budgetScale is how many times the base budget of its role a bee may
+	// budgetScale is how many times the base time of its role a bee may
 	// spend. Zero means the default; see SetBudgetScale.
 	budgetScale float64
+	// historyRoom is how much history one request of a bee carries. Zero
+	// means the engine's default; see SetHistoryRoom.
+	historyRoom int
 	// noFlags says the range takes no flag, as in a penetration test. The
 	// bee is then not offered submit_flag, told in its prompt that there is
 	// none, and a flag of its report is not sent.
@@ -346,12 +368,26 @@ func (sr *SwarmRunner) SetAutoSubmit(on bool) { sr.autoSubmit = on }
 // switch is set while the swarm is wired, before any bee leaves.
 func (sr *SwarmRunner) SetStartsTargets(on bool) { sr.startsTargets = on }
 
-// SetBudgetScale says how many times the base budget of its role a bee may
-// spend, in turns and in time: 2 gives a bee twice the turns and twice the
-// time, 0.5 half of each. Left unsaid, or given nothing, a bee spends the
-// default scale, which DefaultBudgetScale names. It is read when a bee is
-// sent, so bees already at work keep the budget they were sent with.
+// SetBudgetScale says how many times the base time of its role a bee may
+// spend: 2 gives a bee twice the time, 0.5 half of it. Left unsaid, or given
+// nothing, a bee spends the default scale, which DefaultBudgetScale names.
+// It is read when a bee is sent, so bees already at work keep the budget
+// they were sent with.
 func (sr *SwarmRunner) SetBudgetScale(scale float64) { sr.budgetScale = scale }
+
+// SetHistoryRoom says how much history one request of a bee carries at most,
+// in tokens as the engine estimates them. Left unsaid, or given nothing, a
+// bee has runtime.HistoryRoom. It is read when a bee is sent.
+func (sr *SwarmRunner) SetHistoryRoom(room int) { sr.historyRoom = room }
+
+// HistoryRoom is the room a bee's request has: the one the swarm was told,
+// or the engine's default.
+func (sr *SwarmRunner) HistoryRoom() int {
+	if sr.historyRoom > 0 {
+		return sr.historyRoom
+	}
+	return runtime.HistoryRoom
+}
 
 // BudgetScale is the scale the swarm was told, or the default.
 func (sr *SwarmRunner) BudgetScale() float64 { return BudgetScale(sr.budgetScale) }
@@ -650,17 +686,24 @@ func (sr *SwarmRunner) SpawnForStage(ctx context.Context, ch board.Challenge, de
 		if scoutFor < time.Minute {
 			scoutFor = time.Minute
 		}
+		// The scout is counted before it leaves, in this goroutine: a second
+		// request that comes before the bee's own goroutine has started (the
+		// queen ticks once a second) finds a bee at work on the challenge and
+		// sends none. Counted in the goroutine, a challenge had two scouts.
+		sr.countBee(ch.ID, RoleScout)
 		sr.goRun(func() {
-			sr.launchBee(chalCtx, ch, RoleScout, dec.Tier, "", "primary", "",
+			sr.runBee(chalCtx, ch, RoleScout, dec.Tier, "", "primary", "",
 				fmt.Sprintf("Perform a %s recon, classify track and difficulty, and emit leads.", scoutFor))
 		})
 	case queen.ActionBlitz:
+		// Counted before it leaves, as the scout is.
+		sr.countBee(ch.ID, RoleBlitz)
 		sr.goRun(func() {
 			mission := "Bootstrap fast-path: solve directly and capture the flag."
 			if sr.noFlags {
 				mission = "Bootstrap fast-path: reach the goals of the target directly, as its Description names them."
 			}
-			sr.launchBee(chalCtx, ch, RoleBlitz, dec.Tier, "", "primary", "", mission)
+			sr.runBee(chalCtx, ch, RoleBlitz, dec.Tier, "", "primary", "", mission)
 		})
 	default:
 		// A swarm stage follows the plan in force for this challenge: the one
@@ -928,15 +971,31 @@ func LooksLikeFinalJSON(text string) bool {
 	return json.Unmarshal([]byte(extractJSON(text)), &probe) == nil
 }
 
+// launchBee counts a bee as running on its challenge and runs it. The count
+// comes first and in the caller's own goroutine: from the moment this returns,
+// whoever asks is told a bee is at work there.
 func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role BeeRole, tier, pinnedProfile, angle, preferSignal, mission string) {
-	beeID := sr.beeName(ch.ID, string(role), angle)
+	sr.countBee(ch.ID, role)
+	sr.runBee(ctx, ch, role, tier, pinnedProfile, angle, preferSignal, mission)
+}
+
+// countBee counts a bee that is about to run on a challenge: it is what
+// RunningBees and ActiveScoutCount answer, and what keeps a challenge from
+// being sent a bee while one is at work on it.
+func (sr *SwarmRunner) countBee(challengeID string, role BeeRole) {
 	sr.mu.Lock()
-	sr.running[ch.ID]++
+	sr.running[challengeID]++
 	if role == RoleScout {
-		sr.scouts[ch.ID]++
+		sr.scouts[challengeID]++
 	}
-	sr.perChallenge[ch.ID]++
+	sr.perChallenge[challengeID]++
 	sr.mu.Unlock()
+}
+
+// runBee is the run of one bee that was counted already (countBee). Its
+// deferred end takes the count away again.
+func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeRole, tier, pinnedProfile, angle, preferSignal, mission string) {
+	beeID := sr.beeName(ch.ID, string(role), angle)
 	started := time.Now()
 	// res and runErr are named so the deferred functions can read how the run
 	// ended, whatever way it ends. The same goes for what the bee came to
@@ -1005,6 +1064,11 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	// choosing says the bee leaves without a lead and chooses one while it
 	// works.
 	choosing := false
+	// aim is what this bee was sent at, in a few words the engine knows
+	// without asking a model: the goal of the plan, the lead it holds, the
+	// conclusion it checks. It is what the bee says in the room when it
+	// leaves (tellRoomOfStart), where a mission is too long to say.
+	var aim string
 	var sig board.RankedSignal
 	if role != RoleScout && role != RoleBlitz {
 		if preferSignal != "" {
@@ -1015,8 +1079,18 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		// A line that sends a bee to check a conclusion names its own work:
 		// the bee checks the conclusion and reports, and works no lead.
 		checking := role != "" && checkingConclusion(mission)
+		if checking {
+			aim = checkAim(mission)
+			// What the check needs is written by the engine from the board:
+			// the conclusion and the evidence it rests on, and how to say
+			// what the check found (checkMission).
+			if id := checkClaimID(mission); id != "" {
+				mission = sr.checkMission(ctx, ch.ID, id, mission)
+			}
+		}
 		if claimed == "" && preferSignal == "" && role != "" && sr.features.Autonomy && !checking {
 			choosing = true
+			aim = directionAim(mission)
 			mission = sr.directionMission(mission)
 		}
 		if claimed == "" && !choosing && !checking {
@@ -1032,12 +1106,15 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 			switch {
 			case named:
 				// It holds the signal its mission named.
+				aim = leadAim(claimed)
 			case mission != "":
 				// The signal of its mission is taken; it is told what it holds
 				// and what it was sent for.
+				aim = takenLeadAim(claimed, preferSignal, mission)
 				mission = fmt.Sprintf("Signal [%s] is held by another bee; you hold signal [%s] (%s payload=%s). %s",
 					preferSignal, sig.ID, sig.Title, clip(sig.PayloadJSON, 400), mission)
 			default:
+				aim = leadAim(claimed)
 				mission = fmt.Sprintf("Claimed signal [%s]: %s payload=%s", sig.ID, sig.Title, clip(sig.PayloadJSON, 600))
 			}
 			mission += sr.failedApproachesNote(ctx, claimed)
@@ -1048,8 +1125,29 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 			if mission == "" {
 				mission = "No free signal. Read the board and open a new lead, or record a DeadEnd."
 			}
+			if aim == "" {
+				aim = "read the board and open a lead nobody holds"
+			}
+		}
+	} else if role == RoleScout {
+		aim = "look the target over, classify the challenge and find leads"
+	} else if role == RoleBlitz {
+		if sr.noFlags {
+			aim = "reach the goals of the target directly"
+		} else {
+			aim = "solve the challenge directly"
 		}
 	}
+	if aim == "" {
+		// A mission written elsewhere (a test's, the unplanned stage's) is
+		// told by its first sentence.
+		aim = firstSentence(mission)
+	}
+	// A bee that is not the first on its challenge is told in its mission
+	// what the bees before it found dead. The board says it too, when the
+	// bee reads it; but in the second real run the second and the third blitz
+	// bee went and did what the first had done, with the board in hand.
+	mission += sr.deadWaysNote(ctx, ch.ID, role)
 	// The claim is written down as an attempt on the lead: who, with what in
 	// mind, and from when. It is closed with how it went when the bee ends.
 	if claimed != "" {
@@ -1090,7 +1188,31 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		sr.flagsSeenIn(flags, artID, ch, beeID, sess)
 	}
 
+	// The data directory of the engine is closed to the bees. What this bee
+	// works with is opened for it: the workspace of its challenge and the
+	// artifacts, which it searches for one thing in a long output.
+	if sr.scope != nil {
+		sr.scope.OpenToBees(workDir, sr.artifactDir())
+	}
 	bashTool := runtime.NewBashTool(workDir, sr.proxyURL, sr.socksURL, sr.scope, filter, ch.ID, onFlags)
+	if sr.features.DeadMethodGuard {
+		// The operator asked that a command using a method recorded as dead on
+		// this challenge be refused. The methods are read from the board each
+		// time a command is checked, for bees write dead ends while this one
+		// works.
+		board, challengeID := sr.board, ch.ID
+		bashTool.SetDeadWays(func(ctx context.Context) []runtime.DeadWay {
+			ways, err := board.DeadWays(ctx, challengeID)
+			if err != nil {
+				return nil
+			}
+			out := make([]runtime.DeadWay, 0, len(ways))
+			for _, w := range ways {
+				out = append(out, runtime.DeadWay{Method: w.Method, Scope: w.Scope, Why: w.Why, Matches: w.Matches})
+			}
+			return out
+		})
+	}
 	artifactDir := sr.artifactDir()
 	tools := []runtime.Tool{
 		bashTool,
@@ -1116,6 +1238,10 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	}
 	// The room of this challenge, and the board as it is now.
 	tools = append(tools, sr.sharedTools(ch, beeID, role)...)
+	// The whole output of every earlier tool call, by the id printed above
+	// it. A bee that lost an output reads it back instead of searching the
+	// engine's files for it.
+	tools = append(tools, &readArtifactTool{board: sr.board, challenge: ch.ID, beeID: beeID})
 	// A bee that chooses its lead takes it with this tool. The lead is held
 	// from the moment it does, and the attempt on it is opened then, so the
 	// bee's try at it is counted from the bee's own beginning.
@@ -1159,6 +1285,11 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		}
 		_ = sr.board.EndBeeRun(context.Background(), beeID, outcome, res.Turns)
 		_ = sr.board.CloseHelpOf(context.Background(), beeID)
+		// The looks the observer took at this bee are on the board; what it
+		// held for the bee in memory is let go.
+		if sr.observer != nil {
+			sr.observer.Forget(beeID)
+		}
 	}()
 	sess = runtime.NewSession(runtime.SessionConfig{
 		ChallengeID:     ch.ID,
@@ -1166,10 +1297,11 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		Tier:            tier,
 		PinnedProfileID: pinnedProfile,
 		SystemPrompt:    BuildPromptFor(role, !sr.noFlags),
-		MaxTurns:        spec.MaxTurns,
 		RunBudget:       spec.RunBudget,
 		ConcludeBudget:  spec.ConcludeBudget,
+		ConcludeNote:    concludeNoteOfBee(),
 		ContextWindow:   sr.router.WindowForTier(tier, pinnedProfile),
+		HistoryRoom:     sr.HistoryRoom(),
 		Completer:       sr.router,
 		Tools:           tools,
 		TranscriptPath:  filepath.Join(workDir, ".bees", beeID, "transcript.jsonl"),
@@ -1178,14 +1310,30 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		OnToolCall:      calls.record,
 		Guard:           sr.forbiddenGuard(ch.ID, beeID),
 		OnTurnComplete: func(turn int, trace []runtime.TraceEvent) {
-			if !sr.features.Observer || sr.observer == nil || turn%4 != 0 {
+			if !sr.features.Observer || sr.observer == nil {
 				return
 			}
 			cp := append([]runtime.TraceEvent(nil), trace...)
+			ran := time.Since(started)
 			// Tracked like a bee: an inspection still in flight at shutdown
 			// spends tokens that belong to this run.
 			sr.goRun(func() {
-				dec := sr.observer.Inspect(beeCtx, ch.ID, beeID, cp)
+				// After every turn the observer is asked about the bee, and it
+				// decides by the bee's clock whether to ask the model: it used
+				// to be asked every fourth turn and nothing else, and it was
+				// never told what the challenge was.
+				dec := sr.observer.Inspect(beeCtx, ch.ID, beeID, observer.BeeView{
+					Ran:       ran,
+					Challenge: observer.ChallengeView{Title: ch.Title, Description: ch.Description, Targets: ch.TargetEndpoints},
+					Mission:   mission,
+					Role:      string(role),
+					Trace:     cp,
+				})
+				// What the observer saw the bee doing is written down, for
+				// the log and for the page.
+				if dec.Working != "" {
+					sr.logf("[observer] look chal=%s bee=%s ran=%s working=%q on_course=%v", ch.ID, beeID, ran.Round(time.Second), clip(dec.Working, 200), dec.OnCourse)
+				}
 				switch dec.Action {
 				case "steer":
 					sr.logf("[observer] steer chal=%s bee=%s reason=%q", ch.ID, beeID, clip(dec.Reason, 160))
@@ -1213,14 +1361,16 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	if angleLabel == "" {
 		angleLabel = "primary"
 	}
+	// What the others on this challenge are at goes into the first request
+	// itself, after the mission: it is true at the moment the bee leaves, and
+	// a view of the board kept for a minute would be stale.
 	prompt := fmt.Sprintf("%s\n\n### MISSION (%s)\n%s\nWORKSPACE: %s (shared by every bee on this challenge; earlier downloads and wordlist.txt are there)\nFind leads go only into the final JSON.",
-		boardView, angleLabel, mission, workDir)
-	// The budget is in the line, so that a bee that ended on its turns can be
-	// told from one that ended on its time: turns=28 says one thing next to
-	// max_turns=28 and another next to max_turns=56.
-	sr.logf("[bee] start chal=%s bee=%s role=%s tier=%s profile=%s signal=%s max_turns=%d budget=%s mission=%q",
+		boardView, angleLabel, mission, workDir) + sr.othersAtWork(ctx, ch.ID, beeID)
+	// The time a bee was sent with is in the line, to be read next to the
+	// time it took. A bee is bound by its time alone.
+	sr.logf("[bee] start chal=%s bee=%s role=%s tier=%s profile=%s signal=%s budget=%s mission=%q",
 		ch.ID, beeID, role, tier, orDefault(pinnedProfile, "any"), orDefault(claimed, "none"),
-		spec.MaxTurns, spec.RunBudget, clip(mission, 160))
+		spec.RunBudget, clip(mission, 160))
 
 	// The run is written down before the bee leaves, with the mission and the
 	// signal it took, and what the board told it. These rows outlive the lease,
@@ -1234,6 +1384,10 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 	if len(readAtStart) > 0 {
 		_ = sr.board.RecordBeeReads(context.Background(), beeID, readAtStart)
 	}
+	// The bee says in the room what it is at, before its first request: the
+	// bees that leave after it read it there, and in the board the next one
+	// is shown.
+	sr.tellRoomOfStart(context.Background(), ch.ID, beeID, role, aim)
 	res, runErr = sess.Run(beeCtx, prompt)
 	tokens, _ := sr.board.BeeTokenTotal(context.Background(), beeID)
 	solved, flag, proven, written := false, "", "", 0
@@ -1247,11 +1401,17 @@ func (sr *SwarmRunner) launchBee(ctx context.Context, ch board.Challenge, role B
 		if flag != "" {
 			sr.markSolved(ch, beeID, flag, proven, stepsOf(sess, 12))
 		}
+		// A check the bee wrote of a conclusion is said in the room too, under
+		// its name: whether the conclusion stands, and why.
+		sr.sayCheckInTheRoom(context.Background(), ch.ID, beeID, string(role))
 	}
 	// What the bee disputes of what was said in the room is in its report too,
 	// and is posted as its last word, whatever else the report put on the board.
 	if runErr == nil && res.FinalText != "" {
 		sr.postRebuttals(context.Background(), ch, beeID, string(role), res.FinalText)
+		// Where it is stuck and what it advises as the next step are in its
+		// report too: the bee that takes its place reads them with the lead.
+		sr.postHandover(context.Background(), ch, beeID, string(role), claimed, res.FinalText)
 	}
 	elapsed := time.Since(started)
 	sr.logf("[bee] end chal=%s bee=%s role=%s turns=%d reason=%s nudges=%d tokens=%d elapsed=%s solved=%v err=%v",

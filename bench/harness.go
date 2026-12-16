@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/llsforset/HiveStrike/internal/arsenal"
 	"github.com/llsforset/HiveStrike/internal/board"
@@ -183,7 +184,10 @@ func evaluateOne(ctx context.Context, fx fixture, cat *arsenal.Catalog, features
 	}
 	if features.Observer {
 		obs := observer.New(nil, b)
-		if dec := obs.Inspect(ctx, fx.ID, "bench", trace); dec.Action == "steer" {
+		// The fixture has no description of its own; the repeat rule, which is
+		// what is measured here, reads none.
+		view := observer.BeeView{Ran: time.Minute, Challenge: observer.ChallengeView{Title: fx.ID}, Role: "exploit", Trace: trace}
+		if dec := obs.Inspect(ctx, fx.ID, "bench", view); dec.Action == "steer" {
 			run.ObserverSteers++
 		}
 	}

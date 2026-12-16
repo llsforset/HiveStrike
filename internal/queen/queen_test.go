@@ -1,7 +1,11 @@
 package queen
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -471,5 +475,70 @@ func TestTheQueensDefaultBudgetIsTheConfigurations(t *testing.T) {
 	}
 	if PlanCallTimeout != config.DefaultPlanTimeout {
 		t.Fatalf("the queen waits %s for a plan by default, the configuration says %s", PlanCallTimeout, config.DefaultPlanTimeout)
+	}
+}
+
+// One approach gets one bee on a challenge. The blitz bee always leaves with
+// the same mission, "solve the challenge directly", and takes nothing along
+// of what the bees before it found. In the second real run the ladder sent
+// three of them, one after the other, while the challenge was inside its
+// blitz time: each ran 56 turns, each asked for one and a half million
+// tokens, and each guessed file names under the same directory, which the
+// board already said could not be listed.
+//
+// After two blitz bees have run on a challenge and it is unsolved, the stage
+// is over for it: the queen plans for the swarm, which sends bees with
+// different tasks. The first two are still sent, each after the other ended.
+func TestAfterTwoBlitzBeesTheChallengeIsPlannedFor(t *testing.T) {
+	for _, c := range []struct {
+		bees int
+		want StageAction
+	}{
+		{0, ActionBlitz},
+		{1, ActionBlitz},
+		{2, ActionSwarm},
+		{5, ActionSwarm},
+	} {
+		ctx := context.Background()
+		b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer b.Close()
+		if err := b.UpsertChallenge(ctx, board.Challenge{
+			ID: "c-" + string(rune('a'+c.bees)), Title: "easy web", Track: board.TrackWeb, Difficulty: board.DiffEasy, Status: board.StatusBlitz, BasePoints: 100,
+		}); err != nil {
+			t.Fatalf("upsert: %v", err)
+		}
+		for i := 0; i < c.bees; i++ {
+			id := fmt.Sprintf("bee-blitz-%d", i)
+			if err := b.StartBeeRun(ctx, board.BeeRun{ID: id, ChallengeID: "c-" + string(rune('a'+c.bees)), Role: "blitz", Tier: "fast", StartedAt: 1, StartedNS: int64(i + 1)}); err != nil {
+				t.Fatalf("start: %v", err)
+			}
+			if err := b.EndBeeRun(ctx, id, "concluded", 50); err != nil {
+				t.Fatalf("end: %v", err)
+			}
+		}
+		if err := b.AddActiveElapsed(ctx, "c-"+string(rune('a'+c.bees)), int64((5 * time.Minute).Seconds())); err != nil {
+			t.Fatalf("elapsed: %v", err)
+		}
+		sp := &recordSpawner{}
+		q := New(b, nil, sp, QueenConfig{MaxConcurrentChallenges: 2})
+		// The queen's word goes to the log, so that a person reading the run
+		// sees why no third blitz bee was sent.
+		var logged bytes.Buffer
+		log.SetOutput(&logged)
+		tickErr := q.Tick(ctx, time.Unix(1_700_000_000, 0), 0)
+		log.SetOutput(os.Stderr)
+		if tickErr != nil {
+			t.Fatalf("tick: %v", tickErr)
+		}
+		if len(sp.actions) != 1 || sp.actions[0] != c.want {
+			t.Fatalf("with %d blitz bees run the queen sends %v, want %s", c.bees, sp.actions, c.want)
+		}
+		said := strings.Contains(logged.String(), "two blitz bees have run on it and it is unsolved")
+		if said != (c.bees >= 2) {
+			t.Fatalf("with %d blitz bees the log says the stage was changed for that reason: %v\n%s", c.bees, said, logged.String())
+		}
 	}
 }

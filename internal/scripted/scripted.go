@@ -24,11 +24,15 @@ import (
 // Gateway serves chat completions for every testbed challenge in tracks.
 type Gateway struct {
 	tracks map[string]string
+	// delay, logf and debugf are set by the test while requests are being
+	// served, so they are read and written under the lock, like calls and ln.
+	// A delay changed while a bee was at work was a data race under the race
+	// detector.
+	mu     sync.Mutex
 	delay  time.Duration
 	logf   func(format string, args ...any)
 	debugf func(format string, args ...any)
 
-	mu    sync.Mutex
 	calls int
 	ln    net.Listener
 }
@@ -41,19 +45,28 @@ func New(tracks map[string]string) *Gateway {
 	return &Gateway{tracks: own, logf: func(string, ...any) {}, debugf: func(string, ...any) {}}
 }
 
-// SetDelay makes every reply take a while, the way a real model does.
-func (g *Gateway) SetDelay(d time.Duration) { g.delay = d }
+// SetDelay makes every reply take a while, the way a real model does. It may
+// be called while requests are being served.
+func (g *Gateway) SetDelay(d time.Duration) {
+	g.mu.Lock()
+	g.delay = d
+	g.mu.Unlock()
+}
 
 func (g *Gateway) SetLogf(fn func(format string, args ...any)) {
 	if fn != nil {
+		g.mu.Lock()
 		g.logf = fn
+		g.mu.Unlock()
 	}
 }
 
 // SetDebugf traces every reply with the tool result it was based on.
 func (g *Gateway) SetDebugf(fn func(format string, args ...any)) {
 	if fn != nil {
+		g.mu.Lock()
 		g.debugf = fn
+		g.mu.Unlock()
 	}
 }
 
@@ -120,16 +133,21 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if g.delay > 0 {
-		time.Sleep(g.delay)
+	// What a reply rests on is read under the lock: the test may change the
+	// delay, the log or the trace while this request is being served.
+	g.mu.Lock()
+	delay, logf, debugf := g.delay, g.logf, g.debugf
+	g.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
 	}
 	g.mu.Lock()
 	g.calls++
 	g.mu.Unlock()
-	resp := respond(g.tracks, g.logf, req)
+	resp := respond(g.tracks, logf, req)
 	if len(req.Messages) > 0 {
 		last := req.Messages[len(req.Messages)-1]
-		g.debugf("[scripted] chal=%s scout=%v reply id=%s finish=%s last_role=%s last=%.500q",
+		debugf("[scripted] chal=%s scout=%v reply id=%s finish=%s last_role=%s last=%.500q",
 			readConversation(req).challenge, readConversation(req).scout, resp.ID, resp.Choices[0].FinishReason, last.Role, last.Content)
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -216,6 +234,9 @@ type conversation struct {
 	// and choosing a lead is not one of them.
 	claims []string
 	calls  []string // tool names called so far, in order
+	// proposal says the question asks this one role how it would go on.
+	proposal     bool
+	proposalRole string
 	// choosing says the mission asks the bee to choose its lead.
 	choosing bool
 	// pending is the name of the call each tool message answers, in order.
@@ -230,6 +251,17 @@ func readConversation(req chatRequest) conversation {
 			c.scout = c.scout || strings.Contains(m.Content, "Scout Bee")
 			c.observer = c.observer || strings.Contains(m.Content, "Observer")
 			c.queen = c.queen || strings.Contains(m.Content, "You are the queen of a swarm")
+			// The queen holds a meeting before the first plan of a challenge and
+			// asks bees of different roles how they would go on. The question is
+			// known by its mark and by the role it names.
+			if strings.Contains(m.Content, "PROPOSAL") {
+				c.proposal = true
+				for _, role := range []string{"exploit", "neuro_sym", "psych_redteam", "pivot"} {
+					if strings.Contains(m.Content, "Answer as the "+role+" of the swarm") {
+						c.proposalRole = role
+					}
+				}
+			}
 			c.directions = c.directions || strings.Contains(m.Content, "leaves the choice of lead to the bee")
 		case "user":
 			if c.prompt == "" {
@@ -430,6 +462,9 @@ func respond(tracks map[string]string, logf func(string, ...any), req chatReques
 	if c.queen {
 		return finalText("plan", queenPlan(c))
 	}
+	if c.proposal {
+		return finalText("proposal", proposalAnswer(c))
+	}
 	track := tracks[c.challenge]
 	if track == "" {
 		logf("[scripted] no solution for challenge %q", c.challenge)
@@ -507,6 +542,19 @@ func queenPlan(c conversation) string {
 		roles = append(roles, map[string]any{"role": "exploit", "count": 1, "goal": "take the lead " + m[1], "signal_id": m[1]})
 	}
 	return encode(map[string]any{"rationale": "the scripted queen sends one bee at each open lead", "roles": roles})
+}
+
+// proposalAnswer is what the scripted bee of one role answers when the queen
+// asks how it would go on: towards the strongest open lead, which is what
+// the scripted queen sends its bees at. It names the role it was asked in,
+// so that a test can see whose proposal the queen was given.
+func proposalAnswer(c conversation) string {
+	lead := ""
+	if m := rePlanSignal.FindStringSubmatch(c.prompt); m != nil {
+		lead = m[1]
+	}
+	return encode(map[string]any{"approach": "as the " + c.proposalRole +
+		" I would work the strongest lead " + lead + " first and report what it gives"})
 }
 
 // scoutStep reconnoitres and then reports the classification. The first

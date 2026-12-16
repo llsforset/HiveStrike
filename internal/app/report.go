@@ -12,6 +12,18 @@ import (
 	"github.com/llsforset/HiveStrike/internal/board"
 )
 
+// CarriedReport is what one bee was asked to carry to the model: how many
+// requests it made, what they carried in all, and the largest of them. In the
+// second real run one bee asked for 1,739,999 tokens in 57 requests and never
+// more than 47,437 at a time: the total is the same history sent again.
+type CarriedReport struct {
+	Bee      string `json:"bee"`
+	Role     string `json:"role"`
+	Requests int64  `json:"requests"`
+	Input    int64  `json:"input"`
+	Largest  int64  `json:"largest"`
+}
+
 // ChallengeReport is one line of the run report.
 type ChallengeReport struct {
 	ID         string `json:"id"`
@@ -26,9 +38,11 @@ type ChallengeReport struct {
 	DeadEnds   int    `json:"dead_ends"`
 	Tokens     int64  `json:"tokens"`
 	// Cost is in the currency of the prices configured for each model profile.
-	Cost         float64 `json:"cost"`
-	HintUnlocked bool    `json:"hint_unlocked"`
-	Flag         string  `json:"flag"`
+	Cost float64 `json:"cost"`
+	// Carried is what each bee of the challenge asked to carry, by bee.
+	Carried      []CarriedReport `json:"carried"`
+	HintUnlocked bool            `json:"hint_unlocked"`
+	Flag         string          `json:"flag"`
 }
 
 // Report is what a run did, taken while the board is still open. Token and
@@ -56,7 +70,16 @@ type Report struct {
 	Board               map[string]int64            `json:"board"`
 	Syncs               int                         `json:"syncs"`
 	SyncErrors          int                         `json:"sync_errors"`
-	Warnings            []string                    `json:"warnings"`
+	// ChallengeTokenCap and RunTokenCap are the caps the run was given, and
+	// what each stood at when the report was taken.
+	ChallengeTokenCap int64 `json:"challenge_token_cap"`
+	RunTokenCap       int64 `json:"run_token_cap"`
+	// Capped is how the run ended on its caps: "run" when run_token_cap was
+	// reached, else empty. Parked is every challenge the challenge cap
+	// stopped, with what it spent.
+	Capped   string    `json:"capped"`
+	Parked   []capNote `json:"parked"`
+	Warnings []string  `json:"warnings"`
 }
 
 // FlagsReport is what the platform did with this run's submissions, and how
@@ -127,8 +150,33 @@ func (r *Report) Markdown() string {
 				c.Bees, c.Facts, thousands(c.Tokens), flag)
 		}
 	}
+	// What each bee was asked to carry, for a challenge that has bees on the
+	// board. The column to look at is the largest request: it says whether a
+	// bee's total was work or the same history sent again.
+	var carriedRows int
+	for _, c := range r.Challenges {
+		carriedRows += len(c.Carried)
+	}
+	if carriedRows > 0 {
+		b.WriteString("\nPer bee, what was carried to the model (input tokens):\n\n")
+		b.WriteString("| Challenge | Bee | Role | Requests | Input in all | Largest request |\n|---|---|---|---:|---:|---:|\n")
+		for _, c := range r.Challenges {
+			for _, w := range c.Carried {
+				fmt.Fprintf(&b, "| %s | %s | %s | %d | %s | %s |\n", c.ID, w.Bee, w.Role, w.Requests, thousands(w.Input), thousands(w.Largest))
+			}
+		}
+	}
 
 	fmt.Fprintf(&b, "\n## Tokens\n\n%s tokens in %d calls, cost %.4f.\n", thousands(r.Tokens.Tokens), r.Tokens.Calls, r.Tokens.CostUSD)
+	if r.RunTokenCap > 0 {
+		fmt.Fprintf(&b, "Caps: challenge_token_cap %s · run_token_cap %s (insurance, not a budget to aim at).\n", thousands(r.ChallengeTokenCap), thousands(r.RunTokenCap))
+	}
+	if r.Capped == "run" {
+		fmt.Fprintf(&b, "The run ended on run_token_cap: %s tokens of %s.\n", thousands(r.Tokens.Tokens), thousands(r.RunTokenCap))
+	}
+	for _, p := range r.Parked {
+		fmt.Fprintf(&b, "%s reached challenge_token_cap: %s tokens of %s; its bees were stopped and it is parked.\n", p.ChallengeID, thousands(p.Spent), thousands(p.Cap))
+	}
 	if len(r.ByTier) > 0 {
 		b.WriteString("\n| Tier | Tokens | Calls | Cost |\n|---|---:|---:|---:|\n")
 		for _, tier := range []string{"fast", "code", "reason"} {

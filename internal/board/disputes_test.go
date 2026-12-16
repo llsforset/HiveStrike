@@ -100,3 +100,60 @@ func TestADisputeIsARebuttalItsAuthorNeverAnswered(t *testing.T) {
 		t.Fatalf("a message that answers its own author is no dispute: %v %+v", err, open)
 	}
 }
+
+// A ruling is the queen's word on a dispute. Once the queen ruled on a
+// rebuttal, it is not put to the queen again on every tick; the dispute
+// itself stays open until the author of the rebutted message answers, which
+// is what the bees read.
+func TestADisputeTheQueenRuledOnIsNotPutToTheQueenAgain(t *testing.T) {
+	b, ch := openRoom(t)
+	ctx := context.Background()
+	post := func(bee, kind, body, replyTo string) ChatMessage {
+		m, _, err := b.PostMessage(ctx, ChatMessage{Channel: ch, AuthorBee: bee, AuthorRole: "exploit", Kind: kind, Body: body, ReplyTo: replyTo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	claim := post("bee_a", MsgFinding, "the login form cannot be injected: I tried five payloads", "")
+	first := post("bee_b", MsgReply, "it can, with a quote in the username: see fact_x", claim.ID)
+	second := post("bee_c", MsgReply, "it also takes a union in the password field", claim.ID)
+	for _, m := range []ChatMessage{first, second} {
+		if err := b.MarkRebuttal(ctx, m.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unruled, err := b.UnruledDisputes(ctx, ch)
+	if err != nil || len(unruled) != 2 {
+		t.Fatalf("both disputes wait for the queen: %v %+v", err, unruled)
+	}
+	// The queen's line in the room, which the ruling names.
+	queenLine, _, err := b.PostMessage(ctx, ChatMessage{Channel: ch, AuthorBee: "queen", AuthorRole: "queen", Kind: MsgReply, Body: "QUEEN: the claim is disputed until a bee checks it", ReplyTo: first.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SaveRuling(ctx, Ruling{ChallengeID: ch, MessageID: first.ID, LineID: queenLine.ID, Body: "the claim is disputed until a bee checks it"}); err != nil {
+		t.Fatal(err)
+	}
+	unruled, err = b.UnruledDisputes(ctx, ch)
+	if err != nil || len(unruled) != 1 || unruled[0].Rebuttal.ID != second.ID {
+		t.Fatalf("only the dispute the queen said nothing of waits still: %v %+v", err, unruled)
+	}
+	// The dispute is open as before: its author has not answered.
+	if open, err := b.OpenDisputes(ctx, ch); err != nil || len(open) != 2 {
+		t.Fatalf("a ruling does not settle a dispute in the author's place: %v %+v", err, open)
+	}
+	// What the queen said can be read back, with the ruling's own line in the
+	// room.
+	ruling, err := b.RulingOf(ctx, first.ID)
+	if err != nil || ruling == nil || ruling.Body != "the claim is disputed until a bee checks it" || ruling.LineID == "" {
+		t.Fatalf("the ruling is kept with the line the queen wrote: %v %+v", err, ruling)
+	}
+	// A ruling is written once for a message.
+	if err := b.SaveRuling(ctx, Ruling{ChallengeID: ch, MessageID: first.ID, Body: "said again"}); err != nil {
+		t.Fatal(err)
+	}
+	if rulings, err := b.RulingsOf(ctx, ch); err != nil || len(rulings) != 1 {
+		t.Fatalf("a message is ruled on once: %v %+v", err, rulings)
+	}
+}

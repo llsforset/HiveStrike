@@ -402,3 +402,57 @@ func TestABeeSentToCheckAConclusionIsNotAskedToChooseALead(t *testing.T) {
 		t.Fatalf("a bee sent to check a conclusion holds no lead: %+v", runs[0])
 	}
 }
+
+// A lead that grew out of a conclusion another bee refuted is no lead to
+// work on. A bee that tries to take it is refused and told why, so that it
+// takes another; and the list of open leads marks it, so that few bees try.
+// Before, such a lead stood on the board like any other, and a bee that chose
+// it went by a conclusion that was found not to stand.
+func TestALeadThatRestsOnARefutedConclusionIsNotTaken(t *testing.T) {
+	w := newChoosingFixture(t, func(w *choosingFixture) (string, map[string]any) {
+		return "claim_lead", map[string]any{"signal_id": w.strong}
+	}, emptyReport)
+	ctx := context.Background()
+	// The strong lead grew out of a conclusion, and another bee refuted it.
+	art, err := w.b.AddArtifact(ctx, board.Artifact{ChallengeID: "c1", Kind: "command_output", FilePath: t.TempDir() + "/b.log", SHA256: "00", SizeBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := w.b.AddFact(ctx, board.Fact{ChallengeID: "c1", Kind: "vuln", Title: "the login form can be injected", Summary: "a quote breaks it", EvidenceArtifactID: art, CreatorBee: "bee_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.b.AddLink(ctx, board.Link{SrcKind: board.RecFact, SrcID: claim, DstKind: board.RecSignal, DstID: w.strong, Kind: board.LinkBasedOn, ChallengeID: "c1"}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := w.b.AddFact(ctx, board.Fact{ChallengeID: "c1", Kind: board.FactKindVerification, Title: board.CheckRefuted + " a quote is escaped by the WAF", Summary: "I sent fifty payloads", EvidenceArtifactID: art, CreatorBee: "bee_b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.b.AddLink(ctx, board.Link{SrcKind: board.RecFact, SrcID: claim, DstKind: board.RecFact, DstID: v, Kind: board.LinkBasedOn, ChallengeID: "c1"}); err != nil {
+		t.Fatal(err)
+	}
+	w.sendPlan(t, directionPlan())
+	answer := w.answered()
+	if !strings.Contains(answer, "refuted") || !strings.Contains(answer, w.strong) {
+		t.Fatalf("the bee is told that the lead rests on a refuted conclusion:\n%s", answer)
+	}
+	runs, _ := w.b.BeeRunsOf(ctx, "c1")
+	if len(runs) != 1 || runs[0].Claimed != "" {
+		t.Fatalf("the bee holds a lead that rests on a refuted conclusion: %+v", runs)
+	}
+	// The list of open leads marks it.
+	view, err := w.b.RenderCompactBoard(ctx, "c1", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(view, "\n")
+	for i, line := range lines {
+		if strings.Contains(line, w.strong) && strings.Contains(line, "vuln_lead") {
+			if i+1 < len(lines) && strings.Contains(lines[i+1], "rests on a refuted conclusion") {
+				return
+			}
+		}
+	}
+	t.Fatalf("the board does not mark the lead that rests on a refuted conclusion:\n%s", view)
+}

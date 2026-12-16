@@ -133,3 +133,45 @@ func runPageScript(t *testing.T, node, script, said string) error {
 	}
 	return nil
 }
+
+// A plan has three sources: the model's, the rules' (when no model answered)
+// and the meeting's, when the queen heard proposals of other roles before it
+// divided the work. The page says which one a plan came from. It used to
+// know two: a plan made after a meeting was shown as made by rule.
+func TestThePageSaysThatAPlanWasMadeAfterAMeeting(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed: the page's scripts were not run")
+	}
+	// The plan of the page is one made after a meeting, and what the page
+	// must say of it.
+	after := strings.Replace(planPageScript, `source: "model", at: 100, rationale: "two ways in"`, `source: "council", at: 100, rationale: "After a meeting with exploit, neuro_sym, pivot. two ways in"`, 1)
+	// The stand-in for the page's maker of elements takes three arguments; the
+	// page's own takes a fourth, the muted second half of a title, and puts it
+	// in a child. The source of a plan is in that half, so the stand-in is
+	// given the fourth argument here as the page has it (app.js, el).
+	after = strings.Replace(after, `const el = (tag, cls, text) => {
+  const e = node(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};`, `const el = (tag, cls, text, sub) => {
+  const e = node(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  if (sub != null) e.appendChild(el("span", "muted", sub));
+  return e;
+};`, 1)
+	after = strings.Replace(after, `for (const w of ["the login form: cross-site scripting`, `if (page.indexOf("开会制定") < 0) { console.log("the page does not say that the plan was made after a meeting:\n" + page); process.exit(1); }
+for (const w of ["the login form: cross-site scripting`, 1)
+	after = strings.Replace(after, `console.log("a line of a plan says whether its bee chooses its lead");`, `console.log("the page says a plan was made after a meeting");`, 1)
+	if err := runPageScript(t, node, after, "made after a meeting"); err != nil {
+		t.Fatal(err)
+	}
+	// And it does not say of such a plan that the rules made it.
+	stray := strings.Replace(after, `if (page.indexOf("开会制定") < 0)`, `if (page.indexOf("规则制定") >= 0) { console.log("a plan made after a meeting is shown as made by rule:\n" + page); process.exit(1); }
+if (page.indexOf("开会制定") < 0)`, 1)
+	if err := runPageScript(t, node, stray, "made after a meeting"); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -43,6 +43,36 @@ CREATE TABLE IF NOT EXISTS bee_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_bee_runs_chal ON bee_runs(challenge_id, started_ns);
 
+-- Each look the observer took at a bee: when, how long the bee had run, by
+-- which rule or by the model, what was done, and what the bee was doing. It
+-- is written for the page, so that a person sees the observer at work.
+CREATE TABLE IF NOT EXISTS bee_looks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bee_id TEXT NOT NULL,
+    challenge_id TEXT NOT NULL DEFAULT '',
+    at INTEGER NOT NULL,
+    ran TEXT NOT NULL DEFAULT '',
+    by_who TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    working TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_bee_looks_bee ON bee_looks(bee_id, id);
+
+-- What a dead end is told in beyond its method, one row each: how much of
+-- the method was tried (kind scope), why it leads nowhere (kind why), and a
+-- word that tells the method in a command (kind match, as many as there are
+-- words). The fence reads the matches to know a command that uses a method
+-- recorded as dead, when the operator asked for that.
+CREATE TABLE IF NOT EXISTS dead_way_parts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dead_id TEXT NOT NULL,
+    challenge_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dead_way_parts_dead ON dead_way_parts(dead_id);
+
 -- What a bee had read when it left: the records the board rendered into its
 -- mission message. A record written later is not in it.
 CREATE TABLE IF NOT EXISTS bee_reads (

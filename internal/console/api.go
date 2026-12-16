@@ -392,6 +392,12 @@ type beeView struct {
 	Calls   []board.GraphCall `json:"calls"`
 	// Read is what the board told the bee when it left.
 	Read []board.RecordRef `json:"read"`
+	// Looks are the looks the observer took at the bee, oldest first: what it
+	// was seen doing and what was done about it.
+	Looks []board.BeeLook `json:"looks"`
+	// Carried says what the requests of the bee were made of. It is nil for a
+	// bee that asked its model nothing.
+	Carried *board.Carried `json:"carried,omitempty"`
 }
 
 // messageView is one line of a room as the page shows it.
@@ -581,6 +587,25 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 		bv.Tokens, err = c.board.BeeTokenTotal(ctx, run.ID)
 		if err != nil {
 			return nil, err
+		}
+		// What the observer saw the bee doing and did about it. The words
+		// are a model's or a bee's, so a flag is taken out of them.
+		looks, err := c.board.BeeLooksOf(ctx, run.ID)
+		if err != nil {
+			return nil, err
+		}
+		bv.Looks = []board.BeeLook{}
+		for _, l := range looks {
+			l.Working, l.Reason = c.quiet(l.Working), c.quiet(l.Reason)
+			bv.Looks = append(bv.Looks, l)
+		}
+		// What the requests of the bee carried.
+		carried, err := c.board.BeeCarried(ctx, run.ID)
+		if err != nil {
+			return nil, err
+		}
+		if carried.Requests > 0 {
+			bv.Carried = &carried
 		}
 		for _, call := range calls {
 			gc := board.GraphCallOf(call)

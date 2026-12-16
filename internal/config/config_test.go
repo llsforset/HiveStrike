@@ -259,8 +259,9 @@ func TestHowManyNotesABeeMayPostIsReadFromTheYAML(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg, err = Load(path)
-		if err != nil || cfg.MaxNotes != DefaultMaxNotes {
-			t.Fatalf("%q: the limit falls back to the default, got %d (%v)", text, cfg.MaxNotes, err)
+		// Ten: written as it is meant, not read from the code.
+		if err != nil || cfg.MaxNotes != 10 {
+			t.Fatalf("%q: the limit falls back to the default of 10, got %d (%v)", text, cfg.MaxNotes, err)
 		}
 	}
 	t.Setenv("HIVESTRIKE_DISABLE", "rebuttals")
@@ -358,5 +359,39 @@ func TestTheDifficultySwitchIsReadFromTheEnvironment(t *testing.T) {
 	}
 	if !on.Features.Difficulty {
 		t.Fatalf("difficulty is on unless it is switched off: %+v", on.Features)
+	}
+}
+
+// The council switch is named like the others, is on unless it is switched
+// off, and switching it off leaves the others alone.
+func TestTheCouncilSwitchIsReadFromTheEnvironment(t *testing.T) {
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("HIVESTRIKE_DISABLE", "COUNCIL")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Features.Council || !cfg.Features.Disputes || !cfg.Features.Verification {
+		t.Fatalf("council is off by its name and the others stay on: %+v", cfg.Features)
+	}
+	t.Setenv("HIVESTRIKE_DISABLE", "")
+	on, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !on.Features.Council {
+		t.Fatalf("council is on unless it is switched off: %+v", on.Features)
+	}
+	// And it is read from the file, like the others.
+	file := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(file, []byte("features:\n  council: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	off, err := Load(file)
+	if err != nil {
+		t.Fatalf("load a file that turns the council off: %v", err)
+	}
+	if off.Features.Council || !off.Features.Votes {
+		t.Fatalf("the file turns the council off and leaves the others on: %+v", off.Features)
 	}
 }

@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -88,10 +90,23 @@ type Features struct {
 	// of max_bees_per_challenge and the most a plan may hold. Without it the
 	// grade stays as it was classified and every plan has the limit.
 	Difficulty bool `yaml:"difficulty"`
+	// Council makes the queen hold a short meeting before the first plan of
+	// a challenge: bees of different roles are asked how they would go on,
+	// and the queen divides the work with their proposals in hand. It costs
+	// three short model calls for each challenge. Without it the first plan
+	// is made as every plan was, from one question to the queen's model.
+	Council bool `yaml:"council"`
+	// DeadMethodGuard makes the command fence refuse a command that uses a
+	// method recorded as dead on the bee's challenge, and tell the bee what
+	// was tried on it. A method is known in a command by the words the bee
+	// that found it wrote down. It is off unless it is turned on: it is a
+	// refusal, and the bees are told of dead methods in their missions and
+	// on the board first.
+	DeadMethodGuard bool `yaml:"deadmethodguard"`
 }
 
 func DefaultFeatures() Features {
-	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true, Verification: true, Bounties: true, Votes: true, Disputes: true, Difficulty: true}
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true, Verification: true, Bounties: true, Votes: true, Disputes: true, Difficulty: true, Council: true}
 }
 
 type Config struct {
@@ -127,16 +142,38 @@ type Config struct {
 	// rule. Zero or a negative value means the default, which the queen's
 	// PlanCallTimeout names.
 	PlanTimeout time.Duration `yaml:"plan_timeout"`
-	// BeeBudgetScale is how many times the base budget of its role a bee may
-	// spend, in turns and in time: 2 gives a bee twice the turns and twice
-	// the time. Zero or a negative value means the default, which
-	// DefaultBeeBudgetScale names.
+	// BeeBudgetScale is how many times the base time of its role a bee may
+	// spend: 2 gives a bee twice the time. A bee is bound by its time alone.
+	// Zero or a negative value means the default, which DefaultBeeBudgetScale
+	// names.
 	BeeBudgetScale float64 `yaml:"bee_budget_scale"`
+	// BeeHistoryRoom is how much history one request of a bee carries at
+	// most, in tokens as the engine estimates them, before the older turns
+	// are folded into the summary. It is a limit on what is spent and not on
+	// what the model can take: every request sends the whole history again,
+	// so a history that grows with each turn is paid for on every turn. Zero
+	// or a negative value means the default, which DefaultBeeHistoryRoom
+	// names.
+	BeeHistoryRoom int `yaml:"bee_history_room"`
 	// ChallengeBudget is how much active time a challenge is given before
 	// the ladder parks it; the stages of the ladder divide it in the
 	// proportion they always had. Zero or a negative value means the
 	// default, which DefaultChallengeBudget names.
 	ChallengeBudget time.Duration `yaml:"challenge_budget"`
+	// ChallengeTokenCap is how many tokens one challenge may spend in a run
+	// before the engine stops its bees and parks it, and says so in the log
+	// and the report. RunTokenCap is the same for the whole run. They are
+	// insurance and not a budget to aim at: five to ten times what a run
+	// costs. Zero means the default, which DefaultChallengeTokenCap and
+	// DefaultRunTokenCap name.
+	ChallengeTokenCap int64 `yaml:"challenge_token_cap"`
+	RunTokenCap       int64 `yaml:"run_token_cap"`
+	// OperatorHints gives an operator's hint to the bees of a challenge
+	// before the run starts: the challenge's id, and the path of a file that
+	// holds the words. Each is put on the board as the management page would
+	// put it, once the challenge is on the board and before a bee is sent at
+	// it. The words are the operator's and are not read as anything else.
+	OperatorHints map[string]string `yaml:"operator_hints"`
 	// DiskMinFreeMB is how much room the data disk must keep. Below it the
 	// engine empties the artifacts of solved challenges that nothing on the
 	// board rests on (a row of the flag ledger, a fact, a lead), oldest
@@ -207,7 +244,12 @@ func Load(yamlPath string) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read config yaml: %w", err)
 		}
-		if err := yaml.Unmarshal(raw, cfg); err != nil {
+		// A key the engine does not know is refused, and the error names it. It
+		// used to be passed over in silence, and a setting spelled another way
+		// then stayed at its default while the run looked as if it had been made.
+		dec := yaml.NewDecoder(bytes.NewReader(raw))
+		dec.KnownFields(true)
+		if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("parse config yaml: %w", err)
 		}
 	}
@@ -281,6 +323,8 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.Votes = false
 			case "disputes":
 				cfg.Features.Disputes = false
+			case "council":
+				cfg.Features.Council = false
 			case "difficulty":
 				cfg.Features.Difficulty = false
 			}

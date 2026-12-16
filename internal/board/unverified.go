@@ -44,3 +44,20 @@ func (b *Board) UnverifiedConclusions(ctx context.Context, challengeID string) (
 	}
 	return out, rows.Err()
 }
+
+// How a check says what it found. A check is a fact of kind
+// FactKindVerification that rests on the conclusion it checks; what it found
+// is the first word of its title, so that the engine can read it without
+// asking a model:
+//
+//   - CheckHolds: the bee that checked did the work over itself and found the
+//     conclusion to stand;
+//   - CheckRefuted: it did the work over and the conclusion does not stand.
+//     The summary says why, with what it saw.
+//
+// A verification whose title starts with neither says nothing the engine can
+// read: the conclusion it rests on counts as checked by nobody.
+const (
+	CheckHolds   = "HOLDS:"
+	CheckRefuted = "REFUTED:"
+)

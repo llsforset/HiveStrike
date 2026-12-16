@@ -206,10 +206,13 @@ func TestScriptedRehearsalSolvesEveryTrack(t *testing.T) {
 	}
 	// Every challenge that went through the swarm was divided by a plan, and
 	// the plan was the model's: the scripted queen answered the planning
-	// question, the engine checked the answer and launched its bees.
+	// question, the engine checked the answer and launched its bees. A plan
+	// made after a meeting is the model's too: the proposals were the model's,
+	// and the plan was the model's answer to a question that carried them. A
+	// plan by rule is what this refuses.
 	planned := 0
 	for id, plan := range r.plans {
-		if plan.Plan.Source != queen.PlanSourceModel || len(plan.Roles) == 0 {
+		if (plan.Plan.Source != queen.PlanSourceModel && plan.Plan.Source != queen.PlanSourceCouncil) || len(plan.Roles) == 0 {
 			t.Fatalf("%s: a plan of the swarm stage must come from the model, got %+v %+v", id, plan.Plan, plan.Roles)
 		}
 		planned++
@@ -495,10 +498,13 @@ func TestModelsButNoneOfTheFastTierRefuseTheEngine(t *testing.T) {
 		t.Fatalf("a configuration with no model of the fast tier is refused and says why: %v", err)
 	}
 	// A rehearsal on the scripted model has no model profile at all and is
-	// wired as it always was.
-	if _, err := Wire(Options{Config: cfg, Local: true, Scripted: true, CatalogPath: "../../arsenal/no-catalog.yaml", Logf: func(string, ...any) {}}); err != nil {
+	// wired as it always was. The engine is closed afterwards: it started the
+	// built-in targets, and an engine that is dropped leaves them running.
+	rehearsal, err := Wire(Options{Config: cfg, Local: true, Scripted: true, CatalogPath: "../../arsenal/no-catalog.yaml", Logf: func(string, ...any) {}})
+	if err != nil {
 		t.Fatalf("a rehearsal needs no model of any tier: %v", err)
 	}
+	rehearsal.Close()
 	// A profile of each tier is wired.
 	cfg.Models = append(cfg.Models, config.ModelProfile{ID: "a-fast", Tier: "fast", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "HIVESTRIKE_TEST_KEY"})
 	app, err := Wire(Options{Config: cfg, CatalogPath: "../../arsenal/no-catalog.yaml", Logf: func(string, ...any) {}})

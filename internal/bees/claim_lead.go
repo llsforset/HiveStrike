@@ -84,6 +84,11 @@ func (t *claimLeadTool) Execute(ctx context.Context, argsJSON string) (string, e
 	if !ok {
 		return fmt.Sprintf("lead %s is not an open lead of this challenge. Call claim_lead without signal_id to see the open leads, or open a lead of your own (signals of your final report).", id), nil
 	}
+	// A lead that grew out of a conclusion another bee refuted is no lead to
+	// work on: a bee that took it would go by a conclusion found not to stand.
+	if dead, err := t.board.LeadsRestingOnRefuted(ctx, t.challenge, []string{id}); err == nil && dead[id] {
+		return fmt.Sprintf("lead %s (%s) rests on a conclusion another bee checked and refuted: it is no basis for work. Take another of the open leads, or open one of your own.", id, clip(sig.Title, 120)), nil
+	}
 	claimed, err := t.board.ClaimSignalLease(ctx, id, t.beeID, t.angle, t.leaseTTL, time.Now())
 	if err != nil {
 		return "the lead could not be taken: " + err.Error(), nil
@@ -138,10 +143,25 @@ func (t *claimLeadTool) workingNow(ctx context.Context) string {
 	return working
 }
 
-// checkingConclusion says whether a mission sends the bee to check a
+// checkWords starts the mission of a bee the queen sends to check a
 // conclusion of another bee. Such a line is made by the queen for the
 // conclusion and names no lead: the bee checks the conclusion and reports,
-// and does not choose a lead instead.
+// and does not choose a lead instead. The queen writes these words
+// (queen.checkGoalPrefix); TestTheWordsThatMarkACheckAreTheQueens holds the
+// two together.
+const checkWords = "CHECK THE CONCLUSION "
+
+// checkHolds and checkRefuted are the words a check starts its fact with,
+// to say that the conclusion it checked stands or does not stand
+// (board.CheckHolds, board.CheckRefuted). They are named here for the
+// mission of a check, which tells the bee how to say what it found.
+const (
+	checkHolds   = board.CheckHolds
+	checkRefuted = board.CheckRefuted
+)
+
+// checkingConclusion says whether a mission sends the bee to check a
+// conclusion of another bee.
 func checkingConclusion(mission string) bool {
-	return strings.Contains(mission, "CHECK THE CONCLUSION ")
+	return strings.Contains(mission, checkWords)
 }

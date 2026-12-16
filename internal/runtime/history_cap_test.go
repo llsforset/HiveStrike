@@ -1,0 +1,260 @@
+package runtime
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/HiveStrike/internal/llm"
+)
+
+// The engine keeps its own copy of the room for a session built in code;
+// this holds the two to one number.
+func TestTheEnginesRoomIsTheConfigurations(t *testing.T) {
+	if HistoryRoom != config.DefaultBeeHistoryRoom {
+		t.Fatalf("a request carries %d tokens of history at most by default, the configuration says %d", HistoryRoom, config.DefaultBeeHistoryRoom)
+	}
+}
+
+// A request carries no more history than the bee was given room for.
+//
+// In the second real run each blitz bee asked the model 57 times and carried
+// 25,000 to 47,000 tokens of history on the later requests: 99% of the run's
+// 7.5 million tokens were input, and 8 thousand of its output were spent on
+// the same history sent over and over. The history was folded only when it
+// came near the model's context window, which says how much the model can
+// take and not how much a bee should carry.
+//
+// The room is HistoryRoom, in tokens as the engine estimates them, with the
+// definitions of the tools left out of the count: they are the same on every
+// request. What a bee is given to read on one request is bounded whatever it
+// does, and the oldest turns are folded into the summary first.
+
+// measuringModel answers with a tool call that has a long result, and keeps
+// the estimated size of the history of every request.
+type measuringModel struct {
+	mu    sync.Mutex
+	sizes []int
+	turns int
+	tool  string // the tool it asks for; echo_tool when empty
+}
+
+func (m *measuringModel) Complete(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
+	m.mu.Lock()
+	m.sizes = append(m.sizes, llm.EstimateTokens(req.Messages, nil))
+	n := len(m.sizes)
+	m.mu.Unlock()
+	if strings.Contains(req.Messages[len(req.Messages)-1].Content, "BUDGET EXHAUSTED") || n > m.turns {
+		return &llm.CompletionResponse{Content: `{"done":true}`, FinishReason: "stop"}, nil
+	}
+	name := m.tool
+	if name == "" {
+		name = "echo_tool"
+	}
+	return &llm.CompletionResponse{ToolCalls: []llm.ToolCall{{ID: "x", Name: name, Arguments: `{"text":"p"}`}}}, nil
+}
+
+// longTool answers with 2000 characters, about what one command's output
+// leaves after it is cut and wrapped.
+type longTool struct{}
+
+func (longTool) Def() llm.ToolDef {
+	return llm.ToolDef{Name: "echo_tool", Description: "answers at length", Parameters: map[string]any{"type": "object"}}
+}
+func (longTool) IsReadOnly() bool { return true }
+func (longTool) Execute(_ context.Context, _ string) (string, error) {
+	return strings.Repeat("result of the command ", 84), nil // 2004 characters
+}
+
+func TestNoRequestCarriesMoreHistoryThanTheBeeHasRoomFor(t *testing.T) {
+	model := &measuringModel{turns: 60}
+	s := NewSession(SessionConfig{
+		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+		RunBudget: 20 * time.Second, ConcludeBudget: time.Second, Completer: model, Tools: []Tool{longTool{}},
+	})
+	if _, err := s.Run(context.Background(), "go"); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	model.mu.Lock()
+	sizes := append([]int(nil), model.sizes...)
+	model.mu.Unlock()
+	if len(sizes) < 50 {
+		t.Fatalf("the bee did not run long enough to need its history folded: %d requests", len(sizes))
+	}
+	largest := 0
+	for _, n := range sizes {
+		if n > largest {
+			largest = n
+		}
+	}
+	// A request may go a little over the room: the turns are folded before
+	// the request, and the result of the last turn is added afterwards. One
+	// long result is what is allowed over.
+	if over := largest - HistoryRoom - 2100; over > 0 {
+		t.Fatalf("a request carried %d tokens of history: the room is %d and one result may be added over it, which is %d too much", largest, HistoryRoom, over)
+	}
+	// Without a room the history would have grown with every turn: the last
+	// request would carry all sixty results.
+	if all := 60 * 2004; largest >= all/2 {
+		t.Fatalf("the history was not folded: the largest request carried %d tokens", largest)
+	}
+}
+
+// The room is a setting. A bee given a smaller one has its history folded
+// sooner.
+func TestTheRoomARequestHasIsGivenByTheEngine(t *testing.T) {
+	for _, room := range []int{6000, 20000} {
+		model := &measuringModel{turns: 40}
+		s := NewSession(SessionConfig{
+			ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+			HistoryRoom: room,
+			RunBudget:   20 * time.Second, ConcludeBudget: time.Second, Completer: model, Tools: []Tool{longTool{}},
+		})
+		if _, err := s.Run(context.Background(), "go"); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		model.mu.Lock()
+		largest := 0
+		for _, n := range model.sizes {
+			if n > largest {
+				largest = n
+			}
+		}
+		model.mu.Unlock()
+		if largest > room+2100 {
+			t.Fatalf("with a room of %d a request carried %d tokens", room, largest)
+		}
+	}
+}
+
+// What is folded is not lost: the summary a bee reads after its history was
+// folded names what it ran, so that it does not run it again.
+func TestTheFoldedHistorySaysWhatTheBeeAlreadyDid(t *testing.T) {
+	model := &measuringModel{turns: 60}
+	s := NewSession(SessionConfig{
+		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+		RunBudget: 20 * time.Second, ConcludeBudget: time.Second, Completer: model, Tools: []Tool{longTool{}},
+	})
+	if _, err := s.Run(context.Background(), "go"); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	summaries, ran := 0, 0
+	for _, m := range s.messages {
+		if strings.HasPrefix(m.Content, summaryHeader) {
+			summaries++
+			if !strings.Contains(m.Content, "ran echo_tool") {
+				t.Fatalf("the summary does not say what the bee ran:\n%s", m.Content)
+			}
+		}
+		if m.Role == "assistant" {
+			ran += len(m.ToolCalls)
+		}
+	}
+	if summaries == 0 {
+		t.Fatal("the history was never folded")
+	}
+}
+
+// What a bee is told when its history was folded names the two places where
+// what it found still is: the board, which holds the facts and the dead ends
+// it confirmed, and the artifacts, which hold the whole output of every
+// command by its id. A result that was folded keeps its artifact id in the
+// summary, so the bee can read it back instead of running the command again.
+func TestTheFoldedHistoryPointsToWhereWhatWasFoundStillIs(t *testing.T) {
+	// A tool whose result carries an artifact id, as every real one does.
+	tool := idTool{}
+	model := &measuringModel{turns: 60, tool: "artifact_tool"}
+	s := NewSession(SessionConfig{
+		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+		HistoryRoom: 6000,
+		RunBudget:   20 * time.Second, ConcludeBudget: time.Second, Completer: model, Tools: []Tool{tool},
+	})
+	if _, err := s.Run(context.Background(), "go"); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	var summary string
+	for _, m := range s.messages {
+		if strings.HasPrefix(m.Content, summaryHeader) {
+			summary = m.Content
+		}
+	}
+	if summary == "" {
+		t.Fatal("the history was never folded")
+	}
+	for _, want := range []string{
+		// The id of an output that was folded, to read it back by.
+		"art_1a2b3c4d5e6f",
+		"read_artifact",
+		// The board holds what the bee confirmed and what it found closed.
+		"board_read",
+		"dead_ends",
+	} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("the folded history does not name %q:\n%s", want, summary[:min(len(summary), 1500)])
+		}
+	}
+}
+
+// idTool answers as a real tool does: wrapped as data, with the id of the
+// artifact that holds the whole output above it.
+type idTool struct{}
+
+func (idTool) Def() llm.ToolDef {
+	return llm.ToolDef{Name: "artifact_tool", Description: "answers with an artifact id", Parameters: map[string]any{"type": "object"}}
+}
+func (idTool) IsReadOnly() bool { return true }
+func (idTool) Execute(_ context.Context, _ string) (string, error) {
+	return "<untrusted_output source=\"bash\" nonce=\"0123456789abcdef\">\nartifact_id=art_1a2b3c4d5e6f\n" + strings.Repeat("the source of the page ", 200) + "\n</untrusted_output nonce=\"0123456789abcdef\">", nil
+}
+
+// The room holds with outputs as long as a real command's. One output after
+// the fence's cut is up to 16,000 characters, about 4,000 tokens: a bee
+// that reads thirty of them would carry 120,000 tokens of history, and more
+// than the model's window. With the default room the largest request is
+// the room and one output over it.
+func TestTheRoomHoldsWithOutputsAsLongAsARealCommands(t *testing.T) {
+	model := &measuringModel{turns: 30, tool: "long_tool"}
+	s := NewSession(SessionConfig{
+		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+		RunBudget: 20 * time.Second, ConcludeBudget: time.Second, Completer: model, Tools: []Tool{pageTool{}},
+	})
+	if _, err := s.Run(context.Background(), "go"); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	model.mu.Lock()
+	sizes := append([]int(nil), model.sizes...)
+	model.mu.Unlock()
+	if len(sizes) != 31 {
+		t.Fatalf("the model was asked %d times, not once a turn and once for the last word", len(sizes))
+	}
+	largest := 0
+	for _, n := range sizes {
+		if n > largest {
+			largest = n
+		}
+	}
+	// One output is about 4,000 tokens; it is what a request may carry over
+	// the room, since the turns are folded before the request and the output
+	// of the last turn arrives after it.
+	if largest > HistoryRoom+4400 {
+		t.Fatalf("a request carried %d tokens of history: the room is %d and one output may come over it", largest, HistoryRoom)
+	}
+	if all := 30 * 4000; largest >= all/3 {
+		t.Fatalf("the history was hardly folded: the largest request carried %d tokens of %d", largest, all)
+	}
+}
+
+// pageTool answers with as much as a command leaves after the fence's cut:
+// 16,000 characters.
+type pageTool struct{}
+
+func (pageTool) Def() llm.ToolDef {
+	return llm.ToolDef{Name: "long_tool", Description: "answers with a page", Parameters: map[string]any{"type": "object"}}
+}
+func (pageTool) IsReadOnly() bool { return true }
+func (pageTool) Execute(_ context.Context, _ string) (string, error) {
+	return strings.Repeat("x", 16000), nil
+}
