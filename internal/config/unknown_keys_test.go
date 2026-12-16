@@ -90,14 +90,14 @@ func TestTheHistoryRoomHasADefaultAndRefusesWhatCannotWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the file was refused: %v", err)
 	}
-	if cfg.BeeHistoryRoom != 20000 {
-		t.Fatalf("a file that names no room gives a bee a room of %d, not 20000", cfg.BeeHistoryRoom)
+	if cfg.BeeHistoryRoom != 100000 {
+		t.Fatalf("a file that names no room gives a bee a room of %d, not 100000", cfg.BeeHistoryRoom)
 	}
 	cfg, err = Load(write("bee_history_room: 0\n" + models))
 	if err != nil {
 		t.Fatalf("a room of 0 means the default and was refused: %v", err)
 	}
-	if cfg.BeeHistoryRoom != 20000 {
+	if cfg.BeeHistoryRoom != 100000 {
 		t.Fatalf("a room of 0 means the default, got %d", cfg.BeeHistoryRoom)
 	}
 	// What cannot work is refused by the check the engine runs before it
@@ -116,10 +116,10 @@ func TestTheHistoryRoomHasADefaultAndRefusesWhatCannotWork(t *testing.T) {
 	}
 }
 
-// The dead-method check of the command fence is off unless it is turned on.
-// It is a refusal, and the operator asked for as few of those as can be: the
-// bees are told of dead methods in their missions and on the board first.
-func TestTheDeadMethodCheckIsOffUnlessTheFileTurnsItOn(t *testing.T) {
+// The dead-method check of the command fence is on unless the file turns it
+// off. The user asked on 2026-12-16 that it be on by default. It is a
+// refusal on the text of a command, so the file can still turn it off.
+func TestTheDeadMethodCheckIsOnUnlessTheFileTurnsItOff(t *testing.T) {
 	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	models := "models:\n  - id: a\n    tier: fast\n    model: m\n"
 	write := func(text string) string {
@@ -133,8 +133,16 @@ func TestTheDeadMethodCheckIsOffUnlessTheFileTurnsItOn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the file was refused: %v", err)
 	}
+	if !cfg.Features.DeadMethodGuard {
+		t.Fatal("a file that says nothing of the dead-method check leaves it on")
+	}
+	// The file turns it off under its name, as it turns any switch off.
+	cfg, err = Load(write("features:\n  deadmethodguard: false\n" + models))
+	if err != nil {
+		t.Fatalf("the file was refused: %v", err)
+	}
 	if cfg.Features.DeadMethodGuard {
-		t.Fatal("a file that says nothing of the dead-method check leaves it off")
+		t.Fatal("the dead-method check is not turned off under its name")
 	}
 	cfg, err = Load(write("features:\n  deadmethodguard: true\n" + models))
 	if err != nil {

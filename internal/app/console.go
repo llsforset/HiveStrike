@@ -40,5 +40,6 @@ func (s consoleState) Switches() map[string]bool {
 		"rtk": f.RTK, "observer": f.Observer, "fastpath": f.FastPath, "deadends": f.DeadEnds, "arsenal": f.Arsenal,
 		"boardread": f.BoardRead, "claimorder": f.ClaimOrder, "rebuttals": f.Rebuttals,
 		"autonomy": f.Autonomy, "requestbees": f.RequestBees, "verification": f.Verification, "bounties": f.Bounties, "votes": f.Votes, "disputes": f.Disputes, "difficulty": f.Difficulty,
+		"council": f.Council, "deadmethodguard": f.DeadMethodGuard,
 	}
 }

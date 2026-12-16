@@ -686,13 +686,13 @@ targets:
 - **现在**：一条走不通的路是 `board.DeadWay{ChallengeID, CreatorBee, Method, Scope, Why, Matches}`——方法、试过的范围、为什么不通。方法名归一化后（`methodKey`：不分大小写，折叠空白，去掉首尾的标点）作为唯一键：一道题上一种方法只有一行，再记一次就并到那一行上。
 - **蜂的报告**多一种写法：`"dead_ends":[{"method","scope","why","matches","based_on"}]`，旧的 `fingerprint` / `reason` 仍然接受。提示词（`bees.flagRule`）写明了 Flag 还没有出现时该做什么：跟着题目描述走到它指出的功能那里去；找名为 flag 的文件只是诸多方法中的一种。
 - **后一只蜂的任务**里写着前面的蜂在这道题上找到的走不通的方法（最多 6 条，`bees.deadWaysNote`），侦察蜂不带。
-- **按方法拒绝命令**（功能开关 `features.deadmethodguard`，**默认关**）：打开后，命令围栏拒绝一条用到了某种已记为走不通的方法的命令，回答「这个方法已经试过（范围是多少），换一个方法」。方法由发现它的蜂写下的词（`matches`）识别，所以它检查的是命令的文本。它默认关着：用户要求只做最小化拦截，蜂先从任务和黑板得知这些方法。
+- **按方法拒绝命令**（功能开关 `features.deadmethodguard`，**2026-12-16 起默认开**）：命令围栏拒绝一条用到了某种已记为走不通的方法的命令，回答「这个方法已经试过（范围是多少），换一个方法」。方法由发现它的蜂写下的词（`matches`）识别，所以它检查的是命令的文本。这个开关 2026-12-15 落地时是默认关的（用户当时要求只做最小化拦截）；2026-12-16 用户改为默认打开。写 false 或者用环境变量 `HIVESTRIKE_DISABLE=deadmethodguard` 可以关掉。它是一次对命令文本的拦截：`matches` 里的词写得不准时，会拦下用了另一种方法的命令；蜂仍然先从任务和黑板得知走不通的方法。测试里它被显式打开的那一处（`TestABeeIsRefusedAMethodThatIsDeadOnItsChallengeWhenAsked`）仍然显式打开，另见 `internal/config/unknown_keys_test.go` 的 `TestTheDeadMethodCheckIsOnUnlessTheFileTurnsItOff`。
 - **突击蜂不再一只接一只地重复派出**（`queen.BlitzBeesPerChallenge = 2`）：两只突击蜂跑过而题目未解，蜂后不再派第三只，转而为它做规划（`[queen] <题>: two blitz bees have run on it and it is unsolved; the stage is planned for instead of a third`）。突击蜂的任务每次都一样，带不上前面的蜂找到的东西，第三只会做前两只做过的事。
 - **测试**：`internal/board/dead_way_test.go`；`internal/bees/swarm_test.go` 的 `TestADeadEndIsReportedAsAMethodAndIsOnTheBoardOnce`；`internal/bees/prompts_test.go`；`internal/bees/read_artifact_test.go` 的 `TestASecondBeeIsToldInItsMissionWhatTheBeesBeforeItFoundDead`、`TestABeeIsRefusedAMethodThatIsDeadOnItsChallengeWhenAsked`；`internal/runtime/dead_way_test.go`；`internal/queen/queen_test.go` 的 `TestAfterTwoBlitzBeesTheChallengeIsPlannedFor`。
 
 **四、每次请求带多少历史，以及 Token 上限**
 
-- **历史上限**（配置键 `bee_history_room`，默认 `config.DefaultBeeHistoryRoom` = 20000 个 token，按引擎的估算）：一次请求带的历史超过这个数，较早的回合就折叠进摘要；确认过的事实和试过的路径写进摘要，较长的输出只留开头和结尾。它限制的是花费，不是模型能接受的长度。`runtime.HistoryRoom` 是引擎自己留的那一份，`TestTheEnginesRoomIsTheConfigurations` 把两者连在一起。测试：`internal/runtime/history_cap_test.go`。
+- **历史上限**（配置键 `bee_history_room`，默认 `config.DefaultBeeHistoryRoom` = 100000 个 token，按引擎的估算；2026-12-15 落地时是 20000，2026-12-16 用户改为 100000）：一次请求带的历史超过这个数，较早的回合就折叠进摘要；确认过的事实和试过的路径写进摘要，较长的输出只留开头和结尾。它不会超过模型窗口的 70%：窗口按 128000 估算时，实际从 89600 起折叠。它限制的是花费，不是模型能接受的长度；默认值改大之后，一局在输入上的花费会比 20000 时多，要少花钱就把它调小。`runtime.HistoryRoom` 是引擎自己留的那一份，`TestTheEnginesRoomIsTheConfigurations` 把两者连在一起。测试：`internal/runtime/history_cap_test.go`。
 - **每只蜂带了多少**（`board.BeeCarried` → `board.Carried{Requests, Input, Largest}`）：账本按蜂记下请求数、输入的 token 总数、单次最大的输入。管理页面的题目详情和运行报告（每道题下面的一张表：请求、输入合计、单次最大）都显示这三项。测试：`internal/board/carried_test.go`。
 - **Token 上限是保险**（配置键 `challenge_token_cap`，默认 5000 万；`run_token_cap`，默认 3 亿）。用户的话：跟额度相关的，上限设计得高一些、宽裕一些，五倍十倍都可以。默认值是按第二次运行的 7,502,184 定的：一道题是它的六倍多，一局是它的四十倍。最小值分别是 100 万和 1000 万（一只侦察蜂就要 162,800），一道题的上限不能超过一局的上限。
   - 一道题在这一局里花到它的上限：引擎停下它的蜂（`SwarmRunner.CancelChallenge`）并把它搁置；日志和报告写明是哪道题、花了多少。

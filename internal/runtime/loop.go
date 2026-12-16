@@ -255,7 +255,7 @@ func (s *Session) toolDefs(excludeBash bool) []llm.ToolDef {
 
 // HistoryRoom is how much history one request carries at most before its
 // older turns are folded into the summary, in tokens as the engine estimates
-// them.
+// them. It is the default of the setting bee_history_room.
 //
 // It used to be 70% of the model's context window, 89,600 tokens when the
 // window was the assumed 128,000. That says how much the model can take and
@@ -264,18 +264,20 @@ func (s *Session) toolDefs(excludeBash bool) []llm.ToolDef {
 // history on the later requests, and spent 1.4 to 1.7 million tokens of
 // input to produce 11,000 to 19,000 of output. Input was 99% of the run.
 //
-// 20,000 is chosen from that run, by what cannot be folded away and by what
-// it saves. A bee's first request is its system prompt, the board, the
-// mission and the definitions of its tools, and nothing of it can be
-// folded: that was 3,200 tokens for the scout, 6,000 to 10,100 for a blitz
-// bee, and 10,500 to 10,750 for a bee sent on the queen's plan. A room
-// near the first request folds on every turn and leaves a bee none of its
-// last turns, so the room leaves as much again above the largest first
-// request: 20,000. On the later requests a bee then carries well under half
-// of the 42,000 to 47,000 it carried. A scout, at 14,400 at its most, never
-// meets the room. The room is a setting, bee_history_room, for a model
-// whose first request is of another size.
-const HistoryRoom = 20000
+// The user chose 100,000 on 2026-12-16, wide as the other limits are. With
+// the assumed window the room is 89,600 tokens, for the room is never more
+// than 70% of the window, and a bee that carries less is not folded at all.
+// A bee's first request is its system prompt, the board, the mission and
+// the definitions of its tools, and nothing of it can be folded: that was
+// 3,200 tokens for the scout, 6,000 to 10,100 for a blitz bee, and 10,500
+// to 10,750 for a bee sent on the queen's plan.
+//
+// What it costs is what the second run showed: every request sends the
+// whole history again, so a history that grows with each turn is paid for
+// on every turn. With this room a run spends more on input than with a
+// smaller one, and a run that should spend less gives bee_history_room a
+// smaller number.
+const HistoryRoom = 100_000
 
 // compactIfNeeded folds older turns into one summary once the history is
 // larger than the bee's room, or than 70% of the model's context window

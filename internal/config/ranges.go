@@ -62,16 +62,15 @@ const (
 	// bee may spend.
 	DefaultBeeBudgetScale = 2
 	// DefaultBeeHistoryRoom is how much history one request of a bee carries
-	// at most, in tokens as the engine estimates them. In the second real
-	// run each blitz bee carried 25,000 to 47,000 tokens of history on its
-	// later requests and input was 99% of what the run spent. A bee's first
-	// request, its system prompt, the board, its mission and the
-	// definitions of its tools, cannot be folded away and was up to 10,750
-	// tokens; the room leaves as much again above it for the last few turns
-	// and the summary. The engine keeps its own copy of the number
-	// (runtime.HistoryRoom); TestTheEnginesRoomIsTheConfigurations holds
-	// the two together. runtime.HistoryRoom says how the number was chosen.
-	DefaultBeeHistoryRoom = 20000
+	// at most, in tokens as the engine estimates them. The user chose 100,000
+	// on 2026-12-16: wide, as the other limits are, so that a bee keeps more
+	// of its own turns before they are folded. The engine keeps its own copy
+	// of the number (runtime.HistoryRoom); TestTheEnginesRoomIsTheConfigurations
+	// holds the two together. The room is never more than 70% of the model's
+	// context window, whatever this number is: with the assumed window of
+	// 128,000 a request is folded from 89,600 tokens. What a larger room
+	// costs is written at runtime.HistoryRoom.
+	DefaultBeeHistoryRoom = 100_000
 	// DefaultChallengeTokenCap is how many tokens one challenge may spend in
 	// a run, and DefaultRunTokenCap how many the whole run may spend, before
 	// the engine stops and says so. They are insurance, set wide: the second

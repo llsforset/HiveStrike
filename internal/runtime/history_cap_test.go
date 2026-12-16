@@ -132,11 +132,15 @@ func TestTheRoomARequestHasIsGivenByTheEngine(t *testing.T) {
 
 // What is folded is not lost: the summary a bee reads after its history was
 // folded names what it ran, so that it does not run it again.
+// The room is given and small: the test is of what the summary says, and
+// sixty results of 2,000 characters come to 60,000 tokens, which a request
+// may carry whole under the default room.
 func TestTheFoldedHistorySaysWhatTheBeeAlreadyDid(t *testing.T) {
 	model := &measuringModel{turns: 60}
 	s := NewSession(SessionConfig{
 		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
-		RunBudget: 20 * time.Second, ConcludeBudget: time.Second, Completer: model, Tools: []Tool{longTool{}},
+		HistoryRoom: 6000,
+		RunBudget:   20 * time.Second, ConcludeBudget: time.Second, Completer: model, Tools: []Tool{longTool{}},
 	})
 	if _, err := s.Run(context.Background(), "go"); err != nil {
 		t.Fatalf("run: %v", err)
@@ -213,8 +217,10 @@ func (idTool) Execute(_ context.Context, _ string) (string, error) {
 // The room holds with outputs as long as a real command's. One output after
 // the fence's cut is up to 16,000 characters, about 4,000 tokens: a bee
 // that reads thirty of them would carry 120,000 tokens of history, and more
-// than the model's window. With the default room the largest request is
-// the room and one output over it.
+// than the model's window. The default room is never more than 70% of the
+// window, 89,600 tokens when the window is the assumed 128,000: the history
+// is folded once a request would carry more than that, and the largest
+// request is the fold and one output over it.
 func TestTheRoomHoldsWithOutputsAsLongAsARealCommands(t *testing.T) {
 	model := &measuringModel{turns: 30, tool: "long_tool"}
 	s := NewSession(SessionConfig{
@@ -236,15 +242,30 @@ func TestTheRoomHoldsWithOutputsAsLongAsARealCommands(t *testing.T) {
 			largest = n
 		}
 	}
+	// The fold is at the room or at 70% of the window, whichever is smaller.
+	window := 128000
+	fold := HistoryRoom
+	if limit := window * 7 / 10; fold > limit {
+		fold = limit
+	}
 	// One output is about 4,000 tokens; it is what a request may carry over
-	// the room, since the turns are folded before the request and the output
+	// the fold, since the turns are folded before the request and the output
 	// of the last turn arrives after it.
-	if largest > HistoryRoom+4400 {
-		t.Fatalf("a request carried %d tokens of history: the room is %d and one output may come over it", largest, HistoryRoom)
+	if largest > fold+4400 {
+		t.Fatalf("a request carried %d tokens of history: the fold is at %d and one output may come over it", largest, fold)
 	}
-	if all := 30 * 4000; largest >= all/3 {
-		t.Fatalf("the history was hardly folded: the largest request carried %d tokens of %d", largest, all)
+	// Thirty outputs come to 120,000 tokens. They are folded and not all
+	// carried: the history was folded at least once, and no request carried
+	// nine tenths of them.
+	if all := 30 * 4000; largest >= all*9/10 {
+		t.Fatalf("the history was not folded: the largest request carried %d tokens of %d", largest, all)
 	}
+	for _, m := range s.messages {
+		if strings.HasPrefix(m.Content, summaryHeader) {
+			return
+		}
+	}
+	t.Fatalf("the history was never folded: %d requests, the largest of %d tokens", len(sizes), largest)
 }
 
 // pageTool answers with as much as a command leaves after the fence's cut:

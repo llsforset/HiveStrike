@@ -99,14 +99,18 @@ type Features struct {
 	// DeadMethodGuard makes the command fence refuse a command that uses a
 	// method recorded as dead on the bee's challenge, and tell the bee what
 	// was tried on it. A method is known in a command by the words the bee
-	// that found it wrote down. It is off unless it is turned on: it is a
-	// refusal, and the bees are told of dead methods in their missions and
-	// on the board first.
+	// that found it wrote down. It is on unless it is turned off: the user
+	// asked on 2026-12-16 that the fence refuse by method by default. It is
+	// a refusal on the text of a command, so a wrong match word refuses a
+	// command that uses another method; the word is read from the board each
+	// time a command is checked, and a bee can report the method again with
+	// other words. The bees are also told of dead methods in their missions
+	// and on the board.
 	DeadMethodGuard bool `yaml:"deadmethodguard"`
 }
 
 func DefaultFeatures() Features {
-	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true, Verification: true, Bounties: true, Votes: true, Disputes: true, Difficulty: true, Council: true}
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true, Verification: true, Bounties: true, Votes: true, Disputes: true, Difficulty: true, Council: true, DeadMethodGuard: true}
 }
 
 type Config struct {
@@ -327,6 +331,8 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.Council = false
 			case "difficulty":
 				cfg.Features.Difficulty = false
+			case "deadmethodguard":
+				cfg.Features.DeadMethodGuard = false
 			}
 		}
 	}

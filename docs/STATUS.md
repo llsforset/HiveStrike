@@ -202,12 +202,12 @@ docker run --rm -e BENCHMARK_TOKEN=... -e DEEPSEEK_API_KEY=... \
 | **管理页面上看不到观察器对每只蜂做了什么。** | 每一次查看都写进黑板。题目详情里有「观察器的查看」一节，蜂的列表每一行写着观察器最后看到它在做什么。 | — |
 | **同一条走不通的路被记了好几遍。** | 走不通的路按「方法 + 试过的范围 + 为什么」记，一种方法在一道题上只有一行。后面的蜂的任务说明里写着前面的蜂找到的走不通的方法。 | `features.deadends` |
 | **三只突击蜂做同一件事。** | 两只突击蜂跑过而题目未解，蜂后不再派第三只，转而为这道题做规划。 | — |
-| **每一次请求都带着越来越长的历史。** | 一次请求带的历史有上限，超出的旧回合折叠进摘要；长输出只留开头和结尾。 | `bee_history_room`（默认 20000） |
+| **每一次请求都带着越来越长的历史。** | 一次请求带的历史有上限，超出的旧回合折叠进摘要；长输出只留开头和结尾。 | `bee_history_room`（默认 100000；2026-12-16 从 20000 改为 100000） |
 | **报告只写总数，看不出花费在历史重发上。** | 报告和管理页面按蜂写出请求数、输入合计、单次最大输入。 | — |
 | **花费没有上限。** | Token 上限作为保险：一道题花到上限，它的蜂被停下、题目被搁置；一局花到上限，这一局结束。日志和报告都写明。 | `challenge_token_cap`（默认 5000 万）、`run_token_cap`（默认 3 亿） |
 | **蜂去翻别的蜂的对话记录，想从中找出接口名和 Flag。** | 引擎自己的文件对蜂关闭：命令里写出这些路径就被拒绝，并告诉蜂用 `read_artifact` 和 `board_read`。题目自己的工作区不受影响。 | — |
 | **提示只能在引擎启动之后给，侦察蜂永远读不到。** | 配置里可以按题目给出提示文件；提示在题目上黑板之后、第一只蜂出发之前写进黑板。 | `operator_hints` |
-| **按方法拒绝命令**（可选，默认关）。 | 打开后，一条用到了在这道题上已记为走不通的方法的命令被拒绝，并告诉蜂以前试过的范围。它是一次拦截，按用户「只做最小化拦截」的要求默认关闭。 | `features.deadmethodguard` |
+| **按方法拒绝命令**（2026-12-16 起默认开）。 | 一条用到了在这道题上已记为走不通的方法的命令被拒绝，并告诉蜂以前试过的范围。它是对命令文本的一次拦截：2026-12-15 按用户「只做最小化拦截」的要求默认关闭，2026-12-16 用户改为默认打开；写 `false` 或用 `HIVESTRIKE_DISABLE=deadmethodguard` 可以关掉。 | `features.deadmethodguard` |
 
 **重写了给蜂的提示。** 上面第 2 条说的是上一局的提示把方向指错了。新的提示保留了已经证实的事实（靶标、账号、`download.php` 的路径穿越、已经读到的文件），把方向改成：从已经读到的源码里找审批接口的名字和参数，以员工的身份调用它，看它返回的内容里有没有那份标记为 sensitive 的文档和 Flag；并列出了已经试过、不要再试的方法。旧提示留作备份（`hint-a05.run5.json`）。新提示指的方向还没有被证实，要由下一次运行来检验。
 
@@ -282,6 +282,22 @@ docker run --rm -e BENCHMARK_TOKEN=... -e DEEPSEEK_API_KEY=... \
 - **开会每道题只开一次。** 再开一次只发生在第一份计划回落到规则上的时候。比赛中途题目方向大变时不会再开会，靠「会改变方向的发现让蜂后重新定计划」那一条。
 
 **测试卫生**：带竞态检测整包跑 `internal/app` 时留下 3 组靶场的测试进程（21 个进程、3 个临时目录），原因已经查清并修掉（2026-12-16）。不是竞态检测的问题，也不是测试失败造成的：有三个测试各自启动了内置靶场却没有关，全量测试通过的那一轮同样留下 21 个。`TestModelsButNoneOfTheFastTierRefuseTheEngine` 把搭好的引擎直接丢掉，没有关；`TestThePageReadsTheRangeFromWhatTheEngineHolds` 和 `TestThePageIsToldNothingOfGoalsOnARangeThatTakesFlags` 自己建了一个靶场当作靶场交给引擎，引擎关闭时只关它自己建的那一个。现在三处都关了。修完之后两轮全量测试结束时的遗留进程都是 0 个。
+
+
+## 2026-12-16 两个默认值的改动
+
+用户这一天定了两个默认值（经另一个会话转达，原话是「按方法拦截改成默认打开，历史上线改成10w token，跟他说改配置就行，不需要再跑测试」）。
+
+| 改动 | 以前 | 现在 | 在哪里 |
+| --- | --- | --- | --- |
+| 按方法拒绝命令 | 默认关 | 默认开 | `config.DefaultFeatures`（`internal/config/config.go`）；示例配置 `features.deadmethodguard: true` |
+| 一只蜂一次请求最多带多少历史 | 20000 个 token | 100000 个 token | `config.DefaultBeeHistoryRoom`（`internal/config/ranges.go`）和引擎自己留的 `runtime.HistoryRoom`（`internal/runtime/loop.go`） |
+
+- **按方法拒绝命令默认打开**：2026-12-15 它落地时是默认关的，因为用户当时要求只做最小化拦截。现在写 `features.deadmethodguard: false`，或者用环境变量 `HIVESTRIKE_DISABLE=deadmethodguard`，可以关掉（这个环境变量名是这次补上的，以前这个开关只能从配置文件关）。管理页面的「设置」一栏现在也列出这个开关和 `council`，以前这两个开关不在那一栏里。它检查的是命令的文本：蜂写下的识别词不准时，会拦下用了另一种方法的命令，蜂会被告知原因并被引到黑板上。
+- **历史上限改成 100000**：它不会超过模型窗口的 70%。窗口按 128000 估算时，实际从 89600 个 token 起折叠；以前默认是 20000。默认值改大之后，一局在输入上的花费会比以前多（每次请求都把整段历史重新发一遍），这一点已转告用户。要少花钱，在配置里把 `bee_history_room` 调小。
+- **因为上限变大而改的三条测试**（折叠的逻辑没有变）：`TestTheFoldedHistorySaysWhatTheBeeAlreadyDid` 改为显式给一个小的上限；`TestTheRoomHoldsWithOutputsAsLongAsARealCommands` 的界改为按折叠点计算，并多检查一句「历史确实被折叠过」；`TestTheHistoryRoomHasADefaultAndRefusesWhatCannotWork` 的期望值跟着新默认值走。新写的两条测试：`TestTheDeadMethodCheckIsOnUnlessTheFileTurnsItOff`（替换了原来断言默认关闭的那条）和 `TestTheDeadMethodCheckIsReadFromTheEnvironment`。
+- **验证**：按用户的话没有再跑全量测试。改完之后只跑了受影响的五个包（`internal/config`、`internal/runtime`、`internal/console`、`internal/bees`、`internal/app`）和 `go build ./...`、`go vet`，全部通过；把两个默认值分别撤回时，对应的测试会失败。全量测试的结果仍是上面「之后最近一次全量测试」里写的那一遍（22 个包、650 个测试），那是在这次改动之前跑的。
+- **这两项在真实模型下还没有跑过**：拦截默认打开之后，会不会因为识别词不准而拦下不该拦的命令，要由下一次真实运行来检验。
 
 ## 文档和代码的对应（2026-12-10 晚补做）
 
