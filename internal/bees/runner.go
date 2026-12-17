@@ -766,6 +766,13 @@ func (sr *SwarmRunner) SpawnForStage(ctx context.Context, ch board.Challenge, de
 	}
 	chalCtx := sr.challengeCtx(ctx, ch.ID)
 	if dec.Action != queen.ActionScout && dec.Remaining > 0 {
+		minRem := 90 * time.Second
+		if roleMin := BudgetFor(RoleBlitz, sr.budgetScale).RunBudget / 4; roleMin > 0 && roleMin < minRem {
+			minRem = roleMin
+		}
+		if running > 0 && dec.Remaining < minRem {
+			return nil
+		}
 		sr.mu.Lock()
 		if sr.sliceRemaining == nil {
 			sr.sliceRemaining = make(map[string]time.Duration)
@@ -1552,7 +1559,7 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 		sr.mu.Unlock()
 		restartNote := ""
 		if prevEP != "" && prevEP != curEP {
-			restartNote = fmt.Sprintf("\nWARNING — TARGET RESTARTED: previous endpoint(s) were %s, current endpoint(s) are %s. Previous webshells, uploaded files, modified configs, and internal Docker bridge subnets (e.g. 172.20 vs 172.18) have been wiped/changed — re-establish footholds via your workspace script and re-check ip addr / /etc/hosts.", prevEP, curEP)
+			restartNote = fmt.Sprintf("\nWARNING — TARGET RESTARTED: previous endpoint(s) were %s, current endpoint(s) are %s. Previous webshells, uploaded files, modified configs, and internal Docker bridge subnets (e.g. 172.20 vs 172.18) have been wiped/changed — re-establish footholds via your workspace script and re-check ip addr / /etc/hosts. Prior dead-ends about 502, connection refused, wedged queues, or package-manager/build caches blocking re-runs are STALE on this fresh container — replay any previously proven RCE/foothold FIRST (with unique package/file names if a cache was involved).", prevEP, curEP)
 		}
 		targetNote = fmt.Sprintf("\nCURRENT TARGET ENDPOINT(S): %s (ALWAYS use ONLY these current address(es); any different 10.0.x.x IP in older board facts/chat is stale from a prior container slot and may belong to another challenge).%s", curEP, restartNote)
 	}

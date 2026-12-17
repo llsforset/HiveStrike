@@ -1184,7 +1184,7 @@ entries:
     fingerprint: "Next.js 15.x/16.x App Router"
     verify_template: "curl -sS -i -X POST -H 'Next-Action: probe' http://{target}/apps | head -n 15"
     success_oracle: "Server action not found"
-    pitfall: "CVE-2025-55182/CVE-2025-66478 (React2Shell) affects Next.js App Router even with zero app-defined 'use server' actions. Check Next.js version in _next/static chunks (patched 15.5.7/16.0.7)."
+    pitfall: "CVE-2025-55182/CVE-2025-66478 (React2Shell) affects Next.js App Router (<15.5.7/<16.0.7) with ZERO app-defined actions: any multipart/form-data POST with a dummy Next-Action header enters RSC Flight decodeReply before hash lookup — no real action hash is needed."
   - id: "NEXTJS-CVE-2025-29927"
     product: "nextjs"
     aliases: ["next.js", "next-js"]

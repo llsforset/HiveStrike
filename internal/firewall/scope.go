@@ -500,6 +500,9 @@ func (s *Scope) challengeHoldsOtherLocked(challengeID, host string) bool {
 var benignLiteralHosts = map[string]struct{}{
 	"www.w3.org": {}, "w3.org": {}, "www.opengis.net": {}, "opengis.net": {},
 	"schemas.xmlsoap.org": {}, "xml.org": {}, "www.xml.org": {},
+	// Common OS file paths and JVM package/property identifiers that match bare
+	// hostTLDs (.net/.home) in shell commands; never granted egress dial access.
+	"issue.net": {}, "java.net": {}, "user.home": {},
 }
 
 var (

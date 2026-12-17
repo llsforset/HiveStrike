@@ -437,18 +437,44 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		}
 	}
 	sort.Slice(challenges, func(i, j int) bool {
-		// Two-wave Pass 1: sweep all single-flag challenges before long
-		// multi-flag chains (flag_count > 1) so no quick wins starve waiting
-		// for a slot.
-		mi, mj := q.flagCountOf(challenges[i].ID) > 1, q.flagCountOf(challenges[j].ID) > 1
-		if mi != mj {
-			return !mi
+		ci, cj := challenges[i], challenges[j]
+		// 1. Keep currently running challenges ahead so active bees are serviced
+		// and never preempted mid-flight.
+		ai, aj := q.spawner.RunningBees(ci.ID) > 0, q.spawner.RunningBees(cj.ID) > 0
+		if ai != aj {
+			return ai
 		}
-		ri, rj := diffRank(challenges[i].Difficulty), diffRank(challenges[j].Difficulty)
-		if ri != rj {
-			return ri < rj
+		// 2. Finish Pass 1 on every untouched challenge (FirstStartedAt == 0)
+		// before giving already-tried/reset challenges a second slot.
+		ui, uj := ci.FirstStartedAt == 0 && ci.Status == board.StatusPending, cj.FirstStartedAt == 0 && cj.Status == board.StatusPending
+		if ui != uj {
+			return ui
 		}
-		return challenges[i].BasePoints > challenges[j].BasePoints
+		if ui {
+			// Two-wave Pass 1: sweep all single-flag challenges before long
+			// multi-flag chains (flag_count > 1) so no quick wins starve waiting
+			// for a slot.
+			mi, mj := q.flagCountOf(ci.ID) > 1, q.flagCountOf(cj.ID) > 1
+			if mi != mj {
+				return !mi
+			}
+			ri, rj := diffRank(ci.Difficulty), diffRank(cj.Difficulty)
+			if ri != rj {
+				return ri < rj
+			}
+			return ci.BasePoints > cj.BasePoints
+		}
+		// 3. Among already-tried (e.g. reset) challenges waiting for a slot,
+		// prioritize remaining points per invested minute.
+		ra, rb := q.remainingPoints(ci), q.remainingPoints(cj)
+		if ra > 0 || rb > 0 {
+			sa := ra / (float64(ci.ActiveElapsedSec)/60.0 + 10.0)
+			sb := rb / (float64(cj.ActiveElapsedSec)/60.0 + 10.0)
+			if diff := sa - sb; diff > 1e-6 || diff < -1e-6 {
+				return sa > sb
+			}
+		}
+		return ci.BasePoints > cj.BasePoints
 	})
 	reasonShare, _ := q.board.TierTokenShare(ctx, "reason")
 
@@ -659,8 +685,20 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 				} else if reset {
 					_ = q.board.SetActiveElapsed(ctx, c.ID, int64(afterResetActive.Seconds()))
 					_ = q.board.SetStatus(ctx, c.ID, board.StatusSwarm)
-					dec = StageDecision{Action: ActionSwarm, Tier: "code", Note: "target reset, trying again"}
+					_, _ = q.board.EmitSignal(ctx, board.Signal{
+						ChallengeID:   c.ID,
+						Kind:          board.SigVulnLead,
+						Title:         "TARGET_RESET: container restarted fresh; replay any previously proven RCE/foothold first",
+						PayloadJSON:   `{"note":"Prior dead-ends about 502, connection refused, wedged queues, or build/package caches are stale on a fresh target. Replay proven primitives first with a full flag-dump payload and unique package/file names."}`,
+						PheromoneBase: 4.5,
+						HalfLifeSec:   14400,
+						CreatorBee:    "queen",
+						CreatedAt:     now,
+					})
 					log.Printf("[queen] %s had its target reset; it is tried again", c.ID)
+					// Target was just closed; wait for the next tick/slot to
+					// acquire a fresh container before planning or spawning.
+					continue
 				}
 			}
 		}

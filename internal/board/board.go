@@ -585,6 +585,29 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		sb.WriteString("\n")
 	}
 
+	var proven []Fact
+	for _, f := range facts {
+		if states[f.ID] == CheckRefutedState {
+			continue
+		}
+		if f.Kind == "loot" && strings.HasPrefix(f.Title, "flag captured") {
+			continue
+		}
+		if isBreakthroughFact(f) {
+			proven = append(proven, f)
+		}
+	}
+	if len(proven) > 0 {
+		if len(proven) > 6 {
+			proven = proven[len(proven)-6:]
+		}
+		sb.WriteString("### PROVEN PRIMITIVES (REPLAY FIRST AFTER ANY TARGET RESET)\n")
+		for _, f := range proven {
+			fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s)\n", f.ID, f.Kind, clipRunes(f.Title, 160), clipRunes(f.Summary, 260), f.EvidenceArtifactID)
+		}
+		sb.WriteString("\n")
+	}
+
 	selectedFacts, omittedFacts := selectCompactFacts(facts, states, maxCompactFacts)
 	sb.WriteString("### FACTS (Title / Summary / EvidenceID / how it stands: unchecked means no other bee checked it)\n")
 	if omittedFacts > 0 {
@@ -1042,6 +1065,22 @@ func (b *Board) HasDuplicateFlag(ctx context.Context, challengeID string) (bool,
 
 // selectCompactFacts keeps up to limit facts, prioritizing loot, confirmed,
 // refuted, and the newest entries while preserving original order.
+func isBreakthroughFact(f Fact) bool {
+	if f.Kind == "verification" {
+		return false
+	}
+	t := strings.ToLower(f.Title)
+	if strings.HasPrefix(t, "refuted") || strings.Contains(t, "dead handler") || strings.Contains(t, "no rce") || strings.Contains(t, "does not execute") || strings.Contains(t, "blocked") {
+		return false
+	}
+	for _, kw := range []string{"uid=0", "root shell", " rce", "rce ", "rce:", "code execution", "command execution", "arbitrary file read", "arbitrary file write", "admin session", "admin token"} {
+		if strings.Contains(t, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func selectCompactFacts(facts []Fact, states map[string]CheckState, limit int) ([]Fact, int) {
 	if limit <= 0 || len(facts) <= limit {
 		return facts, 0
