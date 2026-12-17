@@ -45,7 +45,7 @@ var RoleRegistry = map[BeeRole]RoleSpec{
 	RoleScout:        {Role: RoleScout, DefaultTier: "fast", RunBudget: 2 * time.Minute, ConcludeBudget: 20 * time.Second},
 	RoleBlitz:        {Role: RoleBlitz, DefaultTier: "fast", RunBudget: 9 * time.Minute, ConcludeBudget: 45 * time.Second},
 	RoleExploit:      {Role: RoleExploit, DefaultTier: "code", RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second},
-	RoleNeuroSym:     {Role: RoleNeuroSym, DefaultTier: "code", RunBudget: 15 * time.Minute, ConcludeBudget: 60 * time.Second, MCPServers: []string{"gdb-mcp", "ast-audit-mcp"}},
+	RoleNeuroSym:     {Role: RoleNeuroSym, DefaultTier: "code", RunBudget: 15 * time.Minute, ConcludeBudget: 60 * time.Second, MCPServers: []string{"gdb-mcp", "ast-audit-mcp", "re-mcp"}},
 	RolePsychRedTeam: {Role: RolePsychRedTeam, DefaultTier: "code", RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second, MCPServers: []string{"redteam-mcp"}},
 	RolePivot:        {Role: RolePivot, DefaultTier: "code", RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second},
 }

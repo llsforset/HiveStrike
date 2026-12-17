@@ -28,3 +28,9 @@ third_party/
 
 # Scratch file of `make requirements`.
 requirements.tmp
+
+# Local secrets: the model key and the range token are read from this file and given to the
+# engine through environment variables only. Never committed and never pushed.
+.env
+.env.*
+!.env.example

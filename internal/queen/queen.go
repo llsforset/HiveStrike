@@ -64,6 +64,11 @@ type Queen struct {
 	// for a challenge the ladder is about to park. Nil means the range starts
 	// no targets: nothing is ever reset.
 	resetter func(ctx context.Context, challengeID string) (bool, error)
+	// releaser closes the target of a challenge when it is parked so its
+	// platform slot is freed immediately for waiting challenges.
+	releaser func(ctx context.Context, challengeID string) error
+	// flagCountFn reports total flags for a challenge (>1 for multi-flag chains).
+	flagCountFn func(challengeID string) int
 
 	mu      sync.Mutex
 	seenOps map[string]struct{}
@@ -247,6 +252,29 @@ func (q *Queen) SetResetter(fn func(ctx context.Context, challengeID string) (bo
 	q.resetter = fn
 }
 
+// SetReleaser gives the queen the way to release a challenge's target when it
+// is parked, freeing its platform slot for other waiting challenges.
+func (q *Queen) SetReleaser(fn func(ctx context.Context, challengeID string) error) {
+	q.releaser = fn
+}
+
+// SetFlagCount tells the queen how many flags each challenge holds so Pass 1
+// can sweep single-flag challenges before deep multi-flag chains and grant
+// multi-flag chains an appropriate initial budget.
+func (q *Queen) SetFlagCount(fn func(challengeID string) int) {
+	q.flagCountFn = fn
+}
+
+func (q *Queen) flagCountOf(id string) int {
+	if q.flagCountFn == nil {
+		return 1
+	}
+	if n := q.flagCountFn(id); n > 0 {
+		return n
+	}
+	return 1
+}
+
 // afterResetActive is the active time a challenge is given again after its
 // target was reset: what it had when it left scouting. The bees then have a
 // whole stage on the new target before the ladder parks it again.
@@ -393,6 +421,13 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		}
 	}
 	sort.Slice(challenges, func(i, j int) bool {
+		// Two-wave Pass 1: sweep all single-flag challenges before long
+		// multi-flag chains (flag_count > 1) so no quick wins starve waiting
+		// for a slot.
+		mi, mj := q.flagCountOf(challenges[i].ID) > 1, q.flagCountOf(challenges[j].ID) > 1
+		if mi != mj {
+			return !mi
+		}
 		ri, rj := diffRank(challenges[i].Difficulty), diffRank(challenges[j].Difficulty)
 		if ri != rj {
 			return ri < rj
@@ -402,28 +437,46 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 	reasonShare, _ := q.board.TierTokenShare(ctx, "reason")
 
 	activeUnparked := 0
+	allActiveEndgame := true
 	for _, c := range challenges {
 		if c.Status != board.StatusSolved && c.Status != board.StatusParked {
 			activeUnparked++
+			if c.BudgetBonusSec <= 0 {
+				allActiveEndgame = false
+			}
 		}
 	}
-	if activeUnparked == 0 {
-		best := -1
+	// Once every challenge has had its first pass (either none remain active,
+	// or every active challenge is already in an endgame pass), keep all
+	// concurrent slots saturated by unfreezing parked challenges fairly
+	// (least active time first, then highest base points).
+	need := 0
+	if activeUnparked == 0 || (allActiveEndgame && activeUnparked < q.cfg.MaxConcurrentChallenges) {
+		need = q.cfg.MaxConcurrentChallenges - activeUnparked
+		if need < 1 && activeUnparked == 0 {
+			need = 1
+		}
+	}
+	if need > 0 {
+		var parkedIdx []int
 		for i := range challenges {
-			if challenges[i].Status != board.StatusParked {
-				continue
-			}
-			if best < 0 || challenges[i].BasePoints > challenges[best].BasePoints {
-				best = i
+			if challenges[i].Status == board.StatusParked {
+				parkedIdx = append(parkedIdx, i)
 			}
 		}
-		if best >= 0 {
-			// The parked challenge is given a share of a challenge budget
-			// again, so that it has a stage or two and not a few minutes.
-			bonus := q.GiveBudget(ctx, challenges[best].ID)
-			challenges[best].Status = board.StatusSwarm
-			challenges[best].BudgetBonusSec += int64(bonus.Seconds())
-			log.Printf("[queen] endgame: unfreezing %s for %s more", challenges[best].ID, bonus)
+		sort.Slice(parkedIdx, func(a, b int) bool {
+			ca, cb := challenges[parkedIdx[a]], challenges[parkedIdx[b]]
+			if ca.ActiveElapsedSec != cb.ActiveElapsedSec {
+				return ca.ActiveElapsedSec < cb.ActiveElapsedSec
+			}
+			return ca.BasePoints > cb.BasePoints
+		})
+		for k := 0; k < len(parkedIdx) && k < need; k++ {
+			idx := parkedIdx[k]
+			bonus := q.GiveBudget(ctx, challenges[idx].ID)
+			challenges[idx].Status = board.StatusSwarm
+			challenges[idx].BudgetBonusSec += int64(bonus.Seconds())
+			log.Printf("[queen] endgame: unfreezing %s for %s more", challenges[idx].ID, bonus)
 		}
 	}
 
@@ -490,7 +543,14 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			// them the challenge is planned for, and the bees of the plan go
 			// with different tasks.
 			dec = StageDecision{Action: ActionSwarm, Tier: "code", Note: "two blitz bees ran on this challenge and it is unsolved: it is planned for"}
-			log.Printf("[queen] %s: two blitz bees have run on it and it is unsolved; the stage is planned for instead of a third", c.ID)
+			// The stage is decided afresh on every tick, so while the bees of
+			// the plan are at work this is where the decision comes each time.
+			// The reason is said when the stage changes, which is when no bee
+			// is at work on the challenge: said on every tick it buried what
+			// the queen decided meanwhile.
+			if q.spawner.RunningBees(c.ID) == 0 {
+				log.Printf("[queen] %s: two blitz bees have run on it and it is unsolved; the stage is planned for instead of a third", c.ID)
+			}
 		}
 		if dec.Action == ActionScout {
 			if q.spawner.RunningBees(c.ID) > 0 || q.spawner.ActiveScoutCount() >= q.cfg.MaxScoutConcurrency {
@@ -565,6 +625,11 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			} else {
 				_ = q.board.SetStatus(ctx, c.ID, board.StatusParked)
 				q.spawner.CancelChallenge(c.ID)
+				if q.releaser != nil {
+					if relErr := q.releaser(ctx, c.ID); relErr != nil && !errors.Is(relErr, arena.ErrTaskOver) {
+						log.Printf("[queen] %s parked but target could not be released: %v", c.ID, relErr)
+					}
+				}
 				log.Printf("[queen] %s parked after %s active", c.ID, elapsed)
 				continue
 			}
@@ -576,6 +641,13 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		}
 		if c.FirstStartedAt == 0 {
 			_, _ = q.board.DB().ExecContext(ctx, `UPDATE challenges SET first_started_at = ? WHERE id = ? AND first_started_at = 0`, now.Unix(), c.ID)
+			// Multi-flag chains (e.g. 4-6 flags) get an extra initial Pass-1
+			// window so they have time to pivot beyond the first foothold.
+			if q.flagCountOf(c.ID) > 1 && c.BudgetBonusSec == 0 {
+				const multiInitBonus = 12 * time.Minute
+				_ = q.board.AddBudgetBonus(ctx, c.ID, int64(multiInitBonus.Seconds()))
+				c.BudgetBonusSec += int64(multiInitBonus.Seconds())
+			}
 		}
 		dec.Plan = q.planFor(ctx, c, dec, elapsed, now, easyQueueEmpty, room)
 		if q.adaptiveDifficulty && dec.Action == ActionSwarm {

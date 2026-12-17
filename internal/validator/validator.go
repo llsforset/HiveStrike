@@ -41,6 +41,9 @@ func (v *Validator) VerifyAndSubmitArtifact(ctx context.Context, challengeID, ca
 	if flag == "" {
 		return false, "", "missing flag", nil
 	}
+	if strings.Contains(flag, "%7B") || strings.Contains(flag, "%7b") || strings.Contains(flag, "%7D") || strings.Contains(flag, "%7d") {
+		return false, "", "MALFORMED_FLAG: URL-decode the flag before submitting", nil
+	}
 	if artifactID != "" {
 		art, err := v.board.GetArtifact(ctx, artifactID)
 		if err == nil && art.ChallengeID != challengeID {

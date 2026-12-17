@@ -542,3 +542,110 @@ func TestAfterTwoBlitzBeesTheChallengeIsPlannedFor(t *testing.T) {
 		}
 	}
 }
+
+// runningSpawner is a spawner that says bees are at work on every challenge
+// it is asked about: the plan was made and its bees have left.
+type runningSpawner struct {
+	recordSpawner
+	running int
+}
+
+func (s *runningSpawner) RunningBees(string) int { return s.running }
+
+// The queen says once why a challenge was planned for instead of being given
+// a third blitz bee. It used to say it on every tick while the bees of the
+// plan were at work, for the stage is decided afresh each tick: in the first
+// real run over many challenges it wrote the same line 178 times for one
+// challenge, and what it decided meanwhile was lost under it.
+func TestTheQueenSaysOnceWhyAChallengeWasPlannedForInsteadOfAThirdBlitzBee(t *testing.T) {
+	ctx := context.Background()
+	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer b.Close()
+	if err := b.UpsertChallenge(ctx, board.Challenge{
+		ID: "c-2", Title: "easy web", Track: board.TrackWeb, Difficulty: board.DiffEasy, Status: board.StatusBlitz, BasePoints: 100,
+	}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		id := fmt.Sprintf("bee-blitz-%d", i)
+		if err := b.StartBeeRun(ctx, board.BeeRun{ID: id, ChallengeID: "c-2", Role: "blitz", Tier: "fast", StartedAt: 1, StartedNS: int64(i + 1)}); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		if err := b.EndBeeRun(ctx, id, "concluded", 50); err != nil {
+			t.Fatalf("end: %v", err)
+		}
+	}
+	if err := b.AddActiveElapsed(ctx, "c-2", int64((5 * time.Minute).Seconds())); err != nil {
+		t.Fatalf("elapsed: %v", err)
+	}
+	sp := &runningSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxConcurrentChallenges: 2})
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	// The first tick changes the stage and says so. On the ticks that follow
+	// the bees of the plan are at work, and the stage is not changed again.
+	if err := q.Tick(ctx, time.Unix(1_700_000_000, 0), 0); err != nil {
+		t.Fatalf("first tick: %v", err)
+	}
+	sp.running = 2
+	for i := 1; i < 5; i++ {
+		if err := q.Tick(ctx, time.Unix(1_700_000_000+int64(i), 0), 0); err != nil {
+			t.Fatalf("tick %d: %v", i+1, err)
+		}
+	}
+	if n := strings.Count(logged.String(), "two blitz bees have run on it and it is unsolved"); n != 1 {
+		t.Fatalf("the reason is said %d times over five ticks, once is meant:\n%s", n, logged.String())
+	}
+}
+
+func TestParkingReleasesTargetAndEndgameSaturatesSlots(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	for _, c := range []board.Challenge{
+		{ID: "c1", Title: "one", Track: board.TrackWeb, Difficulty: board.DiffEasy, Status: board.StatusSwarm, BasePoints: 100},
+		{ID: "c2", Title: "two", Track: board.TrackWeb, Difficulty: board.DiffMedium, Status: board.StatusParked, BasePoints: 300},
+		{ID: "c3", Title: "three", Track: board.TrackWeb, Difficulty: board.DiffHard, Status: board.StatusParked, BasePoints: 500},
+		{ID: "c4", Title: "four", Track: board.TrackWeb, Difficulty: board.DiffHard, Status: board.StatusParked, BasePoints: 200},
+	} {
+		if err := b.UpsertChallenge(ctx, c); err != nil {
+			t.Fatalf("upsert %s: %v", c.ID, err)
+		}
+	}
+	_ = b.AddActiveElapsed(ctx, "c1", int64((65 * time.Minute).Seconds()))
+	_ = b.AddActiveElapsed(ctx, "c2", int64((20 * time.Minute).Seconds()))
+	_ = b.AddActiveElapsed(ctx, "c3", int64((10 * time.Minute).Seconds()))
+	_ = b.AddActiveElapsed(ctx, "c4", int64((10 * time.Minute).Seconds()))
+
+	var released []string
+	sp := &recordSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxConcurrentChallenges: 3})
+	q.SetReleaser(func(_ context.Context, id string) error {
+		released = append(released, id)
+		return nil
+	})
+	// Tick 1 parks c1 and releases its target.
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	if len(released) != 1 || released[0] != "c1" {
+		t.Fatalf("expected c1 released on park, got %v", released)
+	}
+	// Tick 2 enters endgame and unfreezes up to 3 parked challenges, least elapsed first.
+	if err := q.Tick(ctx, time.Now(), 0); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	unfrozen := 0
+	for _, id := range []string{"c2", "c3", "c4"} {
+		ch, _ := b.GetChallenge(ctx, id)
+		if ch.Status != board.StatusParked {
+			unfrozen++
+		}
+	}
+	if unfrozen != 3 {
+		t.Fatalf("expected all 3 slots saturated in endgame (c3, c4, c2 unfrozen), got %d", unfrozen)
+	}
+}

@@ -77,8 +77,13 @@ func TestTheEnginesOwnFilesAreClosedToTheBees(t *testing.T) {
 	}
 
 	open := []string{
-		// Its own workspace.
+		// Its own workspace (both absolute and relative paths).
 		"ls -la /data/workspaces/a-05/",
+		"ls -la .",
+		"find . -name '*.py'",
+		"python3 ./exploit.py",
+		"cat ./en",
+		"curl -s 'http://10.0.1.5/services.php?lang=../index.php'",
 		"cat /data/workspaces/a-05/download.php",
 		"python3 /data/workspaces/a-05/exploit.py",
 		"curl -s http://10.0.1.5/login.php -o /data/workspaces/a-05/login.html",

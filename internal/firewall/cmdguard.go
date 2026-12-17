@@ -12,7 +12,8 @@ import (
 
 var catastrophicPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/($|\s)|/data\b|/app\b)`),
-	regexp.MustCompile(`(?i)\b(mkfs|dd\s+if=.*of=/dev/|shutdown|reboot|iptables\s+-F|iptables\s+-X)\b`),
+	regexp.MustCompile(`(?i)\b(mkfs|dd\s+if=.*of=/dev/|iptables\s+-F|iptables\s+-X)\b`),
+	regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:sudo\s+)?(?:shutdown|reboot)\b`),
 	regexp.MustCompile(`:\(\)\s*\{\s*:\|:\s*&\s*\};:`),
 }
 
@@ -34,27 +35,18 @@ var (
 	reIPv4       = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}`)
 	reSpecRun    = regexp.MustCompile(`\b[0-9*][0-9*.,/\-]*`)
 	reHostToken  = regexp.MustCompile(`(?i)\b(?:[a-z0-9_]+(?:-[a-z0-9_]+)*\.)+[a-z]{2,}\b`)
-	reAuthority  = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://(?:[^/\s@"']*@)?(\[[0-9a-f:.]+\]|[^/\s:@"']+)`)
+	reAuthority  = regexp.MustCompile(`(?i)\b(?:https?|wss?|ftps?|s?ftp|ssh|ldaps?|smb|tcp|udp|socks[45]?|mysql|postgres(?:ql)?|redis|mongodb|amqp|telnet|gopher)://(?:[^/\s@"']*@)?(\[[0-9a-f:.]+\]|[^/\s:@"']+)`)
 	reUserHost   = regexp.MustCompile(`(?i)(?:^|[\s"'(=])[^@\s"'()=]{1,63}@(\[[0-9a-f:.]+\]|[a-z0-9_.-]{1,253})`)
 	reHostHeader = regexp.MustCompile(`(?i)\bhost\s*:\s*["']?(\[[0-9a-f:.]+\]|[a-z0-9_.-]{1,253})`)
 )
 
 // A bare dotted word is read as a hostname only when its last label is listed
-// here. Suffixes that double as file extensions or as attribute names in code
-// (py, pl, sh, cc, ml, io, id, ...) are left out on purpose so that exploit.py,
-// scipy.io and req.id are never taken for a host. URL and tool contexts are
-// still checked whatever the suffix is.
+// here. Suffixes that double as file extensions or as attribute/method names in
+// code (py, pl, sh, cc, ml, io, id, group, info, host, top, build, ...) are left
+// out on purpose so that exploit.py, m.group(1) and req.id are never taken for
+// a host. URL and tool contexts are still checked whatever the suffix is.
 var hostTLDs = words(`
-com net org ai co me info biz xyz top site online tech club shop store team wiki
-cloud host website space live studio news blog world digital global art design build
-chat city community company group agency media gov edu
-cn jp kr hk tw sg us uk de fr eu ru ua au ca br it es nl se no fi dk ch at be ie nz
-mx ar cl za tr il ae sa my th vn ph pt gr cz hu ro bg sk si hr lt lv ee is lu mt
-cy ge az kz by uz mn pk bd lk np ir iq sy jo lb qa kw bh om ye ma tn dz ly eg ng ke
-gh tz ug et zw zm mw mz ao na bw sz ls mg mu sc rw bi dj er ss sd td ne bf bj tg ci
-lr sl gn gw sn gm cv mr eh yt re km tf nc pf ws to cx hm nf ck nu tl um gu mp pr vi
-as ag bs bb tt ht cm do gt hn sv ni cr pa ve gy sr gf pe bo uy ec im am fm pm dm tm
-vg tc ms kn lc vc gd bm ky je gg al ad li mc sm va mk
+com net org gov edu biz xyz
 internal lan corp home lab box htb thm intranet priv arpa sandbox arena ctf target
 challenge contest
 `)
@@ -100,6 +92,12 @@ var credentialIsolation atomic.Bool
 func SetCredentialIsolation(on bool) { credentialIsolation.Store(on) }
 
 func CheckCommand(cmd string, scope *Scope) error {
+	return CheckCommandForChallenge(cmd, scope, "")
+}
+
+// CheckCommandForChallenge checks cmd against scope restricted to challengeID's
+// own target hosts when per-challenge hosts are tracked.
+func CheckCommandForChallenge(cmd string, scope *Scope, challengeID string) error {
 	for _, re := range catastrophicPatterns {
 		if re.MatchString(cmd) {
 			return denyCommand(scope, re.String(), "dangerous command pattern", "")
@@ -146,13 +144,13 @@ func CheckCommand(cmd string, scope *Scope) error {
 	if scope == nil {
 		return nil
 	}
-	if err := checkAddresses(cmd, scope); err != nil {
+	if err := checkAddresses(cmd, scope, challengeID); err != nil {
 		return err
 	}
-	return checkHostNames(cmd, scope)
+	return checkHostNames(cmd, scope, challengeID)
 }
 
-func checkAddresses(cmd string, scope *Scope) error {
+func checkAddresses(cmd string, scope *Scope, challengeID string) error {
 	for _, m := range reIPv4CIDR.FindAllStringSubmatch(cmd, -1) {
 		prefix := 32
 		fmt.Sscanf(m[1], "%d", &prefix)
@@ -180,20 +178,20 @@ func checkAddresses(cmd string, scope *Scope) error {
 		if size > 65536 {
 			return denyCommand(scope, cmd[m[0]:end], "refused wide scan", "")
 		}
-		if !rangeAllowed(lo, hi, size, scope) {
+		if !rangeAllowed(lo, hi, size, scope, challengeID) {
 			return denyCommand(scope, cmd[m[0]:end], "scan range leaves the challenge scope", "")
 		}
 	}
 	for _, ip := range reIPv4.FindAllString(cmd, -1) {
-		if isLocalLiteral(ip) || scope.Allows(ip, nil) {
+		if isLocalLiteral(ip) || scope.AllowsForChallenge(challengeID, ip, nil) {
 			continue
 		}
-		return denyCommand(scope, ip, "forbidden address", ip)
+		return denyCommand(scope, ip, "forbidden address (outside this challenge's current target)", ip)
 	}
 	return nil
 }
 
-func checkHostNames(cmd string, scope *Scope) error {
+func checkHostNames(cmd string, scope *Scope, challengeID string) error {
 	always := map[string]bool{}
 	for _, m := range reAuthority.FindAllStringSubmatch(cmd, -1) {
 		markHost(always, m[1])
@@ -212,6 +210,14 @@ func checkHostNames(cmd string, scope *Scope) error {
 			continue // literals are handled by checkAddresses
 		}
 		if !always[tok] {
+			// Method calls or indexing in code (e.g. m.group(1), obj.com[0]) and
+			// percent-encoded URL fragments (e.g. %2fexample.com) are not bare hosts.
+			if m[1] < len(cmd) && (cmd[m[1]] == '(' || cmd[m[1]] == '[') {
+				continue
+			}
+			if m[0] > 0 && (cmd[m[0]-1] == '%' || cmd[m[0]-1] == '@') {
+				continue
+			}
 			prev := prevWord(cmd[:m[0]])
 			_, afterTool := netTools[prev]
 			_, afterFlag := hostFlags[prev]
@@ -220,7 +226,7 @@ func checkHostNames(cmd string, scope *Scope) error {
 				continue
 			}
 		}
-		if isLocalHost(tok) || scope.Allows(tok, nil) {
+		if isLocalHost(tok) || scope.AllowsForChallenge(challengeID, tok, nil) {
 			continue
 		}
 		return denyCommand(scope, tok, "forbidden host reference", tok)
@@ -337,13 +343,13 @@ func parseOctet(s string) uint32 {
 	return n
 }
 
-func rangeAllowed(lo, hi [4]uint32, size uint64, scope *Scope) bool {
+func rangeAllowed(lo, hi [4]uint32, size uint64, scope *Scope, challengeID string) bool {
 	if size <= 4096 {
 		for a := lo[0]; a <= hi[0]; a++ {
 			for b := lo[1]; b <= hi[1]; b++ {
 				for c := lo[2]; c <= hi[2]; c++ {
 					for d := lo[3]; d <= hi[3]; d++ {
-						if !scope.Allows(ipOf(a, b, c, d), nil) {
+						if !scope.AllowsForChallenge(challengeID, ipOf(a, b, c, d), nil) {
 							return false
 						}
 					}
@@ -352,7 +358,7 @@ func rangeAllowed(lo, hi [4]uint32, size uint64, scope *Scope) bool {
 		}
 		return true
 	}
-	return scope.Allows(ipOf(lo[0], lo[1], lo[2], lo[3]), nil) && scope.Allows(ipOf(hi[0], hi[1], hi[2], hi[3]), nil)
+	return scope.AllowsForChallenge(challengeID, ipOf(lo[0], lo[1], lo[2], lo[3]), nil) && scope.AllowsForChallenge(challengeID, ipOf(hi[0], hi[1], hi[2], hi[3]), nil)
 }
 
 func ipOf(a, b, c, d uint32) string {

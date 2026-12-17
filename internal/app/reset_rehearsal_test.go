@@ -115,10 +115,10 @@ func TestAChallengeTheBeesCannotSolveHasItsTargetResetThenIsParked(t *testing.T)
 		t.Fatalf("the target of web-01 is reset exactly as often as configured before the challenge is parked: %d resets in the log", resetLines)
 	}
 	starts, stops := rng.callsFor("web-01")
-	// The first start is the challenge's own; each reset is one close and one
-	// start after it.
-	if stops != 2 || starts != 3 {
-		t.Fatalf("two resets are two closes and two new starts: starts=%d stops=%d", starts, stops)
+	// Two resets close and restart twice; parking releases the slot before
+	// endgame starts it again.
+	if stops < 2 || starts < 3 {
+		t.Fatalf("two resets are at least two closes and three starts: starts=%d stops=%d", starts, stops)
 	}
 	if resets := app.coord.ResetsLeft("web-01"); resets != 0 {
 		t.Fatalf("every reset allowed was used: %d left", resets)
@@ -135,10 +135,16 @@ func TestNoTargetIsResetWhenTheConfigurationAllowsNone(t *testing.T) {
 	rng.stubborn["web-01"] = true
 	cfg := testConfig(t)
 	cfg.TSecBench = config.TSecBenchSettings{Hints: config.HintsNever, ResetsPerChallenge: 0}
+	var logMu sync.Mutex
+	var lines []string
 	app, err := Wire(Options{
 		Config: cfg, Local: true, Scripted: true, Range: rng,
 		TickInterval: 250 * time.Millisecond, CatalogPath: "../../arsenal/catalog.yaml",
-		Logf: func(format string, args ...any) {},
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			lines = append(lines, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+		},
 	})
 	if err != nil {
 		t.Fatalf("wire: %v", err)
@@ -167,7 +173,18 @@ func TestNoTargetIsResetWhenTheConfigurationAllowsNone(t *testing.T) {
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
-	if starts, stops := rng.callsFor("web-01"); stops != 0 {
-		t.Fatalf("no reset is allowed, so the target was closed by none: starts=%d stops=%d", starts, stops)
+	logMu.Lock()
+	resetLines := 0
+	for _, l := range lines {
+		if strings.Contains(l, "[range] reset web-01") {
+			resetLines++
+		}
+	}
+	logMu.Unlock()
+	if resetLines != 0 {
+		t.Fatalf("no reset is allowed, yet %d reset lines were logged", resetLines)
+	}
+	if _, stops := rng.callsFor("web-01"); stops < 1 {
+		t.Fatalf("parking must release the target slot so waiting challenges can start: stops=%d", stops)
 	}
 }

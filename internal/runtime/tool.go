@@ -49,7 +49,9 @@ type BashTool struct {
 
 func NewBashTool(workDir, proxyURL, socksURL string, scope *firewall.Scope, filter *rtk.Filter, challengeID string, onFlags FlagsFunc) *BashTool {
 	_ = os.MkdirAll(workDir, 0o755)
+	_ = os.MkdirAll(filepath.Join(workDir, ".tmp"), 0o755)
 	OwnDir(workDir)
+	OwnDir(filepath.Join(workDir, ".tmp"))
 	return &BashTool{
 		workDir: workDir, proxyURL: proxyURL, socksURL: socksURL, scope: scope,
 		filter: filter, challengeID: challengeID, onFlags: onFlags,
@@ -84,7 +86,7 @@ func (b *BashTool) Execute(ctx context.Context, argsJSON string) (string, error)
 	if strings.TrimSpace(in.Command) == "" {
 		return "empty command", nil
 	}
-	if err := firewall.CheckCommand(in.Command, b.scope); err != nil {
+	if err := firewall.CheckCommandForChallenge(in.Command, b.scope, b.challengeID); err != nil {
 		return err.Error(), nil
 	}
 	if why := b.deadWayRefusal(ctx, in.Command); why != "" {
@@ -159,7 +161,7 @@ func bashTimeout(sec int) time.Duration {
 // locale settings, the home directory, and the egress proxies. Nothing else.
 func ScopedEnv(home, proxyURL, socksURL string) []string {
 	var env []string
-	for _, k := range []string{"PATH", "LANG", "LC_ALL", "TERM", "TZ", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH"} {
+	for _, k := range []string{"PATH", "LANG", "LC_ALL", "TERM", "TZ", "PLAYWRIGHT_BROWSERS_PATH"} {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
 		}
@@ -168,7 +170,9 @@ func ScopedEnv(home, proxyURL, socksURL string) []string {
 		home, _ = os.LookupEnv("HOME")
 	}
 	if home != "" {
-		env = append(env, "HOME="+home)
+		env = append(env, "HOME="+home, "TMPDIR="+filepath.Join(home, ".tmp"))
+	} else if v, ok := os.LookupEnv("TMPDIR"); ok {
+		env = append(env, "TMPDIR="+v)
 	}
 	if proxyURL != "" {
 		env = append(env, "HTTP_PROXY="+proxyURL, "HTTPS_PROXY="+proxyURL, "http_proxy="+proxyURL, "https_proxy="+proxyURL)

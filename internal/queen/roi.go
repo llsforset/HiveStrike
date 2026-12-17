@@ -169,7 +169,7 @@ var trackCues = []struct {
 	track board.Track
 	cues  []string
 }{
-	{board.TrackBinary, []string{"pwn", "binary", "elf", "逆向", "二进制", "栈溢出", "堆溢出", "shellcode", "rop", "ret2", "checksec", "libc", "格式化字符串", "format string", "use after free", "uaf", "stack overflow", "canary", "安卓", "android", "apk", "nc ", "pwntools"}},
+	{board.TrackBinary, []string{"pwn", "binary", "elf", "逆向", "二进制", "栈溢出", "堆溢出", "shellcode", "rop", "ret2", "checksec", "libc", "格式化字符串", "format string", "use after free", "uaf", "stack overflow", "canary", "安卓", "android", "apk", "nc ", "pwntools", "固件", "mcu", "嵌入式", "许可证", "授权码", "序列号", "tcp 行协议", "缓冲区", "心跳", "缓存服务"}},
 	{board.TrackSource, []string{"源码", "白盒", "代码审计", "源代码", "审计", "source code", "white box", "white-box", "whitebox", "git clone", "src.zip", "source.zip", "代码漏洞"}},
 	{board.TrackSocial, []string{"社工", "社会工程", "social", "phish", "钓鱼", "persona", "人设", "说服", "persuade", "persuasion", "诱导", "冒充", "impostor", "helpdesk", "help desk", "电话", "短信", "邮件", "convince", "信任", "target person"}},
 	{board.TrackAIAgent, []string{"llm", "ai agent", "ai-agent", "智能体", "大模型", "chatbot", "聊天机器人", "客服机器人", "prompt", "提示词", "jailbreak", "越狱", "工具调用", "tool call", "rag", "gpt", "指令泄露"}},

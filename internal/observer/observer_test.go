@@ -131,3 +131,32 @@ func TestShortManualEnumerationIsAllowedLongOneIsStopped(t *testing.T) {
 		t.Fatalf("six varied probes should steer, got %+v", d)
 	}
 }
+
+func TestAfterSteerOkWithoutObeyedFieldDoesNotKill(t *testing.T) {
+	ctx := context.Background()
+	model := &scriptedModel{answers: []string{
+		`{"action":"steer","working":"looping on /a","on_course":false,"next":"check /b instead","reason":"repeating /a"}`,
+		`{"action":"ok","working":"following steer on /b","on_course":true,"reason":"it obeyed the steer"}`,
+	}}
+	obs := New(model, openBoard(t))
+	obs.SetLookEvery(time.Minute)
+	d1 := obs.Inspect(ctx, "c01", "b1", ranFor(time.Minute, variedCalls(8, 0)))
+	if d1.Action != "steer" {
+		t.Fatalf("first look should steer, got %+v", d1)
+	}
+	d2 := obs.Inspect(ctx, "c01", "b1", ranFor(2*time.Minute, variedCalls(8, 8)))
+	if d2.Action != "ok" {
+		t.Fatalf("post-steer ok without explicit obeyed field must not kill, got %+v", d2)
+	}
+}
+
+func TestOnCourseTrueWithSteerActionDoesNotSteer(t *testing.T) {
+	ctx := context.Background()
+	model := &fixedModel{content: `{"action":"steer","working":"exploring new surface","on_course":true,"next":"keep going","reason":"genuinely on mission"}`}
+	obs := New(model, openBoard(t))
+	obs.SetLookEvery(time.Minute)
+	d := obs.Inspect(ctx, "c01", "b1", ranFor(time.Minute, variedCalls(8, 0)))
+	if d.Action != "ok" {
+		t.Fatalf("on_course=true must not steer, got %+v", d)
+	}
+}

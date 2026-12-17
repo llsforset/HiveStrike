@@ -282,6 +282,76 @@ func (s *Scope) Allows(host string, ips []net.IP) bool {
 	return s.allowDialLocked(host, ips)
 }
 
+// AllowsForChallenge is Allows scoped to one challenge: when the range tracks
+// per-challenge target hosts (SetChallengeHosts), a host held only by another
+// challenge is refused so bees never probe a different challenge's container.
+func (s *Scope) AllowsForChallenge(challengeID, host string, ips []net.IP) bool {
+	if challengeID == "" {
+		return s.Allows(host, ips)
+	}
+	host, ips = s.prepareForChallenge(challengeID, host, ips)
+	return s.allowDialForChallengeLocked(challengeID, host, ips)
+}
+
+func (s *Scope) prepareForChallenge(challengeID, host string, ips []net.IP) (string, []net.IP) {
+	host = normalizeHost(splitHostPort(host))
+	if len(ips) > 0 || host == "" || net.ParseIP(host) != nil {
+		return host, ips
+	}
+	s.mu.RLock()
+	_, denied := s.denyHosts[host]
+	_, listed := s.hosts[host]
+	if !denied && !listed {
+		if len(s.challengeHosts) > 0 {
+			_, listed = s.challengeHosts[challengeID][host]
+		}
+	}
+	s.mu.RUnlock()
+	if denied || listed {
+		return host, nil
+	}
+	return host, s.Resolve(host)
+}
+
+func (s *Scope) allowDialForChallengeLocked(challengeID, host string, ips []net.IP) bool {
+	if host == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if host == "localhost" {
+		return true
+	}
+	if _, ok := s.denyHosts[host]; ok {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+		return !s.ipDeniedLocked(ip)
+	}
+	for _, ip := range ips {
+		if s.ipDeniedLocked(ip) {
+			return false
+		}
+	}
+	if _, ok := s.hosts[host]; ok {
+		return true
+	}
+	if len(s.challengeHosts) > 0 {
+		if _, ok := s.challengeHosts[challengeID][host]; ok {
+			return true
+		}
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return s.cidrAllowedLocked(ip)
+	}
+	for _, ip := range ips {
+		if s.cidrAllowedLocked(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Scope) prepare(host string, ips []net.IP) (string, []net.IP) {
 	host = normalizeHost(splitHostPort(host))
 	if len(ips) > 0 || host == "" || net.ParseIP(host) != nil {
@@ -311,6 +381,9 @@ func (s *Scope) allowDialLocked(host string, ips []net.IP) bool {
 	}
 	if _, ok := s.denyHosts[host]; ok {
 		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+		return !s.ipDeniedLocked(ip)
 	}
 	for _, ip := range ips {
 		if s.ipDeniedLocked(ip) {

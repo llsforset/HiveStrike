@@ -6,8 +6,24 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
+
+var _, fakeIPNet, _ = net.ParseCIDR("198.18.0.0/15")
+
+func proxyDenyMessage(scope *Scope, targetHost string) string {
+	h := normalizeHost(splitHostPort(targetHost))
+	if h == "pypi.org" || h == "files.pythonhosted.org" || strings.HasSuffix(h, ".pypi.org") {
+		return "[HIVESTRIKE_OFFLINE: container has no PyPI/internet access — do NOT run pip install; use preinstalled tools and Python packages]"
+	}
+	for _, ip := range scope.Resolve(h) {
+		if fakeIPNet != nil && fakeIPNet.Contains(ip) {
+			return "[HIVESTRIKE_SCOPE_GUARD: " + ip.String() + " is a host-proxy fake-IP for a nonexistent DNS name, NOT a target service — use ONLY your assigned target IP]"
+		}
+	}
+	return "[HIVESTRIKE_SCOPE_GUARD: platform boundary control, NOT target WAF — do not bypass]"
+}
 
 type ScopeProxy struct {
 	ln  net.Listener
@@ -31,7 +47,7 @@ func StartScopeProxy(listenAddr string, scope *Scope) (*ScopeProxy, error) {
 			targetHost = r.URL.Host
 		}
 		if !scope.AllowDial(targetHost, nil) {
-			http.Error(w, "[HIVESTRIKE_SCOPE_GUARD: platform boundary control, NOT target WAF — do not bypass]", http.StatusForbidden)
+			http.Error(w, proxyDenyMessage(scope, targetHost), http.StatusForbidden)
 			return
 		}
 		if r.Method == http.MethodConnect {

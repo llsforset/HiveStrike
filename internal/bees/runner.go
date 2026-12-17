@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -278,9 +282,14 @@ type SwarmRunner struct {
 
 	// solveMu serializes the finish of a challenge; finalized remembers which
 	// ones already had their closing steps, since the board row itself may be
-	// marked solved by ApplyBeeOutput first.
-	solveMu   sync.Mutex
-	finalized map[string]bool
+	// marked solved by ApplyBeeOutput first. acceptedFlags tracks distinct
+	// flags accepted per challenge so multi-flag budget bonuses are awarded
+	// once per unique flag rather than on duplicate submissions.
+	solveMu       sync.Mutex
+	finalized     map[string]bool
+	acceptedFlags map[string]map[string]bool
+	// flagProgress reports (accepted, total) for a challenge when known.
+	flagProgressFn func(challengeID string) (accepted, total int)
 
 	// wg tracks every launched bee so a shutdown can wait for the last writes.
 	wg sync.WaitGroup
@@ -333,8 +342,9 @@ func NewSwarmRunner(b *board.Board, router *llm.Router, filter *rtk.Filter, obs 
 		calls:        make(map[string]*beeCalls),
 		launched:     make(map[string]int),
 		perChallenge: make(map[string]int),
-		finalized:    make(map[string]bool),
-		emptyEnds:    make(map[string]emptyBee),
+		finalized:     make(map[string]bool),
+		acceptedFlags: make(map[string]map[string]bool),
+		emptyEnds:     make(map[string]emptyBee),
 		unstarted:    make(map[string]bool),
 		launchedOf:   make(map[string]planProgress),
 	}
@@ -860,6 +870,12 @@ func (sr *SwarmRunner) SetFlagsOutstanding(fn func(challengeID string) bool) {
 	sr.flagsOutstanding = fn
 }
 
+// SetFlagProgress tells the runner how many flags a challenge has accepted and
+// holds in total so multi-flag bees know to push past already-captured flags.
+func (sr *SwarmRunner) SetFlagProgress(fn func(challengeID string) (accepted, total int)) {
+	sr.flagProgressFn = fn
+}
+
 // markSolved is called when a flag of a challenge was accepted, whichever path
 // found it: an automatic capture, the submit_flag tool, or the final JSON. It
 // is the single place a challenge becomes solved. When the range says the
@@ -874,15 +890,34 @@ func (sr *SwarmRunner) markSolved(ch board.Challenge, beeID, flag, artifactID, s
 		return
 	}
 	if fn := sr.flagsOutstanding; fn != nil && fn(ch.ID) {
-		// Another flag of this challenge was taken. The challenge stays open.
-		if artifactID != "" {
-			_, _ = sr.board.AddFact(ctx, board.Fact{
-				ChallengeID: ch.ID, Kind: "loot", Title: "flag captured",
-				Summary:            "steps: " + steps + " (the challenge holds more flags)",
-				EvidenceArtifactID: artifactID, CreatorBee: beeID,
-			})
+		// Another flag of this challenge was taken. The challenge stays open,
+		// and each distinct new flag earns extra budget so an advancing
+		// multi-flag chain is not parked while it is still producing flags.
+		seen := sr.acceptedFlags[ch.ID]
+		if seen == nil {
+			seen = map[string]bool{}
+			sr.acceptedFlags[ch.ID] = seen
 		}
-		sr.logf("[flag] accepted chal=%s bee=%s (more flags outstanding)", ch.ID, beeID)
+		var lastResp string
+		if sr.board != nil && flag != "" {
+			_ = sr.board.DB().QueryRowContext(ctx, `SELECT last_response FROM flag_ledger WHERE challenge_id=? AND flag_value=?`, ch.ID, flag).Scan(&lastResp)
+		}
+		isNew := flag != "" && !seen[flag] && !strings.EqualFold(strings.TrimSpace(lastResp), "duplicate")
+		if isNew {
+			seen[flag] = true
+			const multiFlagBonus = 10 * time.Minute
+			_ = sr.board.AddBudgetBonus(ctx, ch.ID, int64(multiFlagBonus.Seconds()))
+			if artifactID != "" {
+				_, _ = sr.board.AddFact(ctx, board.Fact{
+					ChallengeID: ch.ID, Kind: "loot", Title: "flag captured",
+					Summary:            "steps: " + steps + " (the challenge holds more flags; advance to the next stage/host)",
+					EvidenceArtifactID: artifactID, CreatorBee: beeID,
+				})
+			}
+			sr.logf("[flag] accepted chal=%s bee=%s (new flag; more flags outstanding; +%s budget)", ch.ID, beeID, multiFlagBonus)
+		} else {
+			sr.logf("[flag] duplicate chal=%s bee=%s (flag already captured; more flags outstanding)", ch.ID, beeID)
+		}
 		return
 	}
 	sr.finalized[ch.ID] = true
@@ -1232,9 +1267,26 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 	// On a range that takes no flag there is no flag to hand in, and the bee
 	// is not offered the tool for it.
 	if !sr.noFlags {
-		tools = append(tools, submitFlagTool{v: sr.validator, chal: ch.ID, onAccepted: func(flag, artifactID string) {
-			sr.markSolved(ch, beeID, flag, artifactID, stepsOf(sess, 12))
-		}})
+		tools = append(tools, submitFlagTool{
+			v: sr.validator, chal: ch.ID,
+			onAccepted: func(flag, artifactID string) {
+				sr.markSolved(ch, beeID, flag, artifactID, stepsOf(sess, 12))
+			},
+			onRejected: func(flag, artifactID, reason string) {
+				if strings.Contains(reason, "arena rejected") && sr.board != nil {
+					prefix := flag
+					if len(prefix) > 16 {
+						prefix = prefix[:16] + "..."
+					}
+					_, _ = sr.board.AddFact(context.Background(), board.Fact{
+						ChallengeID: ch.ID, Kind: "note",
+						Title:              "REJECTED_FLAG (decoy/invalid — do NOT resubmit): " + prefix,
+						Summary:            "Platform rejected flag prefix " + prefix + " from artifact " + artifactID + ". Do not resubmit this string or decoy file; find the real flag elsewhere.",
+						EvidenceArtifactID: artifactID, CreatorBee: beeID,
+					})
+				}
+			},
+		})
 	}
 	// The room of this challenge, and the board as it is now.
 	tools = append(tools, sr.sharedTools(ch, beeID, role)...)
@@ -1356,6 +1408,8 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 
 	beforeDead, _ = sr.board.CountDeadEnds(ctx, ch.ID)
 	boardView, _ := sr.board.RenderCompactBoard(ctx, ch.ID, time.Now())
+	boardView = rewriteStaleTargets(boardView, ch.TargetEndpoints)
+	mission = rewriteStaleTargets(mission, ch.TargetEndpoints)
 	readAtStart := board.RecordsInBoardText(boardView)
 	angleLabel := angle
 	if angleLabel == "" {
@@ -1364,8 +1418,19 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 	// What the others on this challenge are at goes into the first request
 	// itself, after the mission: it is true at the moment the bee leaves, and
 	// a view of the board kept for a minute would be stale.
-	prompt := fmt.Sprintf("%s\n\n### MISSION (%s)\n%s\nWORKSPACE: %s (shared by every bee on this challenge; earlier downloads and wordlist.txt are there)\nFind leads go only into the final JSON.",
-		boardView, angleLabel, mission, workDir) + sr.othersAtWork(ctx, ch.ID, beeID)
+	targetNote := ""
+	if len(ch.TargetEndpoints) > 0 {
+		targetNote = fmt.Sprintf("\nCURRENT TARGET ENDPOINT(S): %s (ALWAYS use ONLY these current address(es); any different 10.0.x.x IP in older board facts/chat is stale from a prior container slot and may belong to another challenge).", strings.Join(ch.TargetEndpoints, ", "))
+	}
+	multiFlagNote := ""
+	if sr.flagProgressFn != nil {
+		if taken, total := sr.flagProgressFn(ch.ID); total > 1 {
+			multiFlagNote = fmt.Sprintf("\nMULTI-FLAG CHALLENGE: %d of %d flags already captured (%d remaining). Do NOT re-verify or re-submit already-captured flags; persist working foothold/login/tunnel commands in a reusable workspace script (e.g. foothold.py) and push forward to the next privilege level, service, or internal host to capture the remaining flags.", taken, total, max(0, total-taken))
+		}
+	}
+	filesNote := workspaceInventory(workDir)
+	prompt := fmt.Sprintf("%s\n\n### MISSION (%s)\n%s%s%s\nWORKSPACE: %s (shared by every bee on this challenge; keep all temporary files here or in $TMPDIR, NEVER read/write shared /tmp which contains other challenges' files)%s\nFind leads go only into the final JSON.",
+		boardView, angleLabel, mission, targetNote, multiFlagNote, workDir, filesNote) + sr.othersAtWork(ctx, ch.ID, beeID)
 	// The time a bee was sent with is in the line, to be read next to the
 	// time it took. A bee is bound by its time alone.
 	sr.logf("[bee] start chal=%s bee=%s role=%s tier=%s profile=%s signal=%s budget=%s mission=%q",
@@ -1477,6 +1542,7 @@ type submitFlagTool struct {
 	v          *validator.Validator
 	chal       string
 	onAccepted func(flag, artifactID string)
+	onRejected func(flag, artifactID, reason string)
 }
 
 func (t submitFlagTool) Def() llm.ToolDef {
@@ -1510,7 +1576,73 @@ func (t submitFlagTool) Execute(ctx context.Context, args string) (string, error
 		}
 		return "accepted", nil
 	}
+	if t.onRejected != nil {
+		t.onRejected(in.Flag, proven, reason)
+	}
 	return reason, nil
+}
+
+var reRangeSlotIP = regexp.MustCompile(`\b10\.0\.\d{1,3}\.\d{1,3}\b`)
+
+// rewriteStaleTargets rewrites outdated 10.0.x.x slot IPs from prior runs to
+// the challenge's current 10.0.x.x target IP so bees never target a stale slot.
+func rewriteStaleTargets(text string, currentEndpoints []string) string {
+	curIP := ""
+	for _, ep := range currentEndpoints {
+		ep = strings.TrimSpace(ep)
+		host := ep
+		if u, err := url.Parse(ep); err == nil && u.Hostname() != "" {
+			host = u.Hostname()
+		} else if h, _, err := net.SplitHostPort(ep); err == nil {
+			host = h
+		}
+		if reRangeSlotIP.MatchString(host) {
+			curIP = host
+			break
+		}
+	}
+	if curIP == "" || text == "" {
+		return text
+	}
+	return reRangeSlotIP.ReplaceAllStringFunc(text, func(ip string) string {
+		if ip == curIP {
+			return ip
+		}
+		return curIP
+	})
+}
+
+// workspaceInventory summarizes existing files in the challenge workspace so
+// follow-on bees can immediately reuse downloaded binaries, source, and scripts.
+func workspaceInventory(workDir string) string {
+	entries, err := os.ReadDir(workDir)
+	if err != nil || len(entries) == 0 {
+		return ""
+	}
+	var items []string
+	for _, e := range entries {
+		name := e.Name()
+		if name == ".bees" || name == ".tmp" {
+			continue
+		}
+		if e.IsDir() {
+			items = append(items, name+"/")
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			items = append(items, fmt.Sprintf("%s(%dB)", name, info.Size()))
+		} else {
+			items = append(items, name)
+		}
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	sort.Strings(items)
+	if len(items) > 30 {
+		items = append(items[:30], fmt.Sprintf("...(+%d more)", len(items)-30))
+	}
+	return "\nEXISTING WORKSPACE FILES: " + strings.Join(items, ", ")
 }
 
 // leaseTTL is how long a lease on a lead is taken for: longer than any bee

@@ -52,7 +52,7 @@ func TestABeesBudgetIsItsRolesBaseTimesTheScale(t *testing.T) {
 	// The tier and the MCP servers of a role are not part of the budget, and
 	// stay as the registry holds them.
 	got := BudgetFor(RoleNeuroSym, 0)
-	if got.DefaultTier != "code" || len(got.MCPServers) != 2 {
+	if got.DefaultTier != "code" || len(got.MCPServers) != len(RoleRegistry[RoleNeuroSym].MCPServers) {
 		t.Fatalf("the tier and the servers of a role are not scaled: %+v", got)
 	}
 	// A role the swarm does not have is given the budget of an exploit bee.

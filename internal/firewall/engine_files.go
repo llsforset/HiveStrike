@@ -58,20 +58,24 @@ func pathsInCommand(cmd, workParent string) []string {
 		return strings.ContainsRune(" \t\n", r)
 	})
 	for _, tok := range tokens {
-		// The word after a redirection or an assignment is a path by itself.
-		for _, mark := range []string{">", "=", ":", ","} {
-			if i := strings.LastIndex(tok, mark); i >= 0 && i+1 < len(tok) {
-				add(tok[i+1:])
+		// URLs and HTTP query strings carry parameters for the remote target,
+		// never local paths of the engine: do not split them on '=', ':' or ','.
+		if !strings.Contains(tok, "://") && !strings.Contains(tok, "?") {
+			// The word after a redirection or an assignment is a path by itself.
+			for _, mark := range []string{">", "=", ":", ","} {
+				if i := strings.LastIndex(tok, mark); i >= 0 && i+1 < len(tok) {
+					add(tok[i+1:])
+				}
+			}
+			if strings.HasPrefix(tok, "-") && strings.Contains(tok, "=") {
+				// An option that takes a path, such as --output=/data/x.
+				add(strings.SplitN(tok, "=", 2)[1])
 			}
 		}
 		for _, q := range []string{"'", "\""} {
 			if strings.HasPrefix(tok, q) {
 				add(strings.TrimPrefix(tok, q))
 			}
-		}
-		if strings.HasPrefix(tok, "-") && strings.Contains(tok, "=") {
-			// An option that takes a path, such as --output=/data/x.
-			add(strings.SplitN(tok, "=", 2)[1])
 		}
 		add(tok)
 	}
@@ -87,6 +91,14 @@ func enginePathsOf(cmd string, closed, open []string, workParent string) []strin
 		return nil
 	}
 	paths := pathsInCommand(cmd, workParent)
+	sentinel := ""
+	workParentExists := false
+	if workParent != "" {
+		sentinel = filepath.Join(workParent, "challenge")
+		if fi, err := os.Stat(workParent); err == nil && fi.IsDir() {
+			workParentExists = true
+		}
+	}
 	var hit []string
 	for _, p := range paths {
 		if !inAnyDir(p, closed) {
@@ -100,12 +112,33 @@ func enginePathsOf(cmd string, closed, open []string, workParent string) []strin
 			hit = append(hit, p)
 			continue
 		}
+		if sentinel != "" && inAnyDir(p, []string{sentinel}) {
+			// A relative path (such as ".", "./script.py") that cleaned inside
+			// the placeholder workspace stays within the bee's own working dir.
+			continue
+		}
 		if inAnyDir(p, open) {
 			// Inside an open directory: a link to a closed one is still refused.
 			if resolved, err := filepath.EvalSymlinks(p); err == nil && inAnyDir(resolved, closed) && !inAnyDir(resolved, open) {
 				hit = append(hit, p)
 			}
 			continue
+		}
+		// When the workspaces directory exists on disk, a traversal string like
+		// "../zh" or "../services" in a remote payload resolves to a nonexistent
+		// sibling under workParent (not an actual challenge workspace). Allow it
+		// unless that sibling workspace directory actually exists on disk.
+		if workParentExists && p != workParent && strings.HasPrefix(p, workParent+string(os.PathSeparator)) {
+			rest := strings.TrimPrefix(p, workParent+string(os.PathSeparator))
+			first := rest
+			if i := strings.IndexByte(rest, os.PathSeparator); i >= 0 {
+				first = rest[:i]
+			}
+			if first != beeRecordsDir {
+				if _, err := os.Stat(filepath.Join(workParent, first)); os.IsNotExist(err) {
+					continue
+				}
+			}
 		}
 		hit = append(hit, p)
 	}

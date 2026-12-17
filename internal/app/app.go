@@ -300,6 +300,14 @@ func Wire(opts Options) (*App, error) {
 	// container that is the bee user.)
 	scope.CloseToBees(cfg.DataDir)
 	scope.WorkspacesAreIn(filepath.Join(cfg.DataDir, "workspaces"))
+	// The engine's home is closed too: the directory the catalogue was read
+	// from lies in it (/app/arsenal in the image, the repository outside
+	// it). The engine's program, its configuration and whatever the key and
+	// the token were read from are there. Nothing a bee works with is: its
+	// workspace and the artifacts lie under the data directory.
+	if home := engineHome(opts.CatalogPath); home != "" {
+		scope.CloseToBees(home)
+	}
 
 	// Which range the engine talks to, and which platform takes its flags:
 	//   - a range the caller brought, in both roles. It is for a rehearsal
@@ -618,14 +626,54 @@ func Wire(opts Options) (*App, error) {
 	}
 	a.queen.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
 	if a.coord != nil {
-		// No bee is sent at a challenge before its target is started. The
-		// coordinator starts it, or answers that the range has no slot.
+		// No bee is sent at a challenge before its target is started and (on
+		// live remote ranges) accepting TCP connections. Heavy Java/AI
+		// containers can take 30-90s after start before listening; holding the
+		// scout until the port accepts prevents false "connection refused" dead
+		// ends from poisoning the blackboard.
+		var warmMu sync.Mutex
+		warmSince := map[string]time.Time{}
+		warmReady := map[string]string{}
+		const maxWarmup = 90 * time.Second
 		a.queen.SetSpawnGate(func(ctx context.Context, id string) error {
 			if a.coord.Over() {
 				return arena.ErrTaskOver
 			}
-			_, err := a.coord.EnsureStarted(ctx, id)
-			return err
+			addrs, err := a.coord.EnsureStarted(ctx, id)
+			if err != nil {
+				return err
+			}
+			if opts.Local || opts.Scripted || len(addrs) == 0 {
+				return nil
+			}
+			key := strings.Join(addrs, ",")
+			warmMu.Lock()
+			if warmReady[id] == key {
+				warmMu.Unlock()
+				return nil
+			}
+			since, seen := warmSince[id]
+			if !seen {
+				since = time.Now()
+				warmSince[id] = since
+			}
+			warmMu.Unlock()
+			if anyTCPReady(addrs, time.Second) {
+				warmMu.Lock()
+				warmReady[id] = key
+				delete(warmSince, id)
+				warmMu.Unlock()
+				return nil
+			}
+			if time.Since(since) >= maxWarmup {
+				warmMu.Lock()
+				warmReady[id] = key
+				delete(warmSince, id)
+				warmMu.Unlock()
+				a.logf("[range] %s target %s did not open TCP within %s; releasing scout anyway", id, key, maxWarmup)
+				return nil
+			}
+			return errors.New("target container warming up")
 		})
 		// A range that starts its targets gives a challenge no address until
 		// its target is running. So a scout is sent through the gate as well,
@@ -640,6 +688,14 @@ func Wire(opts Options) (*App, error) {
 		// was taken. What counts is the range's own count, and what this run
 		// had accepted so far when the range's list is older than that.
 		a.spawner.SetFlagsOutstanding(func(id string) bool { return a.flagsOutstanding(id) })
+		a.spawner.SetFlagProgress(func(id string) (int, int) {
+			taken, total, _, _ := a.flagProgress(id)
+			return taken, total
+		})
+		a.queen.SetFlagCount(func(id string) int {
+			_, total, _, _ := a.flagProgress(id)
+			return total
+		})
 	}
 	if cfg.Target == config.TargetTSecBench {
 		// A hint on this range costs score by a share the range does not
@@ -647,8 +703,10 @@ func Wire(opts Options) (*App, error) {
 		a.queen.SetHintGate(a.hintGate(cfg))
 	}
 	if a.coord != nil {
-		// Before a challenge is parked, its target may be started again.
+		// Before a challenge is parked, its target may be started again; once
+		// parked, its target is released so waiting challenges get the slot.
 		a.queen.SetResetter(a.coord.Reset)
+		a.queen.SetReleaser(a.coord.Release)
 	}
 	// While no profile can take a request the queen holds the ladder: bees
 	// spawned into an outage would only burn every challenge's active budget.
@@ -679,7 +737,30 @@ func Wire(opts Options) (*App, error) {
 	if denied := a.credentialHosts(); len(denied) > 0 {
 		logf("[hivestrike] hosts closed to the bees: %s", strings.Join(denied, ", "))
 	}
+	// What was closed is said once, so that a run can be read against it.
+	if home := engineHome(opts.CatalogPath); home != "" {
+		logf("[hivestrike] the engine's home is closed to the bees: %s", home)
+	}
 	return a, nil
+}
+
+// engineHome answers the directory the engine's own files live in, as told
+// by where its catalogue was read from: the catalogue lies in a directory
+// named arsenal inside it. The catalogue was not named, or lies directly in
+// the root: no home is answered, and nothing more is closed.
+func engineHome(catalogPath string) string {
+	if catalogPath == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(catalogPath)
+	if err != nil || filepath.Base(filepath.Dir(abs)) != "arsenal" {
+		return ""
+	}
+	home := filepath.Dir(filepath.Dir(abs))
+	if home == string(filepath.Separator) {
+		return ""
+	}
+	return home
 }
 
 // sealCredentials proves that the user the bees run as cannot read the files
@@ -762,6 +843,37 @@ func endpointHosts(endpoints []string) []string {
 	return hosts
 }
 
+// anyTCPReady reports whether at least one endpoint accepts a TCP connection
+// within timeout. Endpoints without an explicit port are treated as ready.
+func anyTCPReady(endpoints []string, timeout time.Duration) bool {
+	checked := false
+	for _, ep := range endpoints {
+		ep = strings.TrimSpace(ep)
+		hostPort := ep
+		if u, err := url.Parse(ep); err == nil && u.Host != "" && strings.Contains(ep, "://") {
+			hostPort = u.Host
+			if _, _, err := net.SplitHostPort(hostPort); err != nil {
+				switch strings.ToLower(u.Scheme) {
+				case "https":
+					hostPort = net.JoinHostPort(u.Hostname(), "443")
+				case "http":
+					hostPort = net.JoinHostPort(u.Hostname(), "80")
+				}
+			}
+		}
+		if _, _, err := net.SplitHostPort(hostPort); err != nil {
+			continue
+		}
+		checked = true
+		conn, err := net.DialTimeout("tcp", hostPort, timeout)
+		if err == nil {
+			_ = conn.Close()
+			return true
+		}
+	}
+	return !checked
+}
+
 // credentialHosts are the hosts a bee must never touch: the platform itself
 // and every model endpoint. Traffic there is out of scope by definition and
 // would carry the engine's own credentials if any leaked. Each host is named
@@ -776,6 +888,7 @@ func (a *App) credentialHosts() []string {
 	}
 	if !a.opts.Local {
 		add(a.cfg.ArenaBaseURL)
+		add(a.cfg.BenchmarkBaseURL)
 	}
 	add(a.cfg.LLMGatewayURL)
 	for _, p := range a.cfg.Models {
@@ -970,7 +1083,20 @@ func (a *App) syncThroughCoordinator(ctx context.Context) error {
 	var released []string
 	for _, c := range chals {
 		ci, listed := a.coord.Progress(c.ID)
-		if !listed || !ci.Completed {
+		if !listed {
+			continue
+		}
+		if c.Status == board.StatusParked && !ci.Completed {
+			if ci.State != arena.ChStopped {
+				if relErr := a.coord.Release(ctx, c.ID); relErr != nil && !errors.Is(relErr, arena.ErrTaskOver) {
+					a.logf("[range] could not release parked %s: %v", c.ID, relErr)
+				} else if relErr == nil {
+					released = append(released, c.ID)
+				}
+			}
+			continue
+		}
+		if !ci.Completed {
 			continue
 		}
 		if c.Status != board.StatusSolved {
@@ -984,10 +1110,12 @@ func (a *App) syncThroughCoordinator(ctx context.Context) error {
 				a.logf("[range] %s is complete on the range", c.ID)
 			}
 		}
-		if relErr := a.coord.Release(ctx, c.ID); relErr != nil && !errors.Is(relErr, arena.ErrTaskOver) {
-			a.logf("[range] could not release %s: %v", c.ID, relErr)
-		} else if relErr == nil {
-			released = append(released, c.ID)
+		if ci.State != arena.ChStopped {
+			if relErr := a.coord.Release(ctx, c.ID); relErr != nil && !errors.Is(relErr, arena.ErrTaskOver) {
+				a.logf("[range] could not release %s: %v", c.ID, relErr)
+			} else if relErr == nil {
+				released = append(released, c.ID)
+			}
 		}
 	}
 	if len(released) > 0 {
@@ -1280,6 +1408,10 @@ func (a *App) Run(ctx context.Context) error {
 	if err := firstSyncErr; err != nil {
 		a.logf("[arena] first sync failed, retrying every %s: %v", a.cfg.ArenaSyncInterval, err)
 	}
+	if a.coord != nil && a.coord.Over() {
+		a.logf("[hivestrike] stopping: the scoring task has already ended on the range")
+		return a.Finish()
+	}
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -1293,6 +1425,10 @@ func (a *App) Run(ctx context.Context) error {
 		watch.end()
 		if err != nil {
 			a.logf("[queen] tick error: %v", err)
+		}
+		if a.coord != nil && a.coord.Over() {
+			a.logf("[hivestrike] stopping: the scoring task has ended on the range")
+			return a.Finish()
 		}
 		if a.opts.UntilSolved && a.allSolved(runCtx) {
 			a.logf("[hivestrike] stopping: every challenge on the board is solved")
