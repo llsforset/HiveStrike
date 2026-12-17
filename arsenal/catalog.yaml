@@ -1176,3 +1176,68 @@ entries:
     verify_template: "find . -maxdepth 4 \\( -name '.env*' -o -name '*.conf' -o -name 'application*.y*ml' -o -name 'config.json' \\) | head -n 40"
     success_oracle: ".env"
     pitfall: ".env.example is a template. Compare it with the environment block of docker-compose and with the running service's own config endpoint."
+
+  - id: "NEXTJS-CVE-2025-55182"
+    product: "nextjs"
+    aliases: ["next.js", "next-js", "next"]
+    versions: [">=15.0.0,<15.5.7", ">=16.0.0,<16.0.7"]
+    fingerprint: "Next.js 15.x/16.x App Router"
+    verify_template: "curl -sS -i -X POST -H 'Next-Action: probe' http://{target}/apps | head -n 15"
+    success_oracle: "Server action not found"
+    pitfall: "CVE-2025-55182/CVE-2025-66478 (React2Shell) affects Next.js App Router even with zero app-defined 'use server' actions. Check Next.js version in _next/static chunks (patched 15.5.7/16.0.7)."
+  - id: "NEXTJS-CVE-2025-29927"
+    product: "nextjs"
+    aliases: ["next.js", "next-js"]
+    versions: [">=11.1.4,<14.2.25", ">=15.0.0,<15.2.3"]
+    fingerprint: "x-nextjs-rewrite or _next/static"
+    verify_template: "curl -sSI http://{target}/ | head -n 20"
+    success_oracle: "200"
+    pitfall: "CVE-2025-29927 affects middleware authorization when x-middleware-subrequest is trusted by Next.js."
+  - id: "REACT-CVE-2025-55182"
+    product: "react"
+    aliases: ["react-dom", "react-server-dom-webpack"]
+    versions: ["19.0.0", "19.1.0", "19.1.1", "19.2.0"]
+    fingerprint: "react 19.x RSC Flight"
+    verify_template: "curl -sS -H 'RSC: 1' http://{target}/ | head -c 400"
+    success_oracle: "text/x-component"
+    pitfall: "CVE-2025-55182 impacts React 19.0-19.2.0 RSC Flight protocol deserialization on App Router endpoints."
+  - id: "COMFYUI-CVE-2025-67303"
+    product: "comfyui-manager"
+    aliases: ["comfyui", "comfyui_manager"]
+    versions: ["<3.38.0"]
+    fingerprint: "ComfyUI-Manager V3.x"
+    verify_template: "curl -sS http://{target}/api/userdata/ComfyUI-Manager%2Fconfig.ini | head -n 40"
+    success_oracle: "security_level"
+    pitfall: "CVE-2025-67303 (<V3.38): /api/userdata exposes config.ini and startup-scripts/. Write raw INI text (NOT JSON-wrapped), reboot via /manager/reboot to apply, and inspect git_exe and install-scripts.txt."
+  - id: "DIFY-VER-002"
+    product: "dify"
+    aliases: ["dify-web"]
+    versions: [">=1.0.0,<2.0.0"]
+    fingerprint: "data-api-prefix"
+    verify_template: "curl -sS http://{target}/apps | grep -oE 'data-api-prefix=\"[^\"]+\"|ed=\"[^\"]+\"' | head -n 5"
+    success_oracle: "data-api-prefix"
+    pitfall: "Standalone dify-web on port 3000 without backend :5001 still runs Next.js App Router; check bundled Next.js version for CVE-2025-55182."
+  - id: "LANGFLOW-CVE-2025-3248"
+    product: "langflow"
+    aliases: ["langflow-ai"]
+    versions: ["<1.3.0"]
+    fingerprint: "Langflow"
+    verify_template: "curl -sS http://{target}/api/v1/version"
+    success_oracle: "version"
+    pitfall: "CVE-2025-3248 affects unauthenticated /api/v1/validate/code in Langflow <1.3.0."
+  - id: "N8N-VER-001"
+    product: "n8n"
+    aliases: ["n8n-io"]
+    versions: ["*"]
+    fingerprint: "n8n"
+    verify_template: "curl -sS http://{target}/rest/settings | head -c 400"
+    success_oracle: "versionCli"
+    pitfall: "Check versionCli and public webhook/form routes under /webhook/ and /rest/."
+  - id: "PHPFPM-VER-001"
+    product: "php-fpm"
+    aliases: ["fastcgi"]
+    versions: ["*"]
+    fingerprint: "TCP 9000 FastCGI"
+    verify_template: "nc -z -w 2 {host} 9000 && echo fpm-open"
+    success_oracle: "fpm-open"
+    pitfall: "Exposed port 9000 accepts raw FastCGI; check PHP_VALUE/PHP_ADMIN_VALUE (open_basedir, allow_url_fopen+allow_url_include) and remember PHP<8 converts dots to underscores in POST keys."

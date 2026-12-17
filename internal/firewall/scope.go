@@ -24,10 +24,18 @@ type Scope struct {
 	// because a range gives an address to a challenge only between the
 	// start and the stop of its target.
 	challengeHosts map[string]map[string]struct{}
-	denyHosts      map[string]struct{}
-	cidrs          []*net.IPNet
-	denyCIDRs      []*net.IPNet
-	protected      []string
+	// observedHosts holds hostnames seen verbatim inside a challenge's own
+	// tool outputs (e.g. placeholder URLs in HTML/JSON). Allowed in command-text
+	// checks only (never in the egress dial proxy).
+	observedHosts map[string]map[string]struct{}
+	// callbackIPs holds the engine container's own non-loopback IPv4 addresses
+	// (e.g. tun0) allowed in command-text checks for reverse shells / OOB
+	// listeners (never in the egress dial proxy).
+	callbackIPs map[string]struct{}
+	denyHosts   map[string]struct{}
+	cidrs       []*net.IPNet
+	denyCIDRs   []*net.IPNet
+	protected   []string
 	// closedDirs are the directories of the engine itself, which no bee is
 	// to read or write: openDirs are what lies inside them that a bee works
 	// with, the workspace of its challenge and the artifacts. workParent is
@@ -38,8 +46,9 @@ type Scope struct {
 	openDirs   []string
 	workParent string
 	// forbidden is what the operator forbade on this test, one rule each.
-	forbidden []forbiddenRule
-	onDeny    DenialFunc
+	forbidden       []forbiddenRule
+	onDeny          DenialFunc
+	onDenyChallenge func(challengeID, kind, host, detail string)
 
 	dnsMu    sync.Mutex
 	dnsCache map[string]dnsEntry
@@ -54,6 +63,8 @@ func NewScope(allowedHosts []string, allowedCIDRs []string) (*Scope, error) {
 	s := &Scope{
 		hosts:          make(map[string]struct{}),
 		challengeHosts: make(map[string]map[string]struct{}),
+		observedHosts:  make(map[string]map[string]struct{}),
+		callbackIPs:    make(map[string]struct{}),
 		denyHosts:      make(map[string]struct{}),
 		dnsCache:       make(map[string]dnsEntry),
 	}
@@ -90,10 +101,27 @@ func (s *Scope) OnDeny(fn DenialFunc) {
 	s.mu.Unlock()
 }
 
+// OnDenyWithChallenge installs an audit sink that also receives the challengeID
+// associated with the refused command (empty for proxy dials).
+func (s *Scope) OnDenyWithChallenge(fn func(challengeID, kind, host, detail string)) {
+	s.mu.Lock()
+	s.onDenyChallenge = fn
+	s.mu.Unlock()
+}
+
 func (s *Scope) report(kind, host, detail string) {
+	s.reportFor("", kind, host, detail)
+}
+
+func (s *Scope) reportFor(challengeID, kind, host, detail string) {
 	s.mu.RLock()
+	fnC := s.onDenyChallenge
 	fn := s.onDeny
 	s.mu.RUnlock()
+	if fnC != nil {
+		fnC(challengeID, kind, host, detail)
+		return
+	}
 	if fn != nil {
 		fn(kind, host, detail)
 	}
@@ -359,7 +387,7 @@ func (s *Scope) prepare(host string, ips []net.IP) (string, []net.IP) {
 	}
 	s.mu.RLock()
 	_, denied := s.denyHosts[host]
-	listed := s.hosts[host] != struct{}{}
+	_, listed := s.hosts[host]
 	if !denied && !listed {
 		listed = s.challengeHoldsLocked(host)
 	}
@@ -401,6 +429,123 @@ func (s *Scope) allowDialLocked(host string, ips []net.IP) bool {
 	}
 	for _, ip := range ips {
 		if s.cidrAllowedLocked(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// SetCallbackIPs registers local interface IPs (e.g. VPN tun0) that bees may
+// name inside command payloads for reverse shells / OOB callbacks.
+func (s *Scope) SetCallbackIPs(ips []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, raw := range ips {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil || ip.To4() == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			continue
+		}
+		if s.callbackIPs == nil {
+			s.callbackIPs = make(map[string]struct{})
+		}
+		s.callbackIPs[ip.String()] = struct{}{}
+	}
+}
+
+// AddObservedHost records a hostname observed in the target's own output for
+// challengeID so quoting it in a subsequent payload is not rejected by
+// cmd_guard. Egress dialing through the proxy still stays strictly scoped.
+func (s *Scope) AddObservedHost(challengeID, raw string) {
+	if s == nil || challengeID == "" {
+		return
+	}
+	h := normalizeHost(splitHostPort(raw))
+	if h == "" || len(h) > 128 || net.ParseIP(h) != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, denied := s.denyHosts[h]; denied {
+		return
+	}
+	if s.challengeHoldsOtherLocked(challengeID, h) {
+		return
+	}
+	if s.observedHosts == nil {
+		s.observedHosts = make(map[string]map[string]struct{})
+	}
+	set := s.observedHosts[challengeID]
+	if set == nil {
+		set = make(map[string]struct{})
+		s.observedHosts[challengeID] = set
+	}
+	if len(set) >= 64 {
+		return
+	}
+	set[h] = struct{}{}
+}
+
+func (s *Scope) challengeHoldsOtherLocked(challengeID, host string) bool {
+	for id, set := range s.challengeHosts {
+		if id == challengeID {
+			continue
+		}
+		if _, ok := set[host]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+var benignLiteralHosts = map[string]struct{}{
+	"www.w3.org": {}, "w3.org": {}, "www.opengis.net": {}, "opengis.net": {},
+	"schemas.xmlsoap.org": {}, "xml.org": {}, "www.xml.org": {},
+}
+
+var (
+	_, cidr172, _ = net.ParseCIDR("172.16.0.0/12")
+	_, cidr192, _ = net.ParseCIDR("192.168.0.0/16")
+)
+
+// AllowsCommandLiteral reports whether a single IP/host literal may appear
+// inside a challenge command's text (e.g. a remote webshell/SSRF payload
+// targeting an internal Docker bridge 172.16/12 or 192.168/16, the engine's
+// own VPN callback IP, a hostname seen in the target's own output, or an XML
+// namespace domain). Never grants egress proxy dial permission, never allows
+// denied hosts/CIDRs, and never allows another active challenge's host.
+func (s *Scope) AllowsCommandLiteral(challengeID, raw string) bool {
+	h := normalizeHost(splitHostPort(raw))
+	if h == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, denied := s.denyHosts[h]; denied {
+		return false
+	}
+	if s.challengeHoldsOtherLocked(challengeID, h) {
+		return false
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if s.ipDeniedLocked(ip) {
+			return false
+		}
+		if _, ok := s.callbackIPs[ip.String()]; ok {
+			return true
+		}
+		// Allow Docker-internal bridge literals (172.16/12, 192.168/16) inside
+		// per-challenge commands (note: 10.0/8 range IPs stay strictly gated so
+		// bees cannot name another challenge's 10.0.x.x container).
+		if challengeID != "" && (cidr172.Contains(ip) || cidr192.Contains(ip)) {
+			return true
+		}
+		return false
+	}
+	if _, ok := benignLiteralHosts[h]; ok {
+		return true
+	}
+	if challengeID != "" {
+		if _, ok := s.observedHosts[challengeID][h]; ok {
 			return true
 		}
 	}

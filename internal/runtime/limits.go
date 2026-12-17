@@ -27,11 +27,12 @@ type Limits struct {
 
 // DefaultLimits is what a command may take when the configuration names
 // nothing. Four gigabytes is more than any tool of the arsenal needs and far
-// from what fills a small host; 256 processes is far beyond what a tool
-// starts and too few for a fork bomb to grow on; half a gigabyte is far more
-// than a log and far less than a disk; two hours of processor time is longer
-// than any tool of a stage runs.
-var DefaultLimits = Limits{MemoryKB: 4 << 20, Processes: 256, FileKB: 512 << 10, CPUSec: 2 * 3600}
+// from what fills a small host; 2048 processes gives the shared bee UID enough
+// headroom across concurrent bees, MCP servers, and multi-threaded tools while
+// still stopping a runaway fork bomb (combine with --init / zombie reaping);
+// half a gigabyte is far more than a log and far less than a disk; two hours
+// of processor time is longer than any tool of a stage runs.
+var DefaultLimits = Limits{MemoryKB: 4 << 20, Processes: 2048, FileKB: 512 << 10, CPUSec: 2 * 3600}
 
 // limitsScript is the shell that applies the limits and then becomes the
 // command, so nothing of it stays behind as a parent the tool would see.

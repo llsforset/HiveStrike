@@ -41,7 +41,7 @@ var boardSections = map[string]string{
 // boardSectionOrder is the order of the headings in the compact board. A
 // section runs from its own heading to the next one.
 var boardSectionOrder = []string{
-	"### SIBLING PLAYBOOKS", "### FACTS", "### HOT SIGNALS", "### DEAD_ENDS",
+	"### SIBLING PLAYBOOKS", "### CAPTURED FLAGS", "### FACTS", "### HOT SIGNALS", "### DEAD_ENDS",
 	"### HOW THE RECORDS ARE LINKED", "### DISCUSSION ROOM",
 }
 

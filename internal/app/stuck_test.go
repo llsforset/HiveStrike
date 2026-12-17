@@ -340,7 +340,7 @@ func TestTheLimitsOfACommandAreWrittenAndTheCountOfProcessesOnlyWhereTheBeesHave
 		t.Fatalf("the defaults hold where the configuration names nothing: %s", limits)
 	}
 	if runtime.DropActive() {
-		if limits.Processes != 256 {
+		if limits.Processes != 2048 {
 			t.Fatalf("where the bees have their own user the count of processes is limited: %s", limits)
 		}
 	} else if limits.Processes != 0 {

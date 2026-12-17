@@ -75,10 +75,12 @@ func stateOf(status string) arena.ChallengeState {
 // platform gives a code and a description; the code is what the list, the
 // log and the page are keyed by, and the description is what a bee reads.
 func titleOf(info arena.ChallengeInfo) string {
-	if len(info.Description) > 72 {
-		return info.Description[:72] + "…"
+	clean := strings.Join(strings.Fields(info.Description), " ")
+	runes := []rune(clean)
+	if len(runes) > 48 {
+		return string(runes[:48]) + "…"
 	}
-	return info.Description
+	return clean
 }
 
 // startAnswer is what start answers.

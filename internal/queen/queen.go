@@ -69,6 +69,10 @@ type Queen struct {
 	releaser func(ctx context.Context, challengeID string) error
 	// flagCountFn reports total flags for a challenge (>1 for multi-flag chains).
 	flagCountFn func(challengeID string) int
+	// flagProgressFn reports (taken, total) flags for ROI-weighted scheduling.
+	flagProgressFn func(challengeID string) (taken, total int)
+	// arsenalMatcher returns formatted offline CVE/advisory hints matching text.
+	arsenalMatcher func(text string) string
 
 	mu      sync.Mutex
 	seenOps map[string]struct{}
@@ -263,6 +267,18 @@ func (q *Queen) SetReleaser(fn func(ctx context.Context, challengeID string) err
 // multi-flag chains an appropriate initial budget.
 func (q *Queen) SetFlagCount(fn func(challengeID string) int) {
 	q.flagCountFn = fn
+}
+
+// SetFlagProgress tells the queen how many flags of a challenge have been
+// captured vs total, so endgame scheduling prioritizes remaining points.
+func (q *Queen) SetFlagProgress(fn func(challengeID string) (taken, total int)) {
+	q.flagProgressFn = fn
+}
+
+// SetArsenalMatcher installs an offline catalog matcher that injects matched
+// product+version CVE advisories into each plan request automatically.
+func (q *Queen) SetArsenalMatcher(fn func(text string) string) {
+	q.arsenalMatcher = fn
 }
 
 func (q *Queen) flagCountOf(id string) int {
@@ -464,8 +480,28 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 				parkedIdx = append(parkedIdx, i)
 			}
 		}
+		deprioritized := make(map[string]bool, len(parkedIdx))
+		for _, idx := range parkedIdx {
+			cid := challenges[idx].ID
+			if q.isDeprioritized(ctx, challenges[idx]) {
+				deprioritized[cid] = true
+			}
+		}
 		sort.Slice(parkedIdx, func(a, b int) bool {
 			ca, cb := challenges[parkedIdx[a]], challenges[parkedIdx[b]]
+			da, db := deprioritized[ca.ID], deprioritized[cb.ID]
+			if da != db {
+				return !da
+			}
+			// Prioritize remaining points per invested minute: remaining / (active_min + 10).
+			ra, rb := q.remainingPoints(ca), q.remainingPoints(cb)
+			if ra > 0 || rb > 0 {
+				sa := ra / (float64(ca.ActiveElapsedSec)/60.0 + 10.0)
+				sb := rb / (float64(cb.ActiveElapsedSec)/60.0 + 10.0)
+				if diff := sa - sb; diff > 1e-6 || diff < -1e-6 {
+					return sa > sb
+				}
+			}
 			if ca.ActiveElapsedSec != cb.ActiveElapsedSec {
 				return ca.ActiveElapsedSec < cb.ActiveElapsedSec
 			}
@@ -473,10 +509,14 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		})
 		for k := 0; k < len(parkedIdx) && k < need; k++ {
 			idx := parkedIdx[k]
-			bonus := q.GiveBudget(ctx, challenges[idx].ID)
+			bonus := q.giveBudgetFor(ctx, challenges[idx])
 			challenges[idx].Status = board.StatusSwarm
 			challenges[idx].BudgetBonusSec += int64(bonus.Seconds())
-			log.Printf("[queen] endgame: unfreezing %s for %s more", challenges[idx].ID, bonus)
+			tag := ""
+			if deprioritized[challenges[idx].ID] {
+				tag = " [deprioritized]"
+			}
+			log.Printf("[queen] endgame: unfreezing %s for %s more%s", challenges[idx].ID, bonus, tag)
 		}
 	}
 
@@ -496,6 +536,11 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 				q.lowerDifficultyWhenSolvedFast(ctx, c)
 			}
 			q.spawner.CancelChallenge(c.ID)
+			if q.releaser != nil && len(c.TargetEndpoints) > 0 {
+				if relErr := q.releaser(ctx, c.ID); relErr != nil && !errors.Is(relErr, arena.ErrTaskOver) {
+					log.Printf("[queen] %s solved but target could not be released: %v", c.ID, relErr)
+				}
+			}
 			continue
 		}
 		if c.Status == board.StatusParked {
@@ -533,6 +578,23 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			c.Track, c.Difficulty = track, diff
 		}
 		dec := q.decideStage(c, elapsed, easyQueueEmpty, reasonShare)
+		// Compute remaining active budget in the current slice so the spawner
+		// clamps new bees' RunBudget (leaving room for conclude before park).
+		parkAfter := ChallengeBudget(q.cfg.ChallengeBudget) + time.Duration(c.BudgetBonusSec)*time.Second
+		if rem := parkAfter - elapsed; rem > 0 {
+			dec.Remaining = rem
+		}
+		// Never launch a fresh wave (or waste a planning call) right before a
+		// slice expires; park directly so the container slot rotates cleanly.
+		if dec.Action != ActionScout && dec.Action != ActionPark && q.spawner.RunningBees(c.ID) == 0 {
+			minSpawn := 120 * time.Second
+			if quarter := ChallengeBudget(q.cfg.ChallengeBudget) / 4; quarter < minSpawn {
+				minSpawn = quarter
+			}
+			if minSpawn > 0 && dec.Remaining > 0 && dec.Remaining < minSpawn {
+				dec = StageDecision{Action: ActionPark, Tier: "fast", Note: "remaining slice too short for a new bee; parking early"}
+			}
+		}
 		if q.cfg.DisableFastPath && dec.Action == ActionBlitz {
 			dec = StageDecision{Action: ActionSwarm, Tier: "code", Note: "fast path disabled"}
 		}
@@ -624,7 +686,11 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 				}
 			} else {
 				_ = q.board.SetStatus(ctx, c.ID, board.StatusParked)
-				q.spawner.CancelChallenge(c.ID)
+				if wd, ok := q.spawner.(interface{ WindDownChallenge(string) }); ok {
+					wd.WindDownChallenge(c.ID)
+				} else {
+					q.spawner.CancelChallenge(c.ID)
+				}
 				if q.releaser != nil {
 					if relErr := q.releaser(ctx, c.ID); relErr != nil && !errors.Is(relErr, arena.ErrTaskOver) {
 						log.Printf("[queen] %s parked but target could not be released: %v", c.ID, relErr)
@@ -644,12 +710,15 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			// Multi-flag chains (e.g. 4-6 flags) get an extra initial Pass-1
 			// window so they have time to pivot beyond the first foothold.
 			if q.flagCountOf(c.ID) > 1 && c.BudgetBonusSec == 0 {
-				const multiInitBonus = 12 * time.Minute
+				const multiInitBonus = 18 * time.Minute
 				_ = q.board.AddBudgetBonus(ctx, c.ID, int64(multiInitBonus.Seconds()))
 				c.BudgetBonusSec += int64(multiInitBonus.Seconds())
 			}
 		}
 		dec.Plan = q.planFor(ctx, c, dec, elapsed, now, easyQueueEmpty, room)
+		if rem := ChallengeBudget(q.cfg.ChallengeBudget) + time.Duration(c.BudgetBonusSec)*time.Second - elapsed; rem > 0 {
+			dec.Remaining = rem
+		}
 		if q.adaptiveDifficulty && dec.Action == ActionSwarm {
 			q.noteRound(c.ID)
 		}
@@ -668,6 +737,97 @@ func (q *Queen) GiveBudget(ctx context.Context, challengeID string) time.Duratio
 	bonus := EndgameTime(q.cfg.ChallengeBudget)
 	_ = q.board.AddBudgetBonus(ctx, challengeID, int64(bonus.Seconds()))
 	return bonus
+}
+
+// giveBudgetFor grants longer sticky slices to multi-flag challenges so bees
+// have uninterrupted time to establish footholds and pivot without wiping
+// webshells/tunnels every 8 minutes.
+func (q *Queen) giveBudgetFor(ctx context.Context, c board.Challenge) time.Duration {
+	budget := ChallengeBudget(q.cfg.ChallengeBudget)
+	bonus := EndgameTime(budget)
+	if q.flagCountOf(c.ID) > 1 {
+		if budget >= 10*time.Minute {
+			if sticky := 25 * time.Minute; sticky > bonus {
+				bonus = sticky
+			}
+		} else {
+			bonus *= 2
+		}
+	}
+	// Ensure unfreezing always yields a full fresh `bonus` of headroom even if
+	// ActiveElapsedSec slightly exceeded the previous slice deadline.
+	parkAfter := budget + time.Duration(c.BudgetBonusSec)*time.Second
+	elapsed := time.Duration(c.ActiveElapsedSec) * time.Second
+	grant := bonus
+	if elapsed > parkAfter {
+		grant += elapsed - parkAfter
+	}
+	_ = q.board.AddBudgetBonus(ctx, c.ID, int64(grant.Seconds()))
+	return grant
+}
+
+func (q *Queen) remainingPoints(c board.Challenge) float64 {
+	if c.BasePoints <= 0 {
+		return 0
+	}
+	if q.flagProgressFn != nil {
+		taken, total := q.flagProgressFn(c.ID)
+		if total > 1 {
+			rem := total - taken
+			if rem < 0 {
+				rem = 0
+			}
+			return float64(c.BasePoints) * float64(rem) / float64(total)
+		}
+	}
+	return float64(c.BasePoints)
+}
+
+// isDeprioritized returns true for a single-flag challenge that has already
+// consumed at least two full slices (>=10m) and where at least two distinct
+// bees recorded that the target appears broken/unsolvable (e.g. pass branch
+// always returns uncaught HTTP 500 or compiler-stripped stub).
+func (q *Queen) isDeprioritized(ctx context.Context, c board.Challenge) bool {
+	if q.flagCountOf(c.ID) > 1 {
+		return false
+	}
+	minSec := int64((2 * ChallengeBudget(q.cfg.ChallengeBudget)).Seconds())
+	if minSec < 600 {
+		minSec = 600
+	}
+	if c.ActiveElapsedSec < minSec {
+		return false
+	}
+	markers := []string{"broken build", "target is broken", "broken target", "unsolvable", "unsat", "dots-only", "uncaught 500", "board is saturated"}
+	hasMarker := func(s string) bool {
+		low := strings.ToLower(s)
+		for _, m := range markers {
+			if strings.Contains(low, m) {
+				return true
+			}
+		}
+		return false
+	}
+	bees := map[string]struct{}{}
+	if facts, err := q.board.ListFacts(ctx, c.ID, 100); err == nil {
+		for _, f := range facts {
+			if f.CreatorBee != "" && hasMarker(f.Title+" "+f.Summary) {
+				bees[f.CreatorBee] = struct{}{}
+			}
+		}
+	}
+	if deads, err := q.board.ListDeadEnds(ctx, c.ID); err == nil {
+		for _, d := range deads {
+			if hasMarker(d.Fingerprint + " " + d.Reason) {
+				for _, part := range strings.Split(d.CreatorBee, ",") {
+					if p := strings.TrimSpace(part); p != "" {
+						bees[p] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	return len(bees) >= 2
 }
 
 // BlitzBeesPerChallenge is how many blitz bees run on one challenge before the
@@ -697,7 +857,15 @@ func (q *Queen) blitzBeesRun(ctx context.Context, challengeID string) int {
 // decideStage is the ladder of this queen: the stages are laid out on the
 // challenge budget the configuration named.
 func (q *Queen) decideStage(c board.Challenge, elapsed time.Duration, easyQueueEmpty bool, reasonShare float64) StageDecision {
-	return DecideStageOn(c, elapsed, easyQueueEmpty, reasonShare, q.cfg.ReasonBudgetRatio, q.cfg.ChallengeBudget)
+	effectiveShare := reasonShare
+	// Guarantee each challenge a 12% per-challenge floor on the reason tier
+	// (up to 1.5x the global cap) so one heavy challenge cannot starve another.
+	if q.cfg.ReasonBudgetRatio > 0 && reasonShare >= q.cfg.ReasonBudgetRatio && reasonShare < q.cfg.ReasonBudgetRatio*1.5 && q.board != nil {
+		if chalShare, err := q.board.ChallengeTierTokenShare(context.Background(), c.ID, "reason"); err == nil && chalShare < 0.12 {
+			effectiveShare = 0
+		}
+	}
+	return DecideStageOn(c, elapsed, easyQueueEmpty, effectiveShare, q.cfg.ReasonBudgetRatio, q.cfg.ChallengeBudget)
 }
 
 // planFor is the division of labour of a swarm stage. The ladder has said when
@@ -861,6 +1029,19 @@ func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDec
 		}
 	}
 	req.Facts, _ = q.board.ListFacts(ctx, c.ID, 40)
+	if q.arsenalMatcher != nil {
+		var text strings.Builder
+		text.WriteString(c.Title)
+		text.WriteByte('\n')
+		text.WriteString(c.Description)
+		for _, f := range req.Facts {
+			text.WriteByte('\n')
+			text.WriteString(f.Title)
+			text.WriteByte(' ')
+			text.WriteString(f.Summary)
+		}
+		req.ArsenalHints = q.arsenalMatcher(text.String())
+	}
 	// How each fact stands with the swarm, and the conclusions that were
 	// refuted: they are no basis for the next step.
 	if len(req.Facts) > 0 {

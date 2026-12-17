@@ -40,9 +40,14 @@ RUN set -eux; \
     fi; \
     apt-get update -o Acquire::Retries=5 -o Acquire::http::Timeout=30; \
     apt-get install -y --no-install-recommends \
-      ca-certificates curl wget git jq unzip ripgrep file binutils gdb \
+      ca-certificates curl wget git jq unzip ripgrep file binutils gdb tini \
       dnsutils iputils-ping netcat-openbsd nmap patchelf \
       proxychains4 socat openssh-client smbclient gcc g++ strace; \
+    if [ "${TARGETARCH:-}" = "arm64" ]; then \
+      apt-get install -y --no-install-recommends qemu-user libc6-amd64-cross && \
+      mkdir -p /lib64 && \
+      ln -sf /usr/x86_64-linux-gnu/lib/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2 || true; \
+    fi; \
     rm -rf /var/lib/apt/lists/*
 
 # Two unprivileged accounts.
@@ -192,6 +197,13 @@ COPY entrypoint.sh /app/entrypoint.sh
 COPY config.example.yaml /app/config.yaml
 COPY mcp/ /app/mcp/
 COPY arsenal/ /app/arsenal/
+ENV QEMU_LD_PREFIX=/usr/x86_64-linux-gnu
+RUN mkdir -p /opt/wordlists/passwords && \
+    { cat /app/arsenal/wordlists/common-passwords.txt 2>/dev/null; \
+      grep -v '^#!' /usr/share/john/password.lst 2>/dev/null; \
+      cat /usr/share/nmap/nselib/data/passwords.lst 2>/dev/null; } \
+      | awk 'NF && !seen[$0]++' > /opt/wordlists/passwords/common.txt && \
+    chmod -R a+rX /opt/wordlists
 # The configuration holds the arena token: owner read only, and the owner is root.
 RUN chmod +x /app/hivestrike /app/entrypoint.sh \
     && chmod 0600 /app/config.yaml \
@@ -220,4 +232,4 @@ RUN set -eux; \
     rm -rf /tmp/rehearsal /tmp/rehearsal.log /tmp/hivestrike
 
 VOLUME ["/data"]
-ENTRYPOINT ["/app/entrypoint.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/app/entrypoint.sh"]

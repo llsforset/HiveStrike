@@ -123,6 +123,8 @@ type Session struct {
 	nudges      int
 	lostAnswers int
 	truncations int
+	softStop    chan struct{}
+	softOnce    sync.Once
 }
 
 const maxNudges = 2
@@ -164,7 +166,18 @@ func NewSession(cfg SessionConfig) *Session {
 	for _, t := range cfg.Tools {
 		tm[t.Def().Name] = t
 	}
-	return &Session{cfg: cfg, toolMap: tm}
+	return &Session{cfg: cfg, toolMap: tm, softStop: make(chan struct{})}
+}
+
+// SoftStop ends the active tool-execution loop while keeping the parent context
+// alive so the bee runs its ConcludeBudget summary phase and persists facts,
+// signals, dead_ends, and flags to the blackboard before exiting.
+func (s *Session) SoftStop() {
+	s.softOnce.Do(func() {
+		if s.softStop != nil {
+			close(s.softStop)
+		}
+	})
 }
 
 func (s *Session) Steer(msg string) {
@@ -303,6 +316,23 @@ func (s *Session) compactIfNeeded() {
 	keep := 1
 	if len(s.messages) > 1 && s.messages[1].Role == "user" {
 		keep = 2 // system prompt and the mission
+		// Guard against an oversized initial board snapshot permanently starving
+		// working history (leaving no room for recent turns).
+		maxInitTokens := room * 35 / 100
+		if maxInitTokens < 1000 {
+			maxInitTokens = 1000
+		}
+		if llm.EstimateTokens(s.messages[:2], nil) > room*4/10 {
+			maxRunes := maxInitTokens * 3 // ~3 chars/token conservative budget
+			r := []rune(s.messages[1].Content)
+			if len(r) > maxRunes {
+				head := maxRunes / 4
+				tail := maxRunes - head // preserve ### MISSION and workspace/target notes near the end
+				s.messages[1].Content = string(r[:head]) +
+					"\n... [initial board snapshot compacted to fit history_room; call board_read(section=...) as needed] ...\n" +
+					string(r[len(r)-tail:])
+			}
+		}
 	}
 	if len(s.messages) <= keep+compactTail {
 		return
@@ -409,6 +439,15 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 
 	runCtx, cancel := context.WithTimeout(ctx, s.cfg.RunBudget)
 	defer cancel()
+	if s.softStop != nil {
+		go func() {
+			select {
+			case <-s.softStop:
+				cancel()
+			case <-runCtx.Done():
+			}
+		}()
+	}
 
 	res := RunResult{}
 	// One turn a step, for as long as the bee's time lasts: no bee is stopped

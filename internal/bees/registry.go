@@ -65,10 +65,15 @@ func BudgetScale(scale float64) float64 {
 	return scale
 }
 
-// BudgetFor is what a bee of a role may spend at a budget scale: as much
-// time as the base values, times the scale. A scale below one gives a bee
-// less than the base; a time is rounded to what the scale makes of it, and
-// is never less than a second.
+// MinConcludeBudget is the floor applied to ConcludeBudget for normal runtime
+// scales (>= 0.1) so shrinking bee_budget_scale never starves a bee (especially
+// a scout with a large recon trace) of time to emit its structured JSON summary.
+const MinConcludeBudget = 45 * time.Second
+
+// BudgetFor is what a bee of a role may spend at a budget scale: RunBudget is
+// the base value times scale; ConcludeBudget is at least MinConcludeBudget for
+// normal scales (>= 0.1). Tiny test scales (< 0.1) scale both down to a minimum
+// of one second.
 func BudgetFor(role BeeRole, scale float64) RoleSpec {
 	spec, ok := RoleRegistry[role]
 	if !ok {
@@ -77,6 +82,9 @@ func BudgetFor(role BeeRole, scale float64) RoleSpec {
 	scale = BudgetScale(scale)
 	spec.RunBudget = scaledTime(spec.RunBudget, scale)
 	spec.ConcludeBudget = scaledTime(spec.ConcludeBudget, scale)
+	if scale >= 0.1 && spec.ConcludeBudget < MinConcludeBudget {
+		spec.ConcludeBudget = MinConcludeBudget
+	}
 	return spec
 }
 

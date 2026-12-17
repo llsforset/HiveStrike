@@ -265,6 +265,16 @@ func (b *Board) MarkBeeRead(ctx context.Context, beeID, messageID string) error 
 	return err
 }
 
+// MarkAllReadFor seeds a newly spawned bee's read cursor to cover every
+// existing message in its challenge room and the global room. The bee already
+// received the recent room tail inside RenderCompactBoard; without seeding, its
+// very first inbox poll dumps the entire historical room into Turn 1.
+func (b *Board) MarkAllReadFor(ctx context.Context, beeID, challengeID string) error {
+	_, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (bee_id, message_id)
+		SELECT ?, id FROM chat_messages WHERE channel IN (?, ?)`, beeID, challengeID, GlobalChannel)
+	return err
+}
+
 // Message is one message by id.
 func (b *Board) Message(ctx context.Context, id string) (*ChatMessage, error) {
 	m, err := scanMessage(b.db.QueryRowContext(ctx, messageSelect+` WHERE id = ?`, id).Scan)

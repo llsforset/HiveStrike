@@ -308,17 +308,20 @@ type SwarmRunner struct {
 	// is sent as often as its count says and never again: bees that ended
 	// do not open their lines a second time. The queen writes a new plan
 	// when it is time to send more.
-	launchedOf   map[string]planProgress
-	cancels      map[string]context.CancelFunc
-	contexts     map[string]context.Context
-	running      map[string]int
-	scouts       map[string]int
-	bg           map[string]*runtime.BackgroundRegistry
-	calls        map[string]*beeCalls
-	launched     map[string]int
-	perChallenge map[string]int
-	done         int
-	panics       int
+	launchedOf     map[string]planProgress
+	cancels        map[string]context.CancelFunc
+	contexts       map[string]context.Context
+	sessions       map[string]map[string]*runtime.Session
+	sliceRemaining map[string]time.Duration
+	lastEndpoints  map[string]string
+	running        map[string]int
+	scouts         map[string]int
+	bg             map[string]*runtime.BackgroundRegistry
+	calls          map[string]*beeCalls
+	launched       map[string]int
+	perChallenge   map[string]int
+	done           int
+	panics         int
 
 	// named counts every bee the runner has given a name to: it is the number
 	// at the end of each name.
@@ -333,20 +336,23 @@ func NewSwarmRunner(b *board.Board, router *llm.Router, filter *rtk.Filter, obs 
 		board: b, router: router, filter: filter, observer: obs, validator: val,
 		extraTools: extraTools, mcp: mcpMgr, scope: scope, features: config.DefaultFeatures(), autoSubmit: true,
 		workRoot: workRoot, proxyURL: proxyURL, socksURL: socksURL, maxBees: maxBees,
-		logf:         log.Printf,
-		cancels:      make(map[string]context.CancelFunc),
-		contexts:     make(map[string]context.Context),
-		running:      make(map[string]int),
-		scouts:       make(map[string]int),
-		bg:           make(map[string]*runtime.BackgroundRegistry),
-		calls:        make(map[string]*beeCalls),
-		launched:     make(map[string]int),
-		perChallenge: make(map[string]int),
-		finalized:     make(map[string]bool),
-		acceptedFlags: make(map[string]map[string]bool),
-		emptyEnds:     make(map[string]emptyBee),
-		unstarted:    make(map[string]bool),
-		launchedOf:   make(map[string]planProgress),
+		logf:           log.Printf,
+		cancels:        make(map[string]context.CancelFunc),
+		contexts:       make(map[string]context.Context),
+		sessions:       make(map[string]map[string]*runtime.Session),
+		sliceRemaining: make(map[string]time.Duration),
+		lastEndpoints:  make(map[string]string),
+		running:        make(map[string]int),
+		scouts:         make(map[string]int),
+		bg:             make(map[string]*runtime.BackgroundRegistry),
+		calls:          make(map[string]*beeCalls),
+		launched:       make(map[string]int),
+		perChallenge:   make(map[string]int),
+		finalized:      make(map[string]bool),
+		acceptedFlags:  make(map[string]map[string]bool),
+		emptyEnds:      make(map[string]emptyBee),
+		unstarted:      make(map[string]bool),
+		launchedOf:     make(map[string]planProgress),
 	}
 }
 
@@ -546,10 +552,75 @@ func (sr *SwarmRunner) CancelChallenge(challengeID string) {
 	cancel, ok := sr.cancels[challengeID]
 	delete(sr.cancels, challengeID)
 	delete(sr.contexts, challengeID)
+	delete(sr.sessions, challengeID)
+	delete(sr.sliceRemaining, challengeID)
+	reg := sr.bg[challengeID]
+	delete(sr.bg, challengeID)
 	sr.mu.Unlock()
+	if reg != nil {
+		reg.KillAll()
+	}
 	if ok {
 		cancel()
 	}
+}
+
+// WindDownChallenge gracefully ends active tool execution for a challenge
+// being parked: background processes are stopped immediately, every running
+// bee receives SoftStop() so it enters its ConcludeBudget phase and saves
+// facts/signals/flags to the blackboard, and the detached challenge context is
+// hard-cancelled after LongestConclude + 15s as a safety net. A subsequent
+// unfreeze gets a brand-new challenge context and background registry.
+func (sr *SwarmRunner) WindDownChallenge(challengeID string) {
+	sr.mu.Lock()
+	cancel, ok := sr.cancels[challengeID]
+	delete(sr.cancels, challengeID)
+	delete(sr.contexts, challengeID)
+	delete(sr.sliceRemaining, challengeID)
+	reg := sr.bg[challengeID]
+	delete(sr.bg, challengeID)
+	var active []*runtime.Session
+	for _, s := range sr.sessions[challengeID] {
+		if s != nil {
+			active = append(active, s)
+		}
+	}
+	delete(sr.sessions, challengeID)
+	sr.mu.Unlock()
+	if reg != nil {
+		reg.KillAll()
+	}
+	if len(active) == 0 {
+		if ok {
+			cancel()
+		}
+		return
+	}
+	for _, s := range active {
+		s.SoftStop()
+	}
+	if ok {
+		grace := sr.concludeGrace()
+		time.AfterFunc(grace, cancel)
+	}
+}
+
+func (sr *SwarmRunner) concludeGrace() time.Duration {
+	maxC := MinConcludeBudget
+	for role := range RoleRegistry {
+		if c := BudgetFor(role, sr.budgetScale).ConcludeBudget; c > maxC {
+			maxC = c
+		}
+	}
+	return maxC + 15*time.Second
+}
+
+// UnfinalizeChallenge clears the local finalized flag for a challenge when the
+// platform reports it is still incomplete (e.g. after reconciling a stale solve).
+func (sr *SwarmRunner) UnfinalizeChallenge(challengeID string) {
+	sr.solveMu.Lock()
+	delete(sr.finalized, challengeID)
+	sr.solveMu.Unlock()
 }
 
 // Redispatch is the operator's word to a challenge: the bees on it are
@@ -561,9 +632,16 @@ func (sr *SwarmRunner) Redispatch(challengeID string) int {
 	cancel, ok := sr.cancels[challengeID]
 	delete(sr.cancels, challengeID)
 	delete(sr.contexts, challengeID)
+	delete(sr.sessions, challengeID)
+	delete(sr.sliceRemaining, challengeID)
 	delete(sr.emptyEnds, challengeID)
+	reg := sr.bg[challengeID]
+	delete(sr.bg, challengeID)
 	stopped := sr.running[challengeID]
 	sr.mu.Unlock()
+	if reg != nil {
+		reg.KillAll()
+	}
 	if ok {
 		cancel()
 	}
@@ -687,6 +765,14 @@ func (sr *SwarmRunner) SpawnForStage(ctx context.Context, ch board.Challenge, de
 		}
 	}
 	chalCtx := sr.challengeCtx(ctx, ch.ID)
+	if dec.Action != queen.ActionScout && dec.Remaining > 0 {
+		sr.mu.Lock()
+		if sr.sliceRemaining == nil {
+			sr.sliceRemaining = make(map[string]time.Duration)
+		}
+		sr.sliceRemaining[ch.ID] = dec.Remaining
+		sr.mu.Unlock()
+	}
 	switch dec.Action {
 	case queen.ActionScout:
 		// The mission says how long the scout has, so that it spends the time
@@ -905,7 +991,7 @@ func (sr *SwarmRunner) markSolved(ch board.Challenge, beeID, flag, artifactID, s
 		isNew := flag != "" && !seen[flag] && !strings.EqualFold(strings.TrimSpace(lastResp), "duplicate")
 		if isNew {
 			seen[flag] = true
-			const multiFlagBonus = 10 * time.Minute
+			const multiFlagBonus = 15 * time.Minute
 			_ = sr.board.AddBudgetBonus(ctx, ch.ID, int64(multiFlagBonus.Seconds()))
 			if artifactID != "" {
 				_, _ = sr.board.AddFact(ctx, board.Fact{
@@ -1200,6 +1286,22 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 		role = RoleExploit
 	}
 	spec = BudgetFor(role, sr.budgetScale)
+	if role != RoleScout {
+		sr.mu.Lock()
+		rem := sr.sliceRemaining[ch.ID]
+		sr.mu.Unlock()
+		if rem > 0 {
+			// Leave room for ConcludeBudget + a 15s safety buffer inside the
+			// remaining slice so the bee summarizes cleanly before park.
+			capRun := rem - spec.ConcludeBudget - 15*time.Second
+			if capRun < 30*time.Second {
+				capRun = 30 * time.Second
+			}
+			if capRun < spec.RunBudget {
+				spec.RunBudget = capRun
+			}
+		}
+	}
 	if tier == "" {
 		tier = spec.DefaultTier
 	}
@@ -1406,6 +1508,26 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 		},
 	})
 
+	sr.mu.Lock()
+	if sr.sessions == nil {
+		sr.sessions = make(map[string]map[string]*runtime.Session)
+	}
+	if sr.sessions[ch.ID] == nil {
+		sr.sessions[ch.ID] = map[string]*runtime.Session{}
+	}
+	sr.sessions[ch.ID][beeID] = sess
+	sr.mu.Unlock()
+	defer func() {
+		sr.mu.Lock()
+		if m := sr.sessions[ch.ID]; m != nil {
+			delete(m, beeID)
+			if len(m) == 0 {
+				delete(sr.sessions, ch.ID)
+			}
+		}
+		sr.mu.Unlock()
+	}()
+
 	beforeDead, _ = sr.board.CountDeadEnds(ctx, ch.ID)
 	boardView, _ := sr.board.RenderCompactBoard(ctx, ch.ID, time.Now())
 	boardView = rewriteStaleTargets(boardView, ch.TargetEndpoints)
@@ -1420,7 +1542,19 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 	// a view of the board kept for a minute would be stale.
 	targetNote := ""
 	if len(ch.TargetEndpoints) > 0 {
-		targetNote = fmt.Sprintf("\nCURRENT TARGET ENDPOINT(S): %s (ALWAYS use ONLY these current address(es); any different 10.0.x.x IP in older board facts/chat is stale from a prior container slot and may belong to another challenge).", strings.Join(ch.TargetEndpoints, ", "))
+		curEP := strings.Join(ch.TargetEndpoints, ", ")
+		sr.mu.Lock()
+		if sr.lastEndpoints == nil {
+			sr.lastEndpoints = make(map[string]string)
+		}
+		prevEP := sr.lastEndpoints[ch.ID]
+		sr.lastEndpoints[ch.ID] = curEP
+		sr.mu.Unlock()
+		restartNote := ""
+		if prevEP != "" && prevEP != curEP {
+			restartNote = fmt.Sprintf("\nWARNING — TARGET RESTARTED: previous endpoint(s) were %s, current endpoint(s) are %s. Previous webshells, uploaded files, modified configs, and internal Docker bridge subnets (e.g. 172.20 vs 172.18) have been wiped/changed — re-establish footholds via your workspace script and re-check ip addr / /etc/hosts.", prevEP, curEP)
+		}
+		targetNote = fmt.Sprintf("\nCURRENT TARGET ENDPOINT(S): %s (ALWAYS use ONLY these current address(es); any different 10.0.x.x IP in older board facts/chat is stale from a prior container slot and may belong to another challenge).%s", curEP, restartNote)
 	}
 	multiFlagNote := ""
 	if sr.flagProgressFn != nil {
@@ -1449,6 +1583,10 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 	if len(readAtStart) > 0 {
 		_ = sr.board.RecordBeeReads(context.Background(), beeID, readAtStart)
 	}
+	// Seed chat_reads to the current tail of this challenge's room and the global
+	// room. The recent room tail is already in boardView; without seeding, Turn 1
+	// dumps the entire historical room into msg[2] (40k-140k chars on long runs).
+	_ = sr.board.MarkAllReadFor(context.Background(), beeID, ch.ID)
 	// The bee says in the room what it is at, before its first request: the
 	// bees that leave after it read it there, and in the board the next one
 	// is shown.
@@ -1620,6 +1758,7 @@ func workspaceInventory(workDir string) string {
 		return ""
 	}
 	var items []string
+	var highlights []string
 	for _, e := range entries {
 		name := e.Name()
 		if name == ".bees" || name == ".tmp" {
@@ -1629,8 +1768,30 @@ func workspaceInventory(workDir string) string {
 			items = append(items, name+"/")
 			continue
 		}
-		if info, err := e.Info(); err == nil {
+		info, err := e.Info()
+		if err == nil {
 			items = append(items, fmt.Sprintf("%s(%dB)", name, info.Size()))
+			// Surface concise 1-line previews of small log/txt outputs that contain
+			// high-signal hits (e.g. fz.log from a finished background fuzzer) so
+			// follow-on bees never miss discoveries sitting on disk.
+			if info.Size() > 0 && info.Size() <= 2048 && len(highlights) < 5 {
+				low := strings.ToLower(name)
+				if strings.HasSuffix(low, ".log") || strings.HasSuffix(low, ".txt") || strings.HasSuffix(low, ".out") {
+					if data, rerr := os.ReadFile(filepath.Join(workDir, name)); rerr == nil {
+						s := string(data)
+						for _, kw := range []string{"HIT ", "uid=0", "root:x:0", "PASSWORD", "SECRET", "TOKEN", "FLAG{", "flag{"} {
+							if strings.Contains(s, kw) {
+								preview := strings.Join(strings.Fields(s), " ")
+								if flagIn(preview) {
+									preview = "[contains flag-like text — read file to inspect]"
+								}
+								highlights = append(highlights, fmt.Sprintf("%s: %s", name, clip(preview, 140)))
+								break
+							}
+						}
+					}
+				}
+			}
 		} else {
 			items = append(items, name)
 		}
@@ -1642,7 +1803,11 @@ func workspaceInventory(workDir string) string {
 	if len(items) > 30 {
 		items = append(items[:30], fmt.Sprintf("...(+%d more)", len(items)-30))
 	}
-	return "\nEXISTING WORKSPACE FILES: " + strings.Join(items, ", ")
+	out := "\nEXISTING WORKSPACE FILES: " + strings.Join(items, ", ")
+	if len(highlights) > 0 {
+		out += "\nHIGH-SIGNAL WORKSPACE LOG HIGHLIGHTS (inspect before repeating fuzzing): " + strings.Join(highlights, " | ")
+	}
+	return out
 }
 
 // leaseTTL is how long a lease on a lead is taken for: longer than any bee

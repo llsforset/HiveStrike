@@ -100,12 +100,12 @@ func CheckCommand(cmd string, scope *Scope) error {
 func CheckCommandForChallenge(cmd string, scope *Scope, challengeID string) error {
 	for _, re := range catastrophicPatterns {
 		if re.MatchString(cmd) {
-			return denyCommand(scope, re.String(), "dangerous command pattern", "")
+			return denyCommandFor(scope, challengeID, re.String(), "dangerous command pattern", "")
 		}
 	}
 	for _, re := range proxyStripPatterns {
 		if re.MatchString(cmd) {
-			return denyCommand(scope, re.String(), "removes or overrides the injected proxy variables", "")
+			return denyCommandFor(scope, challengeID, re.String(), "removes or overrides the injected proxy variables", "")
 		}
 	}
 	low := strings.ToLower(cmd)
@@ -114,7 +114,7 @@ func CheckCommandForChallenge(cmd string, scope *Scope, challengeID string) erro
 	// keys. With it the file is out of reach by permission, and reading the
 	// environment of a vulnerable target is an ordinary way to collect a flag.
 	if strings.Contains(low, "/proc") && strings.Contains(low, "environ") && !credentialIsolation.Load() {
-		return denyCommand(scope, "/proc/*/environ", "reads the environment of another process", "")
+		return denyCommandFor(scope, challengeID, "/proc/*/environ", "reads the environment of another process", "")
 	}
 	protected := []string{"hivestrike.db", "/app/config.yaml"}
 	if scope != nil {
@@ -132,14 +132,14 @@ func CheckCommandForChallenge(cmd string, scope *Scope, challengeID string) erro
 			// directory (the built-in default) is looked for as the name of
 			// the file.
 			if strings.HasPrefix(path, p) || (!strings.Contains(p, "/") && strings.HasPrefix(filepath.Base(path), p)) {
-				return denyCommand(scope, p, "reads an engine credential file ("+engineFileRefusal+")", "")
+				return denyCommandFor(scope, challengeID, p, "reads an engine credential file ("+engineFileRefusal+")", "")
 			}
 		}
 	}
 	// The engine's own directories: the records of other bees, the files of
 	// other challenges, the logs. What a bee works with is open inside them.
 	for _, p := range scope.enginePaths(cmd) {
-		return denyCommand(scope, p, "reads the engine's own files ("+engineFileRefusal+")", "")
+		return denyCommandFor(scope, challengeID, p, "reads the engine's own files ("+engineFileRefusal+")", "")
 	}
 	if scope == nil {
 		return nil
@@ -157,7 +157,7 @@ func checkAddresses(cmd string, scope *Scope, challengeID string) error {
 		if prefix > 16 || isLocalLiteral(strings.SplitN(m[0], "/", 2)[0]) {
 			continue
 		}
-		return denyCommand(scope, m[0], "refused wide scan", "")
+		return denyCommandFor(scope, challengeID, m[0], "refused wide scan", "")
 	}
 	for _, m := range reSpecRun.FindAllStringIndex(cmd, -1) {
 		end := m[1]
@@ -176,17 +176,17 @@ func checkAddresses(cmd string, scope *Scope, challengeID string) error {
 			continue // a plain literal, covered below
 		}
 		if size > 65536 {
-			return denyCommand(scope, cmd[m[0]:end], "refused wide scan", "")
+			return denyCommandFor(scope, challengeID, cmd[m[0]:end], "refused wide scan", "")
 		}
 		if !rangeAllowed(lo, hi, size, scope, challengeID) {
-			return denyCommand(scope, cmd[m[0]:end], "scan range leaves the challenge scope", "")
+			return denyCommandFor(scope, challengeID, cmd[m[0]:end], "scan range leaves the challenge scope", "")
 		}
 	}
 	for _, ip := range reIPv4.FindAllString(cmd, -1) {
-		if isLocalLiteral(ip) || scope.AllowsForChallenge(challengeID, ip, nil) {
+		if isLocalLiteral(ip) || scope.AllowsForChallenge(challengeID, ip, nil) || scope.AllowsCommandLiteral(challengeID, ip) {
 			continue
 		}
-		return denyCommand(scope, ip, "forbidden address (outside this challenge's current target)", ip)
+		return denyCommandFor(scope, challengeID, ip, "forbidden address (outside this challenge's current target)", ip)
 	}
 	return nil
 }
@@ -226,10 +226,10 @@ func checkHostNames(cmd string, scope *Scope, challengeID string) error {
 				continue
 			}
 		}
-		if isLocalHost(tok) || scope.AllowsForChallenge(challengeID, tok, nil) {
+		if isLocalHost(tok) || scope.AllowsForChallenge(challengeID, tok, nil) || scope.AllowsCommandLiteral(challengeID, tok) {
 			continue
 		}
-		return denyCommand(scope, tok, "forbidden host reference", tok)
+		return denyCommandFor(scope, challengeID, tok, "forbidden host reference", tok)
 	}
 	return nil
 }
@@ -365,9 +365,13 @@ func ipOf(a, b, c, d uint32) string {
 	return fmt.Sprintf("%d.%d.%d.%d", a, b, c, d)
 }
 
-func denyCommand(scope *Scope, pattern, what, host string) error {
+func denyCommandFor(scope *Scope, challengeID, pattern, what, host string) error {
 	if scope != nil {
-		scope.report("cmd_guard", host, what+": "+pattern)
+		scope.reportFor(challengeID, "cmd_guard", host, what+": "+pattern)
 	}
 	return errors.New("[HIVESTRIKE_CMD_GUARD: platform control, NOT target defense] " + what + ": " + pattern)
+}
+
+func denyCommand(scope *Scope, pattern, what, host string) error {
+	return denyCommandFor(scope, "", pattern, what, host)
 }

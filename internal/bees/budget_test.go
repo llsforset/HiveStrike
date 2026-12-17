@@ -23,20 +23,20 @@ func TestABeesBudgetIsItsRolesBaseTimesTheScale(t *testing.T) {
 		wantRun      time.Duration
 		wantConclude time.Duration
 	}{
-		// The default scale: twice the base.
-		{RoleScout, 0, 4 * time.Minute, 40 * time.Second},
-		{RoleScout, 2, 4 * time.Minute, 40 * time.Second},
+		// The default scale: twice the base (conclude has a 45s floor for scales >= 0.1).
+		{RoleScout, 0, 4 * time.Minute, 45 * time.Second},
+		{RoleScout, 2, 4 * time.Minute, 45 * time.Second},
 		{RoleBlitz, 0, 18 * time.Minute, 90 * time.Second},
 		{RoleExploit, 0, 24 * time.Minute, 90 * time.Second},
 		{RoleNeuroSym, 0, 30 * time.Minute, 2 * time.Minute},
 		{RolePsychRedTeam, 0, 24 * time.Minute, 90 * time.Second},
 		{RolePivot, 0, 24 * time.Minute, 90 * time.Second},
 		// The scale the swarm had at first, when the budget was not a setting.
-		{RoleScout, 1, 2 * time.Minute, 20 * time.Second},
+		{RoleScout, 1, 2 * time.Minute, 45 * time.Second},
 		{RoleBlitz, 1, 9 * time.Minute, 45 * time.Second},
 		{RoleExploit, 1, 12 * time.Minute, 45 * time.Second},
-		// Smaller, for a model that is fast and cheap: half the base.
-		{RoleExploit, 0.5, 6 * time.Minute, 22500 * time.Millisecond},
+		// Smaller, for a model that is fast and cheap: half the base (conclude floored at 45s).
+		{RoleExploit, 0.5, 6 * time.Minute, 45 * time.Second},
 		// A scale so small that a time is rounded to what the scale makes of
 		// it, and is never less than a second.
 		{RoleScout, 0.01, 1200 * time.Millisecond, time.Second},

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -95,7 +96,7 @@ const (
 	guardQueueLen = 256
 )
 
-type guardEvent struct{ kind, detail string }
+type guardEvent struct{ kind, challengeID, detail string }
 
 type App struct {
 	cfg   *config.Config
@@ -368,6 +369,7 @@ func Wire(opts Options) (*App, error) {
 		}
 	}
 	scope.DenyHosts(a.credentialHosts())
+	scope.SetCallbackIPs(localCallbackIPs())
 
 	proxy, err := firewall.StartScopeProxy(cfg.ProxyListenAddr, scope)
 	if err != nil {
@@ -472,6 +474,11 @@ func Wire(opts Options) (*App, error) {
 	a.filter = rtk.NewFilter(b, filepath.Join(cfg.DataDir, "artifacts"), 16000)
 	a.observer = observer.New(a.router, b)
 	val := validator.New(b, a.ledger)
+	if cfg.FlagRegex != "" {
+		if re, err := regexp.Compile(cfg.FlagRegex); err == nil {
+			val.SetFlagRegex(re)
+		}
+	}
 
 	specs := mcpSpecs(cfg.MCPDir)
 	if len(specs) == 0 {
@@ -486,10 +493,12 @@ func Wire(opts Options) (*App, error) {
 	a.mcpMgr = mcp.NewManager(specs)
 
 	var extraTools []runtime.Tool
+	var cat *arsenal.Catalog
 	if catalogPath := opts.CatalogPath; catalogPath != "" {
-		if cat, err := arsenal.LoadCatalog(catalogPath); err != nil {
+		if loaded, err := arsenal.LoadCatalog(catalogPath); err != nil {
 			logf("[arsenal] catalog not loaded (%v): no arsenal_lookup tool", err)
 		} else {
+			cat = loaded
 			extraTools = append(extraTools, cat.LookupTool())
 		}
 	}
@@ -696,6 +705,10 @@ func Wire(opts Options) (*App, error) {
 			_, total, _, _ := a.flagProgress(id)
 			return total
 		})
+		a.queen.SetFlagProgress(func(id string) (int, int) {
+			taken, total, _, _ := a.flagProgress(id)
+			return taken, total
+		})
 	}
 	if cfg.Target == config.TargetTSecBench {
 		// A hint on this range costs score by a share the range does not
@@ -712,15 +725,33 @@ func Wire(opts Options) (*App, error) {
 	// spawned into an outage would only burn every challenge's active budget.
 	a.queen.SetHealthProbe(a.router.Available)
 
+	if cat != nil {
+		a.queen.SetArsenalMatcher(func(text string) string {
+			hits := cat.MatchText(text, 4)
+			if len(hits) == 0 {
+				return ""
+			}
+			var sb strings.Builder
+			for _, h := range hits {
+				fmt.Fprintf(&sb, "- [%s] %s (%s): %s | verify: %s | oracle: %s\n",
+					h.ID, h.Product, strings.Join(h.Versions, ", "), h.Pitfall, h.VerifyTemplate, h.SuccessOracle)
+			}
+			return sb.String()
+		})
+	}
 	a.guardWG.Add(1)
 	go a.writeGuardEvents()
-	scope.OnDeny(func(kind, host, detail string) {
+	scope.OnDenyWithChallenge(func(challengeID, kind, host, detail string) {
 		if host != "" {
 			detail = host + ": " + detail
 		}
-		a.logf("[guard] refused %s: %s", kind, detail)
+		if challengeID != "" {
+			a.logf("[guard] refused %s chal=%s: %s", kind, challengeID, detail)
+		} else {
+			a.logf("[guard] refused %s: %s", kind, detail)
+		}
 		select {
-		case a.guard <- guardEvent{kind: kind, detail: detail}:
+		case a.guard <- guardEvent{kind: kind, challengeID: challengeID, detail: detail}:
 		default:
 			// Never block a tool call on the audit table.
 			a.guardDrops.Add(1)
@@ -824,6 +855,29 @@ func beeCanRead(path string) bool {
 // documented form is a URL, but a bare host:port, an address or a name must
 // work as well: a form that is not understood would leave its challenge
 // unreachable, because the fence refuses every command that names the target.
+// localCallbackIPs collects non-loopback, non-link-local IPv4 addresses on
+// local interfaces (e.g. VPN tun0) so bees can embed their own callback IP in
+// reverse-shell or OOB payloads without cmd_guard rejecting it.
+func localCallbackIPs() []string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil {
+			continue
+		}
+		ip := ipNet.IP.To4()
+		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			continue
+		}
+		out = append(out, ip.String())
+	}
+	return out
+}
+
 func endpointHosts(endpoints []string) []string {
 	var hosts []string
 	for _, ep := range endpoints {
@@ -944,7 +998,7 @@ func (a *App) writeGuardEvents() {
 	write := func(ev guardEvent) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if err := a.board.RecordGuardEvent(ctx, ev.kind, "", ev.detail); err != nil {
+		if err := a.board.RecordGuardEvent(ctx, ev.kind, ev.challengeID, ev.detail); err != nil {
 			a.logf("[guard] could not record a refusal: %v", err)
 		}
 	}
@@ -1096,6 +1150,23 @@ func (a *App) syncThroughCoordinator(ctx context.Context) error {
 			}
 			continue
 		}
+		if c.Status == board.StatusSolved && !ci.Completed {
+			// Guard against stale/false local solved status (e.g. rotated-UUID
+			// duplicate flags on a multi-flag challenge) leaking a slot or
+			// abandoning remaining flags.
+			if ci.FlagCount > 1 && ci.FlagsAccepted < ci.FlagCount {
+				a.logf("[range] %s is solved locally but platform reports %d/%d flags; reopening", c.ID, ci.FlagsAccepted, ci.FlagCount)
+				_ = a.board.SetStatus(ctx, c.ID, board.StatusSwarm)
+				a.spawner.UnfinalizeChallenge(c.ID)
+			} else if ci.State != arena.ChStopped {
+				if relErr := a.coord.Release(ctx, c.ID); relErr != nil && !errors.Is(relErr, arena.ErrTaskOver) {
+					a.logf("[range] could not release solved %s: %v", c.ID, relErr)
+				} else if relErr == nil {
+					released = append(released, c.ID)
+				}
+			}
+			continue
+		}
 		if !ci.Completed {
 			continue
 		}
@@ -1164,6 +1235,15 @@ func (a *App) flagProgress(id string) (taken, total int, listed, complete bool) 
 	total = ci.FlagCount
 	if total <= 0 {
 		total = 1
+	}
+	// For a single-flag challenge, if the platform returned "duplicate" (the
+	// sole flag was already submitted in an earlier run) before the next list
+	// sync caught up, treat it as taken so the challenge does not stay open.
+	// Multi-flag challenges NEVER count duplicates toward taken.
+	if total == 1 && taken == 0 {
+		if dup, err := a.board.HasDuplicateFlag(context.Background(), id); err == nil && dup {
+			taken = 1
+		}
 	}
 	return taken, total, true, ci.Completed
 }
@@ -1392,6 +1472,10 @@ func (a *App) Run(ctx context.Context) error {
 	if stuckAfter == 0 {
 		stuckAfter = a.cfg.StuckAfter
 	}
+	// Reap orphaned zombie descendants when running directly as container PID 1
+	// (without --init/tini) so they cannot exhaust the bee UID's RLIMIT_NPROC.
+	runtime.StartZombieReaper(runCtx, a.logf)
+
 	var watch tickWatch
 	go a.watchTicks(runCtx, &watch, stuckAfter)
 

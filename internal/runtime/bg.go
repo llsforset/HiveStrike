@@ -75,6 +75,9 @@ func (r *BackgroundRegistry) Tools() []Tool {
 	return []Tool{&bgStart{r: r}, &bgLogs{r: r}, &bgStop{r: r}}
 }
 
+// KillAll immediately terminates all background processes in this registry.
+func (r *BackgroundRegistry) KillAll() { r.killAll() }
+
 func (r *BackgroundRegistry) killAll() {
 	r.mu.Lock()
 	procs := r.procs
@@ -123,7 +126,10 @@ func (b *bgStart) Execute(ctx context.Context, args string) (string, error) {
 	if !reBgName.MatchString(in.Name) {
 		return "invalid process name: use up to 48 letters, digits, '.', '_' or '-'", nil
 	}
-	if err := firewall.CheckCommand(in.Command, b.r.scope); err != nil {
+	if b.r.ctx.Err() != nil {
+		return "background registry closed for this challenge pass", nil
+	}
+	if err := firewall.CheckCommandForChallenge(in.Command, b.r.scope, b.r.challengeID); err != nil {
 		return err.Error(), nil
 	}
 	argv := ExecWrapCommand([]string{"/bin/bash", "-c", in.Command})

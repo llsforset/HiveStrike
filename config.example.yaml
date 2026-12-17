@@ -103,7 +103,7 @@ features:
 # only 是这次运行只打的题目（平台的 unique_code），留空或不写就是全部题目。
 # tsecbench:
 #   hints: last_resort
-#   resets_per_challenge: 2
+#   resets_per_challenge: 1
 #   only: [a-05]
 #
 # 渗透测试（target: manual）：范围文件写明靶标、目标和规则；报告默认写到数据目录下的 report.md。
@@ -119,7 +119,7 @@ features:
 # 模型写出的一条命令最多能占用的资源。整段不写就是下面这些；某一格写 0 表示这一项不限。
 # bee_limits:
 #   memory_mb: 4096
-#   processes: 256
+#   processes: 2048
 #   file_mb: 512
 #   cpu_sec: 7200
 

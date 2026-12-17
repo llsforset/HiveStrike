@@ -26,12 +26,12 @@ type BeeLimitSettings struct {
 
 // DefaultBeeLimits is what a command may take when the YAML says nothing.
 // Four gigabytes is more than any tool of the arsenal needs and far from what
-// fills a small host; 256 processes is far beyond what a tool starts and too
-// few for a fork bomb to grow on; half a gigabyte is far more than a log and
-// far less than a disk; two hours of processor time is longer than any tool
-// of a stage runs.
+// fills a small host; 2048 processes covers concurrent bees, MCP servers, and
+// multi-threaded scanners sharing the bee UID (RLIMIT_NPROC is per-UID on
+// Linux); half a gigabyte is far more than a log and far less than a disk;
+// two hours of processor time is longer than any tool of a stage runs.
 func DefaultBeeLimits() BeeLimitSettings {
-	return BeeLimitSettings{MemoryMB: 4096, Processes: 256, FileMB: 512, CPUSec: 2 * 3600}
+	return BeeLimitSettings{MemoryMB: 4096, Processes: 2048, FileMB: 512, CPUSec: 2 * 3600}
 }
 
 // IsZero says whether nothing of the limits was named in the YAML.

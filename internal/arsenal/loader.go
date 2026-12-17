@@ -251,6 +251,113 @@ func (c *Catalog) MatchExact(product, version string) []Entry {
 	return out
 }
 
+var reNearbyVer = regexp.MustCompile(`(?i)(?:^|[\s/:="'v(])(\d+\.\d+(?:\.\d+)?)`)
+
+// MatchText scans free-form text (challenge description and recent facts) for
+// known catalog products and nearby version numbers, returning up to limit
+// matching entries. Entries with "CVE-" in their ID are prioritized so known
+// advisories (e.g. post-cutoff CVEs) surface automatically in planning.
+func (c *Catalog) MatchText(text string, limit int) []Entry {
+	if c == nil || strings.TrimSpace(text) == "" || limit <= 0 {
+		return nil
+	}
+	lower := strings.ToLower(text)
+	seenID := map[string]bool{}
+	var cveHits, otherHits []Entry
+	add := func(e Entry) {
+		if seenID[e.ID] {
+			return
+		}
+		seenID[e.ID] = true
+		if strings.Contains(strings.ToUpper(e.ID), "CVE-") {
+			cveHits = append(cveHits, e)
+		} else {
+			otherHits = append(otherHits, e)
+		}
+	}
+	// Collect candidate product keywords (length >= 4, or exact distinct tokens like n8n/php/dify).
+	for _, e := range c.Entries {
+		isCVE := strings.Contains(strings.ToUpper(e.ID+" "+e.Pitfall), "CVE-")
+		if !isCVE {
+			continue
+		}
+		names := append([]string{e.Product}, e.Aliases...)
+		for _, rawName := range names {
+			needle := strings.ToLower(strings.TrimSpace(rawName))
+			if len(needle) < 3 {
+				continue
+			}
+			// Match hyphen/space/dot-insensitive via simple scan of raw lower & stripped variant.
+			idx := findProductWord(lower, needle)
+			if idx < 0 {
+				continue
+			}
+			// Inspect a window around the product mention for a version string.
+			wStart := idx - 16
+			if wStart < 0 {
+				wStart = 0
+			}
+			wEnd := idx + len(needle) + 48
+			if wEnd > len(lower) {
+				wEnd = len(lower)
+			}
+			window := lower[wStart:wEnd]
+			for _, m := range reNearbyVer.FindAllStringSubmatch(window, 4) {
+				obs := m[1]
+				for _, cv := range e.Versions {
+					if versionMatch(cv, obs) {
+						add(e)
+						break
+					}
+				}
+			}
+		}
+	}
+	// Also surface product-level CVE/advisory entries when a standalone frontend
+	// explicitly names the product (e.g. "dify" + "next.js" or "comfyui-manager").
+	out := make([]Entry, 0, limit)
+	for _, e := range append(cveHits, otherHits...) {
+		out = append(out, e)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func findProductWord(haystack, needle string) int {
+	// Check exact needle and common variants (e.g. "nextjs" vs "next.js").
+	variants := []string{needle}
+	if needle == "nextjs" {
+		variants = append(variants, "next.js")
+	}
+	if strings.Contains(needle, "-") {
+		variants = append(variants, strings.ReplaceAll(needle, "-", " "), strings.ReplaceAll(needle, "-", "_"))
+	}
+	for _, v := range variants {
+		off := 0
+		for {
+			i := strings.Index(haystack[off:], v)
+			if i < 0 {
+				break
+			}
+			pos := off + i
+			beforeOK := pos == 0 || !isWordChar(haystack[pos-1])
+			after := pos + len(v)
+			afterOK := after >= len(haystack) || !isWordChar(haystack[after])
+			if beforeOK && afterOK {
+				return pos
+			}
+			off = pos + 1
+		}
+	}
+	return -1
+}
+
+func isWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
 func (c *Catalog) LookupTool() runtime.Tool { return &lookupTool{cat: c} }
 
 type lookupTool struct{ cat *Catalog }

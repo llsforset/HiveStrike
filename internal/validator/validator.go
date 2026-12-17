@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/llsforset/HiveStrike/internal/arena"
@@ -15,6 +16,7 @@ import (
 type Validator struct {
 	board  *board.Board
 	ledger *arena.FlagLedger
+	flagRe *regexp.Regexp
 }
 
 // fallbackArtifacts is how many of a challenge's recent artifacts are searched
@@ -23,6 +25,13 @@ const fallbackArtifacts = 40
 
 func New(b *board.Board, ledger *arena.FlagLedger) *Validator {
 	return &Validator{board: b, ledger: ledger}
+}
+
+// SetFlagRegex configures an optional flag format check. When set, candidates
+// that do not match are refused locally before hitting the platform (preventing
+// wrong-flag penalties on bare keys or filenames like "flag1" or "VM_KEY07").
+func (v *Validator) SetFlagRegex(re *regexp.Regexp) {
+	v.flagRe = re
 }
 
 // VerifyAndSubmit is the verbatim flag gate. The flag has to appear byte for
@@ -43,6 +52,9 @@ func (v *Validator) VerifyAndSubmitArtifact(ctx context.Context, challengeID, ca
 	}
 	if strings.Contains(flag, "%7B") || strings.Contains(flag, "%7b") || strings.Contains(flag, "%7D") || strings.Contains(flag, "%7d") {
 		return false, "", "MALFORMED_FLAG: URL-decode the flag before submitting", nil
+	}
+	if v.flagRe != nil && v.flagRe.FindString(flag) != flag {
+		return false, "", "INVALID_FLAG_FORMAT: candidate does not match flag regex — do not submit raw access keys, filenames, or partial tokens", nil
 	}
 	if artifactID != "" {
 		art, err := v.board.GetArtifact(ctx, artifactID)

@@ -475,7 +475,15 @@ func (b *Board) RecordDeadEnd(ctx context.Context, d DeadEnd) (string, error) {
 	_, err := b.db.ExecContext(ctx, `
 		INSERT INTO dead_ends (id, challenge_id, fingerprint, reason, creator_bee, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(challenge_id, fingerprint) DO UPDATE SET reason=excluded.reason, created_at=excluded.created_at`,
+		ON CONFLICT(challenge_id, fingerprint) DO UPDATE SET
+			reason=excluded.reason,
+			created_at=excluded.created_at,
+			creator_bee=CASE
+				WHEN dead_ends.creator_bee = '' THEN excluded.creator_bee
+				WHEN excluded.creator_bee = '' THEN dead_ends.creator_bee
+				WHEN instr(',' || dead_ends.creator_bee || ',', ',' || excluded.creator_bee || ',') > 0 THEN dead_ends.creator_bee
+				ELSE dead_ends.creator_bee || ',' || excluded.creator_bee
+			END`,
 		d.ID, d.ChallengeID, strings.ToLower(strings.TrimSpace(d.Fingerprint)), d.Reason, d.CreatorBee, ts.Unix())
 	if err != nil {
 		return d.ID, err
@@ -513,6 +521,13 @@ func (b *Board) ListDeadEnds(ctx context.Context, challengeID string) ([]DeadEnd
 	}
 	return out, rows.Err()
 }
+
+const (
+	maxCompactFacts    = 30
+	maxCompactDeadEnds = 25
+	maxCompactLinks    = 20
+	maxCompactRunes    = 28000
+)
 
 func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now time.Time) (string, error) {
 	ch, err := b.GetChallenge(ctx, challengeID)
@@ -554,8 +569,28 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 	if err != nil {
 		return "", err
 	}
-	sb.WriteString("### FACTS (Title / Summary / EvidenceID / how it stands: unchecked means no other bee checked it)\n")
+	// Pin captured multi-flag entries at the top so bees never waste turns or
+	// re-submit an already-captured flag after a container restart rotates its UUID.
+	var captured []Fact
 	for _, f := range facts {
+		if f.Kind == "loot" && strings.HasPrefix(f.Title, "flag captured") {
+			captured = append(captured, f)
+		}
+	}
+	if len(captured) > 0 {
+		sb.WriteString("### CAPTURED FLAGS (ALREADY SCORED — DO NOT RE-SUBMIT THESE SOURCES)\n")
+		for i, f := range captured {
+			fmt.Fprintf(&sb, "- #%d [%s] %s (art=%s)\n", i+1, f.ID, clipRunes(f.Summary, 240), f.EvidenceArtifactID)
+		}
+		sb.WriteString("\n")
+	}
+
+	selectedFacts, omittedFacts := selectCompactFacts(facts, states, maxCompactFacts)
+	sb.WriteString("### FACTS (Title / Summary / EvidenceID / how it stands: unchecked means no other bee checked it)\n")
+	if omittedFacts > 0 {
+		fmt.Fprintf(&sb, "- ... (%d older facts omitted to keep prompt bounded; use board_read(section=\"facts\") or workspace files for details)\n", omittedFacts)
+	}
+	for _, f := range selectedFacts {
 		mark := "unchecked"
 		switch states[f.ID] {
 		case CheckHoldsState:
@@ -565,7 +600,7 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		case CheckUnknownState:
 			mark = "checked, finding unclear"
 		}
-		fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s) [%s]\n", f.ID, f.Kind, f.Title, f.Summary, f.EvidenceArtifactID, mark)
+		fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s) [%s]\n", f.ID, f.Kind, clipRunes(f.Title, 160), clipRunes(f.Summary, 350), f.EvidenceArtifactID, mark)
 	}
 	if len(facts) == 0 {
 		sb.WriteString("(none)\n")
@@ -593,9 +628,9 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		if s.Kind == SigBounty {
 			// A bounty says what role could prove it, in words a bee reads
 			// at once; the payload stays for whoever wants it.
-			fmt.Fprintf(&sb, "- [%s][w=%.2f][bounty] %s takes a %s bee payload=%s\n", s.ID, s.EffectiveWeight, s.Title, bountyRoleName(s.PayloadJSON), s.PayloadJSON)
+			fmt.Fprintf(&sb, "- [%s][w=%.2f][bounty] %s takes a %s bee payload=%s\n", s.ID, s.EffectiveWeight, clipRunes(s.Title, 140), bountyRoleName(s.PayloadJSON), clipRunes(s.PayloadJSON, 300))
 		} else {
-			fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, s.Title, s.PayloadJSON)
+			fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, clipRunes(s.Title, 140), clipRunes(s.PayloadJSON, 300))
 		}
 		if undermined[s.ID] {
 			sb.WriteString("  [rests on a refuted conclusion: no basis for work]\n")
@@ -604,13 +639,35 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		sb.WriteString(b.votesLine(ctx, challengeID, signalRef(s.ID)))
 	}
 
-	sb.WriteString("\n### DEAD_ENDS (DO NOT REPEAT THESE PATHS)\n")
+	sb.WriteString("\n### DEAD_ENDS (DO NOT REPEAT THESE EXACT TRIED PATHS; single-bee entries are unverified outside their exact input)\n")
 	deads, err := b.ListDeadEnds(ctx, challengeID)
 	if err != nil {
 		return "", err
 	}
+	// Count distinct bees confirming the same fingerprint (P2-3 anti-lock-in).
+	fpBees := map[string]map[string]struct{}{}
 	for _, d := range deads {
-		fmt.Fprintf(&sb, "- [%s] %s :: %s\n", d.ID, d.Fingerprint, d.Reason)
+		key := strings.ToLower(strings.TrimSpace(d.Fingerprint))
+		if fpBees[key] == nil {
+			fpBees[key] = map[string]struct{}{}
+		}
+		for _, part := range strings.Split(d.CreatorBee, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				fpBees[key][p] = struct{}{}
+			}
+		}
+	}
+	startDead := 0
+	if len(deads) > maxCompactDeadEnds {
+		startDead = len(deads) - maxCompactDeadEnds
+		fmt.Fprintf(&sb, "- ... (%d older dead ends omitted to keep prompt bounded)\n", startDead)
+	}
+	for _, d := range deads[startDead:] {
+		tag := "unverified — scoped to exact tried input"
+		if len(fpBees[strings.ToLower(strings.TrimSpace(d.Fingerprint))]) >= 2 {
+			tag = "confirmed dead"
+		}
+		fmt.Fprintf(&sb, "- [%s] %s :: %s [%s]\n", d.ID, clipRunes(d.Fingerprint, 120), clipRunes(d.Reason, 250), tag)
 	}
 
 	// Which record grew out of which. Only links the board holds are listed:
@@ -621,17 +678,22 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 	if err != nil {
 		return "", err
 	}
+	startLink := 0
+	if len(links) > maxCompactLinks {
+		startLink = len(links) - maxCompactLinks
+		fmt.Fprintf(&sb, "- ... (%d older links omitted to keep prompt bounded; inspect recent entries or board_read)\n", startLink)
+	}
 	// A chat message is not on the lists above, so one that is named has to say
 	// what it is.
 	names := map[string]string{}
-	for _, l := range links {
+	for _, l := range links[startLink:] {
 		for _, end := range [][2]string{{l.SrcKind, l.SrcID}, {l.DstKind, l.DstID}} {
 			if end[0] == RecChat && names[end[1]] == "" {
-				names[end[1]] = clipRunes(b.recordText(ctx, RecChat, end[1], challengeID), 100)
+				names[end[1]] = clipRunes(b.recordText(ctx, RecChat, end[1], challengeID), 80)
 			}
 		}
 	}
-	for _, l := range links {
+	for _, l := range links[startLink:] {
 		src, dst := recordName(l.SrcKind, l.SrcID, names), recordName(l.DstKind, l.DstID, names)
 		fmt.Fprintf(&sb, "- %s --(%s)--> %s\n", src, l.Kind, dst)
 	}
@@ -674,6 +736,11 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 	}
 
 	rendered := sb.String()
+	if r := []rune(rendered); len(r) > maxCompactRunes {
+		head := maxCompactRunes * 2 / 3
+		tail := maxCompactRunes - head
+		rendered = string(r[:head]) + "\n... [middle of board snapshot trimmed to stay within prompt budget; call board_read(section=...) for a specific section] ...\n" + string(r[len(r)-tail:])
+	}
 	b.cacheMu.Lock()
 	b.cache[challengeID] = cachedView{version: ch.BoardVersion, minute: minute, text: rendered}
 	b.cacheMu.Unlock()
@@ -750,6 +817,23 @@ func (b *Board) TierTokenShare(ctx context.Context, tier string) (ratio float64,
 		return 0, err
 	}
 	if err = b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger`).Scan(&allSum); err != nil {
+		return 0, err
+	}
+	if allSum == 0 {
+		return 0, nil
+	}
+	return float64(tierSum) / float64(allSum), nil
+}
+
+// ChallengeTierTokenShare returns the fraction of a single challenge's tokens
+// spent on the given tier. Used by the queen to guarantee a per-challenge floor
+// on the reason tier so one heavy challenge cannot starve another.
+func (b *Board) ChallengeTierTokenShare(ctx context.Context, challengeID, tier string) (float64, error) {
+	var tierSum, allSum int64
+	if err := b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger WHERE challenge_id = ? AND tier = ?`, challengeID, tier).Scan(&tierSum); err != nil {
+		return 0, err
+	}
+	if err := b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger WHERE challenge_id = ?`, challengeID).Scan(&allSum); err != nil {
 		return 0, err
 	}
 	if allSum == 0 {
@@ -938,13 +1022,76 @@ func (b *Board) CountFlagLedger(ctx context.Context, status string) (int64, erro
 	return n, err
 }
 
-// AcceptedFlagCount is how many flags of a challenge the platform took. It
-// is what tells the engine whether a challenge with several flags has
-// anything left to take; a challenge with no flag in the ledger has none.
+// AcceptedFlagCount is how many distinct (non-duplicate) flags of a challenge
+// the platform took. Rows whose last_response is "duplicate" are excluded so a
+// rotated dynamic flag from an already-captured slot after a container restart
+// cannot inflate a multi-flag challenge's count and falsely mark it solved.
 func (b *Board) AcceptedFlagCount(ctx context.Context, challengeID string) (int, error) {
 	var n int
-	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM flag_ledger WHERE challenge_id = ? AND status = 'accepted'`, challengeID).Scan(&n)
+	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM flag_ledger WHERE challenge_id = ? AND status = 'accepted' AND LOWER(TRIM(COALESCE(last_response, ''))) <> 'duplicate'`, challengeID).Scan(&n)
 	return n, err
+}
+
+// HasDuplicateFlag reports whether the platform returned "duplicate" for at
+// least one flag of this challenge (used for single-flag restart fallback).
+func (b *Board) HasDuplicateFlag(ctx context.Context, challengeID string) (bool, error) {
+	var n int
+	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM flag_ledger WHERE challenge_id = ? AND status = 'accepted' AND LOWER(TRIM(COALESCE(last_response, ''))) = 'duplicate'`, challengeID).Scan(&n)
+	return n > 0, err
+}
+
+// selectCompactFacts keeps up to limit facts, prioritizing loot, confirmed,
+// refuted, and the newest entries while preserving original order.
+func selectCompactFacts(facts []Fact, states map[string]CheckState, limit int) ([]Fact, int) {
+	if limit <= 0 || len(facts) <= limit {
+		return facts, 0
+	}
+	keep := make([]bool, len(facts))
+	kept := 0
+	// Pass 1: always keep loot facts (newest first).
+	for i := len(facts) - 1; i >= 0 && kept < limit; i-- {
+		if facts[i].Kind == "loot" {
+			keep[i] = true
+			kept++
+		}
+	}
+	// Pass 2: always keep the most recent third of the budget.
+	recentQuota := limit / 3
+	if recentQuota < 6 {
+		recentQuota = 6
+	}
+	recent := 0
+	for i := len(facts) - 1; i >= 0 && kept < limit && recent < recentQuota; i-- {
+		if !keep[i] {
+			keep[i] = true
+			kept++
+			recent++
+		}
+	}
+	// Pass 3: prioritize confirmed and refuted facts (newest first).
+	for i := len(facts) - 1; i >= 0 && kept < limit; i-- {
+		if keep[i] {
+			continue
+		}
+		if st := states[facts[i].ID]; st == CheckHoldsState || st == CheckRefutedState {
+			keep[i] = true
+			kept++
+		}
+	}
+	// Pass 4: fill remaining slots with newest facts.
+	for i := len(facts) - 1; i >= 0 && kept < limit; i-- {
+		if !keep[i] {
+			keep[i] = true
+			kept++
+		}
+	}
+	out := make([]Fact, 0, kept)
+	for i, f := range facts {
+		if keep[i] {
+			out = append(out, f)
+		}
+	}
+	return out, len(facts) - len(out)
 }
 
 func clipRunes(s string, n int) string {

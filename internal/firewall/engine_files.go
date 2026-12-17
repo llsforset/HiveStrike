@@ -140,9 +140,45 @@ func enginePathsOf(cmd string, closed, open []string, workParent string) []strin
 				}
 			}
 		}
+		// Similarly, a two-level relative traversal payload such as
+		// "../../etc/passwd" or "../../config.php" resolves to a nonexistent
+		// path under dataDir (filepath.Dir(workParent)). Allow it when dataDir
+		// exists on disk, the first segment is neither an existing file/dir nor
+		// a reserved engine entry (db, log, env, config.yaml, workspaces, etc.).
+		if workParentExists {
+			dataDir := filepath.Dir(workParent)
+			sep := string(os.PathSeparator)
+			if dataDir != "" && dataDir != sep && p != dataDir && strings.HasPrefix(p, dataDir+sep) {
+				rest := strings.TrimPrefix(p, dataDir+sep)
+				first := rest
+				if i := strings.IndexByte(rest, os.PathSeparator); i >= 0 {
+					first = rest[:i]
+				}
+				if !isReservedEngineEntry(first) {
+					if _, err := os.Stat(filepath.Join(dataDir, first)); os.IsNotExist(err) {
+						continue
+					}
+				}
+			}
+		}
 		hit = append(hit, p)
 	}
 	return hit
+}
+
+func isReservedEngineEntry(name string) bool {
+	low := strings.ToLower(name)
+	switch low {
+	case "workspaces", "artifacts", "hivestrike.db", "hivestrike.db-wal", "hivestrike.db-shm",
+		"config.yaml", "config.yml", "engine.log", ".env", beeRecordsDir:
+		return true
+	}
+	for _, suf := range []string{".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".log", ".ovpn"} {
+		if strings.HasSuffix(low, suf) {
+			return true
+		}
+	}
+	return strings.HasPrefix(low, ".env")
 }
 
 // beeRecordsDir is the directory the engine writes a bee's records to,

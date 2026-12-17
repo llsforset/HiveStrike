@@ -37,7 +37,8 @@ def run_cmd(argv: list[str], timeout: int = 30) -> tuple[int, str]:
 
 
 def tool_re_list_functions(args: dict) -> dict:
-    p = Path(args["path"])
+    raw_path = args.get("path") or args.get("file") or ""
+    p = Path(raw_path)
     if not p.is_file():
         return {"error": f"file not found: {p}"}
     limit = min(max(int(args.get("limit", 80)), 1), 200)
@@ -138,10 +139,11 @@ print(dec.codegen.text)
 
 
 def tool_re_decompile(args: dict) -> dict:
-    p = Path(args["path"])
+    raw_path = args.get("path") or args.get("file") or ""
+    p = Path(raw_path)
     if not p.is_file():
         return {"error": f"file not found: {p}"}
-    target = str(args["target"]).strip()
+    target = str(args.get("target") or args.get("function") or args.get("function_addr") or args.get("addr") or "").strip()
     if not re.match(r"^(0x[0-9a-fA-F]+|[A-Za-z0-9_@.$]+)$", target):
         return {"error": "invalid target function name or hex address"}
     timeout = min(max(int(args.get("timeout_sec", 45)), 10), 90)
@@ -180,14 +182,15 @@ def tool_re_decompile(args: dict) -> dict:
 
 
 def tool_re_read_bytes(args: dict) -> dict:
-    p = Path(args["path"])
+    raw_path = args.get("path") or args.get("file") or ""
+    p = Path(raw_path)
     if not p.is_file():
         return {"error": f"file not found: {p}"}
-    vaddr_str = str(args["vaddr"]).strip()
+    vaddr_str = str(args.get("vaddr") or args.get("offset") or args.get("addr") or "").strip()
     if not re.match(r"^(0x)?[0-9a-fA-F]+$", vaddr_str):
         return {"error": "vaddr must be hex (e.g. 0x2004)"}
     vaddr = int(vaddr_str, 16)
-    length = min(max(int(args.get("length", 64)), 1), 4096)
+    length = min(max(int(args.get("length", args.get("size", 64))), 1), 4096)
 
     data = b""
     source = "elf-vaddr"
@@ -196,15 +199,21 @@ def tool_re_read_bytes(args: dict) -> dict:
 
         with p.open("rb") as f:
             elf = ELFFile(f)
-            for seg in elf.iter_segments():
-                if seg["p_type"] != "PT_LOAD":
-                    continue
-                start = seg["p_vaddr"]
-                end = start + seg["p_filesz"]
-                if start <= vaddr < end:
-                    off = seg["p_offset"] + (vaddr - start)
-                    f.seek(off)
-                    data = f.read(min(length, end - vaddr))
+            segs = [s for s in elf.iter_segments() if s["p_type"] == "PT_LOAD"]
+            # Try exact vaddr, and if PIE angr-rebased (0x400000), try subtracting 0x400000.
+            candidates = [vaddr]
+            if vaddr >= 0x400000 and elf.header["e_type"] == "ET_DYN":
+                candidates.append(vaddr - 0x400000)
+            for cand in candidates:
+                for seg in segs:
+                    start = seg["p_vaddr"]
+                    end = start + seg["p_filesz"]
+                    if start <= cand < end:
+                        off = seg["p_offset"] + (cand - start)
+                        f.seek(off)
+                        data = f.read(min(length, end - cand))
+                        break
+                if data:
                     break
     except Exception:
         pass
@@ -230,7 +239,8 @@ def tool_re_read_bytes(args: dict) -> dict:
 
 
 def tool_re_strings_and_sections(args: dict) -> dict:
-    p = Path(args["path"])
+    raw_path = args.get("path") or args.get("file") or ""
+    p = Path(raw_path)
     if not p.is_file():
         return {"error": f"file not found: {p}"}
     filt = str(args.get("filter", "")).lower()

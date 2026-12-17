@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -131,6 +134,15 @@ func (b *BashTool) Execute(ctx context.Context, argsJSON string) (string, error)
 	} else {
 		raw += "\n[exit_code: 0]"
 	}
+	if IsResourceExhaustion(raw) {
+		noteResourceExhaustion(b.challengeID)
+		raw += "\n[PLATFORM_WARNING: container process/thread limit exhausted (fork/EAGAIN); this is NOT a target failure — avoid spawning subprocesses or threads, reuse a single process]"
+	}
+	if b.scope != nil && b.challengeID != "" {
+		for _, m := range reObservedURLHost.FindAllStringSubmatch(raw, 32) {
+			b.scope.AddObservedHost(b.challengeID, m[1])
+		}
+	}
 	if b.filter == nil {
 		return raw, nil
 	}
@@ -142,6 +154,22 @@ func (b *BashTool) Execute(ctx context.Context, argsJSON string) (string, error)
 		b.onFlags(res.DetectedFlags, res.ArtifactID, in.Command)
 	}
 	return res.WrappedForLLM, nil
+}
+
+var (
+	reObservedURLHost  = regexp.MustCompile(`(?i)\bhttps?://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)`)
+	lastExhaustionWarn atomic.Int64
+)
+
+func noteResourceExhaustion(challengeID string) {
+	now := time.Now().Unix()
+	prev := lastExhaustionWarn.Load()
+	if now-prev < 30 {
+		return
+	}
+	if lastExhaustionWarn.CompareAndSwap(prev, now) {
+		log.Printf("[runtime] resource exhaustion (fork/EAGAIN) while running bash for chal=%s; check PID 1 zombie reaping (--init) and bee_limits.processes", challengeID)
+	}
 }
 
 // bashTimeout clamps a requested timeout: the default when none is given, and
@@ -161,7 +189,7 @@ func bashTimeout(sec int) time.Duration {
 // locale settings, the home directory, and the egress proxies. Nothing else.
 func ScopedEnv(home, proxyURL, socksURL string) []string {
 	var env []string
-	for _, k := range []string{"PATH", "LANG", "LC_ALL", "TERM", "TZ", "PLAYWRIGHT_BROWSERS_PATH"} {
+	for _, k := range []string{"PATH", "LANG", "LC_ALL", "TERM", "TZ", "PLAYWRIGHT_BROWSERS_PATH", "QEMU_LD_PREFIX"} {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)
 		}

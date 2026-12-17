@@ -27,6 +27,10 @@ type StageDecision struct {
 	// what each is sent at. Nil for scout, blitz and park, which are one bee
 	// or none.
 	Plan *PlanWithRoles
+	// Remaining is how much active budget remains before this challenge is
+	// parked (>0 when bounded). The spawner uses it to clamp new bees'
+	// RunBudget so they finish with a full conclude phase before park.
+	Remaining time.Duration
 }
 
 // ScoutWindow is the opening stretch of every challenge. It is measured in
