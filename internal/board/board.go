@@ -68,6 +68,10 @@ func Open(dbPath string) (*Board, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if err := migrateSchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
 	// The ledger holds every accepted flag. Only the engine user needs to read it.
 	_ = os.Chmod(dbPath, 0o600)
 	return &Board{
@@ -144,7 +148,8 @@ func (b *Board) UpsertChallenge(ctx context.Context, c Challenge) error {
 
 const challengeSelect = `
 	SELECT id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status,
-	       base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, active_elapsed_sec, budget_bonus_sec, flag_submitted, board_version
+	       base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, active_elapsed_sec, budget_bonus_sec,
+	       container_starts, reset_count, park_count, flag_submitted, board_version
 	FROM challenges`
 
 func scanChallenge(scan func(dest ...any) error) (Challenge, error) {
@@ -152,7 +157,8 @@ func scanChallenge(scan func(dest ...any) error) (Challenge, error) {
 	var epJSON, cidrJSON string
 	var hintUnlocked int
 	err := scan(&c.ID, &c.Title, &c.Description, &epJSON, &cidrJSON, &c.Track, &c.Difficulty, &c.Status,
-		&c.BasePoints, &c.HintCost, &hintUnlocked, &c.FirstStartedAt, &c.ElapsedSec, &c.ActiveElapsedSec, &c.BudgetBonusSec, &c.FlagSubmitted, &c.BoardVersion)
+		&c.BasePoints, &c.HintCost, &hintUnlocked, &c.FirstStartedAt, &c.ElapsedSec, &c.ActiveElapsedSec, &c.BudgetBonusSec,
+		&c.ContainerStarts, &c.ResetCount, &c.ParkCount, &c.FlagSubmitted, &c.BoardVersion)
 	if err != nil {
 		return Challenge{}, err
 	}

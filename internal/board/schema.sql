@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS challenges (
     elapsed_sec INTEGER NOT NULL DEFAULT 0,
     active_elapsed_sec INTEGER NOT NULL DEFAULT 0,
     budget_bonus_sec INTEGER NOT NULL DEFAULT 0,
+    container_starts INTEGER NOT NULL DEFAULT 0,
+    reset_count INTEGER NOT NULL DEFAULT 0,
+    park_count INTEGER NOT NULL DEFAULT 0,
     flag_submitted TEXT NOT NULL DEFAULT '',
     board_version INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL

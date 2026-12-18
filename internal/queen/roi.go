@@ -31,6 +31,9 @@ type StageDecision struct {
 	// parked (>0 when bounded). The spawner uses it to clamp new bees'
 	// RunBudget so they finish with a full conclude phase before park.
 	Remaining time.Duration
+	// MaxOperators overrides the static per-challenge cap when dynamic pool
+	// sizing is active (>0).
+	MaxOperators int
 }
 
 // ScoutWindow is the opening stretch of every challenge. It is measured in

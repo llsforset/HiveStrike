@@ -50,6 +50,12 @@ type Coordinator struct {
 	// logger.
 	Logf func(format string, args ...any)
 	// MaxResets is how many times the target of one challenge may be closed
+	// so that it is started again from scratch. Zero means never.
+	MaxResets int
+
+	// Optional lifecycle persistence hooks (invoked outside Coordinator lock).
+	OnStart func(challengeID string)
+	OnReset func(challengeID string)
 	// and started again after the bees left it worse than they found it. Zero
 	// means never (see Reset).
 	MaxResets int
@@ -362,6 +368,7 @@ func (c *Coordinator) afterStart(ctx context.Context, id string, addrs []string,
 	case err == nil:
 		delete(c.nextTry, id)
 		delete(c.lastErr, id)
+		wasStarted := c.started[id]
 		c.started[id] = true
 		delete(c.want, id)
 		c.setHosts(id, addrs)
@@ -372,6 +379,10 @@ func (c *Coordinator) afterStart(ctx context.Context, id string, addrs []string,
 			c.nextTry[id] = time.Now().Add(c.wait())
 		}
 		c.logf("[range] started %s at %s", id, strings.Join(addrs, " "))
+		if !wasStarted && c.OnStart != nil {
+			onStart := c.OnStart
+			go onStart(id)
+		}
 		return addrs, nil
 	case errors.Is(err, ErrQueueFull):
 		// Nothing was started. The challenge stays in want; a later call
@@ -520,6 +531,21 @@ func (c *Coordinator) Started() (started, wanted []string) {
 	return started, wanted
 }
 
+// LoadResets seeds persisted per-challenge reset counts from the blackboard on
+// startup so restarting the engine does not grant extra resets.
+func (c *Coordinator) LoadResets(counts map[string]int) {
+	if len(counts) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, n := range counts {
+		if n > c.resets[id] {
+			c.resets[id] = n
+		}
+	}
+}
+
 // ResetsLeft is how many more times the target of a challenge may be reset.
 func (c *Coordinator) ResetsLeft(challengeID string) int {
 	c.mu.Lock()
@@ -551,8 +577,13 @@ func (c *Coordinator) Reset(ctx context.Context, id string) (bool, error) {
 	}
 	c.mu.Lock()
 	c.resets[id]++
+	n := c.resets[id]
+	onReset := c.OnReset
 	c.mu.Unlock()
-	c.logf("[range] reset %s: its target is closed and will be started again (%d of %d)", id, c.resets[id], c.MaxResets)
+	if onReset != nil {
+		onReset(id)
+	}
+	c.logf("[range] reset %s: its target is closed and will be started again (%d of %d)", id, n, c.MaxResets)
 	return true, nil
 }
 

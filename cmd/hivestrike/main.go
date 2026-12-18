@@ -51,6 +51,7 @@ func main() {
 	uiListen := flag.String("ui-listen", "127.0.0.1:8080", "address of the management page in -mode ui (without -ui-password-env only the port is read, and the interface is the loopback one)")
 	uiPasswordEnv := flag.String("ui-password-env", "", "name of an environment variable that holds the password of the management page. With it the page asks for the password on every request and -ui-listen is listened on as written, so the page can be opened from another machine")
 	target := flag.String("target", "", "which range to fight: tsecbench, alictf, manual or local (default: target from the YAML)")
+	challengesFlag := flag.String("challenges", "", "comma-separated challenge ID allowlist; overrides challenge_allowlist (empty = all; exits automatically when all are solved)")
 	stuck := flag.Duration("stuck", 0, "give the engine up when one tick takes this long (default: stuck_after from the YAML, 5m)")
 	flag.Parse()
 	if *mode != "ctf" && *mode != "ui" {
@@ -107,6 +108,9 @@ func main() {
 	}
 	if *duration > 0 {
 		cfg.DailyRunDuration = *duration
+	}
+	if *challengesFlag != "" {
+		cfg.ChallengeAllowlist = config.NormalizeChallengeIDs(strings.Split(*challengesFlag, ","))
 	}
 
 	// The password of the page comes from the environment and is never a

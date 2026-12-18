@@ -61,8 +61,8 @@ const (
 
 // Limits of a plan, whatever a model answers.
 const (
-	// PlanMaxBees is the most bees one plan may name.
-	PlanMaxBees = 4
+	// PlanMaxBees is the most operators one plan may name.
+	PlanMaxBees = 8
 	// PlanMinInterval is how long the queen waits before it asks for a new
 	// plan for one challenge. A plan is not rewritten on every tick.
 	PlanMinInterval = 45 * time.Second
@@ -133,6 +133,9 @@ type PlanRequest struct {
 	// advisories (e.g. product+version CVE cards) discovered in the challenge
 	// description or facts.
 	ArsenalHints string
+	// ConfirmedDead holds dead-end fingerprints verified by >=2 distinct
+	// operators; planFromAnswer drops redundant non-devils-advocate lines.
+	ConfirmedDead []string
 }
 
 // PlanWithRoles is a plan with its lines.
@@ -339,7 +342,10 @@ func planUserPrompt(req PlanRequest) string {
 	if strings.TrimSpace(req.ArsenalHints) != "" {
 		fmt.Fprintf(&sb, "\nOFFLINE ARSENAL / CVE ADVISORIES MATCHED TO OBSERVED STACK (verify version & investigate before declaring no server surface):\n%s\n", clipRunes(req.ArsenalHints, 2200))
 	}
-	fmt.Fprintf(&sb, "Stage: %s on the %s tier. At most %d bees in this plan.\n", req.Action, req.Tier, req.MaxBees)
+	fmt.Fprintf(&sb, "Stage: %s on the %s tier. At most %d operators in this plan.\n", req.Action, req.Tier, req.MaxBees)
+	if req.MaxBees >= 3 {
+		sb.WriteString(laneFormationGuide)
+	}
 	if len(req.Bees) > 0 {
 		sb.WriteString("\nBees that ran (oldest first; outcome, role, signal, mission):\n")
 		for i, r := range req.Bees {
@@ -462,6 +468,8 @@ type planAnswer struct {
 	Roles     []struct {
 		Role     string `json:"role"`
 		Count    int    `json:"count"`
+		Lane     string `json:"lane"`
+		ScopeKey string `json:"scope_key"`
 		Focus    string `json:"focus"`
 		Goal     string `json:"goal"`
 		SignalID string `json:"signal_id"`
@@ -491,14 +499,30 @@ func planFromAnswer(req PlanRequest, text string, autonomy bool) (*PlanWithRoles
 	var roles []board.PlanRole
 	named, taken := 0, map[string]bool{}
 	approached := map[string]bool{}
+	usedLanes := map[string]bool{}
 	for _, r := range answer.Roles {
-		role := strings.ToLower(strings.TrimSpace(r.Role))
-		if !rePlanRole[role] {
+		role, ok := NormalizePlanRole(r.Role)
+		if !ok {
 			continue
 		}
+		lane := NormalizeLane(r.Lane)
+		scopeKey := strings.ToLower(strings.TrimSpace(r.ScopeKey))
 		count := r.Count
 		if count < 1 {
 			count = 1
+		}
+		if lane != "" {
+			if singletonLanes[lane] || scopeKey == "" {
+				count = 1
+			}
+			laneKey := lane + "|" + scopeKey
+			if usedLanes[laneKey] {
+				continue
+			}
+			usedLanes[laneKey] = true
+		}
+		if lane != LaneDevilsAdvocate && len(req.ConfirmedDead) > 0 && overlapsConfirmedDead(r.Focus+" "+r.Goal, req.ConfirmedDead) {
+			continue
 		}
 		// A signal that is not open on this challenge is dropped from the
 		// line. The bee then takes the strongest lead that is free when it
@@ -528,7 +552,7 @@ func planFromAnswer(req PlanRequest, text string, autonomy bool) (*PlanWithRoles
 		}
 		named += count
 		roles = append(roles, board.PlanRole{
-			Role: role, Count: count, Focus: clipRunes(strings.TrimSpace(r.Focus), 600), Goal: clipRunes(strings.TrimSpace(r.Goal), 600), Signal: signal,
+			Role: role, Count: count, Lane: lane, ScopeKey: clipRunes(scopeKey, 128), Focus: clipRunes(strings.TrimSpace(r.Focus), 600), Goal: clipRunes(strings.TrimSpace(r.Goal), 600), Signal: signal,
 		})
 	}
 	if len(roles) == 0 {

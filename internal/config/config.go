@@ -203,8 +203,13 @@ type Config struct {
 	TokenInFile             bool          `yaml:"-"`
 	LLMGatewayURL           string        `yaml:"llm_gateway_url"`
 	ProxyListenAddr         string        `yaml:"proxy_listen_addr"`
-	MaxConcurrentChallenges int           `yaml:"max_concurrent_challenges"`
-	MaxBeesPerChallenge     int           `yaml:"max_bees_per_challenge"`
+	MaxConcurrentChallenges  int           `yaml:"max_concurrent_challenges"`
+	MaxBeesPerChallenge      int           `yaml:"max_bees_per_challenge"`
+	MaxTotalOperators        int           `yaml:"max_total_operators"`
+	MinOperatorsPerChallenge int           `yaml:"min_operators_per_challenge"`
+	MaxOperatorsPerChallenge int           `yaml:"max_operators_per_challenge"`
+	ChallengeAllowlist       []string      `yaml:"challenge_allowlist"`
+	ExitWhenDone             *bool         `yaml:"exit_when_done"`
 	ReasonTokenBudgetRatio  float64       `yaml:"reason_token_budget_ratio"`
 	DailyRunDuration        time.Duration `yaml:"daily_run_duration"`
 	FlagRegex               string        `yaml:"flag_regex"`
@@ -214,6 +219,66 @@ type Config struct {
 	// one run. A help request, an answer and a rebuttal are not counted.
 	MaxNotes int            `yaml:"max_notes"`
 	Models   []ModelProfile `yaml:"models"`
+}
+
+// NormalizeChallengeIDs trims, lowercases (preserving exact code if needed via
+// TrimSpace), deduplicates, and preserves order.
+func NormalizeChallengeIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// EffectiveAllowlist returns the merged, deduplicated challenge allowlist from
+// top-level challenge_allowlist (taking precedence when set) and tsecbench.only.
+func (c *Config) EffectiveAllowlist() []string {
+	if c == nil {
+		return nil
+	}
+	if len(c.ChallengeAllowlist) > 0 {
+		return NormalizeChallengeIDs(c.ChallengeAllowlist)
+	}
+	return NormalizeChallengeIDs(c.TSecBench.Only)
+}
+
+// EffectiveMaxOperatorsPerChallenge returns the per-challenge hard cap.
+func (c *Config) EffectiveMaxOperatorsPerChallenge() int {
+	if c == nil {
+		return 3
+	}
+	if c.MaxOperatorsPerChallenge > 0 {
+		return c.MaxOperatorsPerChallenge
+	}
+	if c.MaxBeesPerChallenge > 0 {
+		return c.MaxBeesPerChallenge
+	}
+	return 3
+}
+
+// ShouldExitWhenDone reports whether the engine should stop once every active
+// challenge (or every allowlisted challenge) is solved.
+func (c *Config) ShouldExitWhenDone(cliUntilSolved bool) bool {
+	if cliUntilSolved {
+		return true
+	}
+	if c != nil && c.ExitWhenDone != nil {
+		return *c.ExitWhenDone
+	}
+	return c != nil && len(c.EffectiveAllowlist()) > 0
 }
 
 // Load reads the YAML at yamlPath, or only the defaults when it is empty, and

@@ -473,11 +473,13 @@ type Plan struct {
 // PlanRole is one line of a plan: this many bees of this role, with this focus,
 // sent at this signal.
 type PlanRole struct {
-	Role   string `json:"role"`
-	Count  int    `json:"count"`
-	Focus  string `json:"focus"`
-	Goal   string `json:"goal"`
-	Signal string `json:"signal_id"`
+	Role     string `json:"role"`
+	Count    int    `json:"count"`
+	Lane     string `json:"lane,omitempty"`
+	ScopeKey string `json:"scope_key,omitempty"`
+	Focus    string `json:"focus"`
+	Goal     string `json:"goal"`
+	Signal   string `json:"signal_id"`
 }
 
 // SavePlan writes a plan and its lines. A plan is never updated: the next
@@ -504,8 +506,8 @@ func (b *Board) SavePlan(ctx context.Context, p Plan, roles []PlanRole) error {
 				r.Signal = ""
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO plan_roles (plan_id, idx, role, count, focus, goal, signal_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			p.ID, i, r.Role, r.Count, clipRunes(r.Focus, 600), clipRunes(r.Goal, 600), r.Signal); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO plan_roles (plan_id, idx, role, count, lane, scope_key, focus, goal, signal_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			p.ID, i, r.Role, r.Count, clipRunes(r.Lane, 64), clipRunes(r.ScopeKey, 128), clipRunes(r.Focus, 600), clipRunes(r.Goal, 600), r.Signal); err != nil {
 			return err
 		}
 	}
@@ -535,7 +537,7 @@ func (b *Board) LatestPlan(ctx context.Context, challengeID string) (*Plan, []Pl
 		return nil, nil, err
 	}
 	p.Division = splitLines(division)
-	rows, err := b.db.QueryContext(ctx, `SELECT role, count, focus, goal, signal_id FROM plan_roles WHERE plan_id = ? ORDER BY idx ASC`, p.ID)
+	rows, err := b.db.QueryContext(ctx, `SELECT role, count, lane, scope_key, focus, goal, signal_id FROM plan_roles WHERE plan_id = ? ORDER BY idx ASC`, p.ID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -543,7 +545,7 @@ func (b *Board) LatestPlan(ctx context.Context, challengeID string) (*Plan, []Pl
 	var roles []PlanRole
 	for rows.Next() {
 		var r PlanRole
-		if err := rows.Scan(&r.Role, &r.Count, &r.Focus, &r.Goal, &r.Signal); err != nil {
+		if err := rows.Scan(&r.Role, &r.Count, &r.Lane, &r.ScopeKey, &r.Focus, &r.Goal, &r.Signal); err != nil {
 			return nil, nil, err
 		}
 		roles = append(roles, r)

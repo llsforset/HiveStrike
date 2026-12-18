@@ -82,6 +82,9 @@ type Challenge struct {
 	BoardVersion     int64
 	ActiveElapsedSec int64
 	BudgetBonusSec   int64
+	ContainerStarts  int
+	ResetCount       int
+	ParkCount        int
 }
 
 type Artifact struct {

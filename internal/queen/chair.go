@@ -6,6 +6,7 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/llsforset/HiveStrike/internal/board"
 )
@@ -61,9 +62,20 @@ func (q *Queen) chairTheRoom(ctx context.Context, c board.Challenge) chaired {
 	if err != nil {
 		log.Printf("[queen] the requests for help in the room of %s could not be read: %v", c.ID, err)
 	}
+	runningPeers := 0
+	if q.spawner != nil {
+		runningPeers = q.spawner.RunningBees(c.ID)
+	}
+	grace := q.peerGrace
+	nowUnix := time.Now().Unix()
 	for i, ask := range requests {
 		if i >= maxChaired {
 			break
+		}
+		// Give fellow active operators a grace window (default 60s when >=2
+		// operators are active) to answer before Commander steps in.
+		if runningPeers >= 2 && grace > 0 && ask.CreatedAt > 0 && nowUnix-ask.CreatedAt < int64(grace.Seconds()) {
+			continue
 		}
 		if q.answerRequest(ctx, c.ID, ask) {
 			found.Answers++

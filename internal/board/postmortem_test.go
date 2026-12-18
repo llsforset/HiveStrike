@@ -92,9 +92,10 @@ func TestMarkAllReadForSeedsChatCursor(t *testing.T) {
 		t.Fatalf("MarkAllReadFor: %v", err)
 	}
 	unread, err := b.UnreadFor(ctx, "new_bee", "c1")
-	if err != nil || len(unread) != 0 {
-		t.Fatalf("expected 0 unread after seeding, got %d err=%v", len(unread), err)
+	if err != nil || len(unread) != 1 || unread[0].Channel != GlobalChannel {
+		t.Fatalf("expected 1 recent global message unread after seeding (challenge room cleared), got %d (%+v) err=%v", len(unread), unread, err)
 	}
+	_ = b.MarkBeeRead(ctx, "new_bee", unread[0].ID)
 	_, _, _ = b.PostMessage(ctx, ChatMessage{Channel: "c1", AuthorBee: "peer", Kind: MsgNote, Body: "fresh msg"})
 	unread, err = b.UnreadFor(ctx, "new_bee", "c1")
 	if err != nil || len(unread) != 1 || unread[0].Body != "fresh msg" {

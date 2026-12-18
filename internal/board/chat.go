@@ -59,6 +59,10 @@ type ChatMessage struct {
 // Ref is the name of a message inside its channel: "<channel>#<seq>".
 func (m ChatMessage) Ref() string { return m.Channel + "#" + strconv.FormatInt(m.Seq, 10) }
 
+// ErrInvalidReplyTarget is returned when reply_to does not match any message
+// in the same channel (by msg_... id, channel#seq ref, or #seq shorthand).
+var ErrInvalidReplyTarget = errors.New("reply_to does not match any message in this channel")
+
 // Errors a sender can be told.
 var (
 	ErrDuplicateMessage = errors.New("the same message was already posted in this room")
@@ -155,18 +159,32 @@ func (b *Board) PostMessage(ctx context.Context, m ChatMessage) (posted ChatMess
 	}
 	m.Seq = seq + 1
 	m.Body = clipRunes(body, 4000)
-	// A reply is joined to what it answers when that is a message of this
-	// channel, and to nothing otherwise. In the global channel every reply is
-	// kept as what it says and joined to nothing: the channel is not a
-	// challenge, so its rows would name no challenge.
+	// Resolve reply_to: accept msg_... id, "<channel>#<seq>" ref, or "#<seq>"
+	// shorthand (also plain integer seq). Return an explicit error if the caller
+	// passed a non-empty reply_to that cannot be resolved, instead of silently
+	// clearing it into an orphaned reply.
 	if m.ReplyTo != "" {
-		var n int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chat_messages WHERE id = ? AND channel = ?`, m.ReplyTo, m.Channel).Scan(&n); err != nil {
+		raw := m.ReplyTo
+		var resolved string
+		err := tx.QueryRowContext(ctx, `SELECT id FROM chat_messages WHERE id = ? AND channel = ?`, raw, m.Channel).Scan(&resolved)
+		if errors.Is(err, sql.ErrNoRows) {
+			seqStr := ""
+			if strings.HasPrefix(raw, m.Channel+"#") {
+				seqStr = strings.TrimPrefix(raw, m.Channel+"#")
+			} else if strings.HasPrefix(raw, "#") {
+				seqStr = strings.TrimPrefix(raw, "#")
+			}
+			if seqNum, perr := strconv.ParseInt(seqStr, 10, 64); perr == nil && seqNum > 0 {
+				err = tx.QueryRowContext(ctx, `SELECT id FROM chat_messages WHERE channel = ? AND seq = ?`, m.Channel, seqNum).Scan(&resolved)
+			}
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return m, nil, err
 		}
-		if n == 0 {
-			m.ReplyTo = ""
+		if resolved == "" {
+			return m, nil, fmt.Errorf("%w: %q", ErrInvalidReplyTarget, raw)
 		}
+		m.ReplyTo = resolved
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO chat_messages (channel, seq, id, author_bee, author_role, kind, body, reply_to, based_on_json, artifact_id, relay_of, dedup_key, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -265,13 +283,20 @@ func (b *Board) MarkBeeRead(ctx context.Context, beeID, messageID string) error 
 	return err
 }
 
-// MarkAllReadFor seeds a newly spawned bee's read cursor to cover every
-// existing message in its challenge room and the global room. The bee already
-// received the recent room tail inside RenderCompactBoard; without seeding, its
-// very first inbox poll dumps the entire historical room into Turn 1.
+// MarkAllReadFor seeds a newly spawned operator's read cursor to cover every
+// existing message in its challenge room (already summarized in RenderCompactBoard)
+// and older global broadcasts, while leaving the latest 10 HQ Broadcast (global)
+// messages unread so newly launched operators still see recent cross-challenge tips.
 func (b *Board) MarkAllReadFor(ctx context.Context, beeID, challengeID string) error {
+	if _, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (bee_id, message_id)
+		SELECT ?, id FROM chat_messages WHERE channel = ?`, beeID, challengeID); err != nil {
+		return err
+	}
 	_, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (bee_id, message_id)
-		SELECT ?, id FROM chat_messages WHERE channel IN (?, ?)`, beeID, challengeID, GlobalChannel)
+		SELECT ?, id FROM chat_messages
+		WHERE channel = ?
+		  AND id NOT IN (SELECT id FROM chat_messages WHERE channel = ? ORDER BY seq DESC LIMIT 10)`,
+		beeID, GlobalChannel, GlobalChannel)
 	return err
 }
 

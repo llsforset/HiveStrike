@@ -103,6 +103,8 @@ CREATE TABLE IF NOT EXISTS plan_roles (
     idx INTEGER NOT NULL,
     role TEXT NOT NULL,
     count INTEGER NOT NULL,
+    lane TEXT NOT NULL DEFAULT '',
+    scope_key TEXT NOT NULL DEFAULT '',
     focus TEXT NOT NULL DEFAULT '',
     goal TEXT NOT NULL DEFAULT '',
     signal_id TEXT NOT NULL DEFAULT '',
