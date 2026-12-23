@@ -465,7 +465,10 @@ class BrowserSession:
         scan_scripts = bool(args.get("scan_scripts", True))
         use_cache = bool(args.get("use_cache", True))
         timeout_ms = min(max(int(args.get("timeout_ms", 15000)), 1000), 45000)
-        cache_path = os.path.join(os.getcwd(), SURFACE_CACHE_FILE)
+        cache_dir = os.getcwd()
+        if not os.access(cache_dir, os.W_OK):
+            cache_dir = os.environ.get("HIVESTRIKE_DATA_DIR") or "/tmp"
+        cache_path = os.path.join(cache_dir, SURFACE_CACHE_FILE)
 
         if use_cache:
             hit = self._read_surface_cache(cache_path, url_or_err, scan_scripts)

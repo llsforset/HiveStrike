@@ -249,20 +249,20 @@ func readConversation(req chatRequest) conversation {
 		switch m.Role {
 		case "system":
 			c.scout = c.scout || strings.Contains(m.Content, "Scout Bee")
-			c.observer = c.observer || strings.Contains(m.Content, "Observer")
-			c.queen = c.queen || strings.Contains(m.Content, "You are the queen of a swarm")
+			c.observer = c.observer || strings.Contains(m.Content, "Observer") || strings.Contains(m.Content, "You watch one operator of the BLACKLANCE")
+			c.queen = c.queen || strings.Contains(m.Content, "You are the queen of a swarm") || strings.Contains(m.Content, "You are the Commander of BLACKLANCE")
 			// The queen holds a meeting before the first plan of a challenge and
 			// asks bees of different roles how they would go on. The question is
 			// known by its mark and by the role it names.
 			if strings.Contains(m.Content, "PROPOSAL") {
 				c.proposal = true
-				for _, role := range []string{"exploit", "neuro_sym", "psych_redteam", "pivot"} {
+				for _, role := range []string{"exploit", "neuro_sym", "psych_redteam", "pivot", "thesis_deepener", "antithesis_challenger"} {
 					if strings.Contains(m.Content, "Answer as the "+role+" of the swarm") {
 						c.proposalRole = role
 					}
 				}
 			}
-			c.directions = c.directions || strings.Contains(m.Content, "leaves the choice of lead to the bee")
+			c.directions = c.directions || strings.Contains(m.Content, "leaves the choice of lead to the bee") || strings.Contains(m.Content, "leaves the choice of lead to the operator")
 		case "user":
 			if c.prompt == "" {
 				c.prompt = m.Content

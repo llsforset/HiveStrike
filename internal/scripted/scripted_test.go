@@ -88,6 +88,32 @@ func TestSolverFollowsTheSolutionAndSubmitsThroughTheTool(t *testing.T) {
 	}
 }
 
+func TestScriptedRecognizesBlacklanceCommanderObserverAndDialecticPrompts(t *testing.T) {
+	obsResp, _ := ask(t, webTracks,
+		msg{Role: "system", Content: "You watch one operator of the BLACKLANCE tactical team solving one challenge"},
+		msg{Role: "user", Content: `{"role":"exploit"}`},
+	)
+	if !strings.Contains(obsResp.Choices[0].Message.Content, `"action":"ok"`) {
+		t.Fatalf("expected scripted observer ack, got %+v", obsResp)
+	}
+
+	planResp, _ := ask(t, webTracks,
+		msg{Role: "system", Content: "You are the Commander of BLACKLANCE ... leaves the choice of lead to the operator."},
+		msg{Role: "user", Content: "- [sig_a1b2c3][w=3.00][attack_surface] check login"},
+	)
+	if !strings.Contains(planResp.Choices[0].Message.Content, `"roles":[`) || strings.Contains(planResp.Choices[0].Message.Content, `"signal_id"`) {
+		t.Fatalf("expected autonomy direction plan from Commander prompt, got %s", planResp.Choices[0].Message.Content)
+	}
+
+	propResp, _ := ask(t, webTracks,
+		msg{Role: "system", Content: "Answer as the thesis_deepener of the swarm\nPROPOSAL"},
+		msg{Role: "user", Content: "- [sig_a1b2c3][w=3.00][attack_surface] check login"},
+	)
+	if !strings.Contains(propResp.Choices[0].Message.Content, "thesis_deepener") {
+		t.Fatalf("expected dialectic seat proposal, got %s", propResp.Choices[0].Message.Content)
+	}
+}
+
 // A solution whose steps produce nothing must end as a dead end and not loop.
 func TestSolverStopsWhenTheStepsLeadNowhere(t *testing.T) {
 	start := msg{Role: "user", Content: webPrompt}

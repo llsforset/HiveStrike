@@ -1523,7 +1523,7 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 		tools = append(tools, tool)
 	}
 	if sr.mcp != nil {
-		tools = append(tools, sr.mcp.DeferredToolsWithProxy(spec.MCPServers, filter, ch.ID, proxyURL, onFlags)...)
+		tools = append(tools, sr.mcp.DeferredToolsInDir(spec.MCPServers, filter, ch.ID, workDir, proxyURL, onFlags)...)
 	}
 	// On a range that takes no flag there is no flag to hand in, and the bee
 	// is not offered the tool for it.

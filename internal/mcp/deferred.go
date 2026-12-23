@@ -146,7 +146,7 @@ func (m *Manager) drop(key string, expected *StdioClient) {
 
 // acquire gets or lazily starts the MCP server and increments its in-flight
 // count so the idle reaper never closes an active RPC mid-call.
-func (m *Manager) acquire(challengeID, name, proxyURL string) (*StdioClient, string, func(), error) {
+func (m *Manager) acquire(challengeID, name, workDir, proxyURL string) (*StdioClient, string, func(), error) {
 	key := clientKey(challengeID, name)
 	m.mu.Lock()
 	if m.closed {
@@ -168,6 +168,12 @@ func (m *Manager) acquire(challengeID, name, proxyURL string) (*StdioClient, str
 	if !ok {
 		m.mu.Unlock()
 		return nil, key, nil, fmt.Errorf("unknown mcp server %q", name)
+	}
+	// Run per-challenge MCP servers directly inside the bee-owned challenge
+	// workspace so relative paths and caches (e.g. .web_surface.json) land in
+	// workDir rather than root-owned /app.
+	if workDir != "" && key != name {
+		spec.WorkDir = workDir
 	}
 	// Only network-capable MCP servers receive the per-challenge ScopeProxy URL.
 	if name == "browser-mcp" && proxyURL != "" {
@@ -275,6 +281,12 @@ func (m *Manager) DeferredToolsFor(allow []string, filter *rtk.Filter, challenge
 // DeferredToolsWithProxy is DeferredToolsFor with a challenge-scoped ScopeProxy
 // URL passed strictly to network-capable MCP servers (browser-mcp).
 func (m *Manager) DeferredToolsWithProxy(allow []string, filter *rtk.Filter, challengeID, proxyURL string, onFlags runtime.FlagsFunc) []runtime.Tool {
+	return m.DeferredToolsInDir(allow, filter, challengeID, "", proxyURL, onFlags)
+}
+
+// DeferredToolsInDir is DeferredToolsWithProxy with an explicit per-challenge
+// workspace directory set as the working directory of per-challenge MCP servers.
+func (m *Manager) DeferredToolsInDir(allow []string, filter *rtk.Filter, challengeID, workDir, proxyURL string, onFlags runtime.FlagsFunc) []runtime.Tool {
 	var allowSet map[string]bool
 	if len(allow) > 0 {
 		allowSet = make(map[string]bool, len(allow))
@@ -294,8 +306,8 @@ func (m *Manager) DeferredToolsWithProxy(allow []string, filter *rtk.Filter, cha
 	}
 	sort.Strings(names)
 	return []runtime.Tool{
-		&searchTool{mgr: m, serverNames: names, challengeID: challengeID, proxyURL: proxyURL},
-		&callTool{mgr: m, filter: filter, challengeID: challengeID, proxyURL: proxyURL, onFlags: onFlags, allow: allowSet},
+		&searchTool{mgr: m, serverNames: names, challengeID: challengeID, workDir: workDir, proxyURL: proxyURL},
+		&callTool{mgr: m, filter: filter, challengeID: challengeID, workDir: workDir, proxyURL: proxyURL, onFlags: onFlags, allow: allowSet},
 	}
 }
 
@@ -303,6 +315,7 @@ type searchTool struct {
 	mgr         *Manager
 	serverNames []string
 	challengeID string
+	workDir     string
 	proxyURL    string
 }
 
@@ -333,7 +346,7 @@ func (s *searchTool) Execute(ctx context.Context, argsJSON string) (string, erro
 	if ok {
 		return cached, nil
 	}
-	c, key, release, err := s.mgr.acquire(s.challengeID, in.Server, s.proxyURL)
+	c, key, release, err := s.mgr.acquire(s.challengeID, in.Server, s.workDir, s.proxyURL)
 	if err != nil {
 		return err.Error(), nil
 	}
@@ -354,6 +367,7 @@ type callTool struct {
 	mgr         *Manager
 	filter      *rtk.Filter
 	challengeID string
+	workDir     string
 	proxyURL    string
 	onFlags     runtime.FlagsFunc
 	allow       map[string]bool
@@ -389,7 +403,7 @@ func (t *callTool) Execute(ctx context.Context, argsJSON string) (string, error)
 	if t.allow != nil && !t.allow[in.Server] {
 		return fmt.Sprintf("mcp server %q is not assigned to this operator profile", in.Server), nil
 	}
-	c, key, release, err := t.mgr.acquire(t.challengeID, in.Server, t.proxyURL)
+	c, key, release, err := t.mgr.acquire(t.challengeID, in.Server, t.workDir, t.proxyURL)
 	if err != nil {
 		return err.Error(), nil
 	}

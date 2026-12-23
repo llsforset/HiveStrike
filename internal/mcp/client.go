@@ -26,6 +26,7 @@ type ServerSpec struct {
 	Args     []string
 	Env      []string
 	Home     string
+	WorkDir  string
 	ProxyURL string
 }
 
@@ -68,6 +69,11 @@ func StartStdio(spec ServerSpec) (*StdioClient, error) {
 	_ = os.MkdirAll(home, 0o755)
 	runtime.OwnDir(home)
 	cmd := exec.Command(argv[0], argv[1:]...)
+	if spec.WorkDir != "" {
+		_ = os.MkdirAll(spec.WorkDir, 0o755)
+		runtime.OwnDir(spec.WorkDir)
+		cmd.Dir = spec.WorkDir
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = append(scopedServerEnv(home, spec.ProxyURL), spec.Env...)
 	cmd.WaitDelay = 2 * time.Second

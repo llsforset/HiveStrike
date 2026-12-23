@@ -3,7 +3,7 @@
 GO ?= go
 IMAGE ?= hivestrike
 TAG ?= dev
-HOSTED_TAG ?= tsecbench-v7-amd64
+HOSTED_TAG ?= tsecbench-v8.5-amd64
 HOSTED_ARCHIVE ?= dist/$(IMAGE)-$(HOSTED_TAG).tar.gz
 MIRROR ?= https://mirrors.tuna.tsinghua.edu.cn/debian
 ENV_FILE ?= .env

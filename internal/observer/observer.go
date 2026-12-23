@@ -194,7 +194,7 @@ func normalizeCmd(s string) string {
 // inspects state. Reading is not looping.
 var pagingTools = map[string]struct{}{
 	"read_file": {}, "read_artifact": {}, "board_read": {}, "chat_read": {},
-	"bg_logs": {}, "search_mcp_tools": {},
+	"bg_logs": {}, "search_mcp_tools": {}, "record_finding": {},
 }
 
 const (
@@ -345,12 +345,12 @@ func (o *Observer) repeatRule(ctx context.Context, challengeID, beeID string, tr
 		if skipEvent(ev) {
 			continue
 		}
-		if ev.ToolName == "bash" && looksLikeFileWrite(ev.Arguments) {
+		if (ev.ToolName == "bash" && looksLikeFileWrite(ev.Arguments)) || (ev.ToolName == "py_repl" && strings.Contains(ev.Arguments, "=")) {
 			writeGen++
 		}
 		key := ev.ToolName + ":" + ev.Arguments
-		if ev.ToolName == "bash" {
-			key = fmt.Sprintf("bash@%d:%s", writeGen, ev.Arguments)
+		if ev.ToolName == "bash" || ev.ToolName == "py_repl" {
+			key = fmt.Sprintf("%s@%d:%s", ev.ToolName, writeGen, ev.Arguments)
 		}
 		exact[key]++
 	}
