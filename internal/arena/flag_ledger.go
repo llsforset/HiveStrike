@@ -83,8 +83,8 @@ func (l *FlagLedger) claim(ctx context.Context, challengeID, flag, artifactID st
 	err = tx.QueryRowContext(ctx, `SELECT status, updated_at FROM flag_ledger WHERE flag_value = ?`, flag).Scan(&status, &updatedAt)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		if _, err := tx.ExecContext(ctx, `INSERT INTO flag_ledger (flag_value, challenge_id, artifact_id, status, attempts, created_at, updated_at)
-			VALUES (?, ?, ?, 'submitting', 1, ?, ?)`, flag, challengeID, artifactID, now, now); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO flag_ledger (flag_value, challenge_id, artifact_id, status, attempts, created_at, updated_at, run_id)
+			VALUES (?, ?, ?, 'submitting', 1, ?, ?, ?)`, flag, challengeID, artifactID, now, now, l.board.CurrentRunID()); err != nil {
 			return false, "", err
 		}
 	case err != nil:

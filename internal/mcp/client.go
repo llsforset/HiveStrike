@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/llsforset/HiveStrike/internal/runtime"
@@ -21,10 +22,11 @@ import (
 const defaultMCPHome = "/tmp/hivestrike"
 
 type ServerSpec struct {
-	Command string
-	Args    []string
-	Env     []string
-	Home    string
+	Command  string
+	Args     []string
+	Env      []string
+	Home     string
+	ProxyURL string
 }
 
 type StdioClient struct {
@@ -33,6 +35,25 @@ type StdioClient struct {
 	reader *bufio.Reader
 	mu     sync.Mutex
 	nextID atomic.Int64
+	done   chan struct{}
+	waitMu sync.Mutex
+	err    error
+}
+
+func (c *StdioClient) Exited() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *StdioClient) killGroup() {
+	if c.cmd != nil && c.cmd.Process != nil {
+		_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
+		_ = c.cmd.Process.Kill()
+	}
 }
 
 // StartStdio launches a server the same way a bash tool is launched: through the
@@ -47,7 +68,8 @@ func StartStdio(spec ServerSpec) (*StdioClient, error) {
 	_ = os.MkdirAll(home, 0o755)
 	runtime.OwnDir(home)
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Env = append(scopedServerEnv(home), spec.Env...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = append(scopedServerEnv(home, spec.ProxyURL), spec.Env...)
 	cmd.WaitDelay = 2 * time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -60,16 +82,35 @@ func StartStdio(spec ServerSpec) (*StdioClient, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return &StdioClient{cmd: cmd, stdin: stdin, reader: bufio.NewReader(stdout)}, nil
+	cl := &StdioClient{cmd: cmd, stdin: stdin, reader: bufio.NewReader(stdout), done: make(chan struct{})}
+	go func() {
+		werr := cmd.Wait()
+		cl.waitMu.Lock()
+		cl.err = werr
+		cl.waitMu.Unlock()
+		close(cl.done)
+	}()
+	return cl, nil
 }
 
-func scopedServerEnv(home string) []string {
-	// The tools behind MCP talk to local files only; no proxy is handed over.
-	env := runtime.ScopedEnv(home, "", "")
-	return append(env, "HIVESTRIKE_DATA_DIR="+home)
+func scopedServerEnv(home, proxyURL string) []string {
+	// Most MCP servers work on local files only and receive no proxy. Only
+	// network-capable servers explicitly configured with a challenge-scoped
+	// ScopeProxy URL (such as browser-mcp) receive proxy variables.
+	env := runtime.ScopedEnv(home, proxyURL, "")
+	env = append(env, "HIVESTRIKE_DATA_DIR="+home)
+	if proxyURL != "" {
+		env = append(env, "HIVESTRIKE_BROWSER_PROXY="+proxyURL)
+	}
+	return env
 }
 
 func (c *StdioClient) RPC(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	id := c.nextID.Add(1)
@@ -103,15 +144,11 @@ func (c *StdioClient) RPC(ctx context.Context, method string, params any) (json.
 	}()
 	select {
 	case <-ctx.Done():
-		if c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
-		}
+		c.killGroup()
 		return nil, ctx.Err()
 	case r := <-done:
 		if r.err != nil {
-			if c.cmd.Process != nil {
-				_ = c.cmd.Process.Kill()
-			}
+			c.killGroup()
 			return nil, r.err
 		}
 		var resp struct {
@@ -142,8 +179,9 @@ func isReplyTo(line []byte, id int64) bool {
 
 func (c *StdioClient) Close() error {
 	_ = c.stdin.Close()
-	if c.cmd.Process != nil {
-		_ = c.cmd.Process.Kill()
-	}
-	return c.cmd.Wait()
+	c.killGroup()
+	<-c.done
+	c.waitMu.Lock()
+	defer c.waitMu.Unlock()
+	return c.err
 }

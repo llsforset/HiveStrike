@@ -31,11 +31,13 @@ type Scope struct {
 	// callbackIPs holds the engine container's own non-loopback IPv4 addresses
 	// (e.g. tun0) allowed in command-text checks for reverse shells / OOB
 	// listeners (never in the egress dial proxy).
-	callbackIPs map[string]struct{}
-	denyHosts   map[string]struct{}
-	cidrs       []*net.IPNet
-	denyCIDRs   []*net.IPNet
-	protected   []string
+	callbackIPs    map[string]struct{}
+	denyHosts      map[string]struct{}
+	denyLocalPorts map[string]struct{}
+	proxyTokens    map[string]string // token -> challengeID
+	cidrs          []*net.IPNet
+	denyCIDRs      []*net.IPNet
+	protected      []string
 	// closedDirs are the directories of the engine itself, which no bee is
 	// to read or write: openDirs are what lies inside them that a bee works
 	// with, the workspace of its challenge and the artifacts. workParent is
@@ -66,6 +68,8 @@ func NewScope(allowedHosts []string, allowedCIDRs []string) (*Scope, error) {
 		observedHosts:  make(map[string]map[string]struct{}),
 		callbackIPs:    make(map[string]struct{}),
 		denyHosts:      make(map[string]struct{}),
+		denyLocalPorts: make(map[string]struct{}),
+		proxyTokens:    make(map[string]string),
 		dnsCache:       make(map[string]dnsEntry),
 	}
 	if err := s.Add(allowedHosts, allowedCIDRs); err != nil {
@@ -92,6 +96,74 @@ func (s *Scope) DenyHosts(hosts []string) {
 			s.denyHosts[h] = struct{}{}
 		}
 	}
+}
+
+// DenyLocalPorts blocks loopback/unspecified connections to the given TCP ports
+// (such as the engine's own management console port 8765/8080) in both
+// cmd_guard and the egress HTTP/SOCKS5 proxies.
+func (s *Scope) DenyLocalPorts(ports ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.denyLocalPorts == nil {
+		s.denyLocalPorts = make(map[string]struct{})
+	}
+	for _, p := range ports {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			s.denyLocalPorts[p] = struct{}{}
+		}
+	}
+}
+
+// IsLocalPortDenied reports whether hostport targets a loopback/unspecified
+// host on a denied local port (e.g. engine console).
+func (s *Scope) IsLocalPortDenied(hostport string) bool {
+	if s == nil {
+		return false
+	}
+	h, port, err := net.SplitHostPort(strings.TrimSpace(hostport))
+	if err != nil || port == "" {
+		return false
+	}
+	nh := normalizeHost(h)
+	isLocal := nh == "localhost"
+	if !isLocal {
+		if ip := net.ParseIP(nh); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+			isLocal = true
+		}
+	}
+	if !isLocal {
+		return false
+	}
+	s.mu.RLock()
+	_, denied := s.denyLocalPorts[port]
+	s.mu.RUnlock()
+	return denied
+}
+
+// RegisterProxyToken binds an opaque per-challenge proxy credential to
+// challengeID so the shared egress proxy can enforce per-challenge host scope.
+func (s *Scope) RegisterProxyToken(token, challengeID string) {
+	if s == nil || token == "" || challengeID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.proxyTokens == nil {
+		s.proxyTokens = make(map[string]string)
+	}
+	s.proxyTokens[token] = challengeID
+	s.mu.Unlock()
+}
+
+// ChallengeForProxyToken returns the challengeID bound to token, if any.
+func (s *Scope) ChallengeForProxyToken(token string) string {
+	if s == nil || token == "" {
+		return ""
+	}
+	s.mu.RLock()
+	cid := s.proxyTokens[token]
+	s.mu.RUnlock()
+	return cid
 }
 
 // OnDeny installs the audit sink for refusals. Call it once at wiring time.
@@ -228,7 +300,17 @@ func (s *Scope) OpenToBees(dirs ...string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, dir := range dirs {
-		if dir = cleanDir(dir); dir != "" {
+		if dir = cleanDir(dir); dir == "" {
+			continue
+		}
+		dup := false
+		for _, existing := range s.openDirs {
+			if existing == dir {
+				dup = true
+				break
+			}
+		}
+		if !dup {
 			s.openDirs = append(s.openDirs, dir)
 		}
 	}
@@ -288,6 +370,10 @@ func (s *Scope) Add(hosts []string, cidrs []string) error {
 }
 
 func (s *Scope) AllowHostPort(hostport string) bool {
+	if s.IsLocalPortDenied(hostport) {
+		s.report("scope_dial", hostport, "denied local engine port")
+		return false
+	}
 	return s.AllowDial(splitHostPort(hostport), nil)
 }
 
@@ -296,6 +382,10 @@ func (s *Scope) AllowHostPort(hostport string) bool {
 // A name that is neither denied nor listed is resolved first: the decision is
 // made on the addresses, never on the spelling.
 func (s *Scope) AllowDial(host string, ips []net.IP) bool {
+	if s.IsLocalPortDenied(host) {
+		s.report("scope_dial", host, "denied local engine port")
+		return false
+	}
 	host, ips = s.prepare(host, ips)
 	allowed := s.allowDialLocked(host, ips)
 	if !allowed {
@@ -508,6 +598,8 @@ var benignLiteralHosts = map[string]struct{}{
 var (
 	_, cidr172, _ = net.ParseCIDR("172.16.0.0/12")
 	_, cidr192, _ = net.ParseCIDR("192.168.0.0/16")
+	_, cidr101, _ = net.ParseCIDR("10.1.0.0/16")
+	_, cidr102, _ = net.ParseCIDR("10.2.0.0/16")
 )
 
 // AllowsCommandLiteral reports whether a single IP/host literal may appear
@@ -536,10 +628,10 @@ func (s *Scope) AllowsCommandLiteral(challengeID, raw string) bool {
 		if _, ok := s.callbackIPs[ip.String()]; ok {
 			return true
 		}
-		// Allow Docker-internal bridge literals (172.16/12, 192.168/16) inside
-		// per-challenge commands (note: 10.0/8 range IPs stay strictly gated so
-		// bees cannot name another challenge's 10.0.x.x container).
-		if challengeID != "" && (cidr172.Contains(ip) || cidr192.Contains(ip)) {
+		// Allow Docker-internal bridge literals (172.16/12, 192.168/16, 10.1/16,
+		// 10.2/16) inside per-challenge commands (10.0/16 range IPs stay strictly
+		// gated so bees cannot name another challenge's 10.0.x.x container).
+		if challengeID != "" && (cidr172.Contains(ip) || cidr192.Contains(ip) || cidr101.Contains(ip) || cidr102.Contains(ip)) {
 			return true
 		}
 		return false
@@ -655,8 +747,8 @@ func (s *Scope) SetChallengeHosts(challengeID string, hosts []string) {
 // SetChallengeHosts was given them. Empty when the challenge holds none: its
 // target is not running, or it never had one.
 func (s *Scope) ChallengeHosts(challengeID string) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	set := s.challengeHosts[challengeID]
 	out := make([]string, 0, len(set))
 	for h := range set {

@@ -41,7 +41,7 @@ function node(id) {
 }
 const ids = ["gate", "gate-form", "gate-password", "gate-error", "poll-note", "engine-dot", "engine-chip", "engine-word",
   "crumb", "pause-btn", "toast", "theme-word", "theme-btn", "menu-btn", "sidebar", "nav-active", "nav-unsolved", "nav-help",
-  "view-overview", "view-challenges", "view-graph", "view-rooms", "view-logs", "view-settings"];
+  "view-overview", "view-challenges", "view-graph", "view-rooms", "view-telemetry", "view-logs", "view-models", "view-settings"];
 const byId = {}; for (const id of ids) byId[id] = node(id);
 global.document = {
   createElement: () => node(""), createElementNS: () => node("svg"), createTextNode: () => node("#text"),
@@ -65,7 +65,7 @@ global.fetch = async (path, opts) => {
   calls.push({ path, auth: (opts.headers || {}).Authorization || "" });
   return { ok: status === 200, status, json: async () => bodies[path] || {} };
 };
-for (const f of ["pages.js", "graph.js", "detail.js", "range.js", "gate.js", "app.js"]) {
+for (const f of ["pages.js", "graph.js", "detail.js", "range.js", "telemetry.js", "models.js", "gate.js", "app.js"]) {
   new Function(fs.readFileSync(f, "utf8") + "\n//# sourceURL=" + f)();
 }
 const settle = () => new Promise((r) => setImmediate(r));

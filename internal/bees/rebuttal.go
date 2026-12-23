@@ -51,10 +51,11 @@ func (sr *SwarmRunner) postRebuttal(ctx context.Context, challengeID, beeID, rol
 	if to == "" || body == "" {
 		return
 	}
-	// The message disputed must be one of this challenge's room: a message of
-	// another challenge, or of the global room, is not answered here.
-	disputed, err := sr.board.Message(ctx, to)
-	if err != nil || disputed.Channel != challengeID {
+	// The message disputed must be one of this challenge's room: resolve by
+	// msg_... id, "<channel>#<seq>", "#<seq>", or bare seq.
+	disputed, err := sr.board.ResolveMessage(ctx, challengeID, to)
+	if err != nil || disputed == nil || disputed.Channel != challengeID {
+		sr.logf("[chat] %s rebuttal dropped: target %q not found in %s (%v)", beeID, to, challengeID, err)
 		return
 	}
 	if len([]rune(body)) > 1000 {
@@ -65,7 +66,7 @@ func (sr *SwarmRunner) postRebuttal(ctx context.Context, challengeID, beeID, rol
 		return
 	}
 	msg, _, err := sr.board.PostMessage(ctx, board.ChatMessage{
-		Channel: challengeID, AuthorBee: beeID, AuthorRole: role, Kind: board.MsgReply, Body: body, ReplyTo: to,
+		Channel: challengeID, AuthorBee: beeID, AuthorRole: role, Kind: board.MsgReply, Body: body, ReplyTo: disputed.ID,
 	})
 	if err != nil {
 		sr.logf("[chat] the rebuttal of %s to %s was not posted: %v", beeID, to, err)

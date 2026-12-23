@@ -158,9 +158,21 @@ func TestAClosedDirectoryEndsAtItsOwnName(t *testing.T) {
 		"curl -s 'http://10.0.1.5/download.php?id=../../../../var/www/data/config.php'",
 		// A directory whose name begins with the closed one.
 		"ls /database/",
+		// JSON/Python tokens with ':' or ',' followed by '..' are remote payloads, not engine paths.
+		`curl -s -X POST http://10.0.1.5/api -d '{"path":"../config","ref":"a:.."}'`,
+		`python3 -c 'print(["x:..","y,../z"])'`,
 	} {
 		if err := CheckCommand(cmd, scope); err != nil {
 			t.Fatalf("a path that is not the engine's was refused: %s: %v", cmd, err)
+		}
+	}
+	// Absolute engine paths after ':' or ',' stay blocked.
+	for _, cmd := range []string{
+		"echo a:/data/hivestrike.db",
+		"echo a,/data/engine.log",
+	} {
+		if err := CheckCommand(cmd, scope); err == nil {
+			t.Fatalf("expected absolute engine path after delimiter blocked: %s", cmd)
 		}
 	}
 }

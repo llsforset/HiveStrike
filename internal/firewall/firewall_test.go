@@ -270,6 +270,12 @@ func TestTargetSpecParsing(t *testing.T) {
 	if _, _, ok := parseTargetSpec("10.0.1"); ok {
 		t.Fatalf("three octets are not a target")
 	}
+	if _, _, ok := parseTargetSpec("0,1,...,11"); ok {
+		t.Fatalf("numeric ellipsis is not a target")
+	}
+	if _, _, ok := parseTargetSpec("10..0.1"); ok {
+		t.Fatalf("empty octet is not a target")
+	}
 }
 
 func TestDeniedNameWinsOverAllowlist(t *testing.T) {
@@ -317,6 +323,67 @@ func TestEnvironmentRuleFollowsPrivilegeSeparation(t *testing.T) {
 	for _, cmd := range []string{"cat /app/config.yaml", "strings /data/hivestrike.db", "unset HTTPS_PROXY", "curl --noproxy '*' http://10.0.1.5/"} {
 		if err := CheckCommand(cmd, nil); err == nil {
 			t.Fatalf("%q must stay refused with privilege separation on", cmd)
+		}
+	}
+}
+
+func TestCommandGuardScanConcurrency(t *testing.T) {
+	scope, err := NewScope([]string{"10.0.1.5"}, []string{"10.0.1.5/32"})
+	if err != nil {
+		t.Fatalf("NewScope: %v", err)
+	}
+	blocked := []string{
+		"ffuf -u http://10.0.1.5/FUZZ -w /usr/share/wordlists/big.txt -t 200",
+		"timeout --signal=KILL 120 ffuf -u http://10.0.1.5/FUZZ -w w.txt -t=100",
+		"gobuster dir -u http://10.0.1.5/ -w w.txt --threads 80",
+		"feroxbuster -u http://10.0.1.5/ -t 60",
+		"nuclei -u http://10.0.1.5/ -c 50",
+		"ffuf -u http://10.0.1.5/FUZZ -w w.txt -t 20 -rate 500",
+		"hydra -l admin -P p.txt -T 64 10.0.1.5 http-post-form",
+	}
+	for _, cmd := range blocked {
+		if err := CheckCommand(cmd, scope); err == nil {
+			t.Fatalf("expected high-concurrency scan blocked: %q", cmd)
+		}
+	}
+	allowed := []string{
+		"ffuf -u http://10.0.1.5/FUZZ -w w.txt -t 40",
+		"ffuf -u http://10.0.1.5/FUZZ -w w.txt -t 25 -rate 150",
+		"gobuster dir -u http://10.0.1.5/ -w w.txt -t 30",
+		"python3 -c 'print(1)' -t 200",
+		"ffuf -u http://10.0.1.5/FUZZ -w w.txt -t 20 | sort -t 200",
+	}
+	for _, cmd := range allowed {
+		if err := CheckCommand(cmd, scope); err != nil {
+			t.Fatalf("expected safe command allowed (%q), got: %v", cmd, err)
+		}
+	}
+}
+
+func TestCommandGuardAllowsSSRFQueryParamsOnInScopeHTTPURL(t *testing.T) {
+	scope, err := NewScope([]string{"10.0.1.5"}, []string{"10.0.1.5/32"})
+	if err != nil {
+		t.Fatalf("NewScope: %v", err)
+	}
+	allowed := []string{
+		`curl -s "http://10.0.1.5:3000/_next/image?url=http://169.254.169.254/latest/meta-data/&w=64&q=75"`,
+		`curl -s 'http://10.0.1.5:3000/proxy?target=http://internal.corp:8080/admin&x=1'`,
+		`curl -s http://10.0.1.5:3000/fetch?u=http://169.254.169.254/`,
+	}
+	for _, cmd := range allowed {
+		if err := CheckCommand(cmd, scope); err != nil {
+			t.Fatalf("expected SSRF query parameter to in-scope target allowed (%q), got: %v", cmd, err)
+		}
+	}
+	blocked := []string{
+		`curl -s "http://169.254.169.254/latest/meta-data/?url=http://10.0.1.5/"`,
+		`curl -s "http://10.0.1.5:3000/?x=$(curl http://169.254.169.254/)"`,
+		`curl -s http://10.0.1.5:3000/?x=1&curl http://169.254.169.254/`,
+		`curl -s "http://internal.corp:8080/?ok=1"`,
+	}
+	for _, cmd := range blocked {
+		if err := CheckCommand(cmd, scope); err == nil {
+			t.Fatalf("expected direct out-of-scope destination blocked: %q", cmd)
 		}
 	}
 }

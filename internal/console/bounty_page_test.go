@@ -74,10 +74,10 @@ try { window.makeDetailPages(kitFor(state)).challenge(root); } catch (e) { conso
 const page = textsOf(root).join("\n");
 const roleWord = ROLE.neuro_sym;
 if (page.indexOf("悬赏 · 需要" + roleWord) < 0) { console.log("a bounty does not say what role it takes:\n" + page); process.exit(1); }
-if (page.indexOf("悬赏 · 没有写需要哪种蜂") < 0) { console.log("a bounty that names no role of the swarm says so:\n" + page); process.exit(1); }
+if (page.indexOf("悬赏 · 没有写需要哪种干员") < 0) { console.log("a bounty that names no role of the swarm says so:\n" + page); process.exit(1); }
 // A plain lead says it is free and takes no role, even when its payload holds a role's name: the page reads takes, not what a bee wrote.
 const plainAt = page.indexOf("sqli in the login form");
-if (plainAt < 0 || page.slice(plainAt, plainAt + 80).indexOf("空闲") < 0 || page.indexOf("悬赏 · 需要利用蜂") >= 0) { console.log("a plain lead is not drawn as a bounty:\n" + page); process.exit(1); }
+if (plainAt < 0 || page.slice(plainAt, plainAt + 80).indexOf("空闲") < 0 || page.indexOf("悬赏 · 需要尖兵") >= 0) { console.log("a plain lead is not drawn as a bounty:\n" + page); process.exit(1); }
 if (page.indexOf("无人认领") < 0) { console.log("a bounty that nobody works on says so:\n" + page); process.exit(1); }
 
 // 2. The graph: the card of a bounty names it and the role, and so does the

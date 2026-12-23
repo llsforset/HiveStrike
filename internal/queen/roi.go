@@ -113,7 +113,7 @@ func DecideStageOn(ch board.Challenge, elapsed time.Duration, easyQueueEmpty boo
 		return StageDecision{Action: ActionScout, Tier: "fast", Note: "0-3m scout classify & sibling check"}
 	}
 	if elapsed < BlitzUntil(budget) && (ch.Difficulty == board.DiffEasy || ch.Difficulty == board.DiffMedium) {
-		return StageDecision{Action: ActionBlitz, Tier: "fast", Note: "until a third of the budget: Cairn bootstrap fast-path"}
+		return StageDecision{Action: ActionBlitz, Tier: "code", Note: "until a third of the budget: Cairn bootstrap fast-path"}
 	}
 	if elapsed < CodeUntil(budget) {
 		return StageDecision{Action: ActionSwarm, Tier: "code", Note: "until three fifths of the budget: stigmergy swarm fresh-eyes"}

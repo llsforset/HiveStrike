@@ -134,10 +134,10 @@ func TestThePageActsOnTheEngine(t *testing.T) {
 // An operation the engine refuses comes back with its own words and status;
 // one that fails for a reason of the engine does not hand its error to a page.
 func TestARefusedOperationSaysWhy(t *testing.T) {
-	op := &fakeOperator{err: Refused("蜂后已经暂停了")}
+	op := &fakeOperator{err: Refused("指挥官已经暂停了")}
 	base := startControlled(t, op)
 	resp, body := post(t, base+"/api/control/hold", "application/json", "{}")
-	if resp.StatusCode != http.StatusConflict || !strings.Contains(body, "蜂后已经暂停了") {
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(body, "指挥官已经暂停了") {
 		t.Fatalf("a refusal: status=%d %s", resp.StatusCode, body)
 	}
 	op.err = errors.New("sql: database is closed")

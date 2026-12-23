@@ -46,6 +46,18 @@ type Console struct {
 	// ranges is the engine's view of the range it fights on. Nil means the
 	// page is told there is none.
 	ranges RangeReader
+	// historyDir optionally holds read-only archived SQLite snapshots (*.db).
+	historyDir string
+	// models provides hot-reloadable model profile management when wired.
+	models ModelStore
+	// translator provides cached LLM-backed EN/ZH chat translation when wired.
+	translator Translator
+	// dedupHits reports live semantic bash-dedup cache hits when wired.
+	dedupHits func() int64
+
+	xlateMu       sync.Mutex
+	xlateInflight map[string]*xlateFlight
+	xlateSem      chan struct{}
 
 	logMu  sync.Mutex
 	log    []LogLine
@@ -85,8 +97,27 @@ type EngineState interface {
 // New builds a console over a blackboard. The board is read; nothing is
 // written through it. state may be nil, for a console over a board alone.
 func New(b *board.Board, state EngineState) *Console {
-	return &Console{board: b, state: state, since: time.Now(), logMax: 400}
+	return &Console{
+		board:         b,
+		state:         state,
+		since:         time.Now(),
+		logMax:        400,
+		xlateInflight: make(map[string]*xlateFlight),
+		xlateSem:      make(chan struct{}, maxTranslateConcurrency),
+	}
 }
+
+// SetHistoryDir enables discovery of read-only archived SQLite blackboards (*.db).
+func (c *Console) SetHistoryDir(dir string) { c.historyDir = dir }
+
+// SetModelStore attaches the live model configuration & hot-reload handler.
+func (c *Console) SetModelStore(s ModelStore) { c.models = s }
+
+// SetTranslator attaches the fast-tier batch translator for EN/ZH room toggle.
+func (c *Console) SetTranslator(t Translator) { c.translator = t }
+
+// SetDedupHits attaches a callback returning live semantic probe dedup hits.
+func (c *Console) SetDedupHits(fn func() int64) { c.dedupHits = fn }
 
 // Logf is a log function the engine can write its lines with, so the page can
 // show the last of them.
@@ -124,9 +155,18 @@ func (c *Console) reads() []readRoute {
 		{"GET /api/range", c.apiRange},
 		{"GET /api/challenges", c.apiChallenges},
 		{"GET /api/challenges/{id}", c.apiChallenge},
+		{"GET /api/challenges/{id}/graph", c.apiChallengeGraph},
+		{"GET /api/bees/{id}/calls", c.apiBeeCalls},
 		{"GET /api/graph", c.apiGraph},
 		{"GET /api/rooms", c.apiRooms},
 		{"GET /api/rooms/{channel}", c.apiRoom},
+		{"GET /api/runs", c.apiRuns},
+		{"GET /api/runs/{id}/telemetry", c.apiRunTelemetry},
+		{"GET /api/runs/{id}/rooms", c.apiRunRooms},
+		{"GET /api/runs/{id}/rooms/{channel}", c.apiRunRoom},
+		{"GET /api/telemetry", c.apiTelemetry},
+		{"GET /api/allowlist", c.apiAllowlist},
+		{"GET /api/models", c.apiModels},
 		{"GET /api/help", c.apiHelp},
 		{"GET /api/logs", c.apiLogs},
 	}
@@ -147,7 +187,7 @@ func (c *Console) Handler() http.Handler {
 	files.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFileFS(w, r, web, "web/index.html")
 	})
-	for _, name := range []string{"app.js", "pages.js", "graph.js", "detail.js", "range.js", "gate.js"} {
+	for _, name := range []string{"app.js", "pages.js", "graph.js", "detail.js", "range.js", "telemetry.js", "models.js", "gate.js"} {
 		files.HandleFunc("GET /"+name, func(w http.ResponseWriter, r *http.Request) {
 			http.ServeFileFS(w, r, web, "web/"+name)
 		})
@@ -160,9 +200,15 @@ func (c *Console) Handler() http.Handler {
 	for _, r := range c.reads() {
 		mux.HandleFunc(r.Pattern, r.Answer)
 	}
-	// The ways the page acts on the engine. Each is a POST with JSON, so another
-	// page cannot set them off by a link or an image.
+	// The ways the page acts on the engine. Each is a JSON request checked by
+	// fromTheConsole and (when configured) the console password.
 	mux.HandleFunc("POST /api/control/{action}", c.apiControl)
+	mux.HandleFunc("POST /api/rooms/translate", c.apiTranslate)
+	mux.HandleFunc("PUT /api/models", c.apiModelsPut)
+	mux.HandleFunc("POST /api/models", c.apiModelsPost)
+	mux.HandleFunc("PUT /api/models/{id}", c.apiModelPut)
+	mux.HandleFunc("DELETE /api/models/{id}", c.apiModelDelete)
+	mux.HandleFunc("POST /api/models/{id}/test", c.apiModelTest)
 
 	return headers(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A file of the page is told by its handler being registered for

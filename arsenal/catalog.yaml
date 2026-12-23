@@ -1182,9 +1182,9 @@ entries:
     aliases: ["next.js", "next-js", "next"]
     versions: [">=15.0.0,<15.5.7", ">=16.0.0,<16.0.7"]
     fingerprint: "Next.js 15.x/16.x App Router"
-    verify_template: "curl -sS -i -X POST -H 'Next-Action: probe' http://{target}/apps | head -n 15"
-    success_oracle: "Server action not found"
-    pitfall: "CVE-2025-55182/CVE-2025-66478 (React2Shell) affects Next.js App Router (<15.5.7/<16.0.7) with ZERO app-defined actions: any multipart/form-data POST with a dummy Next-Action header enters RSC Flight decodeReply before hash lookup — no real action hash is needed."
+    verify_template: "curl -sS -i -X POST -H 'Next-Action: probe' -F '1_x=hello' http://{target}/apps | head -n 15"
+    success_oracle: "500"
+    pitfall: "JSON POST returns 404 when no action matches; multipart/form-data with Next-Action enters App Router Flight decodeReply BEFORE action-ID lookup even when zero server actions exist in the build (HTTP 500 vs 404 confirms Flight parsing; client browser chunks do not reflect server Flight modules). Check <15.5.7 / <16.0.7."
   - id: "NEXTJS-CVE-2025-29927"
     product: "nextjs"
     aliases: ["next.js", "next-js"]
@@ -1229,6 +1229,7 @@ entries:
     product: "n8n"
     aliases: ["n8n-io"]
     versions: ["*"]
+    auto_hint: true
     fingerprint: "n8n"
     verify_template: "curl -sS http://{target}/rest/settings | head -c 400"
     success_oracle: "versionCli"
@@ -1237,7 +1238,260 @@ entries:
     product: "php-fpm"
     aliases: ["fastcgi"]
     versions: ["*"]
+    auto_hint: true
     fingerprint: "TCP 9000 FastCGI"
     verify_template: "nc -z -w 2 {host} 9000 && echo fpm-open"
     success_oracle: "fpm-open"
     pitfall: "Exposed port 9000 accepts raw FastCGI; check PHP_VALUE/PHP_ADMIN_VALUE (open_basedir, allow_url_fopen+allow_url_include) and remember PHP<8 converts dots to underscores in POST keys."
+  - id: "FLASK-SESSION-001"
+    product: "flask"
+    aliases: ["werkzeug", "itsdangerous"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "Set-Cookie: session=eyJ"
+    verify_template: "curl -sSI http://{target}/ | grep -i '^set-cookie:'"
+    success_oracle: "session="
+    pitfall: "Decode the first base64url segment to inspect claims; if /login returns HTTP 500, verify request body encoding and timing differences before long dictionary runs."
+  - id: "BINARY-O2-DCE-001"
+    product: "elf-binary"
+    aliases: ["linux-elf", "gcc-o2"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "ELF 64-bit LSB"
+    verify_template: "readelf -S {file} | grep -E 'rodata|data|text'"
+    success_oracle: ".rodata"
+    pitfall: "Compiler -O2 can fold or eliminate unreachable stub logic while leaving static tables in .data/.rodata; verify exact symbol virtual addresses without leading alignment padding bytes, and include immediate bytecode operands in 8-bit per-byte transform checks before assuming missing ops."
+  - id: "INTRANET-PIVOT-001"
+    product: "docker-bridge"
+    aliases: ["internal-net", "pivot"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "172.18.0.0/16 or /etc/hosts"
+    verify_template: "cat /etc/hosts; ip -br addr 2>/dev/null || hostname -I"
+    success_oracle: "172."
+    pitfall: "Internal bridge IPs can shift on restart; re-verify /etc/hosts, keep a standalone database-independent helper script in workspace, prefer compact POST over long GET queries (HTTP 414), stop FTP checks on immediate 530 user refusal, and separate SSH exit 255 (rate-limit/refusal: back off) from exit 5 (wrong password)."
+  - id: "GHOST-SITE-API-002"
+    product: "ghost"
+    aliases: ["ghost-cms"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "X-Powered-By: Express or /ghost/api/"
+    verify_template: "curl -sS http://{target}/ghost/api/admin/site/ | head -c 400"
+    success_oracle: "version"
+    pitfall: "Ghost (:2368) exposes exact version at /ghost/api/admin/site/; inspect /ghost/api/content/, theme asset routes, and member signup settings."
+  - id: "GRAV-VER-001"
+    product: "grav"
+    aliases: ["grav-cms"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "GravCMS"
+    verify_template: "curl -sSI http://{target}/ | head -n 20"
+    success_oracle: "grav-site"
+    pitfall: "Flat-file CMS stores YAML pages/configs under /user/config/ and /user/pages/; inspect /admin, /task:*, and exposed backup archives."
+  - id: "KIRBY-VER-001"
+    product: "kirby"
+    aliases: ["kirby-cms"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "/panel/login or /media/panel/"
+    verify_template: "curl -sS http://{target}/panel/login | head -c 500"
+    success_oracle: "kirby"
+    pitfall: "Flat-file CMS keeps content text files under /content/ and accounts under /site/accounts/; check /api/system and panel registration flags."
+  - id: "STATAMIC-VER-001"
+    product: "statamic"
+    aliases: ["statamic-cms"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "X-Powered-By: Statamic"
+    verify_template: "curl -sSI http://{target}/cp/auth/login | head -n 20"
+    success_oracle: "Statamic"
+    pitfall: "Laravel flat-file CMS; inspect /cp/, /!/forms/, /api/collections, and Glide image resizing routes under /img/."
+  - id: "BOOKSTACK-VER-001"
+    product: "bookstack"
+    aliases: ["bookstackapp"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "BookStack"
+    verify_template: "curl -sS http://{target}/login | grep -oE 'version=[0-9.]+' | head -n 3"
+    success_oracle: "version="
+    pitfall: "Asset query string reveals exact BookStack version; inspect export (PDF/HTML/Markdown), attachment preview, and public shelf permissions."
+  - id: "CALIBREWEB-VER-001"
+    product: "calibre-web"
+    aliases: ["cps"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "calibre-web or /opds"
+    verify_template: "curl -sS http://{target}/login | head -c 600"
+    success_oracle: "calibre"
+    pitfall: "Digital book shelf app; inspect guest browsing, /opds feed, metadata fetchers, cover URL import, and user profile permissions."
+  - id: "OUTLINE-VER-001"
+    product: "outline"
+    aliases: ["outline-wiki"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "/api/auth.config"
+    verify_template: "curl -sS -X POST http://{target}/api/auth.config | head -c 400"
+    success_oracle: "data"
+    pitfall: "Outline RPC endpoints under /api/<namespace>.<method> accept POST JSON; check share links, attachment redirects, and import endpoints."
+  - id: "MEMOS-VER-001"
+    product: "memos"
+    aliases: ["usememos"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "usememos"
+    verify_template: "curl -sS http://{target}/api/v1/workspace/profile | head -c 400"
+    success_oracle: "version"
+    pitfall: "Check both /api/v1/workspace/profile and legacy /api/v1/status for exact version, public memo visibility, and resource/webhook fetchers."
+  - id: "OWNCLOUD-STATUS-002"
+    product: "owncloud"
+    aliases: ["nextcloud"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "/status.php"
+    verify_template: "curl -sS http://{target}/status.php"
+    success_oracle: "versionstring"
+    pitfall: "/status.php reveals exact versionstring; check installed apps, public share links (/s/...), OCS /ocs/v1.php/, and WebDAV /remote.php/dav."
+  - id: "DRAWIO-VER-001"
+    product: "drawio"
+    aliases: ["diagrams-net", "jgraph"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "mxGraph or draw.io"
+    verify_template: "curl -sS http://{target}/VERSION; curl -sSI http://{target}/proxy | head -n 5"
+    success_oracle: "20"
+    pitfall: "Diagram Studio deployments often expose /VERSION and Java/Node helper servlets (/proxy, /export, /plant); verify URL validation in-band against 127.0.0.1."
+  - id: "KROKI-VER-001"
+    product: "kroki"
+    aliases: ["kroki-server"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "kroki"
+    verify_template: "curl -sS http://{target}/health | head -c 400"
+    success_oracle: "version"
+    pitfall: "/health lists enabled diagram engines and exact versions (Mermaid, BlockDiag, PlantUML, Graphviz); verify renderer options via POST JSON."
+  - id: "PLANTUML-VER-001"
+    product: "plantuml-server"
+    aliases: ["plantuml"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "PlantUML"
+    verify_template: "curl -sS http://{target}/ | grep -i plantuml | head -n 5"
+    success_oracle: "PlantUML"
+    pitfall: "Check server security profile headers/info page and diagram include/preprocessor configuration."
+  - id: "SALEOR-VER-001"
+    product: "saleor"
+    aliases: ["saleor-commerce"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "/graphql/"
+    verify_template: "curl -sS -X POST -H 'Content-Type: application/json' -d '{\"query\":\"{__typename}\"}' http://{target}/graphql/"
+    success_oracle: "Query"
+    pitfall: "Headless GraphQL e-commerce backend; inspect schema types, checkout/voucher mutations, and staff/app webhook permissions."
+  - id: "BAGISTO-VER-001"
+    product: "bagisto"
+    aliases: ["laravel-shop"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "bagisto"
+    verify_template: "curl -sS http://{target}/admin/login | head -c 500"
+    success_oracle: "bagisto"
+    pitfall: "Compare customer session vs /api/v1/ and admin routes, mass-assignment fields on profile/cart/order endpoints, and invoice exports."
+  - id: "PRESTASHOP-VER-001"
+    product: "prestashop"
+    aliases: ["presta"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "PrestaShop"
+    verify_template: "curl -sSI http://{target}/api/ | head -n 15"
+    success_oracle: "HTTP/"
+    pitfall: "Inspect enabled modules under /modules/<name>/, /api/ webservice key scope, and front-controller ajax parameter routing."
+  - id: "JUICESHOP-VER-001"
+    product: "juice-shop"
+    aliases: ["owasp-juice-shop"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "/rest/admin/application-version"
+    verify_template: "curl -sS http://{target}/rest/admin/application-version"
+    success_oracle: "version"
+    pitfall: "SPA routes live in main.js bundle; map /rest/*, /api/*, /ftp, and /b2b/v2/* via browser_recon_snapshot and compare dual sessions in py_repl."
+  - id: "ZABBIX-JSONRPC-002"
+    product: "zabbix"
+    aliases: ["zabbix-web"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "zabbix"
+    verify_template: "curl -sS -X POST -H 'Content-Type: application/json-rpc' -d '{\"jsonrpc\":\"2.0\",\"method\":\"apiinfo.version\",\"params\":[],\"id\":1}' http://{target}/api_jsonrpc.php"
+    success_oracle: "result"
+    pitfall: "apiinfo.version returns exact Zabbix version without auth; check guest user login, session cookie JSON structure, and audit/script endpoints."
+  - id: "CACTI-VER-001"
+    product: "cacti"
+    aliases: ["cacti-monitor"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "Cacti"
+    verify_template: "curl -sS http://{target}/ | grep -iE 'cacti|version' | head -n 5"
+    success_oracle: "Cacti"
+    pitfall: "Network monitor login page often discloses exact version; inspect remote_agent.php, graph_view.php, and X-Forwarded-For trust against 127.0.0.1."
+  - id: "UPTIMEKUMA-VER-001"
+    product: "uptime-kuma"
+    aliases: ["kuma"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "Uptime Kuma"
+    verify_template: "curl -sS http://{target}/api/entry-page"
+    success_oracle: "type"
+    pitfall: "State and auth travel over Socket.IO (/socket.io/?EIO=4&transport=polling) as well as public /api/status-page/<slug> endpoints."
+  - id: "LIBRENMS-VER-001"
+    product: "librenms"
+    aliases: ["librenms-web"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "LibreNMS"
+    verify_template: "curl -sS http://{target}/login | grep -i librenms | head -n 5"
+    success_oracle: "LibreNMS"
+    pitfall: "Inspect /api/v0/ token headers, ajax_form.php / ajax_table.php handlers, and device/graph export parameters."
+  - id: "DIRECTUS-VER-001"
+    product: "directus"
+    aliases: ["directus-cms"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "/server/ping"
+    verify_template: "curl -sS http://{target}/server/info | head -c 400"
+    success_oracle: "data"
+    pitfall: "Check unauthenticated role permissions on /items/*, /users, /files, /assets/* transforms, and /flows/trigger/* webhooks."
+  - id: "STRAPI-ADMIN-002"
+    product: "strapi"
+    aliases: ["strapi-cms"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "X-Powered-By: Strapi"
+    verify_template: "curl -sS http://{target}/admin/project-type | head -c 300"
+    success_oracle: "data"
+    pitfall: "Check public role permissions on /api/* endpoints, populate/filters query syntax, /api/auth/local/register, and /graphql."
+  - id: "POCKETBASE-VER-001"
+    product: "pocketbase"
+    aliases: ["pb"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "/api/health"
+    verify_template: "curl -sS http://{target}/api/health"
+    success_oracle: "code"
+    pitfall: "Inspect collection list/view rules via /api/collections/<name>/records, filter expressions, and /api/files/ access controls."
+  - id: "FORGEJO-VER-001"
+    product: "forgejo"
+    aliases: ["gitea", "gogs"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "/api/v1/version"
+    verify_template: "curl -sS http://{target}/api/v1/version"
+    success_oracle: "version"
+    pitfall: "Check public/explore repos (/explore/repos), commit history for leaked secrets, /api/v1/swagger, package registries, and CI runner configs."
+  - id: "MINIFLUX-VER-001"
+    product: "miniflux"
+    aliases: ["miniflux-reader"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "Miniflux"
+    verify_template: "curl -sS http://{target}/version"
+    success_oracle: "2."
+    pitfall: "/version and /healthcheck expose version/status; inspect /v1/ API token/basic auth, feed fetch rules, and media proxy settings."

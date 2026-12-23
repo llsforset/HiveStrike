@@ -69,6 +69,10 @@ type Queen struct {
 	// for a challenge the ladder is about to park. Nil means the range starts
 	// no targets: nothing is ever reset.
 	resetter func(ctx context.Context, challengeID string) (bool, error)
+	// canReset reports whether challengeID currently holds a started target with
+	// resets remaining, so Commander never hard-cancels operators before a no-op
+	// reset. Nil assumes resetter may proceed.
+	canReset func(challengeID string) bool
 	// releaser closes the target of a challenge when it is parked so its
 	// platform slot is freed immediately for waiting challenges.
 	releaser func(ctx context.Context, challengeID string) error
@@ -126,9 +130,21 @@ type Queen struct {
 	// disputes says the queen reads what the room left open before it
 	// plans: help requests no bee answered and disputes nobody settled.
 	disputes bool
-	// council says the queen holds a short meeting before the first plan of
-	// a challenge.
-	council bool
+	// council says whether a deliberation meeting is enabled, councilMode
+	// selects when it convenes ("first" | "auto" | "off"), and
+	// distinctProfilesFn returns healthy distinct planning profile IDs.
+	council            bool
+	councilMode        CouncilMode
+	distinctProfilesFn func() []string
+	// roundStartFlags and stalledRounds track swarm rounds that closed with
+	// zero newly captured flags so CouncilAuto convenes once on genuine stall.
+	roundStartFlags map[string]int
+	stalledRounds   map[string]int
+	// hasUntouchedPending tracks whether Phase-1 untried challenges remain in
+	// queue; breakthroughExtended records one-time Phase-2 >1h mid-run boosts.
+	hasUntouchedPending  bool
+	tickedOnce           bool
+	breakthroughExtended map[string]bool
 	// adaptiveDifficulty says the difficulty is corrected as the work goes,
 	// and the number of bees follows it.
 	adaptiveDifficulty bool
@@ -147,6 +163,14 @@ type Queen struct {
 	// stickyNoContender prevents closing a container when no other challenge is
 	// waiting for a slot; enabled automatically when dynamic pool is active.
 	stickyNoContender bool
+	// awaitingRestart tracks challenges whose target was just reset and must
+	// pass the spawn gate with a live endpoint before planning/spawning resumes.
+	awaitingRestart map[string]bool
+	// capped holds challenges parked by token cap so endgame unfreeze skips them.
+	capped map[string]bool
+	// plateau marks single-flag challenges with >=4 consecutive zero-progress
+	// rounds so they yield slots to other contenders.
+	plateau map[string]bool
 }
 
 // SetAdaptiveDifficulty says whether the difficulty of a challenge is
@@ -159,10 +183,48 @@ func (q *Queen) SetAdaptiveDifficulty(on bool) { q.adaptiveDifficulty = on }
 // plans: help requests no bee answered and disputes nobody settled.
 func (q *Queen) SetDisputes(on bool) { q.disputes = on }
 
+// CouncilMode controls when the queen convenes a multi-role deliberation
+// meeting before dividing swarm work.
+type CouncilMode string
+
+const (
+	CouncilOff   CouncilMode = "off"
+	CouncilFirst CouncilMode = "first"
+	CouncilAuto  CouncilMode = "auto"
+)
+
 // SetCouncil says whether the queen holds a short meeting before the first
 // plan of a challenge: bees of different roles are asked how they would go
 // on, and the queen divides the work with their proposals in hand.
-func (q *Queen) SetCouncil(on bool) { q.council = on }
+func (q *Queen) SetCouncil(on bool) {
+	q.mu.Lock()
+	q.council = on
+	if !on {
+		q.councilMode = CouncilOff
+	} else if q.councilMode == "" || q.councilMode == CouncilOff {
+		q.councilMode = CouncilFirst
+	}
+	q.mu.Unlock()
+}
+
+// SetCouncilPolicy configures adaptive or explicit council deliberation along
+// with an optional dynamic provider of healthy distinct planning profile IDs.
+func (q *Queen) SetCouncilPolicy(mode CouncilMode, distinctProfiles func() []string) {
+	q.mu.Lock()
+	switch mode {
+	case CouncilOff:
+		q.council = false
+		q.councilMode = CouncilOff
+	case CouncilFirst:
+		q.council = true
+		q.councilMode = CouncilFirst
+	default:
+		q.council = true
+		q.councilMode = CouncilAuto
+	}
+	q.distinctProfilesFn = distinctProfiles
+	q.mu.Unlock()
+}
 
 // SetVotes says whether the queen is told of the votes of the bees on the
 // board before it plans.
@@ -234,12 +296,18 @@ func New(b *board.Board, arenaClient arena.Client, spawner BeeSpawner, cfg Queen
 		// nothing works one that does.
 		takesFlags: true,
 
-		roundOpen:         make(map[string]bool),
-		lastProgress:      make(map[string]board.ProgressSnapshot),
-		noProgress:        make(map[string]int),
-		resetReplayUntil:  make(map[string]time.Time),
-		peerGrace:         60 * time.Second,
-		stickyNoContender: cfg.MaxTotalOperators > 0 || cfg.MaxOperatorsPerChallenge > 0,
+		roundOpen:            make(map[string]bool),
+		roundStartFlags:      make(map[string]int),
+		stalledRounds:        make(map[string]int),
+		lastProgress:         make(map[string]board.ProgressSnapshot),
+		noProgress:           make(map[string]int),
+		resetReplayUntil:     make(map[string]time.Time),
+		awaitingRestart:      make(map[string]bool),
+		capped:               make(map[string]bool),
+		plateau:              make(map[string]bool),
+		breakthroughExtended: make(map[string]bool),
+		peerGrace:            150 * time.Second,
+		stickyNoContender:    cfg.MaxTotalOperators > 0 || cfg.MaxOperatorsPerChallenge > 0,
 	}
 }
 
@@ -299,7 +367,130 @@ func (q *Queen) SetPeerGrace(d time.Duration) { q.peerGrace = d }
 func (q *Queen) NotifyHintReceived(challengeID string) {
 	q.mu.Lock()
 	delete(q.noProgress, challengeID)
+	delete(q.plateau, challengeID)
+	delete(q.capped, challengeID)
 	q.mu.Unlock()
+}
+
+// SetStickyNoContender toggles in-place slice extension when no contender wants
+// the container slot.
+func (q *Queen) SetStickyNoContender(on bool) {
+	q.mu.Lock()
+	q.stickyNoContender = on
+	q.mu.Unlock()
+}
+
+// SetCanReset installs a non-destructive pre-check queried before cancelling
+// operators for a reset.
+func (q *Queen) SetCanReset(fn func(challengeID string) bool) { q.canReset = fn }
+
+// SetCapped marks or unmarks a challenge as token-capped so endgame unfreeze
+// never loops on it.
+func (q *Queen) SetCapped(challengeID string, capped bool) {
+	q.mu.Lock()
+	if capped {
+		q.capped[challengeID] = true
+	} else {
+		delete(q.capped, challengeID)
+	}
+	q.mu.Unlock()
+}
+
+func (q *Queen) isCapped(id string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.capped[id]
+}
+
+// NoProgressRounds returns the current consecutive zero-progress round count.
+func (q *Queen) NoProgressRounds(id string) int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.noProgress[id]
+}
+
+// recordRoundProgress compares the board snapshot against the last snapshot
+// observed when a round closed. Consecutive zero-progress rounds trigger the
+// soft operator cap shrink (8 -> 4 -> 2) and plateau flag at >=4 rounds.
+func (q *Queen) recordRoundProgress(ctx context.Context, challengeID string) {
+	if q.board == nil {
+		return
+	}
+	q.mu.Lock()
+	open := q.roundOpen[challengeID]
+	q.mu.Unlock()
+	if !open {
+		return
+	}
+	snap := q.board.ProgressSnapshot(ctx, challengeID)
+	isSingleFlag := q.flagCountOf(challengeID) <= 1
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if startFlags, ok := q.roundStartFlags[challengeID]; ok {
+		if snap.Flags > startFlags {
+			q.stalledRounds[challengeID] = 0
+		} else {
+			q.stalledRounds[challengeID]++
+		}
+		delete(q.roundStartFlags, challengeID)
+	}
+	if !q.adaptiveDifficulty {
+		delete(q.roundOpen, challengeID)
+	}
+	prev, seen := q.lastProgress[challengeID]
+	q.lastProgress[challengeID] = snap
+	if !seen {
+		return
+	}
+	// Once a single-flag challenge has accumulated plenty of facts, restating
+	// findings without capturing a flag should not keep noProgress pinned at 0.
+	saturatedSingle := isSingleFlag && prev.Facts >= 25
+	if snap.Flags > prev.Flags || (!saturatedSingle && (snap.Facts > prev.Facts || snap.Signals > prev.Signals)) {
+		q.noProgress[challengeID] = 0
+		delete(q.plateau, challengeID)
+		return
+	}
+	q.noProgress[challengeID]++
+	if q.noProgress[challengeID] >= 4 {
+		q.plateau[challengeID] = true
+	}
+}
+
+// hasContender reports whether another allowed, non-capped, non-solved
+// challenge is waiting for a slot with a compelling claim (untouched pending
+// challenge, or parked challenge with >= 1.25x ROI or when current is plateaued).
+func (q *Queen) hasContender(challenges []board.Challenge, cur board.Challenge) bool {
+	curROI := q.roiScore(cur)
+	q.mu.Lock()
+	curPlateau := q.plateau[cur.ID]
+	q.mu.Unlock()
+	for _, other := range challenges {
+		if other.ID == cur.ID || other.Status == board.StatusSolved || q.isCapped(other.ID) {
+			continue
+		}
+		if other.Status == board.StatusPending && other.FirstStartedAt == 0 {
+			return true
+		}
+		if other.Status == board.StatusParked {
+			q.mu.Lock()
+			otherPlateau := q.plateau[other.ID]
+			q.mu.Unlock()
+			if otherPlateau {
+				continue
+			}
+			if curPlateau {
+				return true
+			}
+			if q.roiScore(other) >= curROI*1.25 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (q *Queen) roiScore(c board.Challenge) float64 {
+	return q.remainingPoints(c) / (float64(c.ActiveElapsedSec)/60.0 + 10.0)
 }
 
 // SetPlanner gives the queen a model to divide the work with. Without one the
@@ -536,6 +727,17 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		filtered = append(filtered, c)
 	}
 	challenges = filtered
+	hasUntouchedPending := false
+	for _, c := range challenges {
+		if c.Status == board.StatusPending && c.FirstStartedAt == 0 && !q.isCapped(c.ID) {
+			hasUntouchedPending = true
+			break
+		}
+	}
+	q.mu.Lock()
+	q.hasUntouchedPending = hasUntouchedPending
+	q.tickedOnce = true
+	q.mu.Unlock()
 	// The easy queue is the work still worth harvesting before the reason tier is
 	// spent. A parked challenge is not in the queue any more: it has had its turn.
 	easyQueueEmpty := true
@@ -598,11 +800,11 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		}
 	}
 	// Once every challenge has had its first pass (either none remain active,
-	// or every active challenge is already in an endgame pass), keep all
-	// concurrent slots saturated by unfreezing parked challenges fairly
-	// (least active time first, then highest base points).
+	// every active challenge is already in an endgame pass, or dynamic pool
+	// mode has zero untouched pending challenges left), keep all concurrent
+	// slots saturated by unfreezing parked challenges using evidence-weighted ROI.
 	need := 0
-	if activeUnparked == 0 || (allActiveEndgame && activeUnparked < q.cfg.MaxConcurrentChallenges) {
+	if activeUnparked == 0 || ((allActiveEndgame || (q.stickyNoContender && !hasUntouchedPending)) && activeUnparked < q.cfg.MaxConcurrentChallenges) {
 		need = q.cfg.MaxConcurrentChallenges - activeUnparked
 		if need < 1 && activeUnparked == 0 {
 			need = 1
@@ -610,35 +812,20 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 	}
 	if need > 0 {
 		var parkedIdx []int
-		// Compute dynamic operator quotas for the top concurrent active challenges.
-	var quotaCandidates []board.Challenge
-	for _, c := range challenges {
-		if c.Status == board.StatusSolved || c.Status == board.StatusParked {
-			continue
-		}
-		quotaCandidates = append(quotaCandidates, c)
-		if len(quotaCandidates) >= q.cfg.MaxConcurrentChallenges {
-			break
-		}
-	}
-	q.mu.Lock()
-	npCopy := make(map[string]int, len(q.noProgress))
-	for k, v := range q.noProgress {
-		npCopy[k] = v
-	}
-	q.mu.Unlock()
-	quotas := ComputeQuotas(quotaCandidates, q.cfg, npCopy, q.flagProgressFn)
-
-	for i := range challenges {
-			if challenges[i].Status == board.StatusParked {
+		for i := range challenges {
+			if challenges[i].Status == board.StatusParked && !q.isCapped(challenges[i].ID) {
 				parkedIdx = append(parkedIdx, i)
 			}
 		}
 		deprioritized := make(map[string]bool, len(parkedIdx))
+		t0Priority := make(map[string]bool, len(parkedIdx))
 		for _, idx := range parkedIdx {
 			cid := challenges[idx].ID
 			if q.isDeprioritized(ctx, challenges[idx]) {
 				deprioritized[cid] = true
+			}
+			if q.isPhase2T0(ctx, cid) {
+				t0Priority[cid] = true
 			}
 		}
 		sort.Slice(parkedIdx, func(a, b int) bool {
@@ -647,11 +834,18 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			if da != db {
 				return !da
 			}
-			// Prioritize remaining points per invested minute: remaining / (active_min + 10).
+			// Prioritize remaining points per invested minute, giving T0 targets
+			// (partially solved multi-flag chains or proven primitives) a 1.6x boost.
 			ra, rb := q.remainingPoints(ca), q.remainingPoints(cb)
 			if ra > 0 || rb > 0 {
 				sa := ra / (float64(ca.ActiveElapsedSec)/60.0 + 10.0)
 				sb := rb / (float64(cb.ActiveElapsedSec)/60.0 + 10.0)
+				if t0Priority[ca.ID] {
+					sa *= 1.6
+				}
+				if t0Priority[cb.ID] {
+					sb *= 1.6
+				}
 				if diff := sa - sb; diff > 1e-6 || diff < -1e-6 {
 					return sa > sb
 				}
@@ -663,14 +857,26 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		})
 		for k := 0; k < len(parkedIdx) && k < need; k++ {
 			idx := parkedIdx[k]
+			cid := challenges[idx].ID
 			bonus := q.giveBudgetFor(ctx, challenges[idx])
 			challenges[idx].Status = board.StatusSwarm
 			challenges[idx].BudgetBonusSec += int64(bonus.Seconds())
+			taken := q.flagCountOf(cid)
+			if q.flagProgressFn != nil {
+				taken, _ = q.flagProgressFn(cid)
+			}
+			if taken == 0 {
+				// Allow Endgame Pass-2 re-entry on a 0-point challenge to convene a
+				// fresh Dialectical Debate to escape the Pass-1 local optimum.
+				q.mu.Lock()
+				delete(q.met, cid)
+				q.mu.Unlock()
+			}
 			tag := ""
-			if deprioritized[challenges[idx].ID] {
+			if deprioritized[cid] {
 				tag = " [deprioritized]"
 			}
-			log.Printf("[queen] endgame: unfreezing %s for %s more%s", challenges[idx].ID, bonus, tag)
+			log.Printf("[queen] endgame: unfreezing %s for %s more%s", cid, bonus, tag)
 		}
 	}
 
@@ -691,7 +897,17 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		npCopy[k] = v
 	}
 	q.mu.Unlock()
-	quotas := ComputeQuotas(quotaCandidates, q.cfg, npCopy, q.flagProgressFn)
+	wideBoard := make(map[string]bool, len(quotaCandidates))
+	if q.board != nil {
+		for _, cand := range quotaCandidates {
+			facts, _ := q.board.ListRecentFacts(ctx, cand.ID, 60)
+			sigs, _ := q.board.ActiveSignals(ctx, cand.ID, now, 0.05)
+			if DetectWideBoardTopology(facts, sigs) {
+				wideBoard[cand.ID] = true
+			}
+		}
+	}
+	quotas := ComputeQuotasWithTopology(quotaCandidates, q.cfg, npCopy, q.flagProgressFn, wideBoard)
 
 	for i := range challenges {
 		c := challenges[i]
@@ -728,7 +944,11 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			}
 		}
 		if delta > 0 && q.spawner.RunningBees(c.ID) > 0 {
-			sec := int64(delta.Seconds())
+			effDelta := delta
+			if effDelta > 30*time.Second {
+				effDelta = 30 * time.Second
+			}
+			sec := int64(effDelta.Seconds())
 			if sec < 1 {
 				sec = 1
 			}
@@ -753,11 +973,62 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			_ = q.board.SetClassification(ctx, c.ID, track, diff)
 			c.Track, c.Difficulty = track, diff
 		}
+		if c.Track == board.TrackWeb && isBinaryLikeChallenge(c) {
+			_ = q.board.SetClassification(ctx, c.ID, board.TrackBinary, c.Difficulty)
+			c.Track = board.TrackBinary
+		} else if c.Track == board.TrackWeb && isIntranetLikeChallenge(c, q.flagProgressFn) {
+			_ = q.board.SetClassification(ctx, c.ID, board.TrackIntranet, c.Difficulty)
+			c.Track = board.TrackIntranet
+		}
 		dec := q.decideStage(c, elapsed, easyQueueEmpty, reasonShare)
+		// Narrow single-target Hard challenges run 1 initial code-tier single-operator
+		// probe before fanning out into a multi-agent swarm (only when dynamic pool
+		// scheduling is active and the challenge has not already entered swarm).
+		if q.dynamicPoolActive() && !q.cfg.DisableFastPath && c.Difficulty == board.DiffHard &&
+			c.Status != board.StatusSwarm && elapsed < BlitzUntil(q.cfg.ChallengeBudget) {
+			isWide := q.flagCountOf(c.ID) > 1 ||
+				len(c.TargetEndpoints) > 1 ||
+				c.Track == board.TrackIntranet ||
+				c.Track == board.TrackFullChain ||
+				c.Track == board.TrackSource ||
+				wideBoard[c.ID]
+			if !isWide && q.blitzBeesRun(ctx, c.ID) == 0 {
+				dec = StageDecision{Action: ActionBlitz, Tier: "code", Note: "narrow single-target hard challenge: initial single-operator probe"}
+			}
+		}
 		// Compute remaining active budget in the current slice so the spawner
 		// clamps new bees' RunBudget (leaving room for conclude before park).
 		parkAfter := ChallengeBudget(q.cfg.ChallengeBudget) + time.Duration(c.BudgetBonusSec)*time.Second
-		if rem := parkAfter - elapsed; rem > 0 {
+		rem := parkAfter - elapsed
+		// Phase 2 (!hasUntouchedPending): once all challenges have been tried at
+		// least once, grant a one-time +25m mid-run extension past 1 hour when a
+		// challenge newly achieves a proven breakthrough primitive on the board.
+		if q.stickyNoContender && !hasUntouchedPending && c.Status != board.StatusPending && c.Status != board.StatusScouting &&
+			dec.Action != ActionScout && rem > 0 && rem < 25*time.Minute && q.board != nil && q.board.HasProvenPrimitive(ctx, c.ID) {
+			q.mu.Lock()
+			alreadyBoosted := q.breakthroughExtended[c.ID]
+			if !alreadyBoosted {
+				q.breakthroughExtended[c.ID] = true
+			}
+			q.mu.Unlock()
+			if !alreadyBoosted {
+				boost := 25*time.Minute - rem
+				_ = q.board.AddBudgetBonus(ctx, c.ID, int64(boost.Seconds()))
+				c.BudgetBonusSec += int64(boost.Seconds())
+				parkAfter += boost
+				rem = parkAfter - elapsed
+				log.Printf("[commander] %s phase-2 breakthrough extend +%s (allowing >1h continuous finish)", c.ID, boost)
+			}
+		}
+		if q.stickyNoContender && c.Status != board.StatusPending && c.Status != board.StatusScouting &&
+			dec.Action != ActionScout && rem > 0 && rem < 6*time.Minute && !q.hasContender(challenges, c) {
+			grant := q.giveBudgetFor(ctx, c)
+			c.BudgetBonusSec += int64(grant.Seconds())
+			parkAfter += grant
+			rem = parkAfter - elapsed
+			log.Printf("[commander] %s proactive sticky extend +%s (avoiding slice-boundary truncation)", c.ID, grant)
+		}
+		if rem > 0 {
 			dec.Remaining = rem
 		}
 		// Never launch a fresh wave (or waste a planning call) right before a
@@ -774,12 +1045,16 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		if q.cfg.DisableFastPath && dec.Action == ActionBlitz {
 			dec = StageDecision{Action: ActionSwarm, Tier: "code", Note: "fast path disabled"}
 		}
-		if dec.Action == ActionBlitz && q.blitzBeesRun(ctx, c.ID) >= BlitzBeesPerChallenge {
+		maxBlitz := BlitzBeesPerChallenge
+		if c.Difficulty == board.DiffHard {
+			maxBlitz = 1
+		}
+		if dec.Action == ActionBlitz && q.blitzBeesRun(ctx, c.ID) >= maxBlitz {
 			// One approach gets one bee, and the blitz bee is one approach:
 			// it always leaves with the same mission and takes nothing along
-			// of what the bees before it found. After BlitzBeesPerChallenge of
-			// them the challenge is planned for, and the bees of the plan go
-			// with different tasks.
+			// of what the bees before it found. After maxBlitz of them the
+			// challenge is planned for, and the bees of the plan go with
+			// different tasks.
 			dec = StageDecision{Action: ActionSwarm, Tier: "code", Note: "two blitz bees ran on this challenge and it is unsolved: it is planned for"}
 			// The stage is decided afresh on every tick, so while the bees of
 			// the plan are at work this is where the decision comes each time.
@@ -787,48 +1062,49 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			// is at work on the challenge: said on every tick it buried what
 			// the queen decided meanwhile.
 			if q.spawner.RunningBees(c.ID) == 0 {
-				log.Printf("[queen] %s: two blitz bees have run on it and it is unsolved; the stage is planned for instead of a third", c.ID)
+				if maxBlitz == 1 {
+					log.Printf("[queen] %s: initial single-operator probe finished unsolved; transitioning to planned swarm", c.ID)
+				} else {
+					log.Printf("[queen] %s: two blitz bees have run on it and it is unsolved; the stage is planned for instead of a third", c.ID)
+				}
 			}
 		}
 		if dec.Action == ActionScout {
 			if q.spawner.RunningBees(c.ID) > 0 || q.spawner.ActiveScoutCount() >= q.cfg.MaxScoutConcurrency {
 				continue
 			}
+			// Guard against the scout exiting between the top-of-loop snapshot
+			// and line above (e.g. while chairTheRoom was running).
+			if fresh, err := q.board.GetChallenge(ctx, c.ID); err == nil {
+				c = *fresh
+				if c.Status == board.StatusSolved || c.Status == board.StatusParked || (c.Track != board.TrackUnknown && c.Difficulty != board.DiffUnknown) {
+					continue
+				}
+			}
 		} else if q.spawner.RunningBees(c.ID) == 0 && q.spawner.ActiveSolveChallenges() >= q.cfg.MaxConcurrentChallenges {
 			continue
 		}
-		if q.gate != nil && (dec.Action != ActionScout || q.startsTargets) {
-			// Nothing is written for a challenge whose target is not ready:
-			// it waits as it is, and loses no time by waiting.
-			//
-			// On a range that starts its targets a scout is asked about the
-			// gate too: the challenge has no address until the target is
-			// running, and a scout sent before that is told no target and
-			// looks for one where there is none. Elsewhere a scout reads the
-			// address the list carries and starts nothing, so it does not
-			// wait for a slot.
+		// Evaluate ActionPark BEFORE q.gate so an expired challenge whose
+		// container is stopped is never cold-started just to be torn down on
+		// the exact same tick — unless it is awaiting restart after a reset.
+		q.mu.Lock()
+		waitingRestart := q.awaitingRestart[c.ID]
+		q.mu.Unlock()
+		if dec.Action == ActionPark && waitingRestart && q.gate != nil {
 			if err := q.gate(ctx, c.ID); err != nil {
 				continue
 			}
-			// The gate may have written where the target is. The bee is
-			// sent at the challenge as the board holds it now.
 			if fresh, err := q.board.GetChallenge(ctx, c.ID); err == nil {
 				c = *fresh
 			}
-			// Starting the target took time, and in that time the challenge
-			// may have been solved or parked. The decision was made before
-			// that, for a challenge that still had work: nothing of it is
-			// written and no bee is sent. Without this the solved challenge
-			// was written back into the stage just decided on, and every
-			// tick after it planned for it again.
 			if c.Status == board.StatusSolved || c.Status == board.StatusParked {
 				continue
 			}
+			q.mu.Lock()
+			delete(q.awaitingRestart, c.ID)
+			q.mu.Unlock()
 		}
 		if dec.Action == ActionPark && q.stickyNoContender && !q.hasContender(challenges, c) {
-			// No waiting pending/parked challenge wants this slot (or has higher
-			// ROI). Extend the slice in-place without closing the container or
-			// terminating active operators — eliminates repeated restarts.
 			grant := q.giveBudgetFor(ctx, c)
 			c.BudgetBonusSec += int64(grant.Seconds())
 			dec = StageDecision{Action: ActionSwarm, Tier: "code", Note: "sticky extend: no contender waiting"}
@@ -837,13 +1113,17 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			}
 		}
 		if dec.Action == ActionPark {
-			// One thing is tried before the challenge is given up on, and
-			// before a hint is read: its target, which earlier bees may have
-			// left in a state that nothing can be done with, is started again.
-			if q.resetter != nil {
+			if q.resetter != nil && (q.canReset == nil || q.canReset(c.ID)) {
 				needsReset := true
 				if q.healthCheck != nil && len(c.TargetEndpoints) > 0 && q.healthCheck(ctx, c.TargetEndpoints) {
 					needsReset = false
+				}
+				// Never blindly reset a multi-flag challenge that already took
+				// flags unless the health check explicitly says it is dead.
+				if needsReset && q.flagCountOf(c.ID) > 1 && q.flagProgressFn != nil && q.healthCheck == nil {
+					if taken, _ := q.flagProgressFn(c.ID); taken > 0 {
+						needsReset = false
+					}
 				}
 				if needsReset {
 					// Stop active operators & background scans BEFORE closing the
@@ -852,13 +1132,23 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 					if reset, err := q.resetter(ctx, c.ID); err != nil {
 						log.Printf("[commander] %s could not have its target reset: %v", c.ID, err)
 					} else if reset {
-						_ = q.board.SetActiveElapsed(ctx, c.ID, int64(afterResetActive.Seconds()))
+						resetActive := afterResetActive
+						if maxAct := ChallengeBudget(q.cfg.ChallengeBudget) / 2; maxAct < resetActive {
+							resetActive = maxAct
+						}
+						_ = q.board.SetActiveElapsed(ctx, c.ID, int64(resetActive.Seconds()))
 						_ = q.board.SetStatus(ctx, c.ID, board.StatusSwarm)
 						if decayed, _ := q.board.DecayUnverifiedDeadEnds(ctx, c.ID); decayed > 0 {
 							log.Printf("[commander] %s marked %d unverified single-operator dead-end(s) as stale after reset", c.ID, decayed)
 						}
+						if staleTopo, _ := q.board.MarkTopologyStale(ctx, c.ID); staleTopo > 0 {
+							log.Printf("[commander] %s marked %d internal topology fact(s) stale after reset", c.ID, staleTopo)
+						}
 						q.mu.Lock()
 						delete(q.noProgress, c.ID)
+						delete(q.plateau, c.ID)
+						delete(q.roundOpen, c.ID)
+						q.awaitingRestart[c.ID] = true
 						if q.board.HasProvenPrimitive(ctx, c.ID) {
 							q.resetReplayUntil[c.ID] = now.Add(90 * time.Second)
 						}
@@ -867,7 +1157,7 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 							ChallengeID:   c.ID,
 							Kind:          board.SigVulnLead,
 							Title:         "TARGET_RESET: container restarted fresh; replay any previously proven RCE/foothold first",
-							PayloadJSON:   `{"note":"Prior dead-ends about 502, connection refused, wedged queues, or build/package caches are stale on a fresh target. Replay proven primitives first with a full flag-dump payload and unique package/file names."}`,
+							PayloadJSON:   `{"note":"Prior dead-ends about 502, connection refused, wedged queues, or build/package caches are stale on a fresh target. Replay proven primitives first with a full flag-dump payload and unique package/file names. Re-verify internal 172.18.x.x bridge IPs if multi-host."}`,
 							PheromoneBase: 4.5,
 							HalfLifeSec:   14400,
 							CreatorBee:    "commander",
@@ -878,8 +1168,6 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 					}
 				}
 			}
-		}
-		if dec.Action == ActionPark {
 			mayHaveHint := q.hintGate != nil && q.hintGate(c.ID)
 			if q.hintGate == nil {
 				mayHaveHint = ShouldUnlockHintOn(c, elapsed, easyQueueEmpty, 0.35, 10, q.cfg.ChallengeBudget)
@@ -887,10 +1175,9 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 			if q.arena != nil && mayHaveHint {
 				if hint, err := q.arena.UnlockHint(ctx, c.ID); err == nil && hint != "" {
 					_ = q.board.MarkHintUnlocked(ctx, c.ID)
-					// The challenge goes back to where the code tier works
-					// alone, with the rest of its budget ahead of it.
 					_ = q.board.SetActiveElapsed(ctx, c.ID, int64(CodeUntil(q.cfg.ChallengeBudget).Seconds()))
 					_ = q.board.SetStatus(ctx, c.ID, board.StatusSwarm)
+					q.NotifyHintReceived(c.ID)
 					p, _ := json.Marshal(map[string]string{"hint_chest": hint})
 					_, _ = q.board.EmitSignal(ctx, board.Signal{
 						ChallengeID: c.ID, Kind: board.SigHumanHint, Title: "HINT_CHEST: " + hint,
@@ -903,8 +1190,8 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 				_ = q.board.SetStatus(ctx, c.ID, board.StatusParked)
 				_ = q.board.IncrementParkCount(ctx, c.ID)
 				if q.releaser != nil {
-					// Cancel immediately before closing the target container so
-					// lingering scans do not flood scope_dial after teardown.
+					// Give active operators a brief gentle wind-down when supported
+					// (without stalling the tick long) before tearing down.
 					q.spawner.CancelChallenge(c.ID)
 				} else if wd, ok := q.spawner.(interface{ WindDownChallenge(string) }); ok {
 					wd.WindDownChallenge(c.ID)
@@ -920,6 +1207,25 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 				continue
 			}
 		}
+		if q.gate != nil && (dec.Action != ActionScout || q.startsTargets) {
+			if err := q.gate(ctx, c.ID); err != nil {
+				continue
+			}
+			if fresh, err := q.board.GetChallenge(ctx, c.ID); err == nil {
+				c = *fresh
+			}
+			if c.Status == board.StatusSolved || c.Status == board.StatusParked {
+				continue
+			}
+		}
+		// Never plan or spawn while a reset target still has no live endpoints
+		// (prevents "not sent" wasted plans and false difficulty escalation).
+		if q.startsTargets && len(c.TargetEndpoints) == 0 {
+			continue
+		}
+		q.mu.Lock()
+		delete(q.awaitingRestart, c.ID)
+		q.mu.Unlock()
 		// The decision is written back, which is what carries a challenge out of pending.
 		if target := statusFor(dec.Action); c.Status != target {
 			_ = q.board.SetStatus(ctx, c.ID, target)
@@ -927,17 +1233,26 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		}
 		if c.FirstStartedAt == 0 {
 			_, _ = q.board.DB().ExecContext(ctx, `UPDATE challenges SET first_started_at = ? WHERE id = ? AND first_started_at = 0`, now.Unix(), c.ID)
-			// Multi-flag chains (e.g. 4-6 flags) get an extra initial Pass-1
-			// window so they have time to pivot beyond the first foothold.
+			// Multi-flag chains get a compact +8m initial Pass-1 window while
+			// untried challenges are queuing (preventing >1h Pass-1 slot locks),
+			// or +18m when all challenges have already been started.
 			if q.flagCountOf(c.ID) > 1 && c.BudgetBonusSec == 0 {
-				const multiInitBonus = 18 * time.Minute
+				multiInitBonus := 18 * time.Minute
+				if hasUntouchedPending {
+					multiInitBonus = 8 * time.Minute
+				}
 				_ = q.board.AddBudgetBonus(ctx, c.ID, int64(multiInitBonus.Seconds()))
 				c.BudgetBonusSec += int64(multiInitBonus.Seconds())
 			}
 		}
 		if quotas != nil {
-			if qn, ok := quotas[c.ID]; ok && qn > 0 {
+			if qn, ok := quotas[c.ID]; ok {
+				if qn <= 0 {
+					continue
+				}
 				dec.MaxOperators = qn
+			} else {
+				dec.MaxOperators = 1
 			}
 		}
 		// Exclusive 1-operator replay lock right after reset when a proven
@@ -952,10 +1267,11 @@ func (q *Queen) Tick(ctx context.Context, now time.Time, delta time.Duration) er
 		if rem := ChallengeBudget(q.cfg.ChallengeBudget) + time.Duration(c.BudgetBonusSec)*time.Second - elapsed; rem > 0 {
 			dec.Remaining = rem
 		}
-		if q.adaptiveDifficulty && dec.Action == ActionSwarm {
-			q.noteRound(c.ID)
+		if err := q.spawner.SpawnForStage(ctx, c, dec); err == nil && (dec.Action == ActionSwarm || dec.Action == ActionDualHetero) {
+			if q.spawner.RunningBees(c.ID) > 0 {
+				q.noteRound(c.ID)
+			}
 		}
-		_ = q.spawner.SpawnForStage(ctx, c, dec)
 	}
 	return nil
 }
@@ -975,10 +1291,120 @@ func (q *Queen) GiveBudget(ctx context.Context, challengeID string) time.Duratio
 // giveBudgetFor grants longer sticky slices to multi-flag challenges so bees
 // have uninterrupted time to establish footholds and pivot without wiping
 // webshells/tunnels every 8 minutes.
+func (q *Queen) dynamicPoolActive() bool {
+	return q.cfg.MaxTotalOperators > 0 || q.cfg.MaxOperatorsPerChallenge > 0
+}
+
+// HasUntouchedPending reports whether at least one allowed, non-capped,
+// unsolved challenge has never been started yet (Phase 1 fast-sweep).
+func (q *Queen) HasUntouchedPending() bool {
+	q.mu.Lock()
+	ticked := q.tickedOnce
+	pending := q.hasUntouchedPending
+	q.mu.Unlock()
+	if ticked || q.board == nil {
+		return pending
+	}
+	return q.scanHasUntouchedPending(context.Background())
+}
+
+func (q *Queen) scanHasUntouchedPending(ctx context.Context) bool {
+	if q.board == nil {
+		return false
+	}
+	list, err := q.board.ListChallenges(ctx)
+	if err != nil {
+		return false
+	}
+	for _, c := range list {
+		if c.Status == board.StatusSolved || !q.isAllowed(c.ID) || q.isCapped(c.ID) {
+			continue
+		}
+		if c.Status == board.StatusPending && c.FirstStartedAt == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// isPhase2T0 reports whether a challenge qualifies for T0 deep-window priority
+// in Phase 2 (partially solved multi-flag chain or proven breakthrough primitive).
+func (q *Queen) isPhase2T0(ctx context.Context, challengeID string) bool {
+	if q.flagProgressFn != nil {
+		if taken, total := q.flagProgressFn(challengeID); total > 1 && taken > 0 {
+			return true
+		}
+	} else if q.flagCountOf(challengeID) > 1 {
+		return true
+	}
+	return q.board != nil && q.board.HasProvenPrimitive(ctx, challengeID)
+}
+
+// MultiFlagBonus computes the queue-aware sliding budget top-up when a new
+// intermediate flag is captured on a multi-flag challenge:
+//   - Phase 1 (untried challenges waiting): tops remaining headroom up to 12m,
+//     strictly capped at 45m total (<1h) so Pass 1 sweeps all challenges fast.
+//   - Phase 2 (all challenges tried at least once): uncapped sliding top-up
+//     keeping at least 25m of fresh headroom so 1h+ chains finish uninterrupted.
+func (q *Queen) MultiFlagBonus(ctx context.Context, ch board.Challenge) time.Duration {
+	cur := ch
+	if q.board != nil {
+		if fresh, err := q.board.GetChallenge(ctx, ch.ID); err == nil && fresh != nil {
+			cur = *fresh
+		}
+	}
+	base := ChallengeBudget(q.cfg.ChallengeBudget)
+	elapsed := time.Duration(cur.ActiveElapsedSec) * time.Second
+	curLimit := base + time.Duration(cur.BudgetBonusSec)*time.Second
+	rem := curLimit - elapsed
+	if rem < 0 {
+		rem = 0
+	}
+	if q.HasUntouchedPending() {
+		targetRem := 12 * time.Minute
+		if half := base / 2; half > 0 && half < targetRem {
+			targetRem = half
+		}
+		phase1Cap := 45 * time.Minute
+		if base > phase1Cap {
+			phase1Cap = base
+		}
+		if rem >= targetRem || curLimit >= phase1Cap {
+			return 0
+		}
+		grant := targetRem - rem
+		if curLimit+grant > phase1Cap {
+			grant = phase1Cap - curLimit
+		}
+		if grant < 0 {
+			return 0
+		}
+		return grant
+	}
+	// Phase 2 (no untried challenges left): uncapped >1h sliding headroom.
+	const phase2TargetRem = 25 * time.Minute
+	if rem >= phase2TargetRem {
+		return 0
+	}
+	return phase2TargetRem - rem
+}
+
 func (q *Queen) giveBudgetFor(ctx context.Context, c board.Challenge) time.Duration {
 	budget := ChallengeBudget(q.cfg.ChallengeBudget)
 	bonus := EndgameTime(budget)
-	if q.flagCountOf(c.ID) > 1 {
+	untouchedWaiting := q.HasUntouchedPending()
+	if q.stickyNoContender && !untouchedWaiting && budget >= 10*time.Minute {
+		// Phase 2 (all challenges tried at least once): unlock 60m continuous
+		// deep windows for T0 targets (multi-flag / proven primitive) and 45m
+		// for standard T1 targets, enabling 1h+ uninterrupted solving.
+		if q.isPhase2T0(ctx, c.ID) || q.flagCountOf(c.ID) > 1 {
+			if deep := 60 * time.Minute; deep > bonus {
+				bonus = deep
+			}
+		} else if deep := 45 * time.Minute; deep > bonus {
+			bonus = deep
+		}
+	} else if q.flagCountOf(c.ID) > 1 {
 		if budget >= 10*time.Minute {
 			if sticky := 40 * time.Minute; sticky > bonus {
 				bonus = sticky
@@ -1046,7 +1472,7 @@ func (q *Queen) isDeprioritized(ctx context.Context, c board.Challenge) bool {
 		return false
 	}
 	bees := map[string]struct{}{}
-	if facts, err := q.board.ListFacts(ctx, c.ID, 100); err == nil {
+	if facts, err := q.board.ListRecentFacts(ctx, c.ID, 100); err == nil {
 		for _, f := range facts {
 			if f.CreatorBee != "" && hasMarker(f.Title+" "+f.Summary) {
 				bees[f.CreatorBee] = struct{}{}
@@ -1137,11 +1563,57 @@ func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecisio
 	}
 	if len(undermined) > 0 {
 		q.announceUndermined(ctx, c, undermined)
+		sigSet := make(map[string]bool, len(undermined))
+		for _, u := range undermined {
+			if u.Signal != "" {
+				sigSet[u.Signal] = true
+			}
+		}
+		if len(sigSet) > 0 {
+			if stopper, ok := q.spawner.(interface {
+				SoftStopSignals(challengeID string, signals map[string]bool) int
+			}); ok {
+				if stopped := stopper.SoftStopSignals(c.ID, sigSet); stopped > 0 {
+					log.Printf("[queen] gracefully soft-stopped %d active operator(s) on undermined signals for %s", stopped, c.ID)
+				}
+			}
+		}
 	}
-	if len(undermined) == 0 && !runningDue(last, now, running) {
-		return nil
+	// Throttle undermined replans by PlanMinInterval so a disputed conclusion
+	// cannot trigger back-to-back 8s replans and launch overlapping waves.
+	underminedDue := len(undermined) > 0 && (last.IsZero() || now.Sub(last) >= PlanMinInterval)
+	refilling := false
+	if !underminedDue && !runningDue(last, now, running) {
+		if !refillDue(last, now, running, dec.MaxOperators) {
+			return nil
+		}
+		refilling = true
 	}
-	req := q.planRequest(ctx, c, dec, elapsed, room)
+	req := q.planRequestWith(ctx, c, dec, elapsed, room, underminedDue)
+	// Periodically refresh the living-state digest every ~20 new facts so both
+	// Commander and newly launched specialists share a compact global memory.
+	if mp, ok := q.planner.(*ModelPlanner); ok && q.board != nil {
+		if totalFacts, ferr := q.board.CountFacts(ctx, c.ID); ferr == nil && totalFacts >= 18 {
+			sd, _ := q.board.GetStateDigest(ctx, c.ID)
+			if int(totalFacts)-sd.FactCount >= 20 {
+				if digest, serr := mp.SynthesizeState(ctx, req); serr == nil && digest != "" {
+					if saveErr := q.board.SaveStateDigest(ctx, c.ID, digest, int(totalFacts)); saveErr == nil {
+						req.StateDigest = digest
+						log.Printf("[commander] synthesized living state for %s at %d facts (%d chars)", c.ID, totalFacts, len([]rune(digest)))
+					}
+				}
+			}
+		}
+	}
+	if refilling && dec.MaxOperators > running {
+		// Request only the open incremental slots so already-running operators
+		// continue uninterrupted and lane leases skip any duplicate (lane, scope).
+		req.MaxBees = dec.MaxOperators - running
+		if req.MaxBees < 1 {
+			req.MaxBees = 1
+		}
+	}
+	planStart := time.Now()
 	var plan *PlanWithRoles
 	if q.planner != nil {
 		p, err := q.planner.Plan(ctx, req)
@@ -1154,6 +1626,7 @@ func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecisio
 	} else {
 		plan = RulePlanWith(req, "no planner is set", q.autonomy)
 	}
+	planDur := time.Since(planStart)
 	// The challenge has had its meeting when a plan came out of it. A plan
 	// made by rule, because the model answered nothing usable, leaves the
 	// meeting to be held with the next plan.
@@ -1176,7 +1649,7 @@ func (q *Queen) planFor(ctx context.Context, c board.Challenge, dec StageDecisio
 		log.Printf("[queen] plan for %s was not stored: %v", c.ID, err)
 	}
 	q.mu.Lock()
-	q.plannedAt[c.ID] = now
+	q.plannedAt[c.ID] = now.Add(planDur)
 	q.mu.Unlock()
 	q.tellRoom(ctx, c, dec, plan)
 	log.Printf("[queen] plan for %s (%s, %s tier) by %s: %s", c.ID, dec.Action, dec.Tier, plan.Plan.Source, strings.Join(plan.Plan.Division, "; "))
@@ -1229,12 +1702,51 @@ func runningDue(last time.Time, now time.Time, running int) bool {
 	return running == 0 && now.Sub(last) >= PlanMinInterval
 }
 
+// refillDue enables continuous rolling refill when a high-concurrency plan drops
+// strictly below half its target quota and at least 240s have passed since the
+// last plan finished, preventing both straggler stalls and rapid replan churn.
+func refillDue(last time.Time, now time.Time, running, target int) bool {
+	if last.IsZero() || target < 4 {
+		return false
+	}
+	return running < target/2 && now.Sub(last) >= 240*time.Second
+}
+
+func isBinaryLikeChallenge(c board.Challenge) bool {
+	low := strings.ToLower(c.Title + " " + c.Description)
+	for _, kw := range []string{"嵌入式", "固件", "逆向", "二进制", "elf", "firmware", "reverse engineering", "binary", "decompile", "disassembl"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isIntranetLikeChallenge(c board.Challenge, flagProgress func(string) (int, int)) bool {
+	if flagProgress != nil {
+		if _, total := flagProgress(c.ID); total > 1 {
+			return true
+		}
+	}
+	low := strings.ToLower(c.Title + " " + c.Description)
+	for _, kw := range []string{"全链路", "内网", "横向", "apt", "intranet", "lateral", "pivoting", "multi-host"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // planRequest gathers what the queen knows about a challenge for the planner.
 // room is what the queen found in the room of the challenge on this tick,
 // before it answered anything: the planner is told of a request the queen
 // answered in the room as of one nobody answered, because the answer says
 // that the request goes into the plan.
 func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDecision, elapsed time.Duration, room chaired) PlanRequest {
+	return q.planRequestWith(ctx, c, dec, elapsed, room, false)
+}
+
+func (q *Queen) planRequestWith(ctx context.Context, c board.Challenge, dec StageDecision, elapsed time.Duration, room chaired, underminedDue bool) PlanRequest {
 	req := PlanRequest{
 		Challenge: c, Action: dec.Action, Tier: dec.Tier, Elapsed: elapsed,
 		MaxBees:       q.beesFor(c),
@@ -1258,10 +1770,44 @@ func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDec
 	if q.disputes {
 		req.Help, req.Disputes = room.Requests, room.Disputes
 	}
-	// The meeting is held before the first plan of a challenge.
+	if q.flagProgressFn != nil {
+		req.FlagTaken, req.FlagTotal = q.flagProgressFn(c.ID)
+	} else {
+		req.FlagTaken = q.flagCountOf(c.ID)
+	}
 	q.mu.Lock()
-	req.Council = q.council && !q.met[c.ID]
+	councilOn := q.council
+	mode := q.councilMode
+	alreadyMet := q.met[c.ID]
+	stalled := q.stalledRounds[c.ID]
+	profilesFn := q.distinctProfilesFn
 	q.mu.Unlock()
+	if councilOn && !alreadyMet && mode != CouncilOff {
+		var profiles []string
+		if profilesFn != nil {
+			profiles = profilesFn()
+		}
+		switch mode {
+		case CouncilAuto:
+			if len(profiles) >= 2 {
+				if stalled >= 1 || underminedDue || dec.Action == ActionDualHetero {
+					req.Council = true
+					req.CouncilProfiles = profiles
+				}
+			} else if stalled >= 2 || underminedDue || (c.ParkCount >= 1 && req.FlagTaken == 0) {
+				req.Council = true
+				req.Dialectic = true
+				if len(profiles) == 1 {
+					req.CouncilProfiles = profiles
+				}
+			}
+		default: // CouncilFirst (unit tests and scripted rehearsal)
+			req.Council = true
+			if len(profiles) >= 2 {
+				req.CouncilProfiles = profiles
+			}
+		}
+	}
 	if q.verification {
 		if unchecked, err := q.board.UnverifiedConclusions(ctx, c.ID); err == nil && len(unchecked) > maxUnchecked {
 			req.Unverified = unchecked[:maxUnchecked]
@@ -1269,7 +1815,10 @@ func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDec
 			req.Unverified = unchecked
 		}
 	}
-	req.Facts, _ = q.board.ListFacts(ctx, c.ID, 40)
+	req.Facts, _ = q.board.ListRecentFacts(ctx, c.ID, 50)
+	if sd, err := q.board.GetStateDigest(ctx, c.ID); err == nil && sd.Digest != "" {
+		req.StateDigest = sd.Digest
+	}
 	if q.arsenalMatcher != nil {
 		var text strings.Builder
 		text.WriteString(c.Title)
@@ -1303,6 +1852,19 @@ func (q *Queen) planRequest(ctx context.Context, c board.Challenge, dec StageDec
 	req.Undermined = q.underminedLeads(ctx, c.ID, req.Signals)
 	req.DeadEnds, _ = q.board.ListDeadEnds(ctx, c.ID)
 	req.Bees, _ = q.board.BeeRunsOf(ctx, c.ID)
+	if msgs, err := q.board.MessagesOf(ctx, c.ID, 0); err == nil && len(msgs) > 0 {
+		var kept []board.ChatMessage
+		for _, m := range msgs {
+			if m.Kind == board.MsgSystem || strings.HasPrefix(strings.TrimSpace(m.Body), "STARTING:") {
+				continue
+			}
+			kept = append(kept, m)
+		}
+		if len(kept) > 12 {
+			kept = kept[len(kept)-12:]
+		}
+		req.RecentChat = kept
+	}
 	if p, roles, err := q.board.LatestPlan(ctx, c.ID); err == nil && p != nil {
 		req.Previous = &PlanWithRoles{Plan: *p, Roles: roles}
 	}
@@ -1326,6 +1888,15 @@ func (q *Queen) tellRoom(ctx context.Context, c board.Challenge, dec StageDecisi
 	if len(plan.Roles) == 0 {
 		return
 	}
+	if plan.Plan.Source == PlanSourceCouncil {
+		if mp, ok := q.planner.(*ModelPlanner); ok {
+			if summary := mp.ProposalsSummary(); summary != "" {
+				_, _, _ = q.board.PostMessage(ctx, board.ChatMessage{
+					Channel: c.ID, AuthorBee: "queen", AuthorRole: "queen", Kind: board.MsgSystem, Body: summary,
+				})
+			}
+		}
+	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "PLAN for this stage (%s): ", plan.Plan.Source)
 	for i, r := range plan.Roles {
@@ -1333,6 +1904,13 @@ func (q *Queen) tellRoom(ctx context.Context, c board.Challenge, dec StageDecisi
 			sb.WriteString("; ")
 		}
 		fmt.Fprintf(&sb, "%s x%d", r.Role, r.Count)
+		if r.Lane != "" {
+			if r.ScopeKey != "" {
+				fmt.Fprintf(&sb, " [%s/%s]", r.Lane, r.ScopeKey)
+			} else {
+				fmt.Fprintf(&sb, " [%s]", r.Lane)
+			}
+		}
 		if r.Signal != "" {
 			fmt.Fprintf(&sb, " at signal %s", r.Signal)
 		}

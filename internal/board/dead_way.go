@@ -66,6 +66,7 @@ func (b *Board) RecordDeadWay(ctx context.Context, w DeadWay) (string, error) {
 	if err := b.saveDeadWayParts(ctx, id, w.ChallengeID, w); err != nil {
 		return id, err
 	}
+	b.bumpVersion(ctx, w.ChallengeID)
 	return id, nil
 }
 
@@ -112,41 +113,70 @@ func (b *Board) saveDeadWayParts(ctx context.Context, id, challengeID string, w 
 	return nil
 }
 
-// DeadWays answers the methods recorded as dead on a challenge, newest first,
-// each with how much of it was tried, why it leads nowhere, and the words that
-// tell it in a command.
+// DeadWays answers the active methods recorded as dead on a challenge, newest
+// first, skipping unverified entries decayed after a target reset. Uses a
+// single batched query for dead_way_parts and caches by board_version.
 func (b *Board) DeadWays(ctx context.Context, challengeID string) ([]DeadWay, error) {
+	var ver int64
+	_ = b.db.QueryRowContext(ctx, `SELECT board_version FROM challenges WHERE id = ?`, challengeID).Scan(&ver)
+	b.cacheMu.RLock()
+	if cv, ok := b.deadWaysCache[challengeID]; ok && cv.version == ver && ver > 0 {
+		out := append([]DeadWay(nil), cv.ways...)
+		b.cacheMu.RUnlock()
+		return out, nil
+	}
+	b.cacheMu.RUnlock()
+
 	deads, err := b.AllDeadEnds(ctx, challengeID)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]DeadWay, 0, len(deads))
-	for _, d := range deads {
-		rows, err := b.db.QueryContext(ctx, `SELECT kind, text FROM dead_way_parts WHERE dead_id = ? ORDER BY id ASC`, d.ID)
+	partsByDead := make(map[string][]struct{ kind, text string })
+	if len(deads) > 0 {
+		rows, err := b.db.QueryContext(ctx, `SELECT dead_id, kind, text FROM dead_way_parts WHERE challenge_id = ? ORDER BY id ASC`, challengeID)
 		if err != nil {
 			return nil, err
 		}
-		w := DeadWay{ChallengeID: d.ChallengeID, CreatorBee: d.CreatorBee, Method: d.Fingerprint}
 		for rows.Next() {
-			var kind, text string
-			if err := rows.Scan(&kind, &text); err != nil {
+			var did, kind, text string
+			if err := rows.Scan(&did, &kind, &text); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			switch kind {
-			case wayScope:
-				w.Scope = text
-			case wayWhy:
-				w.Why = text
-			case wayMatch:
-				w.Matches = append(w.Matches, text)
-			}
+			partsByDead[did] = append(partsByDead[did], struct{ kind, text string }{kind, text})
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
+	}
+	out := make([]DeadWay, 0, len(deads))
+	for _, d := range deads {
+		// Unverified single-operator dead-ends decayed on target reset should
+		// not remain hard-blocked by DeadMethodGuard.
+		if strings.HasPrefix(d.Reason, "[stale-unverified]") && !strings.Contains(d.CreatorBee, ",") {
+			continue
+		}
+		w := DeadWay{ChallengeID: d.ChallengeID, CreatorBee: d.CreatorBee, Method: d.Fingerprint}
+		for _, p := range partsByDead[d.ID] {
+			switch p.kind {
+			case wayScope:
+				w.Scope = p.text
+			case wayWhy:
+				w.Why = p.text
+			case wayMatch:
+				w.Matches = append(w.Matches, p.text)
+			}
+		}
 		out = append(out, w)
+	}
+	if ver > 0 {
+		b.cacheMu.Lock()
+		if b.deadWaysCache == nil {
+			b.deadWaysCache = make(map[string]cachedDeadWays)
+		}
+		b.deadWaysCache[challengeID] = cachedDeadWays{version: ver, ways: append([]DeadWay(nil), out...)}
+		b.cacheMu.Unlock()
 	}
 	return out, nil
 }

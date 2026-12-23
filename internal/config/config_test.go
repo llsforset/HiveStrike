@@ -417,3 +417,67 @@ func TestTheCouncilSwitchIsReadFromTheEnvironment(t *testing.T) {
 		t.Fatalf("the file turns the council off and leaves the others on: %+v", off.Features)
 	}
 }
+
+func TestDualModeEnvOverrides(t *testing.T) {
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("LLM_GATEWAY_URL", "")
+	t.Setenv("HIVESTRIKE_CHALLENGES", "")
+	t.Setenv("HIVESTRIKE_CHALLENGE_BUDGET", "")
+
+	// 1. Unified repo config loads hosted defaults from llm_gateway_url.
+	hosted, err := Load("../../config.tsecbench.yaml")
+	if err != nil {
+		t.Fatalf("load config.tsecbench.yaml: %v", err)
+	}
+	if err := hosted.Validate(); err != nil {
+		t.Fatalf("validate config.tsecbench.yaml: %v", err)
+	}
+	if hosted.TokenInFile {
+		t.Fatal("config.tsecbench.yaml must not contain any secret token")
+	}
+	if len(hosted.Models) != 3 {
+		t.Fatalf("want 3 model profiles, got %d", len(hosted.Models))
+	}
+	for _, m := range hosted.Models {
+		if m.BaseURL != "http://modelservice.jdcloud.com.tsecbench.gw/v1" {
+			t.Fatalf("hosted profile %s base_url=%q", m.ID, m.BaseURL)
+		}
+	}
+	if hosted.ChallengeBudget != 24*time.Minute || len(hosted.ChallengeAllowlist) != 0 {
+		t.Fatalf("hosted defaults drifted: budget=%s allowlist=%v", hosted.ChallengeBudget, hosted.ChallengeAllowlist)
+	}
+
+	// 2. Setting env vars switches the exact same YAML to local mode without editing the file.
+	t.Setenv("LLM_GATEWAY_URL", "https://modelservice.jdcloud.com/v1")
+	t.Setenv("HIVESTRIKE_CHALLENGES", "b-02, c-03 ,b-02")
+	t.Setenv("HIVESTRIKE_CHALLENGE_BUDGET", "45m")
+	localCfg, err := Load("../../config.tsecbench.yaml")
+	if err != nil {
+		t.Fatalf("load local override: %v", err)
+	}
+	for _, m := range localCfg.Models {
+		if m.BaseURL != "https://modelservice.jdcloud.com/v1" {
+			t.Fatalf("LLM_GATEWAY_URL env must override profile %s base_url, got %q", m.ID, m.BaseURL)
+		}
+	}
+	if strings.Join(localCfg.ChallengeAllowlist, ",") != "b-02,c-03" {
+		t.Fatalf("HIVESTRIKE_CHALLENGES=%v, want [b-02 c-03]", localCfg.ChallengeAllowlist)
+	}
+	if localCfg.ChallengeBudget != 45*time.Minute {
+		t.Fatalf("HIVESTRIKE_CHALLENGE_BUDGET=%s, want 45m", localCfg.ChallengeBudget)
+	}
+
+	// 3. LLM_GATEWAY_URL env also overrides profiles that already wrote an explicit base_url.
+	file := filepath.Join(t.TempDir(), "explicit.yaml")
+	yamlBody := "models:\n  - id: f\n    tier: fast\n    model: m\n    base_url: http://old.example/v1\n"
+	if err := os.WriteFile(file, []byte(yamlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	overridden, err := Load(file)
+	if err != nil {
+		t.Fatalf("load explicit: %v", err)
+	}
+	if overridden.Models[0].BaseURL != "https://modelservice.jdcloud.com/v1" {
+		t.Fatalf("LLM_GATEWAY_URL must override explicit profile base_url, got %q", overridden.Models[0].BaseURL)
+	}
+}

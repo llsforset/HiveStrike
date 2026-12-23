@@ -21,6 +21,7 @@ type Entry struct {
 	Product        string   `yaml:"product" json:"product"`
 	Aliases        []string `yaml:"aliases,omitempty" json:"aliases,omitempty"`
 	Versions       []string `yaml:"versions" json:"versions"`
+	AutoHint       bool     `yaml:"auto_hint,omitempty" json:"auto_hint,omitempty"`
 	Fingerprint    string   `yaml:"fingerprint" json:"fingerprint"`
 	VerifyTemplate string   `yaml:"verify_template" json:"verify_template"`
 	SuccessOracle  string   `yaml:"success_oracle" json:"success_oracle"`
@@ -278,10 +279,12 @@ func (c *Catalog) MatchText(text string, limit int) []Entry {
 	// Collect candidate product keywords (length >= 4, or exact distinct tokens like n8n/php/dify).
 	for _, e := range c.Entries {
 		isCVE := strings.Contains(strings.ToUpper(e.ID+" "+e.Pitfall), "CVE-")
-		if !isCVE {
+		if !isCVE && !e.AutoHint {
 			continue
 		}
+		isWildcard := len(e.Versions) == 1 && strings.TrimSpace(e.Versions[0]) == "*"
 		names := append([]string{e.Product}, e.Aliases...)
+		matched := false
 		for _, rawName := range names {
 			needle := strings.ToLower(strings.TrimSpace(rawName))
 			if len(needle) < 3 {
@@ -291,6 +294,11 @@ func (c *Catalog) MatchText(text string, limit int) []Entry {
 			idx := findProductWord(lower, needle)
 			if idx < 0 {
 				continue
+			}
+			if isWildcard && e.AutoHint {
+				add(e)
+				matched = true
+				break
 			}
 			// Inspect a window around the product mention for a version string.
 			wStart := idx - 16
@@ -307,14 +315,17 @@ func (c *Catalog) MatchText(text string, limit int) []Entry {
 				for _, cv := range e.Versions {
 					if versionMatch(cv, obs) {
 						add(e)
+						matched = true
 						break
 					}
 				}
 			}
 		}
+		if !matched && isWildcard && e.AutoHint && matchesFingerprintClause(lower, e.Fingerprint) {
+			add(e)
+		}
 	}
-	// Also surface product-level CVE/advisory entries when a standalone frontend
-	// explicitly names the product (e.g. "dify" + "next.js" or "comfyui-manager").
+	// Prioritize CVE entries ahead of general tactical auto-hint entries.
 	out := make([]Entry, 0, limit)
 	for _, e := range append(cveHits, otherHits...) {
 		out = append(out, e)
@@ -323,6 +334,30 @@ func (c *Catalog) MatchText(text string, limit int) []Entry {
 		}
 	}
 	return out
+}
+
+func matchesFingerprintClause(lowerText, fingerprint string) bool {
+	fp := strings.ToLower(strings.TrimSpace(fingerprint))
+	if len(fp) < 4 {
+		return false
+	}
+	for _, part := range strings.Split(fp, " or ") {
+		clause := strings.TrimSpace(part)
+		if len(clause) < 4 {
+			continue
+		}
+		if strings.Contains(lowerText, clause) {
+			return true
+		}
+		// Match RFC1918 Docker bridge prefix patterns like "172.18.0.0/16" against observed 172.18.x / 172.19.x / 172.20.x addresses.
+		if strings.HasSuffix(clause, ".0.0/16") {
+			prefix := strings.TrimSuffix(clause, "0.0/16")
+			if len(prefix) >= 5 && strings.Contains(lowerText, prefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func findProductWord(haystack, needle string) int {

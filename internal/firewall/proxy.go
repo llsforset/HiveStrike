@@ -2,6 +2,7 @@ package firewall
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
@@ -30,13 +31,35 @@ type ScopeProxy struct {
 	srv *http.Server
 }
 
+type proxyChallengeKey struct{}
+
+func challengeFromProxyAuth(r *http.Request, scope *Scope) string {
+	hdr := strings.TrimSpace(r.Header.Get("Proxy-Authorization"))
+	if hdr == "" || !strings.HasPrefix(strings.ToLower(hdr), "basic ") {
+		return ""
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(hdr[6:]))
+	if err != nil {
+		return ""
+	}
+	parts := strings.SplitN(string(raw), ":", 2)
+	if len(parts) != 2 {
+		return ""
+	}
+	return scope.ChallengeForProxyToken(parts[1])
+}
+
 func StartScopeProxy(listenAddr string, scope *Scope) (*ScopeProxy, error) {
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return nil, err
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
+		MaxIdleConns:        128,
+		MaxIdleConnsPerHost: 32,
+		MaxConnsPerHost:     48,
+		IdleConnTimeout:     60 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialAllowed(ctx, dialer, scope, network, addr)
 		},
@@ -46,16 +69,33 @@ func StartScopeProxy(listenAddr string, scope *Scope) (*ScopeProxy, error) {
 		if targetHost == "" {
 			targetHost = r.URL.Host
 		}
-		if !scope.AllowDial(targetHost, nil) {
+		if scope.IsLocalPortDenied(targetHost) {
+			scope.report("scope_dial", targetHost, "denied local engine port")
+			http.Error(w, proxyDenyMessage(scope, targetHost), http.StatusForbidden)
+			return
+		}
+		cid := challengeFromProxyAuth(r, scope)
+		if cid != "" {
+			if !scope.AllowsForChallenge(cid, targetHost, nil) {
+				scope.reportFor(cid, "scope_dial", targetHost, "outside challenge scope")
+				http.Error(w, proxyDenyMessage(scope, targetHost), http.StatusForbidden)
+				return
+			}
+		} else if !scope.AllowDial(targetHost, nil) {
 			http.Error(w, proxyDenyMessage(scope, targetHost), http.StatusForbidden)
 			return
 		}
 		if r.Method == http.MethodConnect {
-			handleConnect(w, scope, targetHost)
+			handleConnect(w, scope, targetHost, cid)
 			return
 		}
-		outReq := r.Clone(r.Context())
+		ctx := r.Context()
+		if cid != "" {
+			ctx = context.WithValue(ctx, proxyChallengeKey{}, cid)
+		}
+		outReq := r.Clone(ctx)
 		outReq.RequestURI = ""
+		outReq.Header.Del("Proxy-Authorization")
 		resp, err := transport.RoundTrip(outReq)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
@@ -92,17 +132,31 @@ func dialAllowed(ctx context.Context, dialer *net.Dialer, scope *Scope, network,
 			ips = append(ips, r.IP)
 		}
 	}
-	if !scope.Allows(host, ips) {
+	if scope.IsLocalPortDenied(addr) {
+		return nil, fmt.Errorf("HIVESTRIKE_SCOPE_GUARD denied %s (engine port)", addr)
+	}
+	cid, _ := ctx.Value(proxyChallengeKey{}).(string)
+	allow := func(h string, list []net.IP) bool {
+		if cid != "" {
+			return scope.AllowsForChallenge(cid, h, list)
+		}
+		return scope.Allows(h, list)
+	}
+	if !allow(host, ips) {
 		return nil, fmt.Errorf("HIVESTRIKE_SCOPE_GUARD denied %s", host)
 	}
 	// Dial the address that was judged, never the name again. When a name has
 	// several addresses, try each allowed one in turn.
 	var firstErr error
 	for _, ip := range ips {
-		if !scope.Allows(host, []net.IP{ip}) {
+		if !allow(host, []net.IP{ip}) {
 			continue
 		}
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		hp := net.JoinHostPort(ip.String(), port)
+		if scope.IsLocalPortDenied(hp) {
+			continue
+		}
+		conn, err := dialer.DialContext(ctx, network, hp)
 		if err == nil {
 			return conn, nil
 		}
@@ -116,9 +170,13 @@ func dialAllowed(ctx context.Context, dialer *net.Dialer, scope *Scope, network,
 	return nil, fmt.Errorf("HIVESTRIKE_SCOPE_GUARD denied %s", host)
 }
 
-func handleConnect(w http.ResponseWriter, scope *Scope, targetHost string) {
+func handleConnect(w http.ResponseWriter, scope *Scope, targetHost, cid string) {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	dst, err := dialAllowed(context.Background(), dialer, scope, "tcp", targetHost)
+	ctx := context.Background()
+	if cid != "" {
+		ctx = context.WithValue(ctx, proxyChallengeKey{}, cid)
+	}
+	dst, err := dialAllowed(ctx, dialer, scope, "tcp", targetHost)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return

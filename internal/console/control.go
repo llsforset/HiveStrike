@@ -55,10 +55,21 @@ type Operator interface {
 	// Redispatch stops the bees on a challenge and lets the queen decide on it
 	// again at the next tick.
 	Redispatch(challengeID string) error
-	// Say writes the operator's words into the global room. The room is read by
-	// every bee at its next turn, and nothing is put on the board for them: a
-	// lead belongs to a challenge, and these words are for all of them.
+	// Say writes the operator's words into the global room.
 	Say(text string) error
+}
+
+// ChannelSpeaker is an optional extension of Operator supporting posting and
+// replying inside a specific channel (challenge room or global).
+type ChannelSpeaker interface {
+	SayIn(channel, text, replyTo string) error
+}
+
+// AllowlistController is an optional extension of Operator supporting runtime
+// challenge allowlist updates.
+type AllowlistController interface {
+	Allowlist() []string
+	SetAllowlist(ids []string) error
 }
 
 // SetOperator gives the console the engine's operator. Without one the control
@@ -94,8 +105,11 @@ func (c *Console) apiControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Challenge string `json:"challenge"`
-		Text      string `json:"text"`
+		Challenge  string   `json:"challenge"`
+		Channel    string   `json:"channel"`
+		ReplyTo    string   `json:"reply_to"`
+		Text       string   `json:"text"`
+		Challenges []string `json:"challenges"`
 	}
 	dec := json.NewDecoder(io.LimitReader(r.Body, maxControlBody))
 	if err := dec.Decode(&in); err != nil {
@@ -155,7 +169,32 @@ func (c *Console) apiControl(w http.ResponseWriter, r *http.Request) {
 			writeControlError(w, &ControlError{Status: http.StatusBadRequest, Reason: "这句话太长了"})
 			return
 		}
-		if err := op.Say(in.Text); err != nil {
+		ch := strings.TrimSpace(in.Channel)
+		replyTo := strings.TrimSpace(in.ReplyTo)
+		if (ch != "" && ch != "global") || replyTo != "" {
+			if ch == "" {
+				ch = "global"
+			}
+			sp, ok := op.(ChannelSpeaker)
+			if !ok {
+				writeControlError(w, &ControlError{Status: http.StatusNotImplemented, Reason: "当前引擎不支持指定频道或回复"})
+				return
+			}
+			if err := sp.SayIn(ch, in.Text, replyTo); err != nil {
+				writeControlError(w, err)
+				return
+			}
+		} else if err := op.Say(in.Text); err != nil {
+			writeControlError(w, err)
+			return
+		}
+	case "allowlist":
+		ac, ok := op.(AllowlistController)
+		if !ok {
+			writeControlError(w, &ControlError{Status: http.StatusNotImplemented, Reason: "当前引擎不支持白名单控制"})
+			return
+		}
+		if err := ac.SetAllowlist(in.Challenges); err != nil {
 			writeControlError(w, err)
 			return
 		}

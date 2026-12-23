@@ -336,6 +336,24 @@ func TestTheFakeRefusesAFourthStart(t *testing.T) {
 	}
 }
 
+func TestBaseURLNormalization(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"https://tsecbench.zc.tencent.com", "https://tsecbench.zc.tencent.com"},
+		{"https://tsecbench.zc.tencent.com/", "https://tsecbench.zc.tencent.com"},
+		{"http://10.0.0.1:8080/openapi/v1", "http://10.0.0.1:8080"},
+		{"http://10.0.0.1:8080/openapi/v1/", "http://10.0.0.1:8080"},
+		{"http://10.0.0.1:8080/openapi/v1/challenges", "http://10.0.0.1:8080"},
+	}
+	for _, tc := range cases {
+		if got := New(tc.in, "tok").BaseURL; got != tc.want {
+			t.Errorf("New(%q).BaseURL = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 // The adapter is held to the one interface the engine's ranges share.
 func TestTheAdapterIsARange(t *testing.T) {
 	f := newFake()

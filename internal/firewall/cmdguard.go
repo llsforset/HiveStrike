@@ -6,6 +6,7 @@ import (
 	"net"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 )
@@ -21,7 +22,7 @@ var catastrophicPatterns = []*regexp.Regexp{
 var proxyStripPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\bunset\s+(?:\S+\s+)*(?:http|https|all|ftp|no)_proxy\b`),
 	regexp.MustCompile(`(?i)\benv\s+(?:-[a-zA-Z]+\s+)*(?:http|https|all|ftp|no)_proxy\b`),
-	regexp.MustCompile(`(?i)\b(?:export\s+|env\s+)?(?:http|https|all|ftp)_proxy\s*=\s*[^\s;&|]+`),
+	regexp.MustCompile(`(?i)\b(?:export\s+|env\s+)?(?:http|https|all|ftp)_proxy\s*=\s*[^\s;&|]*`),
 	regexp.MustCompile(`(?i)\bno_proxy\s*=\s*[^\s;&|]*\*`),
 	// No \b in front of the dashes: a word boundary never sits in front of "-",
 	// which is why the first version of this pattern could not match.
@@ -31,13 +32,14 @@ var proxyStripPatterns = []*regexp.Regexp{
 }
 
 var (
-	reIPv4CIDR   = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}/(\d{1,2})`)
-	reIPv4       = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}`)
-	reSpecRun    = regexp.MustCompile(`\b[0-9*][0-9*.,/\-]*`)
-	reHostToken  = regexp.MustCompile(`(?i)\b(?:[a-z0-9_]+(?:-[a-z0-9_]+)*\.)+[a-z]{2,}\b`)
-	reAuthority  = regexp.MustCompile(`(?i)\b(?:https?|wss?|ftps?|s?ftp|ssh|ldaps?|smb|tcp|udp|socks[45]?|mysql|postgres(?:ql)?|redis|mongodb|amqp|telnet|gopher)://(?:[^/\s@"']*@)?(\[[0-9a-f:.]+\]|[^/\s:@"']+)`)
-	reUserHost   = regexp.MustCompile(`(?i)(?:^|[\s"'(=])[^@\s"'()=]{1,63}@(\[[0-9a-f:.]+\]|[a-z0-9_.-]{1,253})`)
-	reHostHeader = regexp.MustCompile(`(?i)\bhost\s*:\s*["']?(\[[0-9a-f:.]+\]|[a-z0-9_.-]{1,253})`)
+	reIPv4CIDR      = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}/(\d{1,2})`)
+	reIPv4          = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}`)
+	reSpecRun       = regexp.MustCompile(`\b[0-9*][0-9*.,/\-]*`)
+	reHostToken     = regexp.MustCompile(`(?i)\b(?:[a-z0-9_]+(?:-[a-z0-9_]+)*\.)+[a-z]{2,}\b`)
+	reAuthority     = regexp.MustCompile(`(?i)\b(?:https?|wss?|ftps?|s?ftp|ssh|ldaps?|smb|tcp|udp|socks[45]?|mysql|postgres(?:ql)?|redis|mongodb|amqp|telnet|gopher)://(?:[^/\s@"']*@)?(\[[0-9a-f:.]+\]|[^/\s:@"']+)`)
+	reUserHost      = regexp.MustCompile(`(?i)(?:^|[\s"'(=])[^@\s"'()=]{1,63}@(\[[0-9a-f:.]+\]|[a-z0-9_.-]{1,253})`)
+	reHostHeader    = regexp.MustCompile(`(?i)\bhost\s*:\s*["']?(\[[0-9a-f:.]+\]|[a-z0-9_.-]{1,253})`)
+	reLocalHostPort = regexp.MustCompile(`(?i)\b(localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|\[::1\])[:\s]+(\d{2,5})\b`)
 )
 
 // A bare dotted word is read as a hostname only when its last label is listed
@@ -108,6 +110,9 @@ func CheckCommandForChallenge(cmd string, scope *Scope, challengeID string) erro
 			return denyCommandFor(scope, challengeID, re.String(), "removes or overrides the injected proxy variables", "")
 		}
 	}
+	if err := checkScanConcurrency(cmd, scope, challengeID); err != nil {
+		return err
+	}
 	low := strings.ToLower(cmd)
 	// Without privilege separation the engine and its bees share a user, and
 	// /proc/<engine pid>/environ would hand over the arena token and the model
@@ -144,10 +149,97 @@ func CheckCommandForChallenge(cmd string, scope *Scope, challengeID string) erro
 	if scope == nil {
 		return nil
 	}
-	if err := checkAddresses(cmd, scope, challengeID); err != nil {
+	for _, m := range reLocalHostPort.FindAllStringSubmatch(cmd, -1) {
+		hp := net.JoinHostPort(strings.Trim(m[1], "[]"), m[2])
+		if scope.IsLocalPortDenied(hp) {
+			return denyCommandFor(scope, challengeID, hp, "refused access to engine internal loopback port", hp)
+		}
+	}
+	if err := checkAddresses(stripURLQueries(cmd), scope, challengeID); err != nil {
 		return err
 	}
-	return checkHostNames(cmd, scope, challengeID)
+	return checkHostNames(stripURLQueries(cmd), scope, challengeID)
+}
+
+// stripURLQueries removes the ?query (and #fragment) portion of http:// and
+// https:// URL tokens while preserving each URL's scheme, authority, and path,
+// and stopping before any shell command substitution ($ or backtick) or
+// unquoted command separator. This allows SSRF test parameters sent to an
+// in-scope HTTP endpoint without relaxing checks on the primary destination.
+func stripURLQueries(cmd string) string {
+	if !strings.Contains(cmd, "?") {
+		return cmd
+	}
+	var out strings.Builder
+	out.Grow(len(cmd))
+	var quote byte // 0, '\'', or '"'
+	i := 0
+	for i < len(cmd) {
+		c := cmd[i]
+		if quote == 0 && (c == '\'' || c == '"') {
+			quote = c
+			out.WriteByte(c)
+			i++
+			continue
+		}
+		if quote != 0 && c == quote {
+			quote = 0
+			out.WriteByte(c)
+			i++
+			continue
+		}
+		if hasHTTPPrefix(cmd[i:]) {
+			j := i
+			for j < len(cmd) && !isURLBaseStop(cmd[j], quote) && cmd[j] != '?' {
+				j++
+			}
+			out.WriteString(cmd[i:j])
+			if j < len(cmd) && cmd[j] == '?' {
+				j++
+				for j < len(cmd) && !isURLQueryStop(cmd[j], quote) {
+					j++
+				}
+			}
+			i = j
+			continue
+		}
+		out.WriteByte(c)
+		i++
+	}
+	return out.String()
+}
+
+func hasHTTPPrefix(s string) bool {
+	if len(s) >= 7 && strings.EqualFold(s[:7], "http://") {
+		return true
+	}
+	return len(s) >= 8 && strings.EqualFold(s[:8], "https://")
+}
+
+func isURLBaseStop(c byte, quote byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', '\'', '"', '`', '$', ';', '|', '&', '(', ')', '<', '>':
+		return true
+	}
+	return quote != 0 && c == quote
+}
+
+func isURLQueryStop(c byte, quote byte) bool {
+	if c == '\n' || c == '\r' {
+		return true
+	}
+	switch quote {
+	case '\'':
+		return c == '\''
+	case '"':
+		return c == '"' || c == '`' || c == '$'
+	default:
+		switch c {
+		case ' ', '\t', '\'', '"', '`', '$', ';', '|', '&', '(', ')', '<', '>':
+			return true
+		}
+		return false
+	}
 }
 
 func checkAddresses(cmd string, scope *Scope, challengeID string) error {
@@ -262,6 +354,7 @@ func lastLabel(host string) string {
 }
 
 func prevWord(prefix string) string {
+	prefix = strings.TrimRight(prefix, " \t\n")
 	if i := strings.LastIndexAny(prefix, " \t\n\"'(`;|&="); i >= 0 {
 		prefix = prefix[i+1:]
 	}
@@ -290,10 +383,16 @@ func parseTargetSpec(s string) (lo, hi [4]uint32, ok bool) {
 		return lo, hi, false
 	}
 	for i, p := range parts {
+		if strings.TrimSpace(p) == "" {
+			return lo, hi, false
+		}
 		low, high, seen := uint32(255), uint32(0), false
 		for _, item := range strings.Split(p, ",") {
 			item = strings.TrimSpace(item)
-			if item == "" || item == "*" {
+			if item == "" {
+				return lo, hi, false
+			}
+			if item == "*" {
 				low, high, seen = 0, 255, true
 				continue
 			}
@@ -374,4 +473,72 @@ func denyCommandFor(scope *Scope, challengeID, pattern, what, host string) error
 
 func denyCommand(scope *Scope, pattern, what, host string) error {
 	return denyCommandFor(scope, "", pattern, what, host)
+}
+
+var (
+	reShellSep      = regexp.MustCompile(`&&|\|\||[;|\n]`)
+	reScanThreadFlg = regexp.MustCompile(`(?:^|\s)(?:-[tcT]|--threads|--concurrency)(?:=|\s+)(\d+)\b`)
+	reScanRateFlg   = regexp.MustCompile(`(?:^|\s)(?:--?rate(?:-limit)?|-rl)(?:=|\s+)(\d+)\b`)
+	highRateScanners = words(`ffuf gobuster feroxbuster dirsearch wfuzz nuclei hydra medusa httpx sqlmap nikto`)
+)
+
+const (
+	maxScanThreads = 40
+	maxScanRate    = 200
+)
+
+// checkScanConcurrency refuses extreme scanner/fuzzer concurrency flags (e.g.
+// ffuf -t 200) that exhaust the local proxy/VPN connection table and starve
+// both the target and sibling operators' LLM connections.
+func checkScanConcurrency(cmd string, scope *Scope, challengeID string) error {
+	for _, seg := range reShellSep.Split(cmd, -1) {
+		fields := strings.Fields(seg)
+		if len(fields) == 0 {
+			continue
+		}
+		// Skip leading env assignments or common wrappers (timeout, nice, stdbuf, sudo).
+		bin := ""
+		for i := 0; i < len(fields); i++ {
+			tok := fields[i]
+			if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "-") {
+				continue
+			}
+			base := strings.ToLower(filepath.Base(tok))
+			if base == "sudo" || base == "nice" || base == "env" || base == "nohup" {
+				continue
+			}
+			if base == "timeout" {
+				for i+1 < len(fields) && strings.HasPrefix(fields[i+1], "-") {
+					i++
+					if (fields[i] == "-k" || fields[i] == "-s") && i+1 < len(fields) {
+						i++
+					}
+				}
+				i++ // skip duration
+				continue
+			}
+			if base == "stdbuf" {
+				for i+1 < len(fields) && strings.HasPrefix(fields[i+1], "-") {
+					i++
+				}
+				continue
+			}
+			bin = base
+			break
+		}
+		if _, ok := highRateScanners[bin]; !ok {
+			continue
+		}
+		for _, m := range reScanThreadFlg.FindAllStringSubmatch(seg, -1) {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > maxScanThreads {
+				return denyCommandFor(scope, challengeID, fmt.Sprintf("%s %s", bin, strings.TrimSpace(m[0])), fmt.Sprintf("refused high-concurrency scan (max %d threads; lower -t/--threads to avoid saturating VPN and target)", maxScanThreads), "")
+			}
+		}
+		for _, m := range reScanRateFlg.FindAllStringSubmatch(seg, -1) {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > maxScanRate {
+				return denyCommandFor(scope, challengeID, fmt.Sprintf("%s %s", bin, strings.TrimSpace(m[0])), fmt.Sprintf("refused high-rate scan (max %d req/s; lower -rate to avoid saturating VPN and target)", maxScanRate), "")
+			}
+		}
+	}
+	return nil
 }

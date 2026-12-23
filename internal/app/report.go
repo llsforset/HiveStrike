@@ -59,6 +59,7 @@ type Report struct {
 	Challenges          []ChallengeReport           `json:"challenges"`
 	Solved              int                         `json:"solved"`
 	Tokens              board.TierTokens            `json:"tokens"`
+	AllTimeTokens       board.TierTokens            `json:"all_time_tokens"`
 	ByTier              map[string]board.TierTokens `json:"by_tier"`
 	Flags               FlagsReport                 `json:"flags"`
 	Guard               map[string]int64            `json:"guard"`
@@ -134,7 +135,11 @@ func (r *Report) Markdown() string {
 		b.WriteString("- The queen was paused at the end: no model profile was available.\n")
 	}
 
-	fmt.Fprintf(&b, "\n## Result\n\n%s.\n\n", r.headline())
+	fmt.Fprintf(&b, "\n## Result\n\n%s.\n", r.headline())
+	if r.AllTimeTokens.Tokens > r.Tokens.Tokens {
+		fmt.Fprintf(&b, "\n*(This segment only; cumulative tokens across all segments in this database: %s. `Active` and `Facts` below are cumulative.)*\n", thousands(r.AllTimeTokens.Tokens))
+	}
+	b.WriteString("\n")
 	if len(r.Challenges) == 0 {
 		b.WriteString("No challenge was ever synced.\n")
 	} else {
@@ -168,6 +173,9 @@ func (r *Report) Markdown() string {
 	}
 
 	fmt.Fprintf(&b, "\n## Tokens\n\n%s tokens in %d calls, cost %.4f.\n", thousands(r.Tokens.Tokens), r.Tokens.Calls, r.Tokens.CostUSD)
+	if r.AllTimeTokens.Tokens > r.Tokens.Tokens {
+		fmt.Fprintf(&b, "All-time database cumulative: %s tokens in %d calls, cost %.4f.\n", thousands(r.AllTimeTokens.Tokens), r.AllTimeTokens.Calls, r.AllTimeTokens.CostUSD)
+	}
 	if r.RunTokenCap > 0 {
 		fmt.Fprintf(&b, "Caps: challenge_token_cap %s · run_token_cap %s (insurance, not a budget to aim at).\n", thousands(r.ChallengeTokenCap), thousands(r.RunTokenCap))
 	}

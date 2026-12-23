@@ -84,7 +84,7 @@ try { out = pages.challenge(root); } catch (e) { console.log("the page of one ch
 const texts = [];
 (function walk(n) { if (!n || typeof n !== "object") return; if (n.text) texts.push(n.text); for (const c of n.children) walk(c); })(root);
 const page = texts.join("\n");
-const want = ["试过 2 次", "1 只在上面", "失败过的做法：union injection", "上一只蜂说：the WAF blocks it", "有一条走通了", "失败过的做法：a web shell；a large upload"];
+const want = ["试过 2 次", "1 只在上面", "失败过的做法：union injection", "上一名干员说：the WAF blocks it", "有一条走通了", "失败过的做法：a web shell；a large upload"];
 const missing = want.filter((w) => page.indexOf(w) < 0);
 if (missing.length) { console.log("not on the page: " + missing.join(" | ") + "\nthe page:\n" + page); process.exit(1); }
 // A lead that was never tried carries no line of tries: nothing is said of

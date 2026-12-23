@@ -1,74 +1,62 @@
-/* 线索图。每张卡片是黑板上的一行或一次工蜂运行，每条线是一条写下来的
-   关系。引擎已经把图算好（卡片、线、每只蜂的工具调用）；这里只负责摆
-   放和画出来。
-   放法：一张卡片的「栏」是通向它的最长接力链的长度——目标、第一只出发
-   的蜂、它写下的记录、读到记录才出发的蜂、后来的记录、Flag。线一律从
-   左到右，所以图读起来就是事情发生的顺序。 */
+/* 攻击图谱：按单题懒加载的交互式分层 DAG 画布。
+   特性：
+   - 仅用因果边分层（默认屏蔽密集的 read/evidence 边）+ DFS 破环
+   - Sugiyama 重心法减少交叉 + 大量叶子 fact/dead 自动折叠为可展开簇卡片
+   - 差异化紧凑卡片 + 端口按邻居 Y 排序分散
+   - 实例级作用域（无重复 DOM ID）、滚轮缩放/拖拽平移/适应画布/缩略小地图/搜索高亮
+   - 签名跳过（轮询无变化不重绘）、仅切换 .picked 选中态、点击干员懒加载工具调用 */
 window.makeGraphPage = function (k) {
   "use strict";
-  const { state, $, el, svgEl, num, clock, howLong, flat, command, go, paint, ROLE, TIER, STATUS, DIFF, TRACK, FACT_KIND, SIG_KIND, NODE, EDGE, MSG_KIND, OUTCOME } = k;
+  const { state, $, el, svgEl, num, compact, flat, command, loadGraphFor, loadBeeCalls, schedule, paint,
+    ROLE, ROLE_TAG, TIER, STATUS, DIFF, TRACK, FACT_KIND, SIG_KIND, NODE, EDGE, MSG_KIND, OUTCOME } = k;
 
-  const CARD_W = 272, CARD_H = 76, GAP_X = 74, GAP_Y = 14, PAD = 16, TOP = 46;
+  const CAUSAL_EDGES = { launched: 1, wrote: 1, claimed: 1, based_on: 1, replies: 1, captured: 1, observer: 1 };
   const EDGE_STYLE = { launched: "launch", wrote: "write", observer: "observer", evidence: "evidence", read: "read", claimed: "claim", captured: "capture", based_on: "based", replies: "based" };
+  const EDGE_RANK = ["captured", "observer", "wrote", "based_on", "replies", "evidence", "claimed", "read", "launched"];
+  const CARD_SIZE = {
+    target: { w: 252, h: 68 },
+    bee: { w: 252, h: 68 },
+    flag: { w: 232, h: 64 },
+    signal: { w: 238, h: 62 },
+    fact: { w: 224, h: 52 },
+    dead: { w: 216, h: 48 },
+    chat: { w: 216, h: 48 },
+    cluster: { w: 220, h: 46 },
+  };
+  const GAP_X = 78;
+  const GAP_Y = 12;
+  const PAD = 32;
+  const TOP = 54;
+  const CLUSTER_THRESHOLD = 4;
 
-  const nodeById = (id) => state.graph.nodes.find((n) => n.id === id);
-  const beeById = (id) => state.graph.bees.find((b) => b.id === id);
-  // 工蜂的编号是 <题目>_<角色>_<角度>_<数字>；角色已经写在上一行。
-  const shortBee = (id) => String(id).replace(/_(scout|blitz|exploit|neuro_sym|psych_redteam|pivot)?_(plan\d+|primary|angle_a|angle_b)_\d{6}$/, "");
+  const graphData = () => state.graph || { nodes: [], edges: [], bees: [], challenges: [] };
+  const nodeById = (id, g) => ((g || graphData()).nodes || []).find((n) => n.id === id);
+  const beeById = (id, g) => ((g || graphData()).bees || []).find((b) => b.id === id);
+  const shortBee = (id) => String(id || "").replace(/_(scout|blitz|exploit|neuro_sym|psych_redteam|pivot)_(plan\d+|primary|angle_a|angle_b)_(\d+)$/, " #$3");
 
   function accent(n) {
-    return n.kind === "fact" ? "var(--fact)" : n.kind === "signal" ? "var(--signal)"
-         : n.kind === "dead" ? "var(--critical)" : n.kind === "flag" ? "var(--good)" : "var(--axis)";
-  }
-
-  // 卡片上说的话：种类一行、副文一行，以及悬停时的全文。
-  function describe(n) {
-    const d = n.detail || {};
-    const when = n.t == null ? "" : "第 " + n.t + " 秒";
-    switch (n.kind) {
-      case "target":
-        return { kind: "目标 · " + (TRACK[d.track] || d.track || "未分类"),
-                 sub: "难度 " + (DIFF[d.difficulty] || d.difficulty || "未定级") + " · " + (STATUS[d.status] || d.status) + " · " + (d.points || 0) + " 分",
-                 tip: (d.endpoints || []).join("\n") };
-      case "bee": {
-        let sub = (d.calls || 0) + " 次工具调用 · " + num(d.tokens) + " token";
-        if (d.refused) sub += " · " + d.refused + " 次被围栏拒收";
-        if (d.stopped) sub += " · 中途被打断";
-        const reads = state.graph.edges.filter((e) => e.to === n.id && e.kind === "read").length;
-        return { kind: ROLE[d.role] || d.role || "工蜂", sub,
-                 tip: sub + "\n出发时读到 " + reads + " 条记录" + (d.claimed ? "\n认领了线索 " + d.claimed : "") };
-      }
-      case "fact":
-        return { kind: "事实 · " + (FACT_KIND[d.kind] || d.kind || "其他"),
-                 sub: flat(d.summary, 200) + (when ? "  ·  " + when : ""), tip: (d.summary || "") + "\n证据原件 " + (d.artifact || "无") };
-      case "signal": {
-        const tried = d.tried ? "  ·  " + triedText(d.tried) : "";
-        // 悬赏：副标题写明它要的角色。角色名是引擎核对过的，页面再查一次自己的词表。
-        const takes = d.kind === "bounty" && ROLE[d.takes] ? "需要" + ROLE[d.takes] + "  ·  " : "";
-        // 蜂的投票：几只质疑这条线索，写在副标题里。没人投票的不写。
-        const doubted = d.voted && d.voted.questions ? d.voted.questions + " 只蜂质疑  ·  " : "";
-        return { kind: "线索 · " + (SIG_KIND[d.kind] || d.kind || "其他"),
-                 sub: takes + doubted + (d.creator ? "由 " + shortBee(d.creator) + " 写下" : "") + (when ? "  ·  " + when : "") + tried, tip: n.label + "\n证据原件 " + (d.artifact || "无") + (tried ? "\n" + triedText(d.tried) : "") };
-      }
-      case "dead":
-        return { kind: "✕ 死路", sub: flat(d.summary, 200), tip: d.summary || "" };
-      case "flag":
-        return { kind: "✓ Flag", sub: "平台已接受" + (when ? "  ·  " + when : ""), tip: "这道题的 Flag 已被平台接受。\n证据原件 " + (d.artifact || "无") };
-      case "chat":
-        return { kind: "讨论 · " + (MSG_KIND[d.kind] || d.kind || ""), sub: flat(d.body, 200), tip: (d.author || "") + "：" + (d.body || "") };
+    if (n.kind === "fact") return "var(--fact)";
+    if (n.kind === "signal") return "var(--signal)";
+    if (n.kind === "dead") return "var(--critical)";
+    if (n.kind === "flag") return "var(--good)";
+    if (n.kind === "target") return "var(--accent)";
+    if (n.kind === "cluster") return n.detail && n.detail.itemKind === "dead" ? "var(--critical)" : "var(--fact)";
+    if (n.kind === "bee") {
+      const r = (n.detail || {}).role;
+      if (r === "neuro_sym") return "var(--violet)";
+      if (r === "pivot") return "var(--signal)";
+      if (r === "scout" || r === "blitz") return "var(--accent)";
+      return "var(--fact)";
     }
-    return { kind: NODE[n.kind] || n.kind, sub: "", tip: "" };
+    return "var(--axis)";
   }
 
-  // 一条线索被试过几次，说成一句。都是引擎自己的计数，没有蜂写下的字。
-  // 一条线索上蜂的投票，排成一句：质疑的在前，确认的在后。
   function votesText(v) {
     const parts = [];
-    if (v.questions) parts.push(v.questions + " 只蜂质疑");
-    if (v.confirms) parts.push(v.confirms + " 只蜂确认");
+    if (v.questions) parts.push(v.questions + " 名干员质疑");
+    if (v.confirms) parts.push(v.confirms + " 名干员确认");
     return parts.join(" · ");
   }
-
   function triedText(t) {
     const parts = ["试过 " + t.tries + " 次"];
     if (t.open) parts.push(t.open + " 只在上面");
@@ -77,239 +65,642 @@ window.makeGraphPage = function (k) {
     return parts.join("，");
   }
 
-  // ------------------------------------------------------------ 布局
-  function layout(chal) {
-    const ns = state.graph.nodes.filter((n) => n.chal === chal);
-    const ids = new Set(ns.map((n) => n.id));
-    // 关系的方向决定栏的先后：读到记录的蜂站在记录的右边。
-    const out = new Map(ns.map((n) => [n.id, []]));
-    for (const e of state.graph.edges) if (ids.has(e.from) && ids.has(e.to)) out.get(e.from).push(e.to);
-    const layer = new Map(ns.map((n) => [n.id, 0]));
-    for (let pass = 0; pass < ns.length; pass++) {
-      let moved = false;
-      for (const a of ns) for (const b of out.get(a.id)) {
-        if (layer.get(b) < layer.get(a.id) + 1) { layer.set(b, layer.get(a.id) + 1); moved = true; }
+  function describe(n) {
+    const d = (n && typeof n.detail === "object" && n.detail) ? n.detail : {};
+    const when = n.t == null ? "" : "第 " + n.t + " 秒";
+    switch (n.kind) {
+      case "target":
+        return {
+          kind: "目标 · " + (TRACK[d.track] || d.track || "未分类"),
+          sub: "难度 " + (DIFF[d.difficulty] || d.difficulty || "未定级") + " · " + (STATUS[d.status] || d.status) + " · " + (d.points || 0) + " 分",
+          tip: (d.endpoints || []).join("\n"),
+        };
+      case "bee": {
+        let sub = (d.calls || 0) + " 次调用 · " + compact(d.tokens) + " tok";
+        if (d.refused) sub += " · " + d.refused + " 拒收";
+        if (d.stopped) sub += " · 中断";
+        const tag = ROLE_TAG && ROLE_TAG[d.role] ? " · " + ROLE_TAG[d.role] : "";
+        return {
+          kind: (ROLE[d.role] || d.role || "干员") + tag,
+          sub,
+          tip: n.label + "\n" + (d.calls || 0) + " 次工具调用 · " + num(d.tokens) + " token" + (d.claimed ? "\n认领线索 " + d.claimed : ""),
+        };
       }
-      if (!moved) break;
+      case "fact":
+        return {
+          kind: "事实 · " + (FACT_KIND[d.kind] || d.kind || "其他"),
+          sub: flat(d.summary, 140) + (when ? " · " + when : ""),
+          tip: (d.summary || "") + "\n证据原件 " + (d.artifact || "无"),
+        };
+      case "signal": {
+        const tried = d.tried ? "  ·  " + triedText(d.tried) : "";
+        const takes = d.kind === "bounty" && ROLE[d.takes] ? "需要" + ROLE[d.takes] + "  ·  " : "";
+        const doubted = d.voted && d.voted.questions ? d.voted.questions + " 名干员质疑  ·  " : "";
+        return {
+          kind: "线索 · " + (SIG_KIND[d.kind] || d.kind || "其他"),
+          sub: takes + doubted + (d.creator ? "由 " + shortBee(d.creator) + " 写下" : "") + (when ? "  ·  " + when : "") + tried,
+          tip: n.label + "\n证据原件 " + (d.artifact || "无") + (tried ? "\n" + triedText(d.tried) : ""),
+        };
+      }
+      case "dead":
+        return { kind: "✕ 死路", sub: flat(d.summary, 120), tip: d.summary || "" };
+      case "flag":
+        return { kind: "✓ Flag", sub: "平台已接受" + (when ? " · " + when : ""), tip: "已接受的 Flag。\n证据原件 " + (d.artifact || "无") };
+      case "chat":
+        return { kind: "讨论 · " + (MSG_KIND[d.kind] || d.kind || ""), sub: flat(d.body, 120), tip: (d.author || "") + "：" + (d.body || "") };
+      case "cluster":
+        return { kind: d.itemKind === "dead" ? "死路簇" : "事实簇", sub: "点击展开 " + (d.items ? d.items.length : 0) + " 条", tip: "包含 " + (d.items ? d.items.length : 0) + " 条同源叶子记录" };
     }
+    return { kind: NODE[n.kind] || n.kind || "", sub: "", tip: "" };
+  }
+
+  // ------------------------------------------------------------ DAG 分层 + 破环 + 折叠 + 交叉减少
+  function layout(chalOrObj, opts) {
+    const o = Object.assign({ showDead: true, showChat: false, showRead: false, showEvidence: false, onlyCritical: false, expandedClusters: new Set() }, opts || {});
+    let g, chal;
+    if (chalOrObj && typeof chalOrObj === "object") {
+      g = chalOrObj;
+      chal = chalOrObj.id || "";
+    } else {
+      g = graphData();
+      chal = chalOrObj || "";
+    }
+    const rawNodes = (g.nodes || []).filter((n) => !chal || n.chal === chal);
+    const rawEdges = g.edges || [];
+    const rawSet = new Set(rawNodes.map((n) => n.id));
+
+    // 去重并保留每对节点最强边
+    const pairBest = new Map();
+    for (const e of rawEdges) {
+      if (!rawSet.has(e.from) || !rawSet.has(e.to) || e.from === e.to) continue;
+      const pk = e.from + "\0" + e.to;
+      const prev = pairBest.get(pk);
+      if (!prev || (EDGE_RANK.indexOf(e.kind) >= 0 && (EDGE_RANK.indexOf(prev.kind) < 0 || EDGE_RANK.indexOf(e.kind) < EDGE_RANK.indexOf(prev.kind)))) {
+        pairBest.set(pk, e);
+      }
+    }
+
+    // 过滤节点类型
+    let ns = rawNodes.filter((n) => {
+      if (n.kind === "dead" && !o.showDead) return false;
+      if (n.kind === "chat" && !o.showChat) return false;
+      return true;
+    });
+
+    // 仅关键路径过滤：从所有 flag（无 flag 则从最高层 bee/signal）沿因果边回溯
+    if (o.onlyCritical && ns.length) {
+      const keepSet = new Set();
+      const causalIn = new Map();
+      for (const e of pairBest.values()) {
+        if (!CAUSAL_EDGES[e.kind]) continue;
+        if (!causalIn.has(e.to)) causalIn.set(e.to, []);
+        causalIn.get(e.to).push(e.from);
+      }
+      const seeds = ns.filter((n) => n.kind === "flag");
+      const queue = seeds.length ? seeds.map((n) => n.id) : ns.filter((n) => n.kind === "signal").slice(-3).map((n) => n.id);
+      for (const id of queue) keepSet.add(id);
+      while (queue.length) {
+        const cur = queue.shift();
+        for (const p of causalIn.get(cur) || []) {
+          if (!keepSet.has(p)) { keepSet.add(p); queue.push(p); }
+        }
+      }
+      if (keepSet.size) ns = ns.filter((n) => keepSet.has(n.id));
+    }
+
+    const idSet = new Set(ns.map((n) => n.id));
+    const causalEdges = [];
+    const causalOut = new Map(ns.map((n) => [n.id, []]));
+    const causalIn = new Map(ns.map((n) => [n.id, []]));
+    for (const e of pairBest.values()) {
+      if (!idSet.has(e.from) || !idSet.has(e.to)) continue;
+      if (!CAUSAL_EDGES[e.kind]) continue;
+      causalEdges.push(e);
+      causalOut.get(e.from).push(e.to);
+      causalIn.get(e.to).push(e.from);
+    }
+
+    // 批量叶子簇折叠：同一父节点下 > CLUSTER_THRESHOLD 个无出边 fact/dead
+    const byId = new Map(ns.map((n) => [n.id, n]));
+    const collapseGroups = new Map();
+    for (const n of ns) {
+      if (n.kind !== "fact" && n.kind !== "dead") continue;
+      if ((causalOut.get(n.id) || []).length > 0) continue;
+      const ins = causalIn.get(n.id) || [];
+      if (ins.length !== 1) continue;
+      const gk = ins[0] + "|" + n.kind;
+      if (!collapseGroups.has(gk)) collapseGroups.set(gk, { parent: ins[0], itemKind: n.kind, items: [] });
+      collapseGroups.get(gk).items.push(n);
+    }
+    const hiddenByCluster = new Set();
+    const clusterNodes = [];
+    const clusterEdges = [];
+    for (const [gk, grp] of collapseGroups.entries()) {
+      if (grp.items.length <= CLUSTER_THRESHOLD) continue;
+      const cid = "cluster:" + gk;
+      if (o.expandedClusters && o.expandedClusters.has(cid)) continue;
+      for (const it of grp.items) hiddenByCluster.add(it.id);
+      const cn = {
+        id: cid,
+        kind: "cluster",
+        chal,
+        label: "+" + grp.items.length + " 条" + (grp.itemKind === "dead" ? "死路" : "事实") + " · 点击展开",
+        t: grp.items[0].t,
+        detail: { parent: grp.parent, itemKind: grp.itemKind, items: grp.items },
+      };
+      clusterNodes.push(cn);
+      clusterEdges.push({ from: grp.parent, to: cid, kind: grp.itemKind === "dead" ? "observer" : "wrote" });
+    }
+    ns = ns.filter((n) => !hiddenByCluster.has(n.id)).concat(clusterNodes);
+    const visSet = new Set(ns.map((n) => n.id));
+    const visCausal = causalEdges.filter((e) => visSet.has(e.from) && visSet.has(e.to)).concat(clusterEdges);
+
+    // DFS 破环：剔除回边
+    const adj = new Map(ns.map((n) => [n.id, []]));
+    for (const e of visCausal) adj.get(e.from).push(e.to);
+    const color = new Map(); // 0/undef unvisited, 1 visiting, 2 done
+    const backEdge = new Set();
+    const dfs = (u) => {
+      color.set(u, 1);
+      for (const v of adj.get(u) || []) {
+        const c = color.get(v) || 0;
+        if (c === 1) backEdge.add(u + "\0" + v);
+        else if (c === 0) dfs(v);
+      }
+      color.set(u, 2);
+    };
+    const roots = ns.slice().sort((a, b) => (Number(b.kind === "target") - Number(a.kind === "target")) || ((a.t ?? 1e9) - (b.t ?? 1e9)));
+    for (const r of roots) if (!color.get(r.id)) dfs(r.id);
+
+    const dagOut = new Map(ns.map((n) => [n.id, []]));
+    const indeg = new Map(ns.map((n) => [n.id, 0]));
+    for (const e of visCausal) {
+      if (backEdge.has(e.from + "\0" + e.to)) continue;
+      dagOut.get(e.from).push(e.to);
+      indeg.set(e.to, (indeg.get(e.to) || 0) + 1);
+    }
+
+    // Kahn 拓扑 + 最长路径分层（严格 DAG）
+    const layer = new Map(ns.map((n) => [n.id, 0]));
+    const q = [];
+    for (const n of ns) if ((indeg.get(n.id) || 0) === 0) q.push(n.id);
+    while (q.length) {
+      const u = q.shift();
+      const lu = layer.get(u) || 0;
+      for (const v of dagOut.get(u) || []) {
+        if ((layer.get(v) || 0) < lu + 1) layer.set(v, lu + 1);
+        const nd = (indeg.get(v) || 1) - 1;
+        indeg.set(v, nd);
+        if (nd === 0) q.push(v);
+      }
+    }
+    // 孤立无 target 的 bee 放第 1 列，target 固定第 0 列，flag 置最后一列
+    const hasTarget = ns.some((n) => n.kind === "target");
+    let maxLayer = 0;
+    for (const n of ns) {
+      let l = layer.get(n.id) || 0;
+      if (hasTarget && n.kind === "bee" && l === 0) l = 1;
+      layer.set(n.id, l);
+      if (n.kind !== "flag" && l > maxLayer) maxLayer = l;
+    }
+    for (const n of ns) {
+      if (n.kind === "flag" && (layer.get(n.id) || 0) <= maxLayer) {
+        layer.set(n.id, maxLayer + 1);
+      }
+    }
+
     const cols = [];
     for (const n of ns) {
-      const col = layer.get(n.id);
-      (cols[col] = cols[col] || []).push(n);
+      const c = layer.get(n.id) || 0;
+      (cols[c] = cols[c] || []).push(n);
     }
-    // 栏内按发生的先后；收尾的 Flag 排最后。
-    for (const col of cols) col.sort((a, b) => ((a.kind === "flag") - (b.kind === "flag")) || ((a.t ?? 1e9) - (b.t ?? 1e9)) || a.row - b.row);
-    const rows = Math.max(...cols.map((c) => c.length), 1);
-    const columnH = rows * (CARD_H + GAP_Y) - GAP_Y;
+    for (let i = 0; i < cols.length; i++) cols[i] = cols[i] || [];
+    const kindOrder = { target: 0, bee: 1, signal: 2, fact: 3, cluster: 4, chat: 5, dead: 6, flag: 7 };
+    for (const col of cols) {
+      col.sort((a, b) => ((kindOrder[a.kind] ?? 9) - (kindOrder[b.kind] ?? 9)) || ((a.t ?? 1e9) - (b.t ?? 1e9)) || String(a.id).localeCompare(String(b.id)));
+    }
+
+    // Sugiyama 重心法 3 轮前后扫描减少边交叉
+    const neighbors = new Map(ns.map((n) => [n.id, { prev: [], next: [] }]));
+    for (const e of visCausal) {
+      const la = layer.get(e.from) || 0, lb = layer.get(e.to) || 0;
+      if (lb > la) {
+        neighbors.get(e.from).next.push(e.to);
+        neighbors.get(e.to).prev.push(e.from);
+      }
+    }
+    const orderIdx = new Map();
+    const refreshIdx = () => { cols.forEach((col) => col.forEach((n, idx) => orderIdx.set(n.id, idx))); };
+    refreshIdx();
+    for (let sweep = 0; sweep < 3; sweep++) {
+      for (let c = 1; c < cols.length; c++) {
+        const bary = new Map();
+        cols[c].forEach((n, idx) => {
+          const ps = neighbors.get(n.id).prev;
+          bary.set(n.id, ps.length ? ps.reduce((s, p) => s + (orderIdx.get(p) || 0), 0) / ps.length : idx + 0.01);
+        });
+        cols[c].sort((a, b) => bary.get(a.id) - bary.get(b.id));
+      }
+      refreshIdx();
+      for (let c = cols.length - 2; c >= 0; c--) {
+        const bary = new Map();
+        cols[c].forEach((n, idx) => {
+          const nx = neighbors.get(n.id).next;
+          bary.set(n.id, nx.length ? nx.reduce((s, p) => s + (orderIdx.get(p) || 0), 0) / nx.length : idx + 0.01);
+        });
+        cols[c].sort((a, b) => bary.get(a.id) - bary.get(b.id));
+      }
+      refreshIdx();
+    }
+
+    // 计算每列宽与高度，垂直居中对齐
+    const colWidths = cols.map((col) => Math.max(216, ...col.map((n) => (CARD_SIZE[n.kind] || CARD_SIZE.fact).w)));
+    const colHeights = cols.map((col) => col.reduce((s, n, i) => s + (CARD_SIZE[n.kind] || CARD_SIZE.fact).h + (i ? GAP_Y : 0), 0));
+    const maxH = Math.max(260, ...colHeights);
     const pos = {};
-    // 每一栏都站在图的中间，所以只有一张卡片的栏与邻栏的中间齐平，它们之间的线是直的。
-    cols.forEach((col, i) => {
-      const h = col.length * (CARD_H + GAP_Y) - GAP_Y;
-      col.forEach((n, j) => { pos[n.id] = { x: PAD + i * (CARD_W + GAP_X), y: TOP + (columnH - h) / 2 + j * (CARD_H + GAP_Y) }; });
-    });
-    return { ns, cols, pos, out, width: PAD + cols.length * CARD_W + (cols.length - 1) * GAP_X + PAD, height: TOP + columnH + PAD };
-  }
-
-  let current = null;   // 线索图页选中的题目
-  let selected = null;  // 侧栏此刻显示的卡片
-  let picked = null;    // 读者点开的卡片，和它所在的题目
-
-  // 图的大小：能放进容器就放进去，一打开看得见全貌；但卡片上的字不缩到
-  // MIN_SCALE 以下，放不下的那部分靠容器横向滚动看。
-  const MIN_SCALE = 0.62;
-  function size(svg, width, height) {
-    const room = svg.parentElement ? svg.parentElement.clientWidth - 18 : width;
-    const scale = room > 0 ? Math.max(MIN_SCALE, Math.min(1, room / width)) : 1;
-    svg.style.width = Math.round(width * scale) + "px";
-    svg.style.height = Math.round(height * scale) + "px";
-  }
-  // 窗口变了，图按新的宽度重新放。
-  let resizeTimer = null;
-  window.addEventListener("resize", () => {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-      const svg = $("#graph");
-      if (svg && svg._layout) size(svg, svg._layout.width, svg._layout.height);
-    }, 120);
-  });
-
-  // 图保持自己的大小：卡片是按可读的字号画的，图比容器宽时容器横向
-  // 滚动，而不是把整张图缩小。
-  function render(svg, chal) {
-    const L = layout(chal);
-    svg._chal = chal;
-    svg.setAttribute("viewBox", "0 0 " + L.width + " " + L.height);
-    size(svg, L.width, L.height);
-    svg.replaceChildren();
-    const defs = svgEl("defs");
-    // 箭头两种颜色：普通的和点亮的。
-    for (const id of ["arrow", "arrow-lit", "arrow-good", "arrow-fact", "arrow-crit"]) {
-      const marker = svgEl("marker", { id: id, viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto" });
-      const tip = svgEl("path", { d: "M0 0 L10 5 L0 10 Z" });
-      tip.style.fill = { "arrow": "var(--axis)", "arrow-lit": "var(--ink)", "arrow-good": "var(--good)", "arrow-fact": "var(--fact)", "arrow-crit": "var(--critical)" }[id];
-      marker.appendChild(tip);
-      defs.appendChild(marker);
-    }
-    const gText = svgEl("g"), gEdges = svgEl("g"), gHits = svgEl("g"), gNodes = svgEl("g");
-    svg.append(defs, gEdges, gHits, gNodes, gText);
-
-    const COL_TITLE = ["目标", "先出发的工蜂", "它们写下的记录", "读到记录才出发的工蜂", "后来的记录", "再后来的工蜂"];
-    for (let i = 1; i < L.cols.length; i++) {
-      const first = L.cols[i][0];
-      const title = svgEl("text", { x: L.pos[first.id].x, y: 24, class: "col-title" });
-      title.textContent = COL_TITLE[i] || "第 " + (i + 1) + " 栏";
-      gText.appendChild(title);
-    }
-
-    const visible = [];
-    for (const [a, outs] of L.out) for (const b of outs) visible.push({ a, b, kind: edgeKind(a, b) });
-    // 一只蜂出发时读到的若干记录是「一束」线：悬停任何一条点亮整束。
-    const bundle = new Map();
-    for (const e of visible) if (e.kind === "read") bundle.set(e.b, (bundle.get(e.b) || []).concat(e.a));
-    for (const e of visible) if (e.kind === "read") e.also = bundle.get(e.b);
-    const outgoing = new Map(), incoming = new Map();
-    for (const e of visible) {
-      outgoing.set(e.a, (outgoing.get(e.a) || []).concat(e));
-      incoming.set(e.b, (incoming.get(e.b) || []).concat(e));
-    }
-    const slot = (list, me) => (list.length > 1 ? (list.indexOf(me) - (list.length - 1) / 2) * 10 : 0);
-    for (const e of visible) {
-      const A = L.pos[e.a], B = L.pos[e.b];
-      const from = outgoing.get(e.a), to = incoming.get(e.b);
-      // 一束「读到」的线从各自的记录出发，落在蜂的同一个高度上。
-      const reads = to.filter((x) => x.kind === "read" && x.b === e.b);
-      const atTarget = reads.length > 1 && reads.includes(e) ? slot(to, reads[0]) : slot(to, e);
-      const y1 = A.y + CARD_H / 2 + slot(from, e);
-      const y2 = B.y + CARD_H / 2 + atTarget;
-      const bend = (B.x - 5 - (A.x + CARD_W)) * 0.5;
-      const x1 = A.x + CARD_W, x2 = B.x - 5;
-      const d = "M " + x1 + " " + y1 + " C " + (x1 + bend) + " " + y1 + ", " + (x2 - bend) + " " + y2 + ", " + x2 + " " + y2;
-      const cls = "edge " + (EDGE_STYLE[e.kind] || "write");
-      for (const hit of [false, true]) {
-        const p = svgEl("path", { d: d, class: cls + (hit ? " hit" : "") });
-        p.dataset.from = e.a;
-        p.dataset.to = e.b;
-        p.dataset.kind = e.kind;
-        if (e.also) p.dataset.also = e.also.join(" ");
-        (hit ? gHits : gEdges).appendChild(p);
+    const colX = [];
+    let cx = PAD;
+    for (let c = 0; c < cols.length; c++) {
+      colX.push(cx);
+      let cy = TOP + Math.max(0, (maxH - colHeights[c]) / 2);
+      for (const n of cols[c]) {
+        const sz = CARD_SIZE[n.kind] || CARD_SIZE.fact;
+        pos[n.id] = { x: cx, y: cy, w: sz.w, h: sz.h };
+        cy += sz.h + GAP_Y;
       }
+      cx += colWidths[c] + GAP_X;
     }
 
-    // 卡片上的字按卡片的宽度量着截断，不是数着字符截。
-    const measure = svgEl("text", { class: "card-text label", x: -9999, y: -9999 });
-    gText.appendChild(measure);
-    const fit = (text, cls, max) => {
-      measure.setAttribute("class", "card-text " + cls);
-      measure.textContent = text;
-      if (measure.getComputedTextLength() <= max) return text;
-      let s = text;
-      while (s.length > 1 && (measure.textContent = s.slice(0, -1) + "…"), measure.getComputedTextLength() > max) s = s.slice(0, -1);
-      return s.slice(0, -1) + "…";
+    // 汇总可见边（因果边 + 可选 read/evidence + 簇边）
+    const edges = [];
+    for (const e of pairBest.values()) {
+      if (!visSet.has(e.from) || !visSet.has(e.to)) continue;
+      if (e.kind === "read" && !o.showRead) continue;
+      if (e.kind === "evidence" && !o.showEvidence) continue;
+      edges.push(e);
+    }
+    for (const e of clusterEdges) edges.push(e);
+
+    const out = new Map(ns.map((n) => [n.id, []]));
+    for (const e of edges) out.get(e.from).push(e.to);
+
+    return {
+      ns, cols, colX, colWidths, pos, edges, out,
+      width: Math.max(480, cx - GAP_X + PAD),
+      height: TOP + maxH + PAD,
+      totalNodes: rawNodes.length,
+      visibleNodes: ns.length,
+      totalEdges: pairBest.size,
+      visibleEdges: edges.length,
+      clusterCount: clusterNodes.length,
+      nodeMap: new Map(ns.map((n) => [n.id, n])),
     };
-    for (const col of L.cols) {
-      for (const n of col) {
-        const box = L.pos[n.id], d = describe(n);
-        const g = svgEl("g", { class: "card-g" + (selected === n.id ? " picked" : ""), "data-id": n.id, tabindex: "0", role: "button" });
-        g.setAttribute("aria-label", d.kind + "：" + n.label + (d.sub ? "，" + d.sub : ""));
-        g.appendChild(svgEl("rect", { class: "card-box", x: box.x, y: box.y, width: CARD_W, height: CARD_H, rx: 8 }));
-        g.appendChild(svgEl("rect", { x: box.x, y: box.y, width: 4, height: CARD_H, rx: 2, fill: accent(n) }));
-        const line = (text, dy, cls) => {
-          const t = svgEl("text", { class: "card-text " + cls, x: box.x + 16, y: box.y + dy });
-          t.textContent = fit(text, cls, CARD_W - 28);
-          g.appendChild(t);
-        };
-        line(d.kind, 20, "kind");
-        line(n.label, 41, "label");
-        if (d.sub) line(d.sub, 61, "sub");
-        gNodes.appendChild(g);
-        listen(g, n.id, d.kind + "：" + n.label + (d.tip ? "\n" + d.tip : ""));
+  }
+
+  // ------------------------------------------------------------ 全局选中与实例状态
+  let selected = null;
+  let picked = null;
+  let activeInst = null;
+  const instances = new WeakMap();
+
+  function defaultOpts() {
+    return {
+      showDead: true,
+      showChat: false,
+      showRead: !!state.graphReads,
+      showEvidence: false,
+      onlyCritical: false,
+      search: "",
+      expandedClusters: new Set(),
+    };
+  }
+
+  function graphSig(chal, opts) {
+    const g = graphData();
+    const ns = (g.nodes || []).filter((n) => !chal || n.chal === chal);
+    const es = g.edges || [];
+    const last = ns.length ? ns[ns.length - 1].id : "";
+    const exp = opts.expandedClusters ? Array.from(opts.expandedClusters).sort().join(",") : "";
+    return [chal, ns.length, es.length, last, opts.showDead ? 1 : 0, opts.showChat ? 1 : 0, opts.showRead ? 1 : 0, opts.showEvidence ? 1 : 0, opts.onlyCritical ? 1 : 0, exp].join("|");
+  }
+
+  function applyTransform(inst) {
+    if (!inst || !inst.viewport) return;
+    inst.viewport.setAttribute("transform", "translate(" + inst.tx.toFixed(1) + "," + inst.ty.toFixed(1) + ") scale(" + inst.scale.toFixed(3) + ")");
+    if (inst.zoomLabel) inst.zoomLabel.textContent = Math.round(inst.scale * 100) + "%";
+    updateMinimapRect(inst);
+  }
+
+  function fitView(inst, toRight) {
+    if (!inst || !inst.layout || !inst.stage) return;
+    const sw = inst.stage.clientWidth || 960;
+    const sh = inst.stage.clientHeight || 560;
+    const lw = inst.layout.width || 600;
+    const lh = inst.layout.height || 400;
+    const pad = 28;
+    const fitScale = Math.min((sw - pad * 2) / lw, (sh - pad * 2) / lh, 1.0);
+    inst.scale = Math.max(0.22, Math.min(1.15, toRight && fitScale < 0.55 ? 0.62 : fitScale));
+    if (toRight && lw * inst.scale > sw) {
+      inst.tx = sw - lw * inst.scale - pad;
+    } else {
+      inst.tx = Math.max(pad, (sw - lw * inst.scale) / 2);
+    }
+    inst.ty = Math.max(pad + 18, (sh - lh * inst.scale) / 2);
+    applyTransform(inst);
+  }
+
+  function updateMinimapRect(inst) {
+    if (!inst || !inst.mmRect || !inst.layout || !inst.stage) return;
+    const sw = inst.stage.clientWidth || 960;
+    const sh = inst.stage.clientHeight || 560;
+    const vx = -inst.tx / inst.scale;
+    const vy = -inst.ty / inst.scale;
+    const vw = sw / inst.scale;
+    const vh = sh / inst.scale;
+    inst.mmRect.setAttribute("x", String(vx));
+    inst.mmRect.setAttribute("y", String(vy));
+    inst.mmRect.setAttribute("width", String(vw));
+    inst.mmRect.setAttribute("height", String(vh));
+  }
+
+  function drawMinimap(inst) {
+    if (!inst || !inst.minimap || !inst.layout) return;
+    const L = inst.layout;
+    inst.minimap.replaceChildren();
+    const msvg = svgEl("svg", { viewBox: "0 0 " + L.width + " " + L.height, preserveAspectRatio: "xMidYMid meet" });
+    for (const n of L.ns) {
+      const p = L.pos[n.id];
+      if (!p) continue;
+      msvg.appendChild(svgEl("rect", { x: p.x, y: p.y, width: p.w, height: p.h, rx: 4, fill: accent(n), opacity: n.kind === "flag" ? 1 : 0.6 }));
+    }
+    const rect = svgEl("rect", { fill: "rgba(34,211,238,0.14)", stroke: "var(--accent)", "stroke-width": Math.max(4, L.width / 160) });
+    msvg.appendChild(rect);
+    inst.minimap.appendChild(msvg);
+    inst.mmRect = rect;
+    updateMinimapRect(inst);
+  }
+
+  function applySearch(inst) {
+    if (!inst || !inst.gNodes) return;
+    const needle = String(inst.opts.search || "").trim().toLowerCase();
+    for (const g of inst.gNodes.children || []) {
+      const hay = (g.dataset && g.dataset.search) || "";
+      const hit = needle && hay.includes(needle);
+      g.classList.toggle("match", !!hit);
+      g.classList.toggle("dim", !!needle && !hit);
+    }
+    if (inst.gEdges) {
+      for (const p of inst.gEdges.children || []) p.classList.toggle("dim", !!needle);
+    }
+  }
+
+  function setLit(inst, ids, on) {
+    if (!inst) return;
+    const set = new Set(ids || []);
+    if (inst.gEdges) {
+      for (const p of inst.gEdges.children || []) {
+        const hit = on && (set.has(p.dataset.from) || set.has(p.dataset.to));
+        p.classList.toggle("lit", hit);
+        p.classList.toggle("dim", on && !hit);
       }
     }
-    for (const hit of gHits.children) {
-      const ends = () => [hit.dataset.from].concat((hit.dataset.also || "").split(" ").filter(Boolean));
-      const text = () => {
-        const a = nodeById(hit.dataset.from), b = nodeById(hit.dataset.to);
-        if (hit.dataset.kind === "read") {
-          return "这只蜂出发时读到了 " + ends().length + " 条记录：\n" + ends().map((id) => "· " + (nodeById(id) || {}).label).join("\n");
+    if (inst.gNodes) {
+      const adjNodes = new Set(set);
+      if (on && inst.gEdges) {
+        for (const p of inst.gEdges.children || []) {
+          if (set.has(p.dataset.from)) adjNodes.add(p.dataset.to);
+          if (set.has(p.dataset.to)) adjNodes.add(p.dataset.from);
         }
-        return (NODE[a.kind] || a.kind) + " → " + (NODE[b.kind] || b.kind) + "：" + (EDGE[hit.dataset.kind] || hit.dataset.kind) + "\n" + a.label + "  →  " + b.label;
-      };
-      hit.addEventListener("pointerenter", (ev) => { setLit(ends(), true); showTip(ev.clientX, ev.clientY, text()); });
-      hit.addEventListener("pointermove", (ev) => showTip(ev.clientX, ev.clientY, text()));
-      hit.addEventListener("pointerleave", () => { setLit(ends(), false); hideTip(); });
+      }
+      for (const g of inst.gNodes.children || []) {
+        g.classList.toggle("lit", on && set.has(g.dataset.id));
+        g.classList.toggle("dim", on && !adjNodes.has(g.dataset.id));
+      }
     }
-    svg._layout = L;
-    // 图比容器宽时，一打开停在右端：故事收尾的地方，Flag 和拿到它的那只蜂。
-    // 左边是它怎么来的，往左滚着看。
-    const box = svg.parentElement;
-    if (box && box.scrollWidth > box.clientWidth) box.scrollLeft = box.scrollWidth;
   }
 
-  // 两张卡片之间有多条关系时取最强的那条。
-  const EDGE_RANK = ["captured", "observer", "wrote", "based_on", "replies", "evidence", "claimed", "read", "launched"];
-  const edgeKind = (a, b) => {
-    let best = null;
-    for (const e of state.graph.edges) {
-      if (e.from === a && e.to === b && (!best || EDGE_RANK.indexOf(e.kind) < EDGE_RANK.indexOf(best))) best = e.kind;
-    }
-    return best;
-  };
-
-  function listen(g, id, text) {
-    g.addEventListener("click", () => show(id, true));
-    g.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); show(id, true); }
-    });
-    g.addEventListener("pointerenter", (ev) => { setLit([id], true); showTip(ev.clientX, ev.clientY, text); });
-    g.addEventListener("pointermove", (ev) => showTip(ev.clientX, ev.clientY, text));
-    g.addEventListener("pointerleave", () => { setLit([id], false); hideTip(); });
-    g.addEventListener("focus", () => { setLit([id], true); const r = g.getBoundingClientRect(); showTip(r.right, r.top, text); });
-    g.addEventListener("blur", () => { setLit([id], false); hideTip(); });
-  }
-  // 悬停和聚焦点亮一张卡片，以及碰到它的每一条线。
-  function setLit(ids, on) {
-    for (const p of document.querySelectorAll("#graph .edge")) {
-      const stands = [p.dataset.from, p.dataset.to].concat((p.dataset.also || "").split(" ").filter(Boolean));
-      p.classList.toggle("lit", on && stands.some((id) => ids.includes(id)));
-    }
-    for (const g of document.querySelectorAll("#graph .card-g")) {
-      g.classList.toggle("lit", on && ids.includes(g.dataset.id));
-    }
-  }
   function showTip(x, y, text) {
     const tip = $("#tip");
+    if (!tip) return;
     tip.textContent = text;
     tip.hidden = false;
-    const w = tip.offsetWidth, h = tip.offsetHeight;
-    tip.style.left = Math.min(x + 14, window.innerWidth - w - 8) + "px";
-    tip.style.top = (y + 18 + h > window.innerHeight ? y - h - 10 : y + 18) + "px";
+    const w = tip.offsetWidth || 200, h = tip.offsetHeight || 60;
+    const iw = window.innerWidth || 1280, ih = window.innerHeight || 800;
+    tip.style.left = Math.min(x + 14, iw - w - 8) + "px";
+    tip.style.top = (y + 18 + h > ih ? y - h - 10 : y + 18) + "px";
   }
-  function hideTip() { $("#tip").hidden = true; }
+  function hideTip() { const tip = $("#tip"); if (tip) tip.hidden = true; }
 
-  // ------------------------------------------------------------ 侧栏：一张卡片的内容
-  // reopen is the card the side panel shows after the graph of a challenge
-  // was drawn again.
-  function reopen(chal) {
-    // 读者在这道题上点开的卡片还在图上：还是它。页面每隔几秒重绘一次，
-    // 不能把读者点开的卡片换成别的。
-    if (picked && picked.chal === chal && nodeById(picked.id)) { show(picked.id, false); return; }
-    // 刚打开时选中 Flag（如果有）：它收尾整个故事。
-    const flag = state.graph.nodes.find((n) => n.chal === chal && n.kind === "flag");
-    if (flag) { show(flag.id, false); return; }
-    // 没有 Flag 的题目，从第一只工蜂看起。
-    const first = state.graph.nodes.find((n) => n.chal === chal && n.kind === "bee");
-    if (first) show(first.id, false);
+  // 独立 render(svg, chal, opts)：也兼容单测直接调用
+  function render(svg, chal, opts, inst) {
+    if (!svg) return;
+    const L = layout(chal, opts);
+    svg._chal = typeof chal === "string" ? chal : (chal && chal.id) || "";
+    svg._layout = L;
+    svg.replaceChildren();
+    const defs = svgEl("defs");
+    for (const [id, fill] of [["bl-arrow", "var(--axis)"], ["bl-arrow-lit", "var(--accent-ink)"], ["bl-arrow-good", "var(--good)"]]) {
+      const marker = svgEl("marker", { id, viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 6.5, markerHeight: 6.5, orient: "auto" });
+      marker.appendChild(svgEl("path", { d: "M0 0 L10 5 L0 10 Z", fill }));
+      defs.appendChild(marker);
+    }
+    const vp = svgEl("g");
+    const gGuides = svgEl("g"), gEdges = svgEl("g"), gHits = svgEl("g"), gNodes = svgEl("g"), gText = svgEl("g");
+    vp.append(gGuides, gEdges, gHits, gNodes, gText);
+    svg.append(defs, vp);
+
+    if (!inst) {
+      svg.setAttribute("viewBox", "0 0 " + L.width + " " + L.height);
+    } else {
+      if (typeof svg.removeAttribute === "function") svg.removeAttribute("viewBox");
+      inst.layout = L;
+      inst.viewport = vp;
+      inst.gEdges = gEdges;
+      inst.gNodes = gNodes;
+    }
+
+    const COL_TITLE = ["TARGET", "WAVE 1 · OPS", "FINDINGS", "WAVE 2 · OPS", "DERIVED", "WAVE 3 · OPS"];
+    for (let i = 0; i < L.cols.length; i++) {
+      if (!L.cols[i].length) continue;
+      const x = L.colX[i];
+      const title = svgEl("text", { x: x + 2, y: 28, class: "col-title" });
+      const hasFlag = L.cols[i].every((n) => n.kind === "flag");
+      title.textContent = hasFlag ? "FLAGS" : (COL_TITLE[i] || "STAGE " + (i + 1)) + " (" + L.cols[i].length + ")";
+      gText.appendChild(title);
+      if (i > 0) {
+        gGuides.appendChild(svgEl("line", { x1: x - GAP_X / 2, y1: 18, x2: x - GAP_X / 2, y2: L.height - 16, class: "col-guide" }));
+      }
+    }
+
+    // 端口按邻居中心 Y 排序分散
+    const outgoing = new Map(), incoming = new Map();
+    for (const e of L.edges) {
+      if (!outgoing.has(e.from)) outgoing.set(e.from, []);
+      if (!incoming.has(e.to)) incoming.set(e.to, []);
+      outgoing.get(e.from).push(e);
+      incoming.get(e.to).push(e);
+    }
+    const centerY = (id) => { const p = L.pos[id]; return p ? p.y + p.h / 2 : 0; };
+    for (const list of outgoing.values()) list.sort((a, b) => centerY(a.to) - centerY(b.to));
+    for (const list of incoming.values()) list.sort((a, b) => centerY(a.from) - centerY(b.from));
+    const portY = (p, list, e) => {
+      const n = list.length;
+      if (n <= 1) return p.y + p.h / 2;
+      const idx = list.indexOf(e);
+      const pad = 10;
+      const span = Math.max(8, p.h - pad * 2);
+      return p.y + pad + (span * idx) / (n - 1);
+    };
+
+    for (const e of L.edges) {
+      const A = L.pos[e.from], B = L.pos[e.to];
+      if (!A || !B) continue;
+      const y1 = portY(A, outgoing.get(e.from), e);
+      const y2 = portY(B, incoming.get(e.to), e);
+      let d;
+      if (B.x >= A.x + A.w) {
+        const x1 = A.x + A.w, x2 = B.x - 4;
+        const bend = Math.max(24, (x2 - x1) * 0.48);
+        d = "M " + x1 + " " + y1 + " C " + (x1 + bend) + " " + y1 + ", " + (x2 - bend) + " " + y2 + ", " + x2 + " " + y2;
+      } else {
+        // 同列或回边：走柔和外弧避免穿过卡片
+        const x1 = A.x + A.w / 2, x2 = B.x + B.w / 2;
+        const arc = Math.min(A.y, B.y) - 34;
+        d = "M " + x1 + " " + A.y + " Q " + ((x1 + x2) / 2) + " " + arc + ", " + x2 + " " + B.y;
+      }
+      const cls = "edge " + (EDGE_STYLE[e.kind] || "write");
+      const p = svgEl("path", { d, class: cls });
+      p.dataset.from = e.from;
+      p.dataset.to = e.to;
+      p.dataset.kind = e.kind;
+      gEdges.appendChild(p);
+      const hit = svgEl("path", { d, class: "edge hit" });
+      hit.dataset.from = e.from;
+      hit.dataset.to = e.to;
+      hit.dataset.kind = e.kind;
+      hit.addEventListener("pointerenter", (ev) => {
+        setLit(inst, [e.from, e.to], true);
+        const na = L.nodeMap.get(e.from) || {};
+        const nb = L.nodeMap.get(e.to) || {};
+        showTip(ev.clientX, ev.clientY, (NODE[na.kind] || na.kind) + " → " + (NODE[nb.kind] || nb.kind) + "：" + (EDGE[e.kind] || e.kind) + "\n" + (na.label || e.from) + " → " + (nb.label || e.to));
+      });
+      hit.addEventListener("pointermove", (ev) => showTip(ev.clientX, ev.clientY, ($("#tip") || {}).textContent || ""));
+      hit.addEventListener("pointerleave", () => { setLit(inst, [], false); hideTip(); });
+      gHits.appendChild(hit);
+    }
+
+    const measure = svgEl("text", { class: "card-text label", x: -9999, y: -9999 });
+    gText.appendChild(measure);
+    const hasMeasure = typeof measure.getComputedTextLength === "function";
+    const fit = (text, cls, max) => {
+      const str = String(text == null ? "" : text);
+      if (!hasMeasure) return str.length > 32 ? str.slice(0, 31) + "…" : str;
+      measure.setAttribute("class", "card-text " + cls);
+      measure.textContent = str;
+      if (measure.getComputedTextLength() <= max) return str;
+      let lo = 1, hi = str.length;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        measure.textContent = str.slice(0, mid) + "…";
+        if (measure.getComputedTextLength() <= max) lo = mid;
+        else hi = mid - 1;
+      }
+      return str.slice(0, lo) + "…";
+    };
+
+    for (const n of L.ns) {
+      const box = L.pos[n.id];
+      const d = describe(n);
+      const cls = "card-g " + n.kind + (selected === n.id ? " picked" : "");
+      const g = svgEl("g", { class: cls, "data-id": n.id, tabindex: "0", role: "button" });
+      g.dataset.id = n.id;
+      g.dataset.search = (n.label + " " + d.kind + " " + d.sub + " " + n.id).toLowerCase();
+      g.setAttribute("aria-label", d.kind + "：" + n.label);
+      g.appendChild(svgEl("rect", { class: "card-box", x: box.x, y: box.y, width: box.w, height: box.h, rx: 8 }));
+      g.appendChild(svgEl("rect", { x: box.x + 0.5, y: box.y + 0.5, width: 3.5, height: box.h - 1, rx: 2, fill: accent(n) }));
+      const line = (text, dy, tcls) => {
+        const t = svgEl("text", { class: "card-text " + tcls, x: box.x + 13, y: box.y + dy });
+        t.textContent = fit(text, tcls, box.w - 22);
+        g.appendChild(t);
+      };
+      if (n.kind === "cluster") {
+        line(d.kind, 18, "kind");
+        line(n.label, 35, "label");
+      } else if (box.h <= 52) {
+        line(d.kind, 17, "kind");
+        line(n.kind === "bee" ? shortBee(n.label) : n.label, 36, "label");
+      } else {
+        line(d.kind, 18, "kind");
+        line(n.kind === "bee" ? shortBee(n.label) : n.label, 37, "label");
+        if (d.sub) line(d.sub, 54, "sub");
+      }
+      gNodes.appendChild(g);
+      g.addEventListener("click", (ev) => {
+        if (ev && ev.stopPropagation) ev.stopPropagation();
+        if (n.kind === "cluster" && inst) {
+          inst.opts.expandedClusters.add(n.id);
+          inst.sig = "";
+          render(inst.svg, inst.chal, inst.opts, inst);
+          drawMinimap(inst);
+          return;
+        }
+        show(n.id, true, inst);
+      });
+      g.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); show(n.id, true, inst); }
+      });
+      const tipText = d.kind + "：" + n.label + (d.tip ? "\n" + d.tip : "");
+      g.addEventListener("pointerenter", (ev) => { setLit(inst, [n.id], true); showTip(ev.clientX, ev.clientY, tipText); });
+      g.addEventListener("pointermove", (ev) => showTip(ev.clientX, ev.clientY, tipText));
+      g.addEventListener("pointerleave", () => { setLit(inst, [], false); hideTip(); });
+    }
+    if (inst) {
+      applySearch(inst);
+      if (inst.statEl) {
+        inst.statEl.textContent = L.visibleNodes + " 节点 · " + L.visibleEdges + " 连线" + (L.clusterCount ? "（已折叠 " + L.clusterCount + " 簇）" : "");
+      }
+      if (!inst.fitted) {
+        fitView(inst, true);
+        inst.fitted = true;
+      } else {
+        applyTransform(inst);
+      }
+      drawMinimap(inst);
+    }
   }
-  // byReader says the card was opened by a click, not chosen by the page.
-  function show(id, byReader) {
+
+  // ------------------------------------------------------------ 侧栏详情
+  function highlightPicked(inst) {
+    if (!inst || !inst.gNodes) return;
+    for (const g of inst.gNodes.children || []) {
+      g.classList.toggle("picked", g.dataset && g.dataset.id === selected);
+    }
+  }
+
+  function reopen(chal, inst) {
+    const g = graphData();
+    const ns = g.nodes || [];
+    if (picked && picked.chal === chal && nodeById(picked.id, g)) { show(picked.id, false, inst); return; }
+    const flag = ns.find((n) => n.chal === chal && n.kind === "flag");
+    if (flag) { show(flag.id, false, inst); return; }
+    const first = ns.find((n) => n.chal === chal && n.kind === "bee");
+    if (first) { show(first.id, false, inst); return; }
+    const tgt = ns.find((n) => n.chal === chal && n.kind === "target");
+    if (tgt) show(tgt.id, false, inst);
+  }
+
+  function show(id, byReader, inst) {
     selected = id;
-    if (byReader) picked = { id: id, chal: (nodeById(id) || {}).chal };
-    const n = nodeById(id);
+    const g = graphData();
+    const n = nodeById(id, g);
+    if (byReader && n) picked = { id, chal: n.chal };
+    const targetInst = inst || activeInst;
+    highlightPicked(targetInst);
     if (!n) return;
-    const panel = $("#graph-panel");
+    const panel = (targetInst && targetInst.panel) || $("#graph-panel");
     if (!panel) return;
     panel.replaceChildren();
-    const d = n.detail || {};
+    const d = (typeof n.detail === "object" && n.detail) ? n.detail : {};
     const row = (name, value) => {
       const r = el("div", "panel-row");
       r.appendChild(el("span", "k", name));
@@ -326,160 +717,337 @@ window.makeGraphPage = function (k) {
       for (const e of d.endpoints || []) row("入口", e);
     }
     if (n.kind === "bee") {
-      const b = beeById(id.slice(4)) || { calls: [] };
-      row("角色", ROLE[d.role] || d.role || "工蜂");
+      const bid = id.slice(4);
+      const b = beeById(bid, g) || { id: bid, calls: [] };
+      row("编号", bid);
+      row("角色", ROLE[d.role] || d.role || "干员");
       row("模型档位", TIER[d.tier] || d.tier);
       row("token", num(d.tokens));
-      if (d.outcome) row("怎么结束的", OUTCOME[d.outcome] || d.outcome);
-      row("认领的线索", d.claimed ? (nodeById("signal:" + d.claimed) || {}).label || d.claimed : "没有认领");
-      if (d.mission) row("任务（蜂后原话）", d.mission);
-      // 它出发时读到的记录，就是图上指向它的「读到」线。
-      const readCards = state.graph.edges.filter((e) => e.to === id && e.kind === "read").map((e) => nodeById(e.from)).filter(Boolean);
-      if (readCards.length) {
-        panel.appendChild(el("h3", null, "出发时读到的记录"));
-        for (const r of readCards) panel.appendChild(linkLine(NODE[r.kind] || r.kind, r));
-      }
+      row("工具调用", String(d.calls || (b.calls || []).length));
+      if (d.outcome) row("结局", OUTCOME[d.outcome] || d.outcome);
+      row("认领的线索", d.claimed ? (nodeById("signal:" + d.claimed, g) || {}).label || d.claimed : "没有认领");
+      if (d.mission) row("任务", d.mission);
       panel.appendChild(el("h3", null, "工具调用"));
-      if (!b.calls || !b.calls.length) panel.appendChild(el("p", "panel-text", "这只蜂没有调用过工具。"));
-      steps(panel, b.calls);
+      const callsWrap = el("div");
+      panel.appendChild(callsWrap);
+      if (b.calls && b.calls.length) {
+        steps(callsWrap, b.calls);
+      } else if ((d.calls || 0) > 0 && typeof loadBeeCalls === "function") {
+        callsWrap.appendChild(el("p", "panel-text muted", "正在按需加载 " + d.calls + " 条工具调用…"));
+        const p = loadBeeCalls(bid);
+        if (p && typeof p.then === "function") {
+          p.then((list) => {
+            if (selected !== id) return;
+            callsWrap.replaceChildren();
+            if (!Array.isArray(list) || !list.length) callsWrap.appendChild(el("p", "panel-text", "该干员没有调用记录。"));
+            else steps(callsWrap, list);
+          }).catch(() => {
+            if (selected === id) callsWrap.replaceChildren(el("p", "panel-text muted", "工具调用加载失败。"));
+          });
+        }
+      } else {
+        callsWrap.appendChild(el("p", "panel-text", "该干员没有调用过工具。"));
+      }
     }
-      if (n.kind === "fact" || n.kind === "signal") {
+    if (n.kind === "fact" || n.kind === "signal") {
       if (d.summary) panel.appendChild(el("p", "panel-text", d.summary));
       row("证据原件", d.artifact);
-      row("写下的蜂", d.creator);
+      row("写下的干员", d.creator);
       if (n.kind === "signal") row("线索种类", SIG_KIND[d.kind] || d.kind);
-      // 悬赏要的角色：引擎只送来蜂群里有的角色名。
-      if (n.kind === "signal" && d.kind === "bounty") row("需要的蜂", ROLE[d.takes] || "没有写");
-      // 蜂的投票：几只质疑、几只确认。引擎只送来数量。
-      if (n.kind === "signal" && d.voted) row("蜂的投票", votesText(d.voted));
-      // 蜂的投票：几只质疑、几只确认。引擎只送来数量。
+      if (n.kind === "signal" && d.kind === "bounty") row("需要的干员", ROLE[d.takes] || "没有写");
+      if (n.kind === "signal" && d.voted) row("干员投票", votesText(d.voted));
       if (n.kind === "signal" && d.tried) row("被试过", triedText(d.tried));
     }
     if (n.kind === "dead") {
       panel.appendChild(el("p", "panel-text", d.summary || ""));
-      row("写下的蜂", d.creator);
+      row("写下的干员", d.creator);
     }
     if (n.kind === "flag") {
       row("平台答复", "已接受");
+      if (d.index) row("序号", "#" + d.index);
       row("证据原件", d.artifact);
-      const taker = (state.graph.edges.filter((e) => e.to === id && e.kind === "captured") || [])[0];
-      panel.appendChild(el("h3", null, "拿到 Flag 的蜂的全部工具调用（按顺序）"));
-      if (taker) steps(panel, (beeById(taker.from.slice(4)) || {}).calls || []);
-      else panel.appendChild(el("p", "panel-text", "黑板上没有记下是哪只蜂。"));
+      const taker = ((g.edges || []).filter((e) => e.to === id && e.kind === "captured"))[0];
+      panel.appendChild(el("h3", null, "捕获者工具调用"));
+      if (taker && taker.from.indexOf("bee:") === 0) {
+        const bid = taker.from.slice(4);
+        const b = beeById(bid, g) || { calls: [] };
+        const callsWrap = el("div");
+        panel.appendChild(callsWrap);
+        if (b.calls && b.calls.length) steps(callsWrap, b.calls);
+        else if (typeof loadBeeCalls === "function") {
+          callsWrap.appendChild(el("p", "panel-text muted", "正在加载捕获者调用记录…"));
+          const p = loadBeeCalls(bid);
+          if (p && typeof p.then === "function") {
+            p.then((list) => {
+              if (selected !== id) return;
+              callsWrap.replaceChildren();
+              if (Array.isArray(list)) steps(callsWrap, list);
+            }).catch(() => {});
+          }
+        }
+      } else {
+        panel.appendChild(el("p", "panel-text", "黑板上没有记下捕获干员。"));
+      }
     }
     if (n.kind === "chat") {
       panel.appendChild(el("p", "panel-text", d.body || ""));
       row("谁说的", d.author);
       row("哪一类", MSG_KIND[d.kind] || d.kind);
     }
-    panel.scrollTop = 0;
-    // 再画一遍，让选中的卡片带上记号。
-    const svg = $("#graph");
-    if (svg && svg._chal) render(svg, svg._chal);
+    if (typeof panel.scrollTop === "number") panel.scrollTop = 0;
   }
 
-  // 一行可点的文字，点了跳到那张卡片。
-  function linkLine(name, card) {
-    const p = el("p", "panel-text link", "· " + name + "：" + card.label);
-    p.addEventListener("click", () => show(card.id, true));
-    return p;
-  }
-
-  // 一只蜂的工具调用，带围栏留下的标记。
   function steps(panel, list) {
     for (const s of list || []) {
       const box = el("div", "step" + (s.refused ? " refused" : s.cancelled ? " cancelled" : s.failed ? " failed" : ""));
       const cmd = command(s.arguments);
       if (s.refused) box.appendChild(el("p", "step-note refused-note", "✕ 被围栏拒收"));
-      if (s.cancelled) box.appendChild(el("p", "step-note", "■ 没有跑完，被取消"));
+      if (s.cancelled) box.appendChild(el("p", "step-note", "■ 被取消"));
       if (s.failed) box.appendChild(el("p", "step-note", "工具报错"));
-      const head = el("div", "step-head");
-      head.textContent = "$ " + cmd;
+      const head = el("div", "step-head", (s.tool === "bash" ? "$ " : s.tool + " ") + cmd);
       box.appendChild(head);
-      // 长命令折到两行；点一下看全文。
-      if (cmd.length > 150) {
-        head.classList.add("long");
+      if (cmd.length > 140 || (s.result && s.result.length > 220)) {
+        if (cmd.length > 140) head.classList.add("long");
         const more = el("button", "step-more", "展开全文");
         more.type = "button";
         more.addEventListener("click", () => {
-          const open = head.classList.toggle("open");
+          const open = box.classList.toggle("open");
           more.textContent = open ? "收起" : "展开全文";
         });
         box.appendChild(more);
       }
-      if (s.result) box.appendChild(el("div", "step-result", "→ " + flat(s.result, 600)));
+      if (s.result) box.appendChild(el("div", "step-result", "→ " + flat(s.result, 1200)));
       panel.appendChild(box);
     }
   }
 
-  // ------------------------------------------------------------ 整页
-  function page(root) {
-    root.replaceChildren();
-    if (!state.graph) { root.appendChild(el("div", "empty", "还没有图")); return; }
-    const chals = state.graph.challenges;
-    if (!chals.length) { root.appendChild(el("div", "empty", "黑板上没有题目")); return; }
-    if (!current || !chals.find((c) => c.id === current)) current = chals[0].id;
-    const chal = chals.find((c) => c.id === current);
-    const head = pageHeadLocal("线索图", "每张卡片是黑板上的一条记录或一只工蜂，每条线是一条写下来的关系。点一张卡片看它的来龙去脉。");
-    const legend = el("div", "legend");
-    const swatch = (color, name) => {
-      const s = el("span", "swatch");
-      const i = el("i"); i.style.background = color;
-      s.appendChild(i); s.appendChild(el("span", null, name));
-      legend.appendChild(s);
-    };
-    swatch("var(--fact)", "事实");
-    swatch("var(--signal)", "线索");
-    swatch("var(--critical)", "✕ 死路");
-    swatch("var(--good)", "✓ Flag");
-    const lineKey = (cls, name) => {
-      const s = el("span", "swatch");
-      const svg = svgEl("svg", { width: "34", height: "12", class: "swatch-line" });
-      svg.appendChild(svgEl("path", { d: "M1 6 L27 6", class: "edge " + cls }));
-      const tip = svgEl("path", { d: "M27 2 L33 6 L27 10 Z", class: "swatch-tip" });
-      svg.appendChild(tip);
-      s.appendChild(svg); s.appendChild(el("span", null, name));
-      legend.appendChild(s);
-    };
-    lineKey("write", "工蜂写下");
-    lineKey("read", "出发时读到");
-    lineKey("claim", "认领");
-    lineKey("capture", "拿到 Flag");
-    head.appendChild(legend);
-    root.appendChild(head);
+  // ------------------------------------------------------------ 实例挂载（用于 #graph 页与题目详情 tabGraph）
+  function renderInto(container, chal) {
+    if (!container) return;
+    let inst = instances.get(container);
+    if (!inst || !container.children || !container.children.length) {
+      container.replaceChildren();
+      const split = el("div", "split");
+      const left = el("div");
+      const stage = el("div", "graph-stage");
+      const hud = el("div", "graph-hud");
+      const hudLeft = el("div", "graph-hud-group");
+      const hudRight = el("div", "graph-hud-group");
 
-    // 题目切换：一题一个标签。
-    const tabs = el("div", "tabs");
-    for (const c of chals) {
-      const b = el("button", "tab" + (c.id === current ? " active" : ""), c.title || c.id);
-      b.type = "button";
-      b.appendChild(el("span", "count", "  " + (STATUS[c.status] || c.status)));
-      tabs.appendChild(b);
-      b.addEventListener("click", () => { current = c.id; selected = null; page(root); });
+      const opts = defaultOpts();
+      const mkTog = (label, key, refetch) => {
+        const btn = el("button", "graph-tog" + (opts[key] ? " on" : ""), label);
+        btn.type = "button";
+        btn.addEventListener("click", () => {
+          opts[key] = !opts[key];
+          btn.classList.toggle("on", opts[key]);
+          if (refetch && typeof loadGraphFor === "function") {
+            const p = loadGraphFor(inst.chal, opts.showRead, false);
+            if (p && typeof p.then === "function") p.then(() => { inst.sig = ""; updateInst(inst, inst.chal); }).catch(() => {});
+          } else {
+            inst.sig = "";
+            updateInst(inst, inst.chal);
+          }
+        });
+        hudLeft.appendChild(btn);
+        return btn;
+      };
+      mkTog("死路", "showDead");
+      mkTog("讨论", "showChat");
+      mkTog("读到连线", "showRead", true);
+      mkTog("仅关键路径", "onlyCritical");
+      const search = el("input");
+      search.type = "search";
+      search.placeholder = "搜索节点…";
+      search.addEventListener("input", () => { opts.search = search.value; applySearch(inst); });
+      hudLeft.appendChild(search);
+
+      const zoomOut = el("button", "graph-tog", "−");
+      zoomOut.type = "button";
+      const zoomLabel = el("span", "graph-zoom-label", "100%");
+      const zoomIn = el("button", "graph-tog", "+");
+      zoomIn.type = "button";
+      const fitBtn = el("button", "graph-tog", "适应");
+      fitBtn.type = "button";
+      const resetBtn = el("button", "graph-tog", "1:1");
+      resetBtn.type = "button";
+      hudRight.append(zoomOut, zoomLabel, zoomIn, fitBtn, resetBtn);
+      hud.append(hudLeft, hudRight);
+
+      const svg = svgEl("svg", { class: "graph-svg", role: "img", "aria-label": "攻击图谱" });
+      const minimap = el("div", "graph-minimap");
+      stage.append(hud, svg, minimap);
+      left.appendChild(stage);
+
+      const legend = el("div", "graph-legend-bar");
+      for (const [color, name] of [["var(--accent)", "目标 / 侦察"], ["var(--fact)", "事实 / 利用"], ["var(--violet)", "逆向审计"], ["var(--signal)", "线索 / 横向"], ["var(--critical)", "死路"], ["var(--good)", "Flag"]]) {
+        const sw = el("span", "swatch");
+        const dot = el("i"); dot.style.background = color;
+        sw.append(dot, el("span", null, name));
+        legend.appendChild(sw);
+      }
+      const statEl = el("span", "muted");
+      legend.appendChild(statEl);
+      left.appendChild(legend);
+
+      const panel = el("aside", "card side-panel");
+      panel.appendChild(el("p", "muted", "点击画布中的任意节点，查看证据、上下文或按需加载干员的工具调用。"));
+      split.append(left, panel);
+      container.appendChild(split);
+
+      inst = { stage, svg, panel, minimap, zoomLabel, statEl, opts, chal: null, sig: "", tx: 24, ty: 24, scale: 1, fitted: false };
+      instances.set(container, inst);
+
+      // 缩放与拖拽平移
+      const zoomBy = (factor, cx, cy) => {
+        const sw = stage.clientWidth || 960, sh = stage.clientHeight || 560;
+        const px = cx != null ? cx : sw / 2;
+        const py = cy != null ? cy : sh / 2;
+        const next = Math.max(0.18, Math.min(2.2, inst.scale * factor));
+        inst.tx = px - (px - inst.tx) * (next / inst.scale);
+        inst.ty = py - (py - inst.ty) * (next / inst.scale);
+        inst.scale = next;
+        applyTransform(inst);
+      };
+      zoomIn.addEventListener("click", () => zoomBy(1.2));
+      zoomOut.addEventListener("click", () => zoomBy(0.82));
+      fitBtn.addEventListener("click", () => fitView(inst, false));
+      resetBtn.addEventListener("click", () => { inst.scale = 1; applyTransform(inst); });
+      stage.addEventListener("wheel", (ev) => {
+        if (!ev || !ev.preventDefault) return;
+        ev.preventDefault();
+        const r = stage.getBoundingClientRect ? stage.getBoundingClientRect() : { left: 0, top: 0 };
+        zoomBy(ev.deltaY < 0 ? 1.12 : 0.89, (ev.clientX || 0) - r.left, (ev.clientY || 0) - r.top);
+      }, { passive: false });
+
+      let dragging = false, sx = 0, sy = 0, stx = 0, sty = 0;
+      stage.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0 && ev.button != null) return;
+        if (ev.target && ev.target.closest && (ev.target.closest(".graph-hud") || ev.target.closest(".graph-minimap") || ev.target.closest(".card-g"))) return;
+        dragging = true;
+        sx = ev.clientX || 0; sy = ev.clientY || 0; stx = inst.tx; sty = inst.ty;
+        stage.classList.add("dragging");
+      });
+      window.addEventListener("pointermove", (ev) => {
+        if (!dragging) return;
+        inst.tx = stx + ((ev.clientX || 0) - sx);
+        inst.ty = sty + ((ev.clientY || 0) - sy);
+        applyTransform(inst);
+      });
+      window.addEventListener("pointerup", () => {
+        if (!dragging) return;
+        dragging = false;
+        stage.classList.remove("dragging");
+      });
+      minimap.addEventListener("click", (ev) => {
+        if (!inst.layout) return;
+        const r = minimap.getBoundingClientRect ? minimap.getBoundingClientRect() : null;
+        if (!r || !r.width || !r.height) return;
+        const gx = ((ev.clientX - r.left) / r.width) * inst.layout.width;
+        const gy = ((ev.clientY - r.top) / r.height) * inst.layout.height;
+        inst.tx = (stage.clientWidth || 960) / 2 - gx * inst.scale;
+        inst.ty = (stage.clientHeight || 560) / 2 - gy * inst.scale;
+        applyTransform(inst);
+      });
     }
-    root.appendChild(tabs);
-
-    const split = el("div", "split");
-    const wrap = el("div", "graph-wrap graph-scroll");
-    const svg = svgEl("svg", { id: "graph", role: "img", "aria-label": "线索图：" + (chal.title || chal.id) });
-    wrap.appendChild(svg);
-    split.appendChild(wrap);
-    const panel = el("aside", "card side-panel");
-    panel.id = "graph-panel";
-    panel.appendChild(el("p", "muted", "点一张卡片：看它的证据原件、写下它的工蜂，以及它出发时读到了什么。"));
-    split.appendChild(panel);
-    root.appendChild(split);
-    render(svg, current);
-    reopen(current);
-  }
-  function pageHeadLocal(title, sub) {
-    const head = el("div", "page-head");
-    const words = el("div");
-    words.appendChild(el("h1", null, title));
-    if (sub) words.appendChild(el("p", "muted", sub));
-    head.appendChild(words);
-    return head;
+    activeInst = inst;
+    updateInst(inst, chal);
   }
 
-  return { page, render, describe, layout, show, reopen };
+  function updateInst(inst, chal) {
+    if (!inst) return;
+    if (inst.chal !== chal) {
+      inst.chal = chal;
+      inst.sig = "";
+      inst.fitted = false;
+      inst.opts.expandedClusters.clear();
+    }
+    const sig = graphSig(chal, inst.opts);
+    if (sig !== inst.sig) {
+      inst.sig = sig;
+      render(inst.svg, chal, inst.opts, inst);
+      reopen(chal, inst);
+    }
+  }
+
+  // ------------------------------------------------------------ 独立整页（可搜索题目下拉器）
+  let pageMount = null;
+  function page(root) {
+    if (!root) return;
+    const chals = state.challenges && state.challenges.length ? state.challenges : (graphData().challenges || []);
+    if (!chals.length) {
+      pageMount = null;
+      root.replaceChildren(el("div", "empty", "黑板上还没有题目", "等待引擎同步靶场题目。"));
+      return;
+    }
+    if (!state.graphChallenge || !chals.find((c) => c.id === state.graphChallenge)) {
+      state.graphChallenge = chals[0].id;
+    }
+    const reuse = pageMount && pageMount.root === root && root.children && root.children.length > 0 && root.children[0] === pageMount.head;
+    if (!reuse) {
+      root.replaceChildren();
+      const head = el("div", "page-head");
+      const words = el("div");
+      words.appendChild(el("h1", null, "攻击图谱"));
+      words.appendChild(el("p", "muted", "按单题懒加载的因果 DAG。支持滚轮缩放、拖拽平移、节点搜索、关键路径过滤与干员调用按需加载。"));
+      head.appendChild(words);
+
+      const bar = el("div", "graph-bar");
+      const picker = el("div", "graph-picker");
+      const input = el("input");
+      input.type = "search";
+      input.placeholder = "搜索或切换题目…";
+      const menu = el("div", "graph-picker-menu");
+      menu.hidden = true;
+      picker.append(input, menu);
+      const countBadge = el("span", "chip");
+      bar.append(picker, countBadge);
+
+      const host = el("div");
+      root.append(head, bar, host);
+      pageMount = { root, head, picker, input, menu, countBadge, host };
+
+      const drawMenu = () => {
+        menu.replaceChildren();
+        const needle = input.value.trim().toLowerCase();
+        const list = (state.challenges && state.challenges.length ? state.challenges : (graphData().challenges || [])).filter((c) =>
+          !needle || c.id.toLowerCase().includes(needle) || (c.title || "").toLowerCase().includes(needle));
+        for (const c of list.slice(0, 60)) {
+          const btn = el("button", "graph-picker-opt" + (c.id === state.graphChallenge ? " on" : ""));
+          btn.type = "button";
+          btn.appendChild(el("span", null, c.id + " · " + (c.title || c.id)));
+          const sub = (STATUS[c.status] || c.status || "") + (c.flags ? " · " + (c.flags_taken || 0) + "/" + c.flags : "");
+          btn.appendChild(el("span", "opt-sub", sub));
+          btn.addEventListener("click", () => {
+            menu.hidden = true;
+            state.graphChallenge = c.id;
+            input.value = c.id + " · " + (c.title || c.id);
+            if (typeof loadGraphFor === "function") {
+              const p = loadGraphFor(c.id, state.graphReads, false);
+              if (p && typeof p.then === "function") p.then(() => renderInto(host, c.id)).catch(() => {});
+              else renderInto(host, c.id);
+            } else {
+              renderInto(host, c.id);
+            }
+          });
+          menu.appendChild(btn);
+        }
+        if (!list.length) menu.appendChild(el("div", "pad muted", "没有匹配的题目"));
+      };
+      input.addEventListener("focus", () => { input.select && input.select(); drawMenu(); menu.hidden = false; });
+      input.addEventListener("input", () => { drawMenu(); menu.hidden = false; });
+      document.addEventListener("click", (ev) => {
+        if (menu.hidden) return;
+        if (ev && ev.target && picker.contains && !picker.contains(ev.target)) menu.hidden = true;
+      });
+    }
+    const cur = chals.find((c) => c.id === state.graphChallenge) || chals[0];
+    if (document.activeElement !== pageMount.input) {
+      pageMount.input.value = cur.id + " · " + (cur.title || cur.id);
+    }
+    pageMount.countBadge.textContent = (STATUS[cur.status] || cur.status || "") + (cur.points ? " · " + cur.points + " 分" : "");
+    renderInto(pageMount.host, cur.id);
+  }
+
+  return { page, render, renderInto, describe, layout, show, reopen };
 };

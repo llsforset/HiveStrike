@@ -87,11 +87,13 @@ def tool_disasm_function(args: dict) -> dict:
         return {"error": "invalid function identifier"}
     if not p.is_file():
         return {"error": f"file not found: {p}"}
-    if shutil.which("gdb"):
-        rc, out = run_cmd(["gdb", "-batch", "-ex", f"disassemble {func}", str(p)], timeout=20)
+    gdb_bin = shutil.which("gdb-multiarch") or shutil.which("gdb")
+    if gdb_bin:
+        rc, out = run_cmd([gdb_bin, "-batch", "-ex", f"disassemble {func}", str(p)], timeout=20)
         return {"rc": rc, "disasm": out[:8000]}
-    if shutil.which("objdump"):
-        rc, out = run_cmd(["objdump", "-d", "-M", "intel", str(p)], timeout=20)
+    objdump_bin = shutil.which("x86_64-linux-gnu-objdump") or shutil.which("objdump")
+    if objdump_bin:
+        rc, out = run_cmd([objdump_bin, "-d", "-M", "intel", str(p)], timeout=20)
         return {"rc": rc, "disasm": out[:8000]}
     return {"error": "neither gdb nor objdump available"}
 
@@ -100,7 +102,8 @@ def tool_gdb_run_snapshot(args: dict) -> dict:
     p = Path(args["path"])
     if not p.is_file():
         return {"error": f"file not found: {p}"}
-    if not shutil.which("gdb"):
+    gdb_bin = shutil.which("gdb-multiarch") or shutil.which("gdb")
+    if not gdb_bin:
         return {"error": "gdb not installed in container"}
     stdin_hex = args.get("stdin_hex", "")
     bp = args.get("breakpoint", "")
@@ -127,7 +130,7 @@ def tool_gdb_run_snapshot(args: dict) -> dict:
         "echo ===STACK===\\n",
         stack_cmd,
     ])
-    argv = ["gdb", "-batch"]
+    argv = [gdb_bin, "-batch"]
     for c in cmds:
         argv.extend(["-ex", c])
     argv.append(str(p))

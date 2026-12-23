@@ -82,7 +82,13 @@ func (a *App) holdTokenCaps(ctx context.Context) error {
 		if err := a.board.SetStatus(ctx, c.ID, board.StatusParked); err != nil {
 			return err
 		}
+		if a.queen != nil {
+			a.queen.SetCapped(c.ID, true)
+		}
 		a.spawner.CancelChallenge(c.ID)
+		if a.coord != nil {
+			_ = a.coord.Release(ctx, c.ID)
+		}
 		a.logf("[hivestrike] %s spent %d tokens, the challenge_token_cap: its bees are stopped and it is parked", c.ID, spent.Tokens)
 		a.caps.spent = append(a.caps.spent, capNote{ChallengeID: c.ID, Spent: spent.Tokens, Cap: a.cfg.ChallengeTokenCap})
 	}
@@ -100,4 +106,7 @@ func (a *App) releaseCap(challengeID string) {
 		a.caps.released = map[string]bool{}
 	}
 	a.caps.released[challengeID] = true
+	if a.queen != nil {
+		a.queen.SetCapped(challengeID, false)
+	}
 }

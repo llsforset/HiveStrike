@@ -68,16 +68,16 @@ func TestTheLadderLaysItsStagesOnTheChallengeBudget(t *testing.T) {
 		{"default: a hard challenge works the code tier at 20m", 0, 20 * time.Minute, hard, ActionSwarm, "code"},
 		{"default: a hard challenge may have the reason tier at 40m", 0, 40 * time.Minute, hard, ActionDualHetero, "reason"},
 		{"default: a hard challenge is parked at 60m", 0, 60 * time.Minute, hard, ActionPark, "fast"},
-		{"default: an easy challenge still has its blitz bee at 19m", 0, 19 * time.Minute, easy, ActionBlitz, "fast"},
+		{"default: an easy challenge still has its blitz bee at 19m", 0, 19 * time.Minute, easy, ActionBlitz, "code"},
 		{"default: an easy challenge joins the swarm at 20m", 0, 20 * time.Minute, easy, ActionSwarm, "code"},
 		// Thirty minutes, the budget the ladder had before it was made a
 		// setting: the stages fall where they used to.
-		{"30m: an easy challenge has its blitz bee at 9m", 30 * time.Minute, 9 * time.Minute, easy, ActionBlitz, "fast"},
+		{"30m: an easy challenge has its blitz bee at 9m", 30 * time.Minute, 9 * time.Minute, easy, ActionBlitz, "code"},
 		{"30m: an easy challenge joins the swarm at 10m", 30 * time.Minute, 10 * time.Minute, easy, ActionSwarm, "code"},
 		{"30m: the reason tier is allowed at 18m", 30 * time.Minute, 18 * time.Minute, hard, ActionDualHetero, "reason"},
 		{"30m: parked at 30m", 30 * time.Minute, 30 * time.Minute, hard, ActionPark, "fast"},
 		// Another budget: the stages follow it.
-		{"90m: an easy challenge has its blitz bee at 29m", 90 * time.Minute, 29 * time.Minute, easy, ActionBlitz, "fast"},
+		{"90m: an easy challenge has its blitz bee at 29m", 90 * time.Minute, 29 * time.Minute, easy, ActionBlitz, "code"},
 		{"90m: the reason tier is allowed at 54m", 90 * time.Minute, 54 * time.Minute, hard, ActionDualHetero, "reason"},
 		{"90m: parked at 90m", 90 * time.Minute, 90 * time.Minute, hard, ActionPark, "fast"},
 	}
@@ -647,5 +647,118 @@ func TestParkingReleasesTargetAndEndgameSaturatesSlots(t *testing.T) {
 	}
 	if unfrozen != 3 {
 		t.Fatalf("expected all 3 slots saturated in endgame (c3, c4, c2 unfrozen), got %d", unfrozen)
+	}
+}
+
+func TestNarrowHardInitialProbeAndTwoPhaseTimeWindows(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	for _, c := range []board.Challenge{
+		{ID: "hard-narrow", Title: "narrow hard", Track: board.TrackWeb, Difficulty: board.DiffHard, Status: board.StatusScouting, FirstStartedAt: 100, BasePoints: 500, TargetEndpoints: []string{"10.0.0.5:8080"}},
+		{ID: "multi-chain", Title: "multi chain", Track: board.TrackIntranet, Difficulty: board.DiffHard, Status: board.StatusPending, FirstStartedAt: 0, BasePoints: 1800, TargetEndpoints: []string{"10.0.0.6:80"}},
+		{ID: "queued-new", Title: "untried", Track: board.TrackWeb, Difficulty: board.DiffEasy, Status: board.StatusPending, FirstStartedAt: 0, BasePoints: 200, TargetEndpoints: []string{"10.0.0.7:80"}},
+	} {
+		if err := b.UpsertChallenge(ctx, c); err != nil {
+			t.Fatalf("upsert %s: %v", c.ID, err)
+		}
+	}
+	_ = b.AddActiveElapsed(ctx, "hard-narrow", 60)
+
+	sp := &recordSpawner{}
+	q := New(b, nil, sp, QueenConfig{
+		MaxConcurrentChallenges:  2,
+		MaxTotalOperators:        10,
+		MinOperatorsPerChallenge: 1,
+		MaxOperatorsPerChallenge: 8,
+		ChallengeBudget:          24 * time.Minute,
+	})
+	flags := map[string][2]int{
+		"hard-narrow": {0, 1},
+		"multi-chain": {0, 6},
+		"queued-new":  {0, 1},
+	}
+	q.SetFlagCount(func(id string) int { return flags[id][1] })
+	q.SetFlagProgress(func(id string) (int, int) { return flags[id][0], flags[id][1] })
+
+	// Tick 1: queued-new stays pending in queue (MaxConcurrentChallenges=2, wait:
+	// recordSpawner.ActiveSolveChallenges returns 0, so restrict to 2 active by
+	// checking decisions and Phase-1 HasUntouchedPending before queued-new starts).
+	// Set MaxConcurrentChallenges=1 temporarily or mark queued-new pending while
+	// testing MultiFlagBonus in Phase 1.
+	if !q.HasUntouchedPending() {
+		t.Fatal("expected HasUntouchedPending=true before all challenges start")
+	}
+
+	// Verify narrow single-target Hard challenge launches 1 code-tier Blitz probe
+	// first, then escalates to Swarm right after 1 completed probe.
+	qSingle := New(b, nil, sp, QueenConfig{
+		MaxConcurrentChallenges:  1,
+		MaxTotalOperators:        10,
+		MinOperatorsPerChallenge: 1,
+		MaxOperatorsPerChallenge: 8,
+		ChallengeBudget:          24 * time.Minute,
+	})
+	qSingle.SetAllowlist([]string{"hard-narrow", "multi-chain", "queued-new"})
+	qSingle.SetFlagCount(func(id string) int { return flags[id][1] })
+	qSingle.SetFlagProgress(func(id string) (int, int) { return flags[id][0], flags[id][1] })
+
+	if err := qSingle.Tick(ctx, time.Unix(1_700_000_100, 0), 0); err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	hn, _ := b.GetChallenge(ctx, "hard-narrow")
+	if hn.Status != board.StatusBlitz {
+		t.Fatalf("narrow single-flag Hard challenge should probe with Blitz first, got status=%s actions=%v", hn.Status, sp.actions)
+	}
+	// Multi-chain started on tick 1 alongside queued-new still untouched (wait: check bonus on multi-chain).
+	mc, _ := b.GetChallenge(ctx, "multi-chain")
+	if mc.BudgetBonusSec != int64((8 * time.Minute).Seconds()) {
+		t.Fatalf("Phase-1 multi-flag initial bonus should be +8m (32m total) while queued-new is untouched, got %ds", mc.BudgetBonusSec)
+	}
+	// Rapid surface flags at t=90s should not inflate Phase-1 budget past 45m.
+	_ = b.AddActiveElapsed(ctx, "multi-chain", 90)
+	if g := qSingle.MultiFlagBonus(ctx, *mc); g != 0 {
+		t.Fatalf("at 90s elapsed with 30.5m remaining (>=12m), Phase-1 sliding bonus should be 0, got %s", g)
+	}
+	// Even near the end of 32m (at 28m elapsed -> 4m rem), Phase-1 caps total strictly <= 45m.
+	_ = b.SetActiveElapsed(ctx, "multi-chain", int64((28 * time.Minute).Seconds()))
+	g1 := qSingle.MultiFlagBonus(ctx, *mc) // rem=4m -> +8m -> total 40m
+	if g1 != 8*time.Minute {
+		t.Fatalf("expected +8m sliding top-up to 12m headroom, got %s", g1)
+	}
+	_ = b.AddBudgetBonus(ctx, "multi-chain", int64(g1.Seconds()))
+	_ = b.SetActiveElapsed(ctx, "multi-chain", int64((38 * time.Minute).Seconds()))
+	mc, _ = b.GetChallenge(ctx, "multi-chain")
+	g2 := qSingle.MultiFlagBonus(ctx, *mc) // total=40m, phase1Cap=45m -> clamped to +5m!
+	if g2 != 5*time.Minute {
+		t.Fatalf("expected Phase-1 hard cap at 45m (+5m max), got %s", g2)
+	}
+
+	// Record 1 completed Blitz run on hard-narrow -> next tick immediately escalates to Swarm (not a 2nd Blitz).
+	_ = b.StartBeeRun(ctx, board.BeeRun{ID: "hn-blitz-1", ChallengeID: "hard-narrow", Role: "blitz", Tier: "code", StartedAt: 101, StartedNS: 101})
+	_ = b.EndBeeRun(ctx, "hn-blitz-1", "concluded", 12)
+	// Mark queued-new as started & parked so all challenges have been tried once (Phase 2!).
+	_ = b.SetStatus(ctx, "queued-new", board.StatusParked)
+	_, _ = b.DB().ExecContext(ctx, `UPDATE challenges SET first_started_at = 200 WHERE id IN ('multi-chain','queued-new')`)
+	_ = b.SetStatus(ctx, "multi-chain", board.StatusParked)
+	flags["multi-chain"] = [2]int{3, 6}
+
+	if err := qSingle.Tick(ctx, time.Unix(1_700_000_200, 0), 0); err != nil {
+		t.Fatalf("phase-2 tick: %v", err)
+	}
+	if qSingle.HasUntouchedPending() {
+		t.Fatal("expected HasUntouchedPending=false once all challenges were tried")
+	}
+	hnAfter, _ := b.GetChallenge(ctx, "hard-narrow")
+	if hnAfter.Status != board.StatusSwarm {
+		t.Fatalf("after 1 unsolved Blitz probe, narrow Hard challenge must escalate to Swarm, got %s", hnAfter.Status)
+	}
+	// In Phase 2, MultiFlagBonus is uncapped and tops headroom up to 25m (>1h continuous).
+	mcAfter, _ := b.GetChallenge(ctx, "multi-chain")
+	_ = b.SetActiveElapsed(ctx, "multi-chain", int64((58 * time.Minute).Seconds()))
+	_ = b.AddBudgetBonus(ctx, "multi-chain", int64((23 * time.Minute).Seconds())) // limit = 24+8+8+23 = 63m, rem = 5m
+	mcAfter, _ = b.GetChallenge(ctx, "multi-chain")
+	gPhase2 := qSingle.MultiFlagBonus(ctx, *mcAfter)
+	if gPhase2 != 20*time.Minute {
+		t.Fatalf("Phase-2 sliding bonus should top 5m remaining up to 25m (+20m -> 83m > 1h), got %s", gPhase2)
 	}
 }

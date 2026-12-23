@@ -46,7 +46,7 @@ func ask(t *testing.T, base, method, path, body, authorization string) (int, str
 func pageFiles() [][2]string {
 	return [][2]string{
 		{"GET", "/"}, {"GET", "/app.js"}, {"GET", "/pages.js"}, {"GET", "/graph.js"}, {"GET", "/detail.js"},
-		{"GET", "/range.js"}, {"GET", "/gate.js"}, {"GET", "/style.css"},
+		{"GET", "/range.js"}, {"GET", "/telemetry.js"}, {"GET", "/models.js"}, {"GET", "/gate.js"}, {"GET", "/style.css"},
 	}
 }
 
@@ -65,8 +65,14 @@ func isPageFile(method, path string) bool {
 func everyRoute() [][2]string {
 	return append(pageFiles(), [][2]string{
 		{"GET", "/api/overview"}, {"GET", "/api/range"}, {"GET", "/api/challenges"}, {"GET", "/api/challenges/c1"},
-		{"GET", "/api/graph"}, {"GET", "/api/rooms"}, {"GET", "/api/rooms/global"}, {"GET", "/api/help"}, {"GET", "/api/logs"},
-		{"POST", "/api/control/hold"}, {"POST", "/api/control/release"}, {"POST", "/api/control/hint"},
+		{"GET", "/api/challenges/c1/graph"}, {"GET", "/api/bees/b1/calls"},
+		{"GET", "/api/graph"}, {"GET", "/api/rooms"}, {"GET", "/api/rooms/global"},
+		{"GET", "/api/runs"}, {"GET", "/api/runs/all/telemetry"}, {"GET", "/api/runs/all/rooms"}, {"GET", "/api/runs/all/rooms/global"},
+		{"GET", "/api/telemetry"}, {"GET", "/api/allowlist"}, {"GET", "/api/models"},
+		{"GET", "/api/help"}, {"GET", "/api/logs"},
+		{"POST", "/api/control/hold"}, {"POST", "/api/control/release"}, {"POST", "/api/control/hint"}, {"POST", "/api/control/allowlist"},
+		{"POST", "/api/rooms/translate"},
+		{"PUT", "/api/models"}, {"POST", "/api/models"}, {"PUT", "/api/models/m1"}, {"DELETE", "/api/models/m1"}, {"POST", "/api/models/m1/test"},
 	}...)
 }
 

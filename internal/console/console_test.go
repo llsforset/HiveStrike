@@ -460,8 +460,13 @@ func TestEveryReadOfThePageIsUnderTheGate(t *testing.T) {
 	base := startConsoleWith(t, c)
 	// Reads of one thing, by names that are on the board.
 	one := map[string][]string{
-		"GET /api/challenges/{id}": {"/api/challenges/web-01"},
-		"GET /api/rooms/{channel}": {"/api/rooms/web-01", "/api/rooms/global"},
+		"GET /api/challenges/{id}":           {"/api/challenges/web-01"},
+		"GET /api/challenges/{id}/graph":     {"/api/challenges/web-01/graph"},
+		"GET /api/bees/{id}/calls":           {"/api/bees/web-01_exploit_plan0_2/calls"},
+		"GET /api/rooms/{channel}":           {"/api/rooms/web-01", "/api/rooms/global"},
+		"GET /api/runs/{id}/telemetry":       {"/api/runs/all/telemetry"},
+		"GET /api/runs/{id}/rooms":           {"/api/runs/all/rooms"},
+		"GET /api/runs/{id}/rooms/{channel}": {"/api/runs/all/rooms/web-01", "/api/runs/all/rooms/global"},
 	}
 	if len(c.reads()) < 8 {
 		t.Fatalf("the console has a read that is not in its list: %d", len(c.reads()))

@@ -1,12 +1,31 @@
-/* 题目详情和讨论室。详情一次取整道题：事实、线索、死路、工蜂及其工具
-   调用、最新计划、关系、房间；图取自 /api/graph。 */
+/* 题目详情与讨论室。
+   - 讨论室统一使用 roomThread() 渲染嵌套回复（兼容详情页与独立 #rooms 页）
+   - 独立 #rooms 页支持历史运行切换（含 read-only 归档 DB 回放）
+   - 支持 EN | 中文 实时翻译切换（调用 /api/rooms/translate 并缓存）
+   - 挂载复用：2.5s 轮询绝不清空正在输入的文本框或回复目标 */
 window.makeDetailPages = function (k) {
   "use strict";
-  const { state, $, el, svgEl, num, clock, howLong, flat, command, getJSON, postJSON, go, schedule, paint, toast,
-    ROLE, TIER, STATUS, DIFF, TRACK, FACT_KIND, SIG_KIND, NODE, EDGE, MSG_KIND, OUTCOME, HELP, LOOK, graphPage } = k;
+  const { state, el, svgEl, num, compact, clock, howLong, flat, command, roleFromBee,
+    getJSON, postJSON, loadGraphFor, translateMessages, resetTranslateQueue, setChatLang, isReadOnlyRun, openRunTelemetry, go, schedule, paint, toast,
+    ROLE, TIER, STATUS, DIFF, TRACK, FACT_KIND, SIG_KIND, NODE, EDGE, MSG_KIND, OUTCOME, LOOK, graphPage } = k;
 
-  const TABS = [["graph", "线索图"], ["bees", "工蜂"], ["records", "记录"], ["room", "讨论室"], ["plan", "计划"]];
+  const TABS = [["graph", "线索图"], ["bees", "干员"], ["records", "记录"], ["room", "讨论室"], ["plan", "计划"]];
+  let showLifecycle = false;
+  const showOrig = new Set(); // 已点击「查看原文」的消息 ID
+  const draftMap = new Map(); // channel -> 正在输入的草稿
+  let replyTarget = null;     // { channel, id, ref, author, preview }
 
+  function resolveRole(id) {
+    if (typeof roleFromBee === "function") {
+      const r = roleFromBee(id);
+      if (typeof r === "string") return r;
+    }
+    const s = String(id || "");
+    for (const r of ["neuro_sym", "psych_redteam", "exploit", "pivot", "scout", "blitz"]) {
+      if (s.includes("_" + r + "_") || s === r) return r;
+    }
+    return s.split("_")[1] || "";
+  }
   function head(title, sub) {
     const box = el("div", "page-head");
     const words = el("div");
@@ -16,31 +35,82 @@ window.makeDetailPages = function (k) {
     return box;
   }
   function statusChip(status) {
-    const c = el("span", "chip" + (status === "solved" ? " solved" : status === "parked" ? " idle" : " going"), STATUS[status] || status);
+    const c = el("span", "chip" + (status === "solved" ? " solved" : status === "parked" || status === "pending" ? " idle" : " going"), STATUS[status] || status);
     const p = svgEl("path", { d: { solved: "M4 10.5 8 14.5 16 5.5", parked: "M7 5v10M13 5v10", pending: "M10 5.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 1 0 0-9z" }[status] || "M7.5 5.5 14.5 10 7.5 14.5z" });
     if (status !== "solved" && status !== "parked" && status !== "pending") p.style.fill = "currentColor";
-    c.prepend(svgEl("svg", { viewBox: "0 0 20 20", "aria-hidden": "true" }));
-    c.firstChild.appendChild(p);
+    const svg = svgEl("svg", { viewBox: "0 0 20 20", "aria-hidden": "true" });
+    svg.appendChild(p);
+    c.prepend(svg);
     return c;
+  }
+  function langToggle() {
+    const cur = state.chatLang === "zh" ? "zh" : "en";
+    const wrap = el("div", "seg-toggle");
+    wrap.setAttribute("role", "group");
+    wrap.setAttribute("aria-label", "讨论语言切换");
+    const bEn = el("button", cur === "en" ? "on" : "", "EN 原文");
+    bEn.type = "button";
+    const bZh = el("button", cur === "zh" ? "on" : "", "中文译文");
+    bZh.type = "button";
+    bEn.addEventListener("click", () => { if (typeof setChatLang === "function") setChatLang("en"); });
+    bZh.addEventListener("click", () => { if (typeof setChatLang === "function") setChatLang("zh"); });
+    wrap.append(bEn, bZh);
+    return wrap;
+  }
+  function canTranslate() {
+    return !!(state.overview && state.overview.can_translate);
+  }
+  function xlateKey(m, runPrefix) {
+    return (runPrefix ? runPrefix + ":" : "") + (m.id || m.ref || "");
+  }
+  function maybeTranslate(msgs, runPrefix) {
+    if (!canTranslate() || state.chatLang !== "zh" || typeof translateMessages !== "function" || !msgs || !msgs.length) return;
+    const items = [];
+    for (const m of msgs.slice(-80)) {
+      if (!m || !m.body) continue;
+      items.push({ key: xlateKey(m, runPrefix), text: m.body });
+    }
+    if (items.length) translateMessages(items);
   }
 
   // ------------------------------------------------------------ 题目详情
-  let lastChallenge = null;  // 上次画过的题；换题时收起展开着的工蜂
-  let openBee = null;        // 展开着的工蜂；页面重画时它保持展开
+  let lastChallenge = null;
+  let openBee = null;
+  let detailGraphHost = null;
   function challenge(root) {
+    if (!root) return;
     const id = state.challenge;
-    const d = state.detail && state.detail.challenge.id === id ? state.detail : null;
-    if (id !== lastChallenge) { openBee = null; lastChallenge = id; }
-    if (!id) { root.replaceChildren(); root.appendChild(head("题目", "点总览或题目列表里的一道题。")); return; }
-    // 轮询时图随页面一起取；进入详情页时取一次。
-    if (!state.graph) { getJSON("/api/graph").then((g) => { state.graph = g; paint(); }).catch(() => {}); }
-    if (!d) { root.replaceChildren(); root.appendChild(el("div", "empty", "正在读这道题…")); return; }
+    const d = state.detail && state.detail.challenge && state.detail.challenge.id === id ? state.detail : null;
+    if (id !== lastChallenge) { openBee = null; lastChallenge = id; detailGraphHost = null; }
+    if (!id) { root.replaceChildren(head("题目", "点总览或题目列表里的一道题。")); return; }
+    if ((!state.graph || state.graphChallenge !== id) && typeof loadGraphFor === "function") {
+      const p = loadGraphFor(id, state.graphReads, false);
+      if (p && typeof p.then === "function") {
+        p.then(() => { if (state.challenge === id && state.tab === "graph" && detailGraphHost && graphPage.renderInto) graphPage.renderInto(detailGraphHost, id); }).catch(() => {});
+      }
+    }
+    if (!d) { root.replaceChildren(el("div", "empty", "正在读取题目详情…")); return; }
+
+    // 如果当前在 graph 标签且详情主框已存在，仅更新图谱避免打断缩放/拖拽
+    if (state.tab === "graph" && detailGraphHost && root.children && root.children.length > 0 && root._chalID === id && root._tab === "graph" && graphPage.renderInto) {
+      graphPage.renderInto(detailGraphHost, id);
+      return;
+    }
+    // 如果当前在 room 标签且焦点在 textarea 中，跳过整页重建保护草稿
+    if (state.tab === "room" && root._chalID === id && root._tab === "room" && root._roomMount) {
+      updateRoomMount(root._roomMount, d.room || [], d, id, "", !(state.overview && state.overview.can_control));
+      return;
+    }
+
     const c = d.challenge;
-    // 记住滚动位置和输入框，重画时不跳。
-    const scroll = root.parentElement.scrollTop;
-    const root0 = root;
+    const scroll = root.parentElement ? Number(root.parentElement.scrollTop || 0) : 0;
     root.replaceChildren();
-    const back = el("a", "back", "← 题目列表");
+    root._chalID = id;
+    root._tab = state.tab;
+    root._roomMount = null;
+    detailGraphHost = null;
+
+    const back = el("a", "back", "← 返回题目列表");
     back.href = "#challenges";
     root.appendChild(back);
 
@@ -51,11 +121,14 @@ window.makeDetailPages = function (k) {
     meta.appendChild(statusChip(c.status));
     meta.appendChild(el("span", "chip", TRACK[c.track] || c.track || "未分类"));
     meta.appendChild(el("span", "chip", "难度 " + (DIFF[c.difficulty] || c.difficulty || "未定级")));
-    meta.appendChild(el("span", "chip", c.points + " 分"));
-    // 多面 Flag 的题：拿到了几面。目标在靶场上排队时说一声，免得像蜂后没派蜂。
+    meta.appendChild(el("span", "chip", (c.points || 0) + " 分"));
     if (c.flags) meta.appendChild(el("span", "chip chip-ink", c.flags_taken + " / " + c.flags + " 面 Flag"));
-    if (c.range_state === "waiting" && c.status !== "solved") meta.appendChild(el("span", "chip", "目标排队中：靶场的槽位满了，一有空槽就开"));
-    if (c.range_state === "pending") meta.appendChild(el("span", "chip", "目标启动中"));
+    const activeBees = Number(c.bees_active || 0);
+    const totalBees = activeBees + Number(c.bees_done || 0);
+    if (activeBees > 0) meta.appendChild(el("span", "chip going", "工作中 " + activeBees + " 名"));
+    if (totalBees > 0) meta.appendChild(el("span", "chip", activeBees > 0 ? ("累计 " + totalBees + " 名") : ("在岗 0 · 累计 " + totalBees + " 名")));
+    if (c.range_state === "waiting" && c.status !== "solved") meta.appendChild(el("span", "chip warn", "目标排队中：靶场槽位满了，一有空槽就开"));
+    if (c.range_state === "pending") meta.appendChild(el("span", "chip going", "目标启动中"));
     if (c.active_sec) meta.appendChild(el("span", "chip chip-ink", "已投入 " + howLong(c.active_sec)));
     words.appendChild(meta);
     if (c.description) words.appendChild(el("p", "desc", c.description));
@@ -65,49 +138,51 @@ window.makeDetailPages = function (k) {
       words.appendChild(eps);
     }
     pageHeadBox.appendChild(words);
-    // 操作：发提示、重新派蜂、暂停蜂后。
     if (state.overview && state.overview.can_control && c.status !== "solved") {
       const acts = el("div", "btn-row");
       const hintBtn = el("button", "btn btn-amber", "发提示");
       hintBtn.type = "button";
       hintBtn.addEventListener("click", () => openHint(pageHeadBox, c));
       acts.appendChild(hintBtn);
-      const againBtn = el("button", "btn", "重新派蜂");
+      const againBtn = el("button", "btn", "重新派遣");
       againBtn.type = "button";
       againBtn.disabled = c.status === "pending";
-      againBtn.title = c.status === "pending" ? "这道题还没开始，蜂后下一拍就会派蜂" : "停掉这道题的蜂，让蜂后下一拍重新决定";
-      againBtn.addEventListener("click", () => act(() => postJSON("/api/control/redispatch", { challenge: c.id }), "已让蜂后重新派蜂"));
+      againBtn.addEventListener("click", () => act(() => postJSON("/api/control/redispatch", { challenge: c.id }), "已让指挥官重新派遣"));
       acts.appendChild(againBtn);
       pageHeadBox.appendChild(acts);
     }
     root.appendChild(pageHeadBox);
 
-    // 标签页
     const tabs = el("div", "tabs");
     for (const [key, name] of TABS) {
       const t = el("button", "tab" + (state.tab === key ? " active" : ""), name);
       t.type = "button";
       const size = (list) => (list || []).length;
       const n = key === "bees" ? size(d.bees) : key === "room" ? size(d.room) : key === "records" ? size(d.facts) + size(d.signals) + size(d.dead_ends) : 0;
-      if (n) t.appendChild(el("span", "count", String(n)));
-      t.addEventListener("click", () => { state.tab = key; paint(); });
+      if (key === "bees" && activeBees > 0) t.appendChild(el("span", "count", activeBees + " 在岗 / " + n));
+      else if (n) t.appendChild(el("span", "count", String(n)));
+      t.addEventListener("click", () => {
+        state.tab = key;
+        if (typeof resetTranslateQueue === "function") resetTranslateQueue(key === "room" ? "chal:" + id + ":room" : "");
+        root._tab = null;
+        paint();
+      });
       tabs.appendChild(t);
     }
     root.appendChild(tabs);
     if (state.tab === "graph") tabGraph(root, d);
-    else if (state.tab === "bees") tabBees(root, d, () => paint());
+    else if (state.tab === "bees") tabBees(root, d, () => { root._tab = null; paint(); });
     else if (state.tab === "records") tabRecords(root, d);
     else if (state.tab === "room") tabRoom(root, d);
     else tabPlan(root, d);
-    root0.parentElement.scrollTop = scroll;
+    if (root.parentElement) root.parentElement.scrollTop = scroll;
   }
 
-  // 发提示：一句话，写进这道题的讨论室，并作为一条人工提示线索落板。
   function openHint(anchor, c) {
     const card = el("div", "card pad");
     card.style.marginBottom = "14px";
     const label = el("div", "field");
-    label.appendChild(el("span", null, "给 " + (c.title || c.id) + " 的工蜂一句话（写到讨论室，并作为一条人工提示线索落板）"));
+    label.appendChild(el("span", null, "给 " + (c.title || c.id) + " 的干员一句话（写入讨论室并作为人工提示线索落板）"));
     const box = el("textarea");
     box.maxLength = 2000;
     box.placeholder = "例：登录框的报错会回显，从这里入手。";
@@ -120,9 +195,7 @@ window.makeDetailPages = function (k) {
     const cancel = el("button", "btn", "取消");
     cancel.type = "button";
     const note = el("span", "muted");
-    foot.appendChild(send);
-    foot.appendChild(cancel);
-    foot.appendChild(note);
+    foot.append(send, cancel, note);
     card.appendChild(foot);
     cancel.addEventListener("click", () => card.remove());
     const submit = async () => {
@@ -130,10 +203,10 @@ window.makeDetailPages = function (k) {
       if (!text) { note.textContent = "提示是空的"; return; }
       send.disabled = true;
       try {
-        await postJSON("/api/control/hint", { challenge: c.id, text: text });
+        await postJSON("/api/control/hint", { challenge: c.id, text });
         box.value = "";
         card.remove();
-        toast("提示已发给工蜂");
+        if (toast) toast("提示已发给干员");
         schedule();
       } catch (e) {
         note.textContent = e.message;
@@ -142,9 +215,7 @@ window.makeDetailPages = function (k) {
       }
     };
     send.addEventListener("click", submit);
-    box.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); submit(); }
-    });
+    box.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); submit(); } });
     anchor.after(card);
     box.focus();
   }
@@ -152,67 +223,57 @@ window.makeDetailPages = function (k) {
   async function act(run, done) {
     try {
       await run();
-      if (done) toast(done);
+      if (done && toast) toast(done);
       schedule();
     } catch (e) {
-      toast(e.message, true);
+      if (toast) toast(e.message, true);
     }
   }
 
-  // ------------------------------------------------------------ 标签：线索图
   function tabGraph(root, d) {
-    const split = el("div", "split");
-    const wrap = el("div", "graph-wrap graph-scroll");
-    const svg = svgEl("svg", { id: "graph", role: "img", "aria-label": "线索图：" + (d.challenge.title || d.challenge.id) });
-    wrap.appendChild(svg);
-    split.appendChild(wrap);
-    const panel = el("aside", "card side-panel");
-    panel.id = "graph-panel";
-    panel.appendChild(el("p", "muted", "点一张卡片：看它的证据原件、写下它的工蜂，以及它出发时读到了什么。"));
-    split.appendChild(panel);
-    root.appendChild(split);
-    if (!state.graph) { svg.replaceChildren(); return; }
-    graphPage.render(svg, d.challenge.id);
-    graphPage.reopen(d.challenge.id);
+    const host = el("div");
+    root.appendChild(host);
+    detailGraphHost = host;
+    if (graphPage && typeof graphPage.renderInto === "function") {
+      graphPage.renderInto(host, d.challenge.id);
+    }
   }
 
-  // ------------------------------------------------------------ 标签：工蜂
+  // ------------------------------------------------------------ 标签：干员
   function tabBees(root, d, redraw) {
-    if (!(d.bees || []).length) { root.appendChild(el("div", "empty", "还没有工蜂去过这道题")); return; }
+    if (!(d.bees || []).length) { root.appendChild(el("div", "empty", "还没有干员前往这道题")); return; }
     const list = el("div", "card");
     const headRow = el("div", "bee-head");
-    for (const h of ["工蜂", "档位", "怎么结束的", "任务", "token"]) headRow.appendChild(el("span", null, h));
+    for (const h of ["干员", "档位", "怎么结束的", "任务", "token"]) headRow.appendChild(el("span", null, h));
     list.appendChild(headRow);
-    for (const b of d.bees) {
-      const row = el("div", "bee-row");
+    const sortedBees = (d.bees || []).slice().sort((a, b) => {
+      const ar = (a.running || !a.ended_at) ? 1 : 0;
+      const br = (b.running || !b.ended_at) ? 1 : 0;
+      if (ar !== br) return br - ar;
+      return (b.started_at || 0) - (a.started_at || 0);
+    });
+    for (const b of sortedBees) {
+      const isActive = !!(b.running || !b.ended_at);
+      const row = el("div", "bee-row" + (isActive ? " active" : ""));
       row.tabIndex = 0;
       row.setAttribute("role", "button");
-      row.appendChild(el("span", "role", ROLE[b.role] || b.role || "工蜂"));
+      row.appendChild(el("span", "role", ROLE[b.role] || b.role || "干员"));
       row.appendChild(el("span", "tier", TIER[b.tier] || b.tier));
-      row.appendChild(el("span", "state", b.ended_at ? (OUTCOME[b.outcome] || b.outcome || "结束") : "在工作"));
-      // 任务下面的一行小字：观察器最后一次看到这只蜂在做什么、那是它跑了多久的时候。
-      // 不点开这只蜂也看得到谁在干活、谁跑偏了。没被看过的蜂没有这一行。
+      row.appendChild(el("span", "state" + (isActive ? " going" : ""), isActive ? "在工作" : (OUTCOME[b.outcome] || b.outcome || "结束")));
       const aim = el("span", "aim");
       aim.appendChild(el("span", "aim-text", b.mission || "—"));
       const seen = lastSeen(b);
       if (seen) aim.appendChild(el("span", "bee-seen" + (seen.off ? " off" : ""), "观察器最后看到（" + seen.ran + "）：" + seen.working));
       row.appendChild(aim);
       row.appendChild(el("span", "tok", num(b.tokens)));
-      // 展开这一只：它读到了什么、认领了什么、每一次工具调用。
-      row.addEventListener("click", () => toggleBee(row, b, d, redraw));
-      row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggleBee(row, b, d, redraw); } });
+      row.addEventListener("click", () => { openBee = openBee === b.id ? null : b.id; redraw(); });
+      row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openBee = openBee === b.id ? null : b.id; redraw(); } });
       if (openBee === b.id) row.classList.add("on");
       list.appendChild(row);
       if (openBee === b.id) beeBox(row, b, d);
     }
     root.appendChild(list);
   }
-  function toggleBee(row, b, d, redraw) {
-    openBee = openBee === b.id ? null : b.id;
-    redraw();
-  }
-  // 观察器最后一次看到这只蜂在做什么：取最近一次说出了它在做什么的查看。
-  // 观察器在那之后（或同时）纠偏或停下了它，而此后没有再放着不管，这一行就是提醒色。
   function lastSeen(b) {
     const looks = b.looks || [];
     let off = false;
@@ -220,23 +281,20 @@ window.makeDetailPages = function (k) {
       const look = looks[i];
       if (look.action === "ok") off = false;
       if (look.action === "steer" || look.action === "kill" || look.action === "ask") off = true;
-      if (look.working) return { ran: look.ran || "—", working: look.working, off: off };
+      if (look.working) return { ran: look.ran || "—", working: look.working, off };
     }
     return null;
   }
-  // 观察器对一只蜂的查看：什么时候看的、看了它当时在做什么、观察器做了什么。
-  // 蜂当时在做什么是模型写的字，只经 textContent 放进来。一只蜂没被看过时，这一节不画。
   function lookList(b) {
     const looks = b.looks || [];
     if (!looks.length) return el("div");
     const wrap = el("div", "looks");
     wrap.appendChild(el("h3", "section-title", "观察器的查看"));
-    // 最近的一次在最上面：先看到观察器最后见它在做什么。
     for (const look of looks.slice().reverse()) {
       const step = el("div", "step" + (look.action === "kill" ? " refused" : look.action === "steer" || look.action === "ask" ? " failed" : ""));
-      step.appendChild(el("p", "step-note" + (look.action === "kill" ? " refused-note" : look.action === "steer" || look.action === "ask" ? "" : ""),
-        clock(look.at) + " · 蜂跑了 " + (look.ran || "—") + " · " + (look.by === "model" ? "模型" : "规则") + " · " + (LOOK[look.action] || look.action)));
-      if (look.working) step.appendChild(el("div", "step-head", "蜂当时在做：" + look.working));
+      step.appendChild(el("p", "step-note" + (look.action === "kill" ? " refused-note" : ""),
+        clock(look.at) + " · 干员已跑 " + (look.ran || "—") + " · " + (look.by === "model" ? "模型" : "规则") + " · " + (LOOK[look.action] || look.action)));
+      if (look.working) step.appendChild(el("div", "step-head", "干员当时在做：" + look.working));
       if (look.reason) step.appendChild(el("div", "step-result", "→ " + flat(look.reason, 600)));
       wrap.appendChild(step);
     }
@@ -244,19 +302,17 @@ window.makeDetailPages = function (k) {
   }
   function beeBox(row, b, d) {
     const box = el("div", "bee-open card-pad");
-    const facts = el("div", "kv-wrap");
     const dl = el("dl", "kv");
     const row2 = (name, value) => { dl.appendChild(el("dt", null, name)); dl.appendChild(el("dd", null, value == null || value === "" ? "—" : String(value))); };
     row2("编号", b.id);
     row2("认领的线索", b.claimed ? (d.signals.find((s) => s.id === b.claimed) || {}).title || b.claimed : "没有认领");
-    row2("出发时读到", b.read && b.read.length ? b.read.map((r) => NODE[r.kind] + " " + r.id).join("，") : "没有");
+    row2("出发时读到", b.read && b.read.length ? b.read.map((r) => (NODE[r.kind] || r.kind) + " " + r.id).join("，") : "没有");
     row2("回合", String(b.turns || 0));
     if (b.started_at) row2("出发 / 结束", clock(b.started_at) + (b.ended_at ? " → " + clock(b.ended_at) + "（" + howLong(b.ended_at - b.started_at) + "）" : " → 还在工作"));
-    facts.appendChild(dl);
-    box.appendChild(facts);
+    box.appendChild(dl);
     box.appendChild(lookList(b));
     box.appendChild(el("h3", "section-title", "工具调用"));
-    if (!b.calls || !b.calls.length) box.appendChild(el("p", "muted", "这只蜂没有留下工具调用。"));
+    if (!b.calls || !b.calls.length) box.appendChild(el("p", "muted", "该干员没有留下工具调用。"));
     for (const call of b.calls || []) {
       const step = el("div", "step" + (call.refused ? " refused" : call.cancelled ? " cancelled" : call.failed ? " failed" : ""));
       if (call.refused) step.appendChild(el("p", "step-note refused-note", "✕ 被围栏拒收"));
@@ -265,10 +321,17 @@ window.makeDetailPages = function (k) {
       const cmd = command(call.arguments);
       const line = el("div", "step-head", "第 " + call.turn + " 回合 · " + (call.tool === "bash" ? "$ " : call.tool + " ") + cmd);
       step.appendChild(line);
-      if (call.result) {
-        const res = el("div", "step-result", "→ " + flat(call.result, 600));
-        step.appendChild(res);
+      if (cmd.length > 160 || (call.result && call.result.length > 260)) {
+        if (cmd.length > 160) line.classList.add("long");
+        const more = el("button", "step-more", "展开全文");
+        more.type = "button";
+        more.addEventListener("click", () => {
+          const open = step.classList.toggle("open");
+          more.textContent = open ? "收起" : "展开全文";
+        });
+        step.appendChild(more);
       }
+      if (call.result) step.appendChild(el("div", "step-result", "→ " + flat(call.result, 1200)));
       box.appendChild(step);
     }
     row.after(box);
@@ -277,11 +340,11 @@ window.makeDetailPages = function (k) {
   // ------------------------------------------------------------ 标签：记录
   function tabRecords(root, d) {
     root.appendChild(el("h2", "section", "线索"));
-    records(root, d, "signal", d.signals, "还没有线索");
+    records(root, d, "signal", d.signals || [], "还没有线索");
     root.appendChild(el("h2", "section", "事实"));
-    records(root, d, "fact", d.facts, "还没有事实");
+    records(root, d, "fact", d.facts || [], "还没有事实");
     root.appendChild(el("h2", "section", "死路"));
-    records(root, d, "dead", d.dead_ends, "还没有记下死路");
+    records(root, d, "dead", d.dead_ends || [], "还没有记下死路");
   }
   function records(root, d, kind, list, emptyText) {
     const card = el("div", "card records");
@@ -289,25 +352,21 @@ window.makeDetailPages = function (k) {
     const box = el("div", "record-list");
     for (const r of list.slice().reverse()) {
       const row = el("div", "record " + kind);
-      const mark = el("i");
-      row.appendChild(mark);
+      row.appendChild(el("i"));
       const words = el("div");
       words.appendChild(el("div", "r-title", r.title || r.fingerprint || r.id));
       words.appendChild(el("div", "r-sub", r.summary || r.reason || payloadLine(r.payload)));
-      // 这条线索被试过的情况：几次、几只在上面、哪些做法失败过、上一只蜂说了什么。
-      // 都是蜂写下的字，只经 textContent 放进来。
       if (kind === "signal" && r.tries) words.appendChild(triesLine(r.tries));
-      // 悬赏：一只蜂怀疑、自己证明不了的线索，写明它要哪种蜂来证明。角色名是引擎核对过的，
-      // 这里再查一次页面自己的词表；查不到的只说是悬赏。
       if (kind === "signal" && r.kind === "bounty") words.appendChild(bountyLine(r.takes));
       if (kind === "signal" && r.votes) words.appendChild(votesLine(r.votes));
-      // 讨论室里靠在这条记录上的话：谁说的、说了什么。蜂写的字只经 textContent 放进来。
       const said = saidUnder(d, kind, r.id);
       if (said) words.appendChild(said);
       row.appendChild(words);
       const side = el("div", "r-side");
-      if (kind === "signal" && r.held_by) side.appendChild(el("span", "holder", "由 " + ROLE[r.held_by.split("_")[1]] + " 持有"));
-      else if (kind === "signal" && r.kind === "bounty") side.appendChild(el("span", null, r.resolved ? "已了结" : "无人认领"));
+      if (kind === "signal" && r.held_by) {
+        const rr = resolveRole(r.held_by);
+        side.appendChild(el("span", "holder", "由 " + (ROLE[rr] || rr) + " 持有"));
+      } else if (kind === "signal" && r.kind === "bounty") side.appendChild(el("span", null, r.resolved ? "已了结" : "无人认领"));
       else if (kind === "signal") side.appendChild(el("span", null, r.resolved ? "已了结" : "空闲"));
       side.appendChild(el("span", null, clock(r.at)));
       row.appendChild(side);
@@ -316,246 +375,362 @@ window.makeDetailPages = function (k) {
     card.appendChild(box);
     root.appendChild(card);
   }
-
-  // 讨论室里靠在某条记录（事实、线索、死路）上的话，一条一行：谁说的、说了什么。
-  // 没有时不画这一块。最多列出几条，免得一条被议论得多的记录占满整页。
-  const MOST_SAID = 6;
   function saidUnder(d, kind, id) {
     if (!d || !d.room) return null;
     const lines = d.room.filter((m) => (m.based_on || []).some((r) => r.kind === kind && r.id === id));
     if (!lines.length) return null;
     const box = el("div", "r-said");
-    for (const m of lines.slice(-MOST_SAID)) {
+    for (const m of lines.slice(-6)) {
       const line = el("div", "r-said-line");
-      line.appendChild(el("span", "r-said-who", m.author === "queen" ? "蜂后" : m.author === "operator" ? "运营者" : (ROLE[m.role] || m.author)));
+      line.appendChild(el("span", "r-said-who", (m.author === "queen" || m.author === "commander") ? "指挥官" : m.author === "operator" ? "运营者" : (ROLE[m.role] || m.author)));
       line.appendChild(el("span", "r-said-body", m.body));
       box.appendChild(line);
     }
     return box;
   }
-
-  // 一条悬赏写明它要的角色。引擎只送来蜂群里有的角色名；没有的话只说是悬赏。
   function bountyLine(takes) {
     const role = ROLE[takes];
-    return el("div", "r-sub r-bounty", role ? "悬赏 · 需要" + role : "悬赏 · 没有写需要哪种蜂");
+    return el("div", "r-sub r-bounty", role ? "悬赏 · 需要" + role : "悬赏 · 没有写需要哪种干员");
   }
-
-  // 一条线索上蜂的投票，排成一行：质疑的在前，确认的在后。
   function votesLine(v) {
     const parts = [];
-    if (v.questions) parts.push(v.questions + " 只蜂质疑");
-    if (v.confirms) parts.push(v.confirms + " 只蜂确认");
+    if (v.questions) parts.push(v.questions + " 名干员质疑");
+    if (v.confirms) parts.push(v.confirms + " 名干员确认");
     return el("div", "r-sub r-votes", parts.join(" · "));
   }
-
-  // 一条线索被试过的情况，排成一行。没说过的部分不占位置。
   function triesLine(t) {
     const parts = [];
     let head = "试过 " + t.tries + " 次";
     if (t.open > 0) head += "，" + t.open + " 只在上面";
     parts.push(head + (t.worked ? "，有一条走通了" : ""));
     if (t.failed_ways && t.failed_ways.length) parts.push("失败过的做法：" + t.failed_ways.join("；"));
-    if (t.last_said) parts.push("上一只蜂说：" + t.last_said);
-    // 一行放不下时行尾省略，全文放在悬停提示里，同样是文字。
+    if (t.last_said) parts.push("上一名干员说：" + t.last_said);
     const line = el("div", "r-sub r-tries", parts.join(" · "));
     line.title = parts.join(" · ");
     return line;
   }
-
-  // 一条线索的 payload 是给工蜂读的数据，页面上只排成一行：字段和值。值是一个
-  // 主机上的路径时只说「文件」，因为路径对看页面的人没有用处。
   function payloadLine(payload) {
     if (!payload || typeof payload !== "object") return payload == null ? "" : String(payload);
     const parts = [];
-    for (const k of Object.keys(payload).sort()) {
-      const v = payload[k];
+    for (const key of Object.keys(payload).sort()) {
+      const v = payload[key];
       let text = typeof v === "string" ? v : JSON.stringify(v);
-      // 主机上的绝对路径（/a/b/c、C:\a\b）：靶标上的路径不是这样开头的，照原样显示。
       if (typeof v === "string" && /^(\/|[A-Za-z]:\\)/.test(v)) text = "文件 " + v.replace(/[\\/]/g, "/").split("/").pop().slice(-40);
-      parts.push(k + "：" + (text.length > 120 ? text.slice(0, 119) + "…" : text));
+      parts.push(key + "：" + (text.length > 120 ? text.slice(0, 119) + "…" : text));
     }
     return parts.join(" · ");
   }
 
-  // ------------------------------------------------------------ 标签：讨论室
-  function tabRoom(root, d) {
-    const card = el("div", "card");
-    card.appendChild(el("div", "card-title", "这道题的讨论室", "只有阶段性发现和求助才发到这里"));
-    if (!d.room.length) card.appendChild(el("p", "muted card-pad", "还没有工蜂在这里说过话。"));
-    card.appendChild(roomThread(d));
-    // 操作者可以在这里说话。
-    const comp = el("div", "composer");
-    const box = el("textarea");
-    box.maxLength = 2000;
-    box.placeholder = "给这道题的工蜂一句话…";
-    comp.appendChild(box);
-    const foot = el("div", "foot");
-    foot.appendChild(el("span", null, "写入讨论室，并作为一条人工提示线索落板。⌘/Ctrl + 回车发送"));
-    const send = el("button", "btn btn-solid btn-small", "发送");
-    send.type = "button";
-    foot.appendChild(send);
-    comp.appendChild(foot);
-    const submit = async () => {
-      const text = box.value.trim();
-      if (!text) return;
-      send.disabled = true;
-      try {
-        await postJSON("/api/control/hint", { challenge: d.challenge.id, text });
-        box.value = "";
-        schedule();
-      } catch (e) {
-        toast(e.message, true);
-      } finally {
-        send.disabled = false;
-      }
-    };
-    send.addEventListener("click", submit);
-    box.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); submit(); } });
-    card.appendChild(comp);
-    root.appendChild(card);
-  }
-
-  // 一条消息。data-msg 是它在引擎里的编号：只用来把一条回复放到它回答的消息下面，
-  // 不显示在页面上。
-  function message(m, d) {
+  // ------------------------------------------------------------ 统一讨论室组件
+  function message(m, d, allMsgs, opts) {
+    const o = opts || {};
     const row = el("div", "msg");
     row.setAttribute("data-msg", m.id);
-    const av = el("div", "msg-av" + (m.author === "queen" ? " queen-av" : ""), m.author === "queen" ? "" : (ROLE[m.author.split("_")[1]] ? m.author.split("_")[1].slice(0, 2) : (m.author || "?").slice(0, 2)));
-    if (m.author === "queen") av.textContent = "后";
-    row.appendChild(av);
-    const body = el("div");
+    const roleKey = m.role || resolveRole(m.author);
+    let avCls = "msg-av";
+    let avText = (m.author || "?").slice(0, 2).toUpperCase();
+    if (m.author === "queen" || m.author === "commander") { avCls += " queen-av"; avText = "后"; }
+    else if (m.author === "operator") { avCls += " op-av"; avText = "OP"; }
+    else if (m.kind === "system" || m.role === "system") { avCls += " sys-av"; avText = "SYS"; }
+    else if (roleKey) avText = roleKey.slice(0, 2).toUpperCase();
+    row.appendChild(el("div", avCls, avText));
+
+    const col = el("div", "msg-col");
     const line = el("div", "msg-head");
-    line.appendChild(el("span", "who", m.author === "queen" ? "蜂后" : m.author === "operator" ? "运营者" : m.author));
-    if (m.role && m.author !== "queen" && m.author !== "operator") line.appendChild(el("span", null, (ROLE[m.role] || m.role)));
-    // 工蜂请蜂后再派一只蜂（request_bee）时，正文是「BEE REQUEST (角色): 理由」：标成「求蜂」并写明角色，和卡住时的求助分开。
+    const whoText = (m.author === "queen" || m.author === "commander") ? "指挥官" : m.author === "operator" ? "运营者" : m.author;
+    line.appendChild(el("span", "who", whoText));
+    if (m.role && m.author !== "queen" && m.author !== "operator" && m.author !== "commander") {
+      line.appendChild(el("span", null, ROLE[m.role] || m.role));
+    }
     const asked = m.kind === "help" && /^BEE REQUEST \(([^)]*)\):/.exec(m.body || "");
-    const kind = el("span", "msg-kind " + m.kind, asked ? "求蜂 · " + (ROLE[asked[1]] || asked[1] || "?") : (MSG_KIND[m.kind] || m.kind));
+    const kind = el("span", "msg-kind " + m.kind, asked ? "增援 · " + (ROLE[asked[1]] || asked[1] || "?") : (MSG_KIND[m.kind] || m.kind));
     line.appendChild(kind);
-    // 一条回复写明它回答的是哪一句：被回复消息的开头几个字，而不是引擎里的编号。
-    if (m.reply_to) line.appendChild(el("span", "msg-of", "回复：" + wordsOf(m.reply_to, d)));
+    if (m.ref) line.appendChild(el("span", "ref", m.ref));
+    if (m.reply_to) line.appendChild(el("span", "msg-of", "回复：" + wordsOf(m.reply_to, allMsgs)));
     line.appendChild(el("span", null, clock(m.at)));
-    body.appendChild(line);
-    body.appendChild(el("div", "msg-body", m.body));
-    if (m.based_on && m.based_on.length) {
+    col.appendChild(line);
+
+    const xk = xlateKey(m, o.runPrefix || "");
+    const translated = canTranslate() && state.chatLang === "zh" && state.translations && state.translations[xk];
+    const hasDiff = translated && translated.trim() !== String(m.body || "").trim();
+    const showingOrig = showOrig.has(xk);
+    col.appendChild(el("div", "msg-body", hasDiff && !showingOrig ? translated : m.body));
+    if (hasDiff && showingOrig) {
+      col.appendChild(el("div", "msg-body-orig", "译文：" + translated));
+    }
+
+    if ((m.based_on && m.based_on.length) || m.artifact_id) {
       const refs = el("div", "msg-refs");
-      for (const r of m.based_on) {
-        const name = (d && (d.facts.find((f) => f.id === r.id) || d.signals.find((s) => s.id === r.id) || d.dead_ends.find((x) => x.id === r.id) || {}).title) || null;
+      if (m.artifact_id) refs.appendChild(el("span", "chip mono", m.artifact_id));
+      for (const r of m.based_on || []) {
+        const name = (d && ((d.facts || []).find((f) => f.id === r.id) || (d.signals || []).find((s) => s.id === r.id) || (d.dead_ends || []).find((x) => x.id === r.id) || {}).title) || null;
         refs.appendChild(el("span", "chip", (NODE[r.kind] || r.kind) + "：" + (name || r.id)));
       }
-      body.appendChild(refs);
+      col.appendChild(refs);
     }
-    row.appendChild(body);
+
+    const actions = el("div", "msg-actions");
+    if (hasDiff) {
+      const toggle = el("button", "msg-act", showingOrig ? "切换回译文" : "译 · 查看原文");
+      toggle.type = "button";
+      toggle.addEventListener("click", () => {
+        if (showOrig.has(xk)) showOrig.delete(xk);
+        else showOrig.add(xk);
+        if (o.onRedraw) o.onRedraw();
+      });
+      actions.appendChild(toggle);
+    }
+    if (o.canReply && !o.readOnly) {
+      const rb = el("button", "msg-act", "回复");
+      rb.type = "button";
+      rb.addEventListener("click", () => {
+        if (o.onReply) o.onReply(m);
+      });
+      actions.appendChild(rb);
+    }
+    if (actions.children.length) col.appendChild(actions);
+
+    row.appendChild(col);
     return row;
   }
 
-  // 讨论室按对话来排：一条回复放在它回答的那条消息下面，回复的回复再放在下面，
-  // 不论几层。回答了别人的消息不留在顶层；它回答的消息不在这个房间里时（不在这一页
-  // 送来的消息里），它留在顶层，一条话也不丢。
-  function roomThread(d) {
+  function roomThread(d, msgsOverride, opts) {
+    const list = msgsOverride || (d && d.room) || [];
     const msgs = el("div", "msgs");
     const byID = {};
-    for (const m of d.room) byID[m.id] = m;
-    // answered 是回答了房间里某条消息的消息；它们不站在顶层。
+    for (const m of list) byID[m.id] = m;
     const answered = {};
-    for (const m of d.room) if (m.reply_to && m.reply_to !== m.id && byID[m.reply_to]) answered[m.id] = true;
-    // 顶层消息的下面挂上回答它的消息；along 记下走过的消息，数据有环时也不会绕个没完。
+    for (const m of list) if (m.reply_to && m.reply_to !== m.id && byID[m.reply_to]) answered[m.id] = true;
+    const pathOf = {};
+    const alongOf = (m) => {
+      if (pathOf[m.id]) return pathOf[m.id];
+      const along = {};
+      for (let at = m, n = 0; at && n <= list.length; at = (at.reply_to ? byID[at.reply_to] : null), n++) along[at.id] = true;
+      pathOf[m.id] = along;
+      return along;
+    };
     const hang = (row, of) => {
       const along = alongOf(of);
       const children = el("div", "msg-children");
-      for (const m of d.room) {
+      for (const m of list) {
         if (m.reply_to === of.id && !along[m.id]) {
-          const child = message(m, d);
+          const child = message(m, d, list, opts);
           hang(child, m);
           children.appendChild(child);
         }
       }
       if (children.children.length) row.appendChild(children);
     };
-    // 每条消息往上到顶的路径，用来不走回头路。
-    const pathOf = {};
-    const alongOf = (m) => {
-      if (pathOf[m.id]) return pathOf[m.id];
-      const along = {};
-      for (let at = m, n = 0; at && n <= d.room.length; at = (at.reply_to ? byID[at.reply_to] : null), n++) along[at.id] = true;
-      pathOf[m.id] = along;
-      return along;
-    };
-    for (const m of d.room) {
+    for (const m of list) {
       if (answered[m.id]) continue;
-      const row = message(m, d);
+      const row = message(m, d, list, opts);
       hang(row, m);
       msgs.appendChild(row);
     }
     return msgs;
   }
 
-  // 一条回复回答的那句话的开头几个字。被回复的消息不在这一页里时，只说它回答了一条
-  // 早先的话；引擎里的编号不显示。
-  function wordsOf(id, d) {
-    const of = (d && d.room) ? d.room.find((m) => m.id === id) : null;
+  function wordsOf(id, list) {
+    const of = (list || []).find((m) => m.id === id);
     if (!of) return "一条早先的话";
     const words = String(of.body == null ? "" : of.body).replace(/\s+/g, " ").trim();
     return "「" + (words.length > 40 ? words.slice(0, 39) + "…" : words) + "」";
   }
 
+  function mountRoomCard(channel, title, sub, readOnly, canControl) {
+    const card = el("div", "card");
+    const header = el("div", "card-title");
+    const left = el("span", "card-title-left");
+    const titleEl = el("span", null, title);
+    const subEl = el("span", "muted", sub);
+    left.append(titleEl, subEl);
+    const right = el("div", "btn-row");
+    header.append(left, right);
+    card.appendChild(header);
+
+    const notice = el("div", "pad");
+    notice.hidden = true;
+    card.appendChild(notice);
+
+    const scroll = el("div", "msgs-scroll");
+    card.appendChild(scroll);
+
+    let composer = null, box = null, replyBar = null, send = null, footNote = null;
+    if (canControl && !readOnly) {
+      composer = el("div", "composer");
+      replyBar = el("div", "reply-banner");
+      replyBar.hidden = true;
+      box = el("textarea");
+      box.maxLength = 2000;
+      box.placeholder = channel === "global" ? "向 HQ 广播发送一句话（所有在线干员可见）…" : "给这道题的干员一句话…";
+      box.value = draftMap.get(channel) || "";
+      box.addEventListener("input", () => draftMap.set(mount.channel, box.value));
+      const foot = el("div", "foot");
+      footNote = el("span", null, channel === "global" ? "写入 HQ 广播" : "写入讨论室并作为人工提示线索落板 · ⌘/Ctrl + 回车发送");
+      send = el("button", "btn btn-solid btn-small", "发送");
+      send.type = "button";
+      foot.append(footNote, send);
+      composer.append(replyBar, box, foot);
+      card.appendChild(composer);
+    }
+
+    const mount = { card, titleEl, subEl, right, notice, scroll, composer, box, replyBar, send, footNote, channel, sig: "" };
+    const syncReplyBar = () => {
+      if (!replyBar) return;
+      if (replyTarget && replyTarget.channel === mount.channel) {
+        replyBar.replaceChildren(el("span", null, "回复 " + (replyTarget.ref || replyTarget.author) + "：" + flat(replyTarget.preview, 40)));
+        const x = el("button", null, "×");
+        x.type = "button";
+        x.addEventListener("click", () => { replyTarget = null; syncReplyBar(); });
+        replyBar.appendChild(x);
+        replyBar.hidden = false;
+        if (footNote) footNote.textContent = "将以回复形式发送至 " + (replyTarget.ref || replyTarget.id) + " · ⌘/Ctrl + 回车";
+      } else {
+        replyBar.hidden = true;
+        if (footNote) footNote.textContent = mount.channel === "global" ? "写入 HQ 广播" : "写入讨论室并作为人工提示线索落板 · ⌘/Ctrl + 回车发送";
+      }
+    };
+    mount.syncReplyBar = syncReplyBar;
+    if (send && box) {
+      const submit = async () => {
+        const text = box.value.trim();
+        if (!text) return;
+        send.disabled = true;
+        try {
+          if (replyTarget && replyTarget.channel === mount.channel) {
+            await postJSON("/api/control/say", { channel: mount.channel, text, reply_to: replyTarget.id });
+            replyTarget = null;
+          } else if (mount.channel === "global") {
+            await postJSON("/api/control/say", { channel: "global", text });
+          } else {
+            await postJSON("/api/control/hint", { challenge: mount.channel, text });
+          }
+          box.value = "";
+          draftMap.delete(mount.channel);
+          syncReplyBar();
+          schedule();
+        } catch (e) {
+          if (toast) toast(e.message, true);
+        } finally {
+          send.disabled = false;
+        }
+      };
+      send.addEventListener("click", submit);
+      box.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); submit(); } });
+    }
+    return mount;
+  }
+
+  function isLifecycleMsg(m) {
+    const b = String((m && m.body) || "").trim();
+    return b.indexOf("STARTING:") === 0 || b.indexOf("I am stopping here") === 0;
+  }
+
+  function updateRoomMount(mount, msgs, detail, channel, runPrefix, readOnly) {
+    const rawList = msgs || [];
+    const lifeCount = rawList.filter(isLifecycleMsg).length;
+    const list = showLifecycle ? rawList : rawList.filter((m) => !isLifecycleMsg(m));
+    const xlateOn = canTranslate();
+    maybeTranslate(list, runPrefix);
+    const controls = [];
+    if (lifeCount > 0) {
+      const lb = el("button", "btn btn-small" + (showLifecycle ? " on" : ""), (showLifecycle ? "隐藏" : "显示") + "起止事件 (" + lifeCount + ")");
+      lb.type = "button";
+      lb.addEventListener("click", () => { showLifecycle = !showLifecycle; mount.sig = ""; updateRoomMount(mount, rawList, detail, channel, runPrefix, readOnly); });
+      controls.push(lb);
+    }
+    if (xlateOn) controls.push(langToggle());
+    mount.right.replaceChildren(...controls);
+    if (xlateOn && state.chatLang === "zh" && state.xlateUnavailable) {
+      mount.notice.replaceChildren(el("div", "banner warn", state.xlateUnavailable));
+      mount.notice.hidden = false;
+    } else {
+      mount.notice.hidden = true;
+    }
+    const last = list.length ? list[list.length - 1] : null;
+    const xCount = Object.keys(state.translations || {}).length;
+    const sig = [channel, runPrefix, rawList.length, list.length, showLifecycle ? 1 : 0, last ? last.id : "", state.chatLang, xCount, showOrig.size, readOnly ? 1 : 0, xlateOn ? 1 : 0].join("|");
+    if (sig === mount.sig) return;
+    const sh = Number(mount.scroll.scrollHeight || 0);
+    const st = Number(mount.scroll.scrollTop || 0);
+    const ch = Number(mount.scroll.clientHeight || 0);
+    const atBottom = sh === 0 || (sh - st - ch < 60);
+    mount.sig = sig;
+    mount.scroll.replaceChildren();
+    if (!list.length) {
+      mount.scroll.appendChild(el("p", "muted pad", "这个房间里还没有消息。"));
+    } else {
+      const thread = roomThread(detail, list, {
+        runPrefix,
+        readOnly,
+        canReply: !!(state.overview && state.overview.can_control && !readOnly),
+        onRedraw: () => { mount.sig = ""; updateRoomMount(mount, rawList, detail, channel, runPrefix, readOnly); },
+        onReply: (m) => {
+          replyTarget = { channel, id: m.id, ref: m.ref, author: m.author, preview: m.body };
+          mount.syncReplyBar();
+          if (mount.box) mount.box.focus();
+        },
+      });
+      mount.scroll.appendChild(thread);
+    }
+    mount.syncReplyBar();
+    if (atBottom && typeof mount.scroll.scrollHeight === "number") mount.scroll.scrollTop = mount.scroll.scrollHeight;
+  }
+
+  function tabRoom(root, d) {
+    const canControl = !!(state.overview && state.overview.can_control);
+    const mount = mountRoomCard(d.challenge.id, "这道题的讨论室", "只有阶段性发现、求助与回复才发到这里", false, canControl);
+    root.appendChild(mount.card);
+    root._roomMount = mount;
+    updateRoomMount(mount, d.room || [], d, d.challenge.id, "", !canControl);
+  }
+
   // ------------------------------------------------------------ 标签：计划
   function tabPlan(root, d) {
-    if (!d.plan) { root.appendChild(el("div", "empty", "蜂后还没有为这道题定过计划", "侦察和突击阶段只派一只蜂，不定计划。")); return; }
+    if (!d.plan) { root.appendChild(el("div", "empty", "指挥官还没有为这道题定过计划", "侦察和突击阶段只派一名干员，不定计划。")); return; }
     const p = d.plan;
     const card = el("div", "card");
-    // 一份计划有三种来源：模型定的、模型没应答时按规则定的、开过会再定的。
     const MADE = { model: "模型制定", rule: "规则制定", council: "开会制定" };
-    card.appendChild(el("div", "card-title", "蜂后的分工", clock(p.at) + " · " + (MADE[p.source] || "规则制定")));
+    const title = el("div", "card-title");
+    const left = el("span", "card-title-left");
+    left.append(el("span", null, "指挥官的分工"), el("span", "muted", clock(p.at) + " · " + (MADE[p.source] || "规则制定")));
+    title.appendChild(left);
+    card.appendChild(title);
     const box = el("div", "plan");
     box.appendChild(el("div", "why", p.rationale || "—"));
     const rows = el("div", "plan-rows");
     for (const r of p.roles || []) {
       const line = el("div", "plan-line");
       line.appendChild(el("span", "who", (ROLE[r.role] || r.role) + " × " + r.count));
-      line.appendChild(el("span", "goal", (r.focus ? r.focus + "：" : "") + (r.goal || "")));
-      // 最后一格说这只蜂去哪：一条线索的编号，或者由它自己挑。蜂后给出方向、不点线索时，工蜂自己选一条线索（claim_lead），没有合适的就自己开一条。
-      // 核实另一只蜂结论的那条线（目标以 CHECK THE CONCLUSION 开头）：工蜂去核实，不在线索上工作。
+      const laneTag = r.lane ? "[" + r.lane + (r.scope_key ? "/" + r.scope_key : "") + "] " : "";
+      line.appendChild(el("span", "goal", laneTag + (r.focus ? r.focus + "：" : "") + (r.goal || "")));
       const checking = !r.signal_id && (r.goal || "").indexOf("CHECK THE CONCLUSION ") === 0;
       const chooses = !r.signal_id && !checking && state.overview && state.overview.switches && state.overview.switches.autonomy;
       const where = el("span", "n" + (r.signal_id ? " at-sig" : ""), r.signal_id ? "线索 " + r.signal_id : checking ? "核实结论" : chooses ? "自己挑线索" : "读板子");
-      if (r.signal_id) where.title = "派往线索 " + r.signal_id;
-      else if (checking) where.title = "蜂后派这只蜂去核实另一只蜂的结论，它不在线索上工作";
-      else if (chooses) where.title = "蜂后给了方向，工蜂自己选一条线索，或者自己开一条";
       line.appendChild(where);
       rows.appendChild(line);
     }
     box.appendChild(rows);
     card.appendChild(box);
     root.appendChild(card);
-    // 这道题上的关系：哪条记录基于哪条。
     if (d.links && d.links.length) {
-      root.appendChild(el("h2", "section", "记录之间的关系", "由工蜂在报告里自己写明，引擎只校验记录存在"));
-      // 列宽由表头说定：格子里的字再长，也不把后两栏顶出屏幕，长的那一格打着省略号，
-      // 全文在鼠标悬停时读。
+      root.appendChild(el("h2", "section", "记录之间的关系", "由干员在报告里写明，引擎校验存在"));
       const table = el("table", "data fixed");
       const tr = el("tr");
       for (const [h, wide] of [["从", "45%"], ["关系", "15%"], ["到", "40%"]]) {
-        const th = el("th", null, h);
-        th.style.width = wide;
-        tr.appendChild(th);
+        const th = el("th", null, h); th.style.width = wide; tr.appendChild(th);
       }
       table.appendChild(tr);
-      // A record is named by what it says. A message of the room by the
-      // first words of its body, as the graph names it; one whose words the
-      // page does not have is named by its id: there is nothing else to call it.
       const words = (id) => {
-        const hit = d.facts.find((f) => f.id === id) || d.signals.find((s) => s.id === id) || d.dead_ends.find((x) => x.id === id);
+        const hit = (d.facts || []).find((f) => f.id === id) || (d.signals || []).find((s) => s.id === id) || (d.dead_ends || []).find((x) => x.id === id);
         if (hit) return hit.title || hit.fingerprint;
         const said = (d.room || []).find((m) => m.id === id);
         return said ? flat(said.body, 120) : null;
       };
       const name = (kind, id) => (NODE[kind] || kind) + "：" + (words(id) || id);
-      // 一格的长文字：块级的一行，超出的部分打省略号，全文在悬停时读。
       const cell = (text) => {
         const td = el("td", "clip");
-        const line = el("div", "clip-text", text);
-        line.title = text;
-        td.appendChild(line);
+        const line = el("div", "clip-text", text); line.title = text; td.appendChild(line);
         return td;
       };
       for (const l of d.links) {
@@ -571,101 +746,127 @@ window.makeDetailPages = function (k) {
     }
   }
 
-  // ------------------------------------------------------------ 讨论室页
-  // 左边是房间清单和求助，右边是选中的房间。
+  // ------------------------------------------------------------ 独立讨论室页（支持历史运行 + 中英切换 + 嵌套回复）
+  let roomsMount = null;
   function rooms(root) {
-    const data = state.roomData;
-    const help = state.help || [];
-    root.replaceChildren();
-    const layout = el("div", "room-layout");
+    if (!root) return;
+    const rid = state.roomRunID || "";
+    const readOnly = typeof isReadOnlyRun === "function" ? isReadOnlyRun(rid) === true : false;
+    const canControl = !!(state.overview && state.overview.can_control && !readOnly);
+    const xlateOn = canTranslate();
+    const channel = state.room || "global";
+    const reuse = roomsMount && roomsMount.root === root && root.children && root.children.length > 0 && roomsMount.channel === channel && roomsMount.readOnly === readOnly && roomsMount.canControl === canControl && roomsMount.xlateOn === xlateOn;
+    if (!reuse) {
+      root.replaceChildren();
+      const topBar = el("div", "room-toolbar");
+      const runSel = el("select");
+      runSel.setAttribute("aria-label", "选择历史运行");
+      runSel.addEventListener("change", () => {
+        state.roomRunID = runSel.value;
+        state.roomData = null;
+        if (typeof resetTranslateQueue === "function") resetTranslateQueue("rooms:" + state.roomRunID + ":" + (state.room || "global"));
+        if (roomsMount) roomsMount.roomCard.sig = "";
+        schedule();
+      });
+      const roBadge = el("span", "chip warn", "历史只读回放");
+      roBadge.hidden = !readOnly;
+      const toTel = el("a", "btn btn-small", "查看遥测 →");
+      toTel.href = "#telemetry";
+      toTel.addEventListener("click", (ev) => {
+        if (typeof openRunTelemetry === "function") {
+          ev.preventDefault();
+          openRunTelemetry(state.roomRunID || "all");
+        }
+      });
+      topBar.append(el("span", "muted", "运行记录："), runSel, roBadge, toTel);
 
-    const side = el("div", "room-side");
-    const list = el("div", "card");
-    list.appendChild(el("div", "card-title", "房间", "每条题一个，加一个全场"));
-    const items = el("div", "list");
-    const channels = state.rooms.slice();
+      const layout = el("div", "room-layout");
+      const side = el("div", "room-side");
+      const listCard = el("div", "card");
+      const lTitle = el("div", "card-title");
+      lTitle.append(el("span", "card-title-left", "频道"), el("span", "muted", "每题一室 + HQ 广播"));
+      listCard.appendChild(lTitle);
+      const items = el("div", "list room-list-scroll");
+      listCard.appendChild(items);
+      side.appendChild(listCard);
+
+      const helpCard = el("div", "card");
+      const hTitle = el("div", "card-title");
+      const hSub = el("span", "muted");
+      const hLeft = el("span", "card-title-left");
+      hLeft.append(el("span", null, "待处理求助"), hSub);
+      hTitle.appendChild(hLeft);
+      helpCard.appendChild(hTitle);
+      const helpList = el("div");
+      helpCard.appendChild(helpList);
+      side.appendChild(helpCard);
+
+      const name = channel === "global" ? "HQ 广播 · 全场讨论" : ((state.challenges || []).find((c) => c.id === channel) || {}).title || channel;
+      const roomSub = channel === "global" ? (xlateOn ? "跨题通告与已解摘要（内部英文，可切换中文译文）" : "跨题通告与已解摘要") : channel;
+      const roomCard = mountRoomCard(channel, name, roomSub, readOnly, canControl);
+      layout.append(side, roomCard.card);
+      root.append(topBar, layout);
+      roomsMount = { root, runSel, roBadge, items, helpCard, helpList, hSub, roomCard, channel, readOnly, canControl, xlateOn };
+    }
+
+    // 更新运行下拉
+    const { runSel, items, helpCard, helpList, hSub, roomCard } = roomsMount;
+    const runs = state.runs || [];
+    const curRunKey = runs.map((r) => r.id).join(",");
+    if (runSel._key !== curRunKey) {
+      runSel._key = curRunKey;
+      runSel.replaceChildren();
+      const liveOpt = el("option", null, "实时（当前运行 / 全部）");
+      liveOpt.value = "";
+      runSel.appendChild(liveOpt);
+      for (const r of runs) {
+        if (r.id === "all") continue;
+        const tag = r.current ? " [当前]" : r.source === "archive" ? " [归档]" : " [历史]";
+        const opt = el("option", null, (r.label || r.id) + tag);
+        opt.value = r.id;
+        runSel.appendChild(opt);
+      }
+    }
+    runSel.value = rid;
+
+    // 更新频道清单
+    items.replaceChildren();
+    const channels = (state.rooms || []).slice();
     if (!channels.find((r) => r.channel === "global")) channels.push({ channel: "global", messages: 0, help_open: 0 });
-    // 全场在前，其余按编号。
     channels.sort((x, y) => (x.channel === "global" ? -1 : 0) - (y.channel === "global" ? 1 : 0) || x.channel.localeCompare(y.channel));
     for (const r of channels) {
-      const title = r.channel === "global" ? "全场讨论" : (state.challenges.find((c) => c.id === r.channel) || {}).title || r.channel;
-      const item = el("button", "room-item" + (r.channel === state.room ? " on" : ""));
+      const title = r.channel === "global" ? "HQ 广播 · 全场讨论" : ((state.challenges || []).find((c) => c.id === r.channel) || {}).title || r.channel;
+      const item = el("button", "room-item" + (r.channel === channel ? " on" : ""));
       item.type = "button";
       item.appendChild(el("span", null, title));
       const sideText = el("span", "n", r.messages + " 条");
-      if (r.help_open) {
-        const h = el("span", "help", " · " + r.help_open + " 待回应");
-        sideText.appendChild(h);
-      }
+      if (r.help_open) sideText.appendChild(el("span", "help", " · " + r.help_open));
       item.appendChild(sideText);
       item.addEventListener("click", () => { state.room = r.channel; go("#rooms/" + encodeURIComponent(r.channel)); });
       items.appendChild(item);
     }
-    list.appendChild(items);
-    side.appendChild(list);
 
-    // 求助清单：所有房间里还没收下的。
-    const open = help.filter((h) => h.status !== "closed");
-    const helps = el("div", "card");
-    helps.appendChild(el("div", "card-title", "求助", open.length ? open.length + " 条还没收下" : "没有待处理的"));
-    for (const h of open.slice(0, 12)) {
-      const row = el("div", "help-item");
-      row.tabIndex = 0;
-      const words = el("div");
-      words.appendChild(el("div", "q", (h.channel === "global" ? "全场" : ((state.challenges.find((c) => c.id === h.channel) || {}).title || h.channel)) + " · " + (h.status === "open" ? "待回应" : "已回应 " + h.replies + " 条")));
-      words.appendChild(el("div", "sub", flat(h.body, 120)));
-      row.appendChild(words);
-      row.addEventListener("click", () => { state.room = h.channel; go("#rooms/" + encodeURIComponent(h.channel)); });
-      helps.appendChild(row);
+    // 待处理求助（仅实时模式展示）
+    helpCard.hidden = readOnly;
+    if (!readOnly) {
+      const open = (state.help || []).filter((h) => h.status !== "closed");
+      hSub.textContent = open.length ? open.length + " 条" : "无";
+      helpList.replaceChildren();
+      for (const h of open.slice(0, 12)) {
+        const row = el("div", "help-item");
+        const chName = h.channel === "global" ? "HQ 广播" : (((state.challenges || []).find((c) => c.id === h.channel) || {}).title || h.channel);
+        row.appendChild(el("div", "q", chName + " · " + (h.status === "open" ? "待回应" : "已回应 " + h.replies)));
+        row.appendChild(el("div", "sub", flat(h.body, 110)));
+        row.addEventListener("click", () => { state.room = h.channel; go("#rooms/" + encodeURIComponent(h.channel)); });
+        helpList.appendChild(row);
+      }
+      if (!open.length) helpList.appendChild(el("p", "muted card-pad", "暂无待处理求助。"));
     }
-    if (!open.length) helps.appendChild(el("p", "muted card-pad", "工蜂卡住时会在房间里求助；这里会出现它的问题。"));
-    side.appendChild(helps);
-    layout.appendChild(side);
 
-    const card = el("div", "card");
-    const name = state.room === "global" ? "全场讨论" : (state.challenges.find((c) => c.id === state.room) || {}).title || state.room;
-    card.appendChild(el("div", "card-title", name, state.room === "global" ? "只记录最关键或最通用的提示" : "只有阶段性发现和求助才发到这里"));
-    const msgs = el("div", "msgs");
-    if (!data || !data.messages || !data.messages.length) msgs.appendChild(el("p", "muted pad", "这个房间里还没有消息。"));
-    const detail = state.detail && state.detail.challenge.id === state.room ? state.detail : null;
-    for (const m of (data && data.messages) || []) msgs.appendChild(message(m, detail));
-    card.appendChild(msgs);
-    // 全场房间是给所有工蜂读的：运营者的一句话写进去时不落线索，因为线索要落在某道题上。
-    if (state.overview && state.overview.can_control) {
-      const comp = el("div", "composer");
-      const box = el("textarea");
-      box.maxLength = 2000;
-      box.placeholder = state.room === "global" ? "给所有工蜂的一句话…" : "给这道题的工蜂一句话…";
-      comp.appendChild(box);
-      const foot = el("div", "foot");
-      foot.appendChild(el("span", null, state.room === "global" ? "写入全场讨论室" : "写入讨论室，并作为一条人工提示线索落板 · ⌘/Ctrl + 回车发送"));
-      const send = el("button", "btn btn-solid btn-small", "发送");
-      send.type = "button";
-      foot.appendChild(send);
-      comp.appendChild(foot);
-      const submit = async () => {
-        const text = box.value.trim();
-        if (!text) return;
-        send.disabled = true;
-        try {
-          if (state.room === "global") await postJSON("/api/control/say", { channel: "global", text: text });
-          else await postJSON("/api/control/hint", { challenge: state.room, text: text });
-          box.value = "";
-          schedule();
-        } catch (e) {
-          toast(e.message, true);
-        } finally {
-          send.disabled = false;
-        }
-      };
-      send.addEventListener("click", submit);
-      box.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); submit(); } });
-      card.appendChild(comp);
-    }
-    layout.appendChild(card);
-    root.appendChild(layout);
+    const detail = !readOnly && state.detail && state.detail.challenge && state.detail.challenge.id === channel ? state.detail : null;
+    const msgs = (state.roomData && state.roomData.messages) || [];
+    updateRoomMount(roomCard, msgs, detail, channel, rid, readOnly);
   }
-  function chip0(text) { return el("span", "chip", text); }
 
   return { challenge, rooms };
 };

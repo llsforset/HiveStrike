@@ -206,31 +206,15 @@ func (b *Board) ChecksBy(ctx context.Context, challengeID, beeID string) ([]Chec
 	return out, rows.Err()
 }
 
-// maxViewFacts is how many facts the compact board lists, oldest first.
-const maxViewFacts = 80
+// maxViewFacts is how many newest facts (plus all loot facts) the compact board
+// loads before selectCompactFacts picks its window.
+const maxViewFacts = 160
 
-// factsOfView is the facts of a challenge as the compact board lists them,
-// oldest first, at most maxViewFacts.
+// factsOfView returns all loot facts plus the newest maxViewFacts facts of a
+// challenge in chronological order, preventing long-running challenges (>80
+// facts) from hiding recent discoveries and captured flags.
 func (b *Board) factsOfView(ctx context.Context, challengeID string) ([]Fact, error) {
-	rows, err := b.db.QueryContext(ctx, `
-		SELECT id, kind, title, summary, evidence_artifact_id, created_at
-		FROM facts WHERE challenge_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?`, challengeID, maxViewFacts)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Fact
-	for rows.Next() {
-		var f Fact
-		var at int64
-		if err := rows.Scan(&f.ID, &f.Kind, &f.Title, &f.Summary, &f.EvidenceArtifactID, &at); err != nil {
-			return nil, err
-		}
-		f.ChallengeID = challengeID
-		f.CreatedAt = time.Unix(at, 0)
-		out = append(out, f)
-	}
-	return out, rows.Err()
+	return b.ListRecentFacts(ctx, challengeID, maxViewFacts)
 }
 
 // factIDsOf is the ids of the facts named.

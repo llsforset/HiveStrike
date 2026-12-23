@@ -100,19 +100,40 @@ func applyBeeOutput(ctx context.Context, b *board.Board, val *validator.Validato
 		_ = b.SetClassification(ctx, ch.ID, track, diff)
 		written++
 	}
+	existingFacts := map[string]bool{}
+	if curFacts, err := b.ListRecentFacts(ctx, ch.ID, 200); err == nil {
+		for _, cf := range curFacts {
+			existingFacts[strings.ToLower(strings.TrimSpace(cf.Kind+"|"+cf.Title))] = true
+		}
+	}
 	for _, f := range out.Facts {
 		if f.ArtifactID == "" {
+			continue
+		}
+		fkey := strings.ToLower(strings.TrimSpace(f.Kind + "|" + clip(f.Title, 160)))
+		if existingFacts[fkey] {
 			continue
 		}
 		if id, err := b.AddFact(ctx, board.Fact{
 			ChallengeID: ch.ID, Kind: f.Kind, Title: clip(f.Title, 160), Summary: clip(f.Summary, 600),
 			EvidenceArtifactID: f.ArtifactID, CreatorBee: beeID, CreatedAt: now,
 		}); err == nil {
+			existingFacts[fkey] = true
 			written++
 			linkReport(ctx, b, logf, ch.ID, board.RecFact, id, f.BasedOn)
 		}
 	}
+	existingSigs := map[string]bool{}
+	if curSigs, err := b.ActiveSignals(ctx, ch.ID, now, 0); err == nil {
+		for _, cs := range curSigs {
+			existingSigs[strings.ToLower(strings.TrimSpace(string(cs.Kind)+"|"+cs.Title))] = true
+		}
+	}
 	for _, s := range out.Signals {
+		skey := strings.ToLower(strings.TrimSpace(string(s.Kind) + "|" + clip(s.Title, 200)))
+		if existingSigs[skey] {
+			continue
+		}
 		pJSON, _ := json.Marshal(s.Payload)
 		w := s.Pheromone
 		if w <= 0 {
@@ -122,6 +143,7 @@ func applyBeeOutput(ctx context.Context, b *board.Board, val *validator.Validato
 			ChallengeID: ch.ID, Kind: s.Kind, Title: clip(s.Title, 200), PayloadJSON: clip(string(pJSON), 2000),
 			EvidenceArtifactID: s.ArtifactID, PheromoneBase: w, CreatorBee: beeID, CreatedAt: now,
 		}); err == nil {
+			existingSigs[skey] = true
 			written++
 			linkReport(ctx, b, logf, ch.ID, board.RecSignal, id, s.BasedOn)
 		}
@@ -160,17 +182,25 @@ func applyBeeOutput(ctx context.Context, b *board.Board, val *validator.Validato
 		}
 		return false, "", "", written
 	}
+	var firstFlag, firstProven string
 	for _, fl := range out.Flags {
 		ok, proven, _, err := val.VerifyAndSubmitArtifact(ctx, ch.ID, fl.Flag, fl.ArtifactID)
 		if err == nil && ok {
+			if firstFlag == "" {
+				firstFlag, firstProven = fl.Flag, proven
+			}
 			if !markSolved {
-				// Taken, but the challenge holds more flags: it stays open.
-				return false, fl.Flag, proven, written
+				// Multi-flag challenge: keep looping to submit any other flags
+				// in the same output instead of dropping them on the first hit.
+				continue
 			}
 			// Column-level write, never a whole-row upsert of the stale copy.
 			_ = b.MarkSolved(ctx, ch.ID, fl.Flag)
 			return true, fl.Flag, proven, written
 		}
+	}
+	if firstFlag != "" {
+		return false, firstFlag, firstProven, written
 	}
 	return false, "", "", written
 }
@@ -290,6 +320,9 @@ type SwarmRunner struct {
 	acceptedFlags map[string]map[string]bool
 	// flagProgress reports (accepted, total) for a challenge when known.
 	flagProgressFn func(challengeID string) (accepted, total int)
+	// multiFlagBonusFn computes queue-aware budget headroom when a distinct
+	// intermediate flag is captured on a multi-flag challenge.
+	multiFlagBonusFn func(ctx context.Context, ch board.Challenge) time.Duration
 
 	// wg tracks every launched bee so a shutdown can wait for the last writes.
 	wg sync.WaitGroup
@@ -312,6 +345,7 @@ type SwarmRunner struct {
 	cancels        map[string]context.CancelFunc
 	contexts       map[string]context.Context
 	sessions       map[string]map[string]*runtime.Session
+	sessionSignals map[string]map[string]string
 	sliceRemaining map[string]time.Duration
 	lastEndpoints  map[string]string
 	running        map[string]int
@@ -326,13 +360,23 @@ type SwarmRunner struct {
 	// named counts every bee the runner has given a name to: it is the number
 	// at the end of each name.
 	named atomic.Int64
+
+	// lanes coordinates per-challenge exclusive (lane, scope_key) leases,
+	// semantic read-only command deduplication, heavy-tool concurrency caps,
+	// destructive-action locks, and per-challenge proxy tokens.
+	lanes *laneCoordinator
+
+	// globalMu gates cross-challenge HQ Broadcast posts from operators to
+	// avoid burst noise when multiple peers post notes simultaneously.
+	globalMu     sync.Mutex
+	globalLastAt map[string]time.Time
 }
 
 func NewSwarmRunner(b *board.Board, router *llm.Router, filter *rtk.Filter, obs *observer.Observer, val *validator.Validator, extraTools []runtime.Tool, mcpMgr *mcp.Manager, scope *firewall.Scope, workRoot, proxyURL, socksURL string, maxBees int) *SwarmRunner {
 	if maxBees <= 0 {
 		maxBees = 3
 	}
-	return &SwarmRunner{
+	sr := &SwarmRunner{
 		board: b, router: router, filter: filter, observer: obs, validator: val,
 		extraTools: extraTools, mcp: mcpMgr, scope: scope, features: config.DefaultFeatures(), autoSubmit: true,
 		workRoot: workRoot, proxyURL: proxyURL, socksURL: socksURL, maxBees: maxBees,
@@ -353,7 +397,24 @@ func NewSwarmRunner(b *board.Board, router *llm.Router, filter *rtk.Filter, obs 
 		emptyEnds:      make(map[string]emptyBee),
 		unstarted:      make(map[string]bool),
 		launchedOf:     make(map[string]planProgress),
+		lanes:          newLaneCoordinator(),
+		globalLastAt:   make(map[string]time.Time),
 	}
+	if b != nil {
+		if seq := b.MaxBeeRunSeq(context.Background()); seq > 0 {
+			sr.named.Store(seq)
+		}
+	}
+	return sr
+}
+
+// DedupHits returns the total number of semantic read-only bash cache hits
+// recorded across all challenges during this runner's lifetime.
+func (sr *SwarmRunner) DedupHits() int64 {
+	if sr == nil || sr.lanes == nil {
+		return 0
+	}
+	return sr.lanes.DedupHits()
 }
 
 func (sr *SwarmRunner) SetFeatures(f config.Features) { sr.features = f }
@@ -454,6 +515,9 @@ func (sr *SwarmRunner) flagsSeenIn(flags []string, artID string, ch board.Challe
 		}
 		if ok {
 			sr.markSolved(ch, beeID, fl, proven, stepsOf(sess, 12))
+			if sr.flagsOutstanding != nil && sr.flagsOutstanding(ch.ID) {
+				continue
+			}
 			return
 		}
 		sr.logf("[flag] refused chal=%s bee=%s flag=%q reason=%q", ch.ID, beeID, clip(fl, 160), clip(reason, 120))
@@ -560,8 +624,17 @@ func (sr *SwarmRunner) CancelChallenge(challengeID string) {
 	if reg != nil {
 		reg.KillAll()
 	}
+	if sr.mcp != nil {
+		sr.mcp.CloseChallenge(challengeID)
+	}
 	if ok {
 		cancel()
+	}
+	if sr.workRoot != "" {
+		dir := filepath.Join(sr.workRoot, safeDirName(challengeID))
+		if killed := runtime.KillWorkspaceProcesses(dir); killed > 0 {
+			sr.logf("[runtime] killed %d lingering workspace process(es) for %s", killed, challengeID)
+		}
 	}
 }
 
@@ -642,8 +715,17 @@ func (sr *SwarmRunner) Redispatch(challengeID string) int {
 	if reg != nil {
 		reg.KillAll()
 	}
+	if sr.mcp != nil {
+		sr.mcp.CloseChallenge(challengeID)
+	}
 	if ok {
 		cancel()
+	}
+	if sr.workRoot != "" {
+		dir := filepath.Join(sr.workRoot, safeDirName(challengeID))
+		if killed := runtime.KillWorkspaceProcesses(dir); killed > 0 {
+			sr.logf("[runtime] killed %d lingering workspace process(es) for %s", killed, challengeID)
+		}
 	}
 	return stopped
 }
@@ -687,7 +769,11 @@ func (sr *SwarmRunner) bgRegistry(chalCtx context.Context, chID, workDir string,
 		return reg
 	}
 	sr.mu.Unlock()
-	reg := runtime.NewBackgroundRegistry(chalCtx, chID, workDir, sr.proxyURL, sr.socksURL, sr.scope, filter, onFlags)
+	proxyURL := sr.proxyURL
+	if sr.lanes != nil {
+		proxyURL = sr.lanes.ProxyURLFor(sr.scope, sr.proxyURL, chID)
+	}
+	reg := runtime.NewBackgroundRegistry(chalCtx, chID, workDir, proxyURL, sr.socksURL, sr.scope, filter, onFlags)
 	sr.mu.Lock()
 	if existing, ok := sr.bg[chID]; ok {
 		reg = existing
@@ -754,20 +840,24 @@ func (sr *SwarmRunner) SpawnForStage(ctx context.Context, ch board.Challenge, de
 	if running == 0 && sr.holdingAfterEmptyBee(ch.ID) {
 		return nil
 	}
+	capBees := sr.maxBees
+	if dec.MaxOperators > 0 && dec.MaxOperators < capBees {
+		capBees = dec.MaxOperators
+	}
 	switch dec.Action {
 	case queen.ActionScout, queen.ActionBlitz:
 		if running > 0 {
 			return nil
 		}
 	default:
-		if running >= sr.maxBees {
+		if running >= capBees {
 			return nil
 		}
 	}
 	chalCtx := sr.challengeCtx(ctx, ch.ID)
 	if dec.Action != queen.ActionScout && dec.Remaining > 0 {
-		minRem := 90 * time.Second
-		if roleMin := BudgetFor(RoleBlitz, sr.budgetScale).RunBudget / 4; roleMin > 0 && roleMin < minRem {
+		minRem := 4 * time.Minute
+		if roleMin := BudgetFor(RoleBlitz, sr.budgetScale).RunBudget / 3; roleMin > 0 && roleMin < minRem {
 			minRem = roleMin
 		}
 		if running > 0 && dec.Remaining < minRem {
@@ -848,8 +938,12 @@ func (sr *SwarmRunner) launchPlan(ctx context.Context, ch board.Challenge, dec q
 	if progress.planID != plan.Plan.ID {
 		progress = planProgress{planID: plan.Plan.ID}
 	}
+	capBees := sr.maxBees
+	if dec.MaxOperators > 0 && dec.MaxOperators < capBees {
+		capBees = dec.MaxOperators
+	}
 	now := total - progress.sent
-	if room := sr.maxBees - running; now > room {
+	if room := capBees - running; now > room {
 		now = room
 	}
 	if now <= 0 {
@@ -888,8 +982,23 @@ func (sr *SwarmRunner) launchPlan(ctx context.Context, ch board.Challenge, dec q
 			}
 			n++
 			left--
+			lineCopy := line
+			roleCopy := BeeRole(lineCopy.Role)
+			profileCopy := profile
+			angleCopy := angle
+			laneOwner := fmt.Sprintf("%s:%s:%s", plan.Plan.ID, angleCopy, roleCopy)
+			if lineCopy.Lane != "" && sr.lanes != nil && !sr.lanes.AcquireLane(ch.ID, lineCopy.Lane, lineCopy.ScopeKey, laneOwner) {
+				sr.logf("[bee] skip duplicate occupied lane chal=%s lane=%s scope=%s", ch.ID, lineCopy.Lane, lineCopy.ScopeKey)
+				continue
+			}
+			// Count synchronously before spawning the goroutine so
+			// ActiveSolveChallenges() reflects this launch on the same tick.
+			sr.countBee(ch.ID, roleCopy)
 			sr.goRun(func() {
-				sr.launchBee(ctx, ch, BeeRole(line.Role), dec.Tier, profile, angle, line.Signal, planGoal(line))
+				if lineCopy.Lane != "" && sr.lanes != nil {
+					defer sr.lanes.ReleaseLane(ch.ID, lineCopy.Lane, lineCopy.ScopeKey, laneOwner)
+				}
+				sr.runBee(ctx, ch, roleCopy, dec.Tier, profileCopy, angleCopy, lineCopy.Signal, planGoal(lineCopy))
 			})
 		}
 	}
@@ -908,18 +1017,30 @@ func planGoal(line board.PlanRole) string {
 	if goal == "" {
 		goal = line.Focus
 	}
+	lanePrefix := ""
+	if line.Lane != "" {
+		if line.ScopeKey != "" {
+			lanePrefix = fmt.Sprintf("[LANE: %s | SCOPE: %s] Stay strictly inside this lane/scope and do not duplicate sibling lanes; share discovered creds/cookies/endpoints in chat with @<lane>. ", line.Lane, line.ScopeKey)
+		} else {
+			lanePrefix = fmt.Sprintf("[LANE: %s] Stay strictly inside this lane and do not duplicate sibling lanes; share discovered creds/cookies/endpoints in chat with @<lane>. ", line.Lane)
+		}
+	}
 	if line.Signal != "" && goal != "" {
-		return fmt.Sprintf("The queen's plan for this challenge sends you at this signal: %s", goal)
+		return fmt.Sprintf("%sThe Commander's plan for this challenge sends you at this signal: %s", lanePrefix, goal)
 	}
 	if goal != "" {
-		return "The queen's plan for this challenge asks this of you: " + goal
+		return lanePrefix + "The Commander's plan for this challenge asks this of you: " + goal
 	}
-	return ""
+	return strings.TrimSpace(lanePrefix)
 }
 
 // launchUnplanned is how a swarm stage was launched before there were plans:
 // one bee that picks its role from the signal it claims.
 func (sr *SwarmRunner) launchUnplanned(ctx context.Context, ch board.Challenge, dec queen.StageDecision, running int) {
+	capBees := sr.maxBees
+	if dec.MaxOperators > 0 && dec.MaxOperators < capBees {
+		capBees = dec.MaxOperators
+	}
 	if dec.Action == queen.ActionDualHetero {
 		sigs, _ := sr.board.ActiveSignals(ctx, ch.ID, time.Now(), 0.05)
 		role := RoleExploit
@@ -929,21 +1050,24 @@ func (sr *SwarmRunner) launchUnplanned(ctx context.Context, ch board.Challenge, 
 			role = SelectRoleForSignal(ch, board.Signal{})
 		}
 		a, b, okB := pickDistinctFamilies(sr.router.ProfilesByTier(dec.Tier))
+		sr.countBee(ch.ID, role)
 		sr.goRun(func() {
-			sr.launchBee(ctx, ch, role, dec.Tier, a.ID, "angle_a", "", "Orthogonal angle A. Do not repeat DEAD_ENDS.")
+			sr.runBee(ctx, ch, role, dec.Tier, a.ID, "angle_a", "", "Orthogonal angle A. Do not repeat DEAD_ENDS.")
 		})
-		if okB && running+1 < sr.maxBees {
+		if okB && running+1 < capBees {
 			second := ""
 			if len(sigs) > 1 {
 				second = sigs[1].ID
 			}
+			sr.countBee(ch.ID, role)
 			sr.goRun(func() {
-				sr.launchBee(ctx, ch, role, dec.Tier, b.ID, "angle_b", second, "Orthogonal angle B from a different model family.")
+				sr.runBee(ctx, ch, role, dec.Tier, b.ID, "angle_b", second, "Orthogonal angle B from a different model family.")
 			})
 		}
 		return
 	}
-	sr.goRun(func() { sr.launchBee(ctx, ch, "", dec.Tier, "", "primary", "", "") })
+	sr.countBee(ch.ID, "")
+	sr.goRun(func() { sr.runBee(ctx, ch, "", dec.Tier, "", "primary", "", "") })
 }
 
 // LatestPlan is the plan in force for one challenge, nil when it was never
@@ -967,6 +1091,12 @@ func (sr *SwarmRunner) SetFlagsOutstanding(fn func(challengeID string) bool) {
 // holds in total so multi-flag bees know to push past already-captured flags.
 func (sr *SwarmRunner) SetFlagProgress(fn func(challengeID string) (accepted, total int)) {
 	sr.flagProgressFn = fn
+}
+
+// SetMultiFlagBonus installs a queue-aware callback deciding how much active
+// budget bonus an intermediate flag capture grants.
+func (sr *SwarmRunner) SetMultiFlagBonus(fn func(ctx context.Context, ch board.Challenge) time.Duration) {
+	sr.multiFlagBonusFn = fn
 }
 
 // markSolved is called when a flag of a challenge was accepted, whichever path
@@ -998,8 +1128,13 @@ func (sr *SwarmRunner) markSolved(ch board.Challenge, beeID, flag, artifactID, s
 		isNew := flag != "" && !seen[flag] && !strings.EqualFold(strings.TrimSpace(lastResp), "duplicate")
 		if isNew {
 			seen[flag] = true
-			const multiFlagBonus = 15 * time.Minute
-			_ = sr.board.AddBudgetBonus(ctx, ch.ID, int64(multiFlagBonus.Seconds()))
+			grant := 15 * time.Minute
+			if sr.multiFlagBonusFn != nil {
+				grant = sr.multiFlagBonusFn(ctx, ch)
+			}
+			if grant > 0 {
+				_ = sr.board.AddBudgetBonus(ctx, ch.ID, int64(grant.Seconds()))
+			}
 			if artifactID != "" {
 				_, _ = sr.board.AddFact(ctx, board.Fact{
 					ChallengeID: ch.ID, Kind: "loot", Title: "flag captured",
@@ -1007,7 +1142,7 @@ func (sr *SwarmRunner) markSolved(ch board.Challenge, beeID, flag, artifactID, s
 					EvidenceArtifactID: artifactID, CreatorBee: beeID,
 				})
 			}
-			sr.logf("[flag] accepted chal=%s bee=%s (new flag; more flags outstanding; +%s budget)", ch.ID, beeID, multiFlagBonus)
+			sr.logf("[flag] accepted chal=%s bee=%s (new flag; more flags outstanding; +%s budget)", ch.ID, beeID, grant)
 		} else {
 			sr.logf("[flag] duplicate chal=%s bee=%s (flag already captured; more flags outstanding)", ch.ID, beeID)
 		}
@@ -1025,6 +1160,7 @@ func (sr *SwarmRunner) markSolved(ch board.Challenge, beeID, flag, artifactID, s
 	}
 	_ = sr.board.MarkSolved(ctx, ch.ID, flag)
 	_ = evolution.DistillSolved(ctx, sr.board, ch.ID)
+	sr.broadcastSolveDigest(ctx, ch)
 	sr.CancelChallenge(ch.ID)
 	sr.logf("[flag] accepted chal=%s bee=%s", ch.ID, beeID)
 }
@@ -1301,8 +1437,8 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 			// Leave room for ConcludeBudget + a 15s safety buffer inside the
 			// remaining slice so the bee summarizes cleanly before park.
 			capRun := rem - spec.ConcludeBudget - 15*time.Second
-			if capRun < 30*time.Second {
-				capRun = 30 * time.Second
+			if capRun < 2*time.Minute {
+				capRun = 2 * time.Minute
 			}
 			if capRun < spec.RunBudget {
 				spec.RunBudget = capRun
@@ -1338,14 +1474,20 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 	if sr.scope != nil {
 		sr.scope.OpenToBees(workDir, sr.artifactDir())
 	}
-	bashTool := runtime.NewBashTool(workDir, sr.proxyURL, sr.socksURL, sr.scope, filter, ch.ID, onFlags)
+	proxyURL := sr.proxyURL
+	if sr.lanes != nil {
+		proxyURL = sr.lanes.ProxyURLFor(sr.scope, sr.proxyURL, ch.ID)
+	}
+	bashTool := runtime.NewBashTool(workDir, proxyURL, sr.socksURL, sr.scope, filter, ch.ID, onFlags)
+	pyTool := runtime.NewPyREPLTool(workDir, proxyURL, sr.socksURL, ch.TargetEndpoints, sr.scope, filter, ch.ID, onFlags)
+	defer pyTool.Close()
 	if sr.features.DeadMethodGuard {
 		// The operator asked that a command using a method recorded as dead on
 		// this challenge be refused. The methods are read from the board each
 		// time a command is checked, for bees write dead ends while this one
 		// works.
 		board, challengeID := sr.board, ch.ID
-		bashTool.SetDeadWays(func(ctx context.Context) []runtime.DeadWay {
+		deadWaysFn := func(ctx context.Context) []runtime.DeadWay {
 			ways, err := board.DeadWays(ctx, challengeID)
 			if err != nil {
 				return nil
@@ -1355,13 +1497,23 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 				out = append(out, runtime.DeadWay{Method: w.Method, Scope: w.Scope, Why: w.Why, Matches: w.Matches})
 			}
 			return out
-		})
+		}
+		bashTool.SetDeadWays(deadWaysFn)
+		pyTool.SetDeadWays(deadWaysFn)
 	}
 	artifactDir := sr.artifactDir()
+	var shellTool runtime.Tool = bashTool
+	if sr.lanes != nil {
+		shellTool = &dedupBashTool{inner: bashTool, coord: sr.lanes, challengeID: ch.ID, beeID: beeID}
+	}
 	tools := []runtime.Tool{
-		bashTool,
+		shellTool,
+		pyTool,
 		runtime.NewReadFileTool(workDir, artifactDir),
 		runtime.NewWriteFileTool(workDir),
+	}
+	if sr.lanes != nil && sr.maxBees > 1 {
+		tools = append(tools, &destructiveLockTool{coord: sr.lanes, challengeID: ch.ID, beeID: beeID})
 	}
 	tools = append(tools, sr.bgRegistry(ctx, ch.ID, workDir, filter, onFlags).Tools()...)
 	for _, tool := range sr.extraTools {
@@ -1371,7 +1523,7 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 		tools = append(tools, tool)
 	}
 	if sr.mcp != nil {
-		tools = append(tools, sr.mcp.DeferredTools(filter, ch.ID, onFlags)...)
+		tools = append(tools, sr.mcp.DeferredToolsWithProxy(spec.MCPServers, filter, ch.ID, proxyURL, onFlags)...)
 	}
 	// On a range that takes no flag there is no flag to hand in, and the bee
 	// is not offered the tool for it.
@@ -1411,6 +1563,15 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 			board: sr.board, challenge: ch.ID, beeID: beeID, role: string(role), angle: angle, leaseTTL: lease,
 			onClaimed: func(lead string) {
 				claimed = lead
+				sr.mu.Lock()
+				if sr.sessionSignals == nil {
+					sr.sessionSignals = make(map[string]map[string]string)
+				}
+				if sr.sessionSignals[ch.ID] == nil {
+					sr.sessionSignals[ch.ID] = map[string]string{}
+				}
+				sr.sessionSignals[ch.ID][beeID] = lead
+				sr.mu.Unlock()
 				attemptID, _ = sr.board.OpenAttempt(context.Background(), board.Attempt{
 					ChallengeID: ch.ID, SignalID: lead, BeeID: beeID, Role: string(role), Approach: planGoalApproach(mission, role),
 					StartedAt: started,
@@ -1430,7 +1591,7 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 	sr.calls[beeID] = calls
 	sr.mu.Unlock()
 	defer func() {
-		outcome := beeOutcome(runErr, ctx.Err(), &res)
+		outcome := beeOutcome(runErr, beeCtx.Err(), &res)
 		// Every tool call of the run is kept on the board, so a page can show
 		// what a bee did after it is gone, including the calls a fence refused
 		// and the ones cancelled before they finished.
@@ -1452,6 +1613,34 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 			sr.observer.Forget(beeID)
 		}
 	}()
+	maxTurns := 280
+	checkpointEvery := 10
+	if role == RoleScout || role == RoleBlitz {
+		maxTurns = 0
+		checkpointEvery = 0
+	}
+	var warmContinue func(elapsed time.Duration, turns int) string
+	if role != RoleScout && role != RoleBlitz {
+		warmContinue = func(elapsed time.Duration, turns int) string {
+			rem := spec.RunBudget - elapsed
+			if elapsed < 30*time.Second || rem < 5*time.Minute || (maxTurns > 0 && turns >= maxTurns-10) {
+				return ""
+			}
+			sr.solveMu.Lock()
+			done := sr.finalized[ch.ID]
+			sr.solveMu.Unlock()
+			if done {
+				return ""
+			}
+			persistHow := "Post your verified sub-finding or ruled-out check concisely via record_finding (or chat_send)"
+			if sr.features.Stigmergy {
+				persistHow = "Persist your verified sub-finding or ruled-out check via record_finding"
+			}
+			return "[WARM-CONTEXT CONTINUE] Do not exit early with " + rem.Round(time.Minute).String() +
+				" still remaining while the challenge is unsolved. " + persistHow +
+				", call board_read(section=\"signals\") or check the LIVING STATE DIGEST, and immediately pivot to the highest-value remaining untested hypothesis in this same session. (If every viable angle is truly exhausted, emit your final JSON again.)"
+		}
+	}
 	sess = runtime.NewSession(runtime.SessionConfig{
 		ChallengeID:     ch.ID,
 		BeeID:           beeID,
@@ -1467,10 +1656,14 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 		Tools:           tools,
 		TranscriptPath:  filepath.Join(workDir, ".bees", beeID, "transcript.jsonl"),
 		IsFinalText:     LooksLikeFinalJSON,
-		Inbox:           sr.inboxFor(beeID, ch.ID),
+		Inbox:           sr.inboxForWith(beeID, ch.ID, string(role), missionLane(mission)),
 		OnToolCall:      calls.record,
 		Guard:           sr.forbiddenGuard(ch.ID, beeID),
+		MaxTurns:        maxTurns,
+		CheckpointEvery: checkpointEvery,
+		WarmContinue:    warmContinue,
 		OnTurnComplete: func(turn int, trace []runtime.TraceEvent) {
+			sr.board.UpdateBeeTurns(context.Background(), beeID, turn)
 			if !sr.features.Observer || sr.observer == nil {
 				return
 			}
@@ -1500,16 +1693,19 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 					sr.logf("[observer] steer chal=%s bee=%s reason=%q", ch.ID, beeID, clip(dec.Reason, 160))
 					sess.Steer(dec.Guidance)
 				case "ask":
-					// The bee is going in circles a second time. It is asked for in the
-					// room, under its own name, so another bee or the operator can
-					// answer; the answer reaches it before its next step. It is told
-					// to work on something else meanwhile, and stopped if it loops again.
-					sr.askRoomFor(beeCtx, ch.ID, beeID, role, dec.Reason)
-					sr.logf("[observer] help asked chal=%s bee=%s reason=%q", ch.ID, beeID, clip(dec.Reason, 160))
+					// Under quiet Stigmergy mode, steer the looping bee directly without
+					// broadcasting a PEER HELP REQUEST interrupt to healthy siblings.
+					if !sr.features.Stigmergy {
+						sr.askRoomFor(beeCtx, ch.ID, beeID, role, dec.Reason)
+						sr.logf("[observer] help asked chal=%s bee=%s reason=%q", ch.ID, beeID, clip(dec.Reason, 160))
+					} else {
+						sr.logf("[observer] stigmergy-steer chal=%s bee=%s reason=%q", ch.ID, beeID, clip(dec.Reason, 160))
+					}
 					sess.Steer(dec.Guidance)
 				case "kill":
-					sr.logf("[observer] kill chal=%s bee=%s reason=%q", ch.ID, beeID, clip(dec.Reason, 160))
-					beeCancel()
+					sr.logf("[observer] kill chal=%s bee=%s reason=%q (graceful conclude)", ch.ID, beeID, clip(dec.Reason, 160))
+					sess.SoftStop()
+					time.AfterFunc(60*time.Second, beeCancel)
 				}
 			})
 		},
@@ -1523,6 +1719,15 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 		sr.sessions[ch.ID] = map[string]*runtime.Session{}
 	}
 	sr.sessions[ch.ID][beeID] = sess
+	if claimed != "" {
+		if sr.sessionSignals == nil {
+			sr.sessionSignals = make(map[string]map[string]string)
+		}
+		if sr.sessionSignals[ch.ID] == nil {
+			sr.sessionSignals[ch.ID] = map[string]string{}
+		}
+		sr.sessionSignals[ch.ID][beeID] = claimed
+	}
 	sr.mu.Unlock()
 	defer func() {
 		sr.mu.Lock()
@@ -1532,11 +1737,22 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 				delete(sr.sessions, ch.ID)
 			}
 		}
+		if sm := sr.sessionSignals[ch.ID]; sm != nil {
+			delete(sm, beeID)
+			if len(sm) == 0 {
+				delete(sr.sessionSignals, ch.ID)
+			}
+		}
 		sr.mu.Unlock()
 	}()
 
 	beforeDead, _ = sr.board.CountDeadEnds(ctx, ch.ID)
-	boardView, _ := sr.board.RenderCompactBoard(ctx, ch.ID, time.Now())
+	var boardView string
+	if role == RoleScout {
+		boardView, _ = sr.board.RenderCompactBoard(ctx, ch.ID, time.Now())
+	} else {
+		boardView, _ = sr.board.RenderFocusedBoard(ctx, ch.ID, claimed, mission, time.Now())
+	}
 	boardView = rewriteStaleTargets(boardView, ch.TargetEndpoints)
 	mission = rewriteStaleTargets(mission, ch.TargetEndpoints)
 	readAtStart := board.RecordsInBoardText(boardView)
@@ -1559,6 +1775,9 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 		sr.mu.Unlock()
 		restartNote := ""
 		if prevEP != "" && prevEP != curEP {
+			if sr.lanes != nil {
+				sr.lanes.ClearChallenge(ch.ID)
+			}
 			restartNote = fmt.Sprintf("\nWARNING — TARGET RESTARTED: previous endpoint(s) were %s, current endpoint(s) are %s. Previous webshells, uploaded files, modified configs, and internal Docker bridge subnets (e.g. 172.20 vs 172.18) have been wiped/changed — re-establish footholds via your workspace script and re-check ip addr / /etc/hosts. Prior dead-ends about 502, connection refused, wedged queues, or package-manager/build caches blocking re-runs are STALE on this fresh container — replay any previously proven RCE/foothold FIRST (with unique package/file names if a cache was involved).", prevEP, curEP)
 		}
 		targetNote = fmt.Sprintf("\nCURRENT TARGET ENDPOINT(S): %s (ALWAYS use ONLY these current address(es); any different 10.0.x.x IP in older board facts/chat is stale from a prior container slot and may belong to another challenge).%s", curEP, restartNote)
@@ -1569,9 +1788,14 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 			multiFlagNote = fmt.Sprintf("\nMULTI-FLAG CHALLENGE: %d of %d flags already captured (%d remaining). Do NOT re-verify or re-submit already-captured flags; persist working foothold/login/tunnel commands in a reusable workspace script (e.g. foothold.py) and push forward to the next privilege level, service, or internal host to capture the remaining flags.", taken, total, max(0, total-taken))
 		}
 	}
+	apgNote := ""
+	if role != RoleScout && sr.board != nil {
+		factsNow, _ := sr.board.ListRecentFacts(ctx, ch.ID, 60)
+		apgNote = WebAPGChecklist(ch, factsNow)
+	}
 	filesNote := workspaceInventory(workDir)
-	prompt := fmt.Sprintf("%s\n\n### MISSION (%s)\n%s%s%s\nWORKSPACE: %s (shared by every bee on this challenge; keep all temporary files here or in $TMPDIR, NEVER read/write shared /tmp which contains other challenges' files)%s\nFind leads go only into the final JSON.",
-		boardView, angleLabel, mission, targetNote, multiFlagNote, workDir, filesNote) + sr.othersAtWork(ctx, ch.ID, beeID)
+	prompt := fmt.Sprintf("%s\n\n### MISSION (%s)\n%s%s%s\nWORKSPACE: %s (shared by every bee on this challenge; keep all temporary files here or in $TMPDIR, NEVER read/write shared /tmp which contains other challenges' files)%s%s",
+		boardView, angleLabel, mission, targetNote, multiFlagNote, workDir, filesNote, apgNote) + sr.othersAtWork(ctx, ch.ID, beeID)
 	// The time a bee was sent with is in the line, to be read next to the
 	// time it took. A bee is bound by its time alone.
 	sr.logf("[bee] start chal=%s bee=%s role=%s tier=%s profile=%s signal=%s budget=%s mission=%q",
@@ -1614,13 +1838,7 @@ func (sr *SwarmRunner) runBee(ctx context.Context, ch board.Challenge, role BeeR
 		// A check the bee wrote of a conclusion is said in the room too, under
 		// its name: whether the conclusion stands, and why.
 		sr.sayCheckInTheRoom(context.Background(), ch.ID, beeID, string(role))
-	}
-	// What the bee disputes of what was said in the room is in its report too,
-	// and is posted as its last word, whatever else the report put on the board.
-	if runErr == nil && res.FinalText != "" {
 		sr.postRebuttals(context.Background(), ch, beeID, string(role), res.FinalText)
-		// Where it is stuck and what it advises as the next step are in its
-		// report too: the bee that takes its place reads them with the lead.
 		sr.postHandover(context.Background(), ch, beeID, string(role), claimed, res.FinalText)
 	}
 	elapsed := time.Since(started)
@@ -1693,7 +1911,7 @@ type submitFlagTool struct {
 func (t submitFlagTool) Def() llm.ToolDef {
 	return llm.ToolDef{
 		Name:        "submit_flag",
-		Description: "Submit a flag only when it appeared verbatim in a tool artifact. Call it as soon as a flag shows up.",
+		Description: "Submit a flag only when it appeared verbatim in a tool artifact from the target service/binary or verified exact decryption. Never echo or submit guessed/synthetic strings (wrong submissions penalize score). Call it as soon as a real flag shows up.",
 		Parameters: map[string]any{"type": "object", "properties": map[string]any{
 			"flag":        map[string]any{"type": "string"},
 			"artifact_id": map[string]any{"type": "string"},

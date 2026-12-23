@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 CACHE_DIR = Path(os.environ.get("HIVESTRIKE_DATA_DIR", "/tmp/hivestrike")) / "re_cache"
@@ -138,6 +139,49 @@ print(dec.codegen.text)
         return False, f"exec_error: {exc}"
 
 
+def _find_r2_sleighhome() -> str:
+    for base in (
+        "/usr/lib/radare2",
+        "/usr/local/lib/radare2",
+        "/usr/lib/x86_64-linux-gnu/radare2",
+        "/usr/lib/aarch64-linux-gnu/radare2",
+    ):
+        p = Path(base)
+        if not p.is_dir():
+            continue
+        for cand in sorted(p.glob("*/r2ghidra_sleigh"), reverse=True):
+            if cand.is_dir():
+                return str(cand)
+    return ""
+
+
+def _decompile_r2ghidra(path: str, target: str, timeout: int) -> tuple[bool, str]:
+    if not shutil.which("r2"):
+        return False, "r2_unavailable"
+    sleigh = _find_r2_sleighhome()
+    if not sleigh:
+        return False, "r2ghidra_unavailable"
+    # Normalize angr PIE base (0x400000) to file offset when seeking in r2.
+    seek_targets = [target]
+    if target.lower().startswith("0x"):
+        val = int(target, 16)
+        if val >= 0x400000:
+            seek_targets.append(hex(val - 0x400000))
+    for st in seek_targets:
+        cmd = [
+            "r2", "-q", "-2",
+            "-e", "scr.color=0",
+            "-e", f"r2ghidra.sleighhome={sleigh}",
+            "-c", f"aaa; s {st}; af; pdg",
+            path,
+        ]
+        rc, out = run_cmd(cmd, timeout=min(timeout, 60))
+        cleaned = out.strip()
+        if rc == 0 and cleaned and "Cannot find function" not in cleaned and "Unknown command" not in cleaned and len(cleaned) >= 24:
+            return True, cleaned
+    return False, f"r2ghidra_no_output_for_{target}"
+
+
 def tool_re_decompile(args: dict) -> dict:
     raw_path = args.get("path") or args.get("file") or ""
     p = Path(raw_path)
@@ -146,37 +190,70 @@ def tool_re_decompile(args: dict) -> dict:
     target = str(args.get("target") or args.get("function") or args.get("function_addr") or args.get("addr") or "").strip()
     if not re.match(r"^(0x[0-9a-fA-F]+|[A-Za-z0-9_@.$]+)$", target):
         return {"error": "invalid target function name or hex address"}
-    timeout = min(max(int(args.get("timeout_sec", 45)), 10), 90)
+    engine_pref = str(args.get("engine") or "auto").lower().strip()
+    timeout = min(max(int(args.get("timeout_sec", 45)), 10), 120)
     digest = sha256_file(p)
     safe_t = re.sub(r"[^A-Za-z0-9_]", "_", target)
+
+    # Primary engine (when installed): r2ghidra (native C++ Ghidra decompiler, cached per binary+target).
+    ghidra_err = ""
+    g_cache = CACHE_DIR / f"r2g_{digest}_{safe_t}.txt"
+    if engine_pref in ("auto", "ghidra", "r2ghidra"):
+        if g_cache.is_file():
+            return {"engine": "r2ghidra-cached", "target": target, "code": g_cache.read_text()[:14000]}
+        g_ok, g_out = _decompile_r2ghidra(str(p), target, timeout)
+        if g_ok:
+            try:
+                g_cache.write_text(g_out)
+            except Exception:
+                pass
+            return {"engine": "r2ghidra", "target": target, "code": g_out[:14000]}
+        if g_out not in ("r2_unavailable", "r2ghidra_unavailable"):
+            ghidra_err = g_out[:300]
+
     cache = CACHE_DIR / f"dec_{digest}_{safe_t}.txt"
-    if cache.exists():
+    if engine_pref in ("auto", "angr") and cache.exists():
         return {"engine": "angr-cached", "target": target, "code": cache.read_text()[:14000]}
 
-    ok, out = _decompile_angr_subproc(str(p), target, timeout)
-    if ok:
-        try:
-            cache.write_text(out)
-        except Exception:
-            pass
-        return {"engine": "angr", "target": target, "code": out[:14000]}
+    ok, out = (False, "skipped")
+    if engine_pref in ("auto", "angr"):
+        ok, out = _decompile_angr_subproc(str(p), target, timeout)
+        if ok:
+            try:
+                cache.write_text(out)
+            except Exception:
+                pass
+            return {"engine": "angr", "target": target, "code": out[:14000]}
 
     # Fallback 1: radare2 pdc pseudo-C
     if shutil.which("r2"):
         r2cmd = f"aaa; s {target}; pdc"
         rc2, out2 = run_cmd(["r2", "-q", "-c", r2cmd, str(p)], timeout=25)
         if rc2 == 0 and out2.strip():
-            return {"engine": "r2-pdc", "target": target, "angr_error": out[:400], "code": out2[:14000]}
+            res = {"engine": "r2-pdc", "target": target, "angr_error": out[:400], "code": out2[:14000]}
+            if ghidra_err:
+                res["ghidra_error"] = ghidra_err
+            return res
 
-    # Fallback 2: objdump disassembly around address/symbol
-    if shutil.which("objdump"):
+    # Fallback 2: multiarch / cross-arch objdump disassembly around address/symbol
+    objdump_bin = shutil.which("x86_64-linux-gnu-objdump") or shutil.which("objdump")
+    if objdump_bin:
+        # Use Intel syntax for x86/x86-64 binaries only; keep default for ARM/MIPS/other.
+        _, fdesc = run_cmd(["file", "-b", str(p)], timeout=5)
+        is_x86 = ("x86-64" in fdesc) or ("80386" in fdesc) or ("Intel" in fdesc)
+        if not is_x86 and shutil.which("objdump"):
+            objdump_bin = shutil.which("objdump")
+        flags = ["-d", "-M", "intel"] if is_x86 else ["-d"]
         if target.lower().startswith("0x"):
             addr = int(target, 16)
-            rc3, out3 = run_cmd(["objdump", "-d", "-M", "intel", f"--start-address={hex(addr)}", f"--stop-address={hex(addr + 0x400)}", str(p)], timeout=15)
+            rc3, out3 = run_cmd([objdump_bin, *flags, f"--start-address={hex(addr)}", f"--stop-address={hex(addr + 0x400)}", str(p)], timeout=15)
         else:
-            rc3, out3 = run_cmd(["objdump", "-d", "-M", "intel", f"--disassemble={target}", str(p)], timeout=15)
+            rc3, out3 = run_cmd([objdump_bin, *flags, f"--disassemble={target}", str(p)], timeout=15)
         if rc3 == 0 and out3.strip():
-            return {"engine": "objdump-fallback", "target": target, "angr_error": out[:400], "code": out3[:14000]}
+            res = {"engine": f"{Path(objdump_bin).name}-fallback", "target": target, "angr_error": out[:400], "code": out3[:14000]}
+            if ghidra_err:
+                res["ghidra_error"] = ghidra_err
+            return res
 
     return {"error": f"decompilation failed: {out[:1200]}"}
 
@@ -272,13 +349,14 @@ TOOLS = [
     },
     {
         "name": "re_decompile",
-        "description": "Decompile a binary function by symbol name or hex address (e.g. 0x12b0 or main) into pseudo-C using angr (falls back to r2/objdump).",
+        "description": "Decompile a binary function by symbol name or hex address (e.g. 0x12b0 or main) into pseudo-C using Ghidra headless (cached per binary) with fallback to angr, r2, and objdump.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
                 "target": {"type": "string", "description": "Function name or hex virtual address (e.g. 0x12b0)."},
-                "timeout_sec": {"type": "integer", "description": "Optional timeout (default 45, max 90)."},
+                "engine": {"type": "string", "description": "Optional backend: auto (default), ghidra, angr, or r2."},
+                "timeout_sec": {"type": "integer", "description": "Optional timeout (default 45, max 120)."},
             },
             "required": ["path", "target"],
         },

@@ -68,11 +68,11 @@ func (q *Queen) chairTheRoom(ctx context.Context, c board.Challenge) chaired {
 	}
 	grace := q.peerGrace
 	nowUnix := time.Now().Unix()
-	for i, ask := range requests {
-		if i >= maxChaired {
+	for _, ask := range requests {
+		if found.Answers >= maxChaired {
 			break
 		}
-		// Give fellow active operators a grace window (default 60s when >=2
+		// Give fellow active operators a grace window (default 150s when >=2
 		// operators are active) to answer before Commander steps in.
 		if runningPeers >= 2 && grace > 0 && ask.CreatedAt > 0 && nowUnix-ask.CreatedAt < int64(grace.Seconds()) {
 			continue
@@ -85,9 +85,12 @@ func (q *Queen) chairTheRoom(ctx context.Context, c board.Challenge) chaired {
 	if err != nil {
 		log.Printf("[queen] the disputes in the room of %s could not be read: %v", c.ID, err)
 	}
-	for i, d := range disputes {
-		if i >= maxChaired {
+	for _, d := range disputes {
+		if found.Rulings >= maxChaired {
 			break
+		}
+		if runningPeers >= 2 && grace > 0 && d.Rebuttal.CreatedAt > 0 && nowUnix-d.Rebuttal.CreatedAt < int64(grace.Seconds()) {
+			continue
 		}
 		if q.ruleDispute(ctx, c.ID, d) {
 			found.Rulings++
@@ -125,9 +128,9 @@ func (q *Queen) answerRequest(ctx context.Context, challengeID string, ask board
 		log.Printf("[queen] the request %s in the room of %s was not answered: %v", ask.ID, challengeID, err)
 		return false
 	}
-	// The request is answered on the board too, so that it is not put to the
-	// queen again on the next tick.
-	if err := q.board.NoteHelpReply(ctx, ask.ID); err != nil {
+	// Mark as queen_noted (not answered by a peer) so the commander does not
+	// repeat this boilerplate ack while preserving peer-answer semantics.
+	if err := q.board.NoteQueenAck(ctx, ask.ID); err != nil {
 		log.Printf("[queen] the request %s of %s was answered but not marked so: %v", ask.ID, challengeID, err)
 	}
 	log.Printf("[queen] answered the request %s of %s in the room", ask.ID, ask.AuthorBee)

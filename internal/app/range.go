@@ -29,7 +29,7 @@ func rangeFor(cfg *config.Config) (arena.Range, arena.Client) {
 		c := tsecbench.New(cfg.BenchmarkBaseURL, cfg.BenchmarkToken)
 		// With challenges selected, the engine sees the range through them
 		// and nothing of any other reaches the platform.
-		return buildThePlatformOf(arena.Only(c, cfg.TSecBench.Only))
+		return buildThePlatformOf(arena.Only(c, cfg.EffectiveAllowlist()))
 	}
 	if cfg.ArenaBaseURL == "" {
 		// No address was named: there is no platform to talk to, and the

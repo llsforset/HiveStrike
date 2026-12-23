@@ -4,6 +4,9 @@
 # 没有配置任何模型时，进程以退出码 2 结束，看门狗不会重启它。先用 -check 检查一遍：
 #   hivestrike -config /app/config.yaml -check
 #
+# 三种运行模式（ctf 默认无 UI / ui 带控制台 / view 本地只读复盘）与在线翻译开关（默认关闭，
+# 保证比赛零额外 token，支持 -ui-translate 或独立 HIVESTRIKE_TRANSLATE_*）见 docs/RUN_MODES.md。
+#
 # 文件里出现引擎不认识的键时，-check 和启动都会停下来说明是哪个键、在第几行：
 # 一个写错名字的设置不会被悄悄放过。
 
@@ -19,9 +22,19 @@ mcp_dir: /app/mcp
 proxy_listen_addr: 127.0.0.1:18888
 max_concurrent_challenges: 3
 max_bees_per_challenge: 3
+# 动态并发池（BLACKLANCE 15/8）：配置后按题目难度/剩余分值/多 Flag 弹性分配。
+# max_total_operators: 15
+# min_operators_per_challenge: 2
+# max_operators_per_challenge: 8
 max_scout_concurrency: 6
 reason_token_budget_ratio: 0.25
 daily_run_duration: 8h
+# 讨论室同行回复宽限期（默认 150s）：活跃成员 >=2 时，先让同伴互相回答再由指挥官兜底。
+# peer_grace: 150s
+# 仅运行指定题目列表（留空运行全部）；也可在控制台页面动态调整。
+# challenge_allowlist: []
+# 所有允许的题目解出后自动退出（默认 true）。
+# exit_when_done: true
 
 # 蜂后的决策间隔，和向平台同步题目的间隔。
 tick_interval: 5s
@@ -99,11 +112,11 @@ features:
 #
 # 腾讯 TSecBench 的选择。提示会扣分：默认只在最后手段时取（任务过去三分之二、这道题一面 Flag 都没拿到、
 # 没取过提示、并且别的题已解出过）；never 是一次也不取。
-# 靶标被蜂弄坏、又快要放弃时，关掉靶标、下一只蜂来时重新启动；这是每道题允许的次数，默认 0 = 从不重置。
+# 靶标被蜂弄坏、又快要放弃时，关掉靶标、下一只蜂来时重新启动；这是每道题允许的次数，默认 2。
 # only 是这次运行只打的题目（平台的 unique_code），留空或不写就是全部题目。
 # tsecbench:
 #   hints: last_resort
-#   resets_per_challenge: 1
+#   resets_per_challenge: 2
 #   only: [a-05]
 #
 # 渗透测试（target: manual）：范围文件写明靶标、目标和规则；报告默认写到数据目录下的 report.md。
@@ -156,12 +169,8 @@ features:
 # 模型便宜又快可以调小；模型会先思考再动手、每回合较慢的，可以调大。
 # bee_budget_scale: 2
 #
-# 一只蜂的一次请求最多带多少历史（按引擎估算的 token 数），超出的旧回合折叠进摘要。默认 100000。
-# 它不会超过模型窗口的 70%：窗口按 128000 估算时，实际从 89600 token 起折叠。
-# 每次请求都把整段历史重新发给模型，所以历史每长一点，之后每一回合都要为它付费。第二次真实运行里，
-# 突击蜂到了后面每次请求带 25,000 到 47,000 token 的历史，输入占了这一局花费的 99%；默认值改大之后，输入的花费会比 20000 时多。
-# 长输出只留开头和结尾；折叠时，确认过的事实和试过的路径写进摘要。
-# bee_history_room: 100000
+# 一只蜂的一次请求最多带多少历史（按引擎估算的 token 数），超出的旧回合折叠进摘要。默认 48000。
+# bee_history_room: 48000
 #
 # Token 上限是保险，不是要花到的预算，默认设得很宽：一道题 5 亿，一局 50 亿（2026-12-16 从 5000 万和 3 亿抬高）。
 # 一道题在这一局里花到它的上限，引擎停下它的蜂并把它搁置；一局花到上限，这一局就此结束。日志和报告都会写明。

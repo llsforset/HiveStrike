@@ -10,9 +10,10 @@ data/
 *.db-shm
 *.jsonl
 
-# Go build outputs
+# Go build & hosted image export outputs
 /hivestrike
 /bin/
+/dist/
 *.test
 coverage.out
 

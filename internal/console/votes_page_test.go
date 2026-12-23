@@ -66,10 +66,10 @@ const root = node("div");
 root.parentElement = node("main");
 try { window.makeDetailPages(kitFor(state)).challenge(root); } catch (e) { console.log("the records cannot be drawn: " + (e.stack || e.message)); process.exit(1); }
 const page = textsOf(root).join("\n");
-for (const w of ["2 只蜂质疑 · 1 只蜂确认", "1 只蜂质疑"]) {
+for (const w of ["2 名干员质疑 · 1 名干员确认", "1 名干员质疑"]) {
   if (page.indexOf(w) < 0) { console.log("the page does not say how the bees voted:\\n" + page); process.exit(1); }
 }
-if (page.indexOf("0 只蜂质疑") >= 0 || page.indexOf("没有蜂投票") >= 0) { console.log("a lead nobody voted on says nothing of votes:\\n" + page); process.exit(1); }
+if (page.indexOf("0 名干员质疑") >= 0 || page.indexOf("没有干员投票") >= 0) { console.log("a lead nobody voted on says nothing of votes:\\n" + page); process.exit(1); }
 
 // 2. The graph: the card of a doubted lead says it, and so does the side panel.
 const doubted = { id: "signal:sig_d", kind: "signal", chal: "web-01", label: "sqli in the login form", t: 100, detail: { kind: "vuln_lead", voted: { questions: 2, confirms: 1 } } };
@@ -77,15 +77,15 @@ const plain = { id: "signal:sig_n", kind: "signal", chal: "web-01", label: "a le
 const gstate = { graph: { nodes: [doubted, plain], edges: [], bees: [], challenges: [] } };
 const panel = node("div");
 const page2 = window.makeGraphPage(kitFor(gstate, { $: () => panel }));
-if (String(page2.describe(doubted).sub).indexOf("2 只蜂质疑") < 0) { console.log("the card of a doubted lead does not say so: " + page2.describe(doubted).sub); process.exit(1); }
+if (String(page2.describe(doubted).sub).indexOf("2 名干员质疑") < 0) { console.log("the card of a doubted lead does not say so: " + page2.describe(doubted).sub); process.exit(1); }
 if (String(page2.describe(plain).sub).indexOf("质疑") >= 0) { console.log("the card of a lead nobody voted on says nothing of votes: " + page2.describe(plain).sub); process.exit(1); }
 panel.replaceChildren();
 page2.show(doubted.id);
 const panelText = textsOf(panel).join("\n");
-if (panelText.indexOf("蜂的投票") < 0 || panelText.indexOf("2 只蜂质疑") < 0 || panelText.indexOf("1 只蜂确认") < 0) { console.log("the side panel does not say how the bees voted:\\n" + panelText); process.exit(1); }
+if (panelText.indexOf("干员投票") < 0 || panelText.indexOf("2 名干员质疑") < 0 || panelText.indexOf("1 名干员确认") < 0) { console.log("the side panel does not say how the bees voted:\\n" + panelText); process.exit(1); }
 panel.replaceChildren();
 page2.show(plain.id);
-if (textsOf(panel).join("\n").indexOf("蜂的投票") >= 0) { console.log("the side panel says nothing of votes for a lead nobody voted on"); process.exit(1); }
+if (textsOf(panel).join("\n").indexOf("干员投票") >= 0) { console.log("the side panel says nothing of votes for a lead nobody voted on"); process.exit(1); }
 console.log("a lead says how the bees voted on it");
 `
 

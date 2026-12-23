@@ -50,9 +50,12 @@ const MaxStarted = 3
 
 // New answers a client for the task.
 func New(baseURL, token string) *Client {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	base = strings.TrimSuffix(base, "/openapi/v1/challenges")
+	base = strings.TrimSuffix(base, "/openapi/v1")
 	return &Client{
-		BaseURL:     strings.TrimRight(baseURL, "/"),
-		Token:       token,
+		BaseURL:     base,
+		Token:       strings.TrimSpace(token),
 		HC:          &http.Client{Timeout: 20 * time.Second},
 		RetryWait:   2 * time.Second,
 		MaxAttempts: 4,

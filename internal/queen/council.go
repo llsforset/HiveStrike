@@ -49,9 +49,9 @@ import (
 const councilSize = 3
 
 // councilTimeout bounds the proposals together: the meeting waits no longer
-// than this for all of them. It is under PlanCallTimeout, so that a meeting
-// and the division that follows it fit inside the time a tick may take.
-const councilTimeout = 100 * time.Second
+// than this for all of them. Tightened to 45s so a slow profile cannot block
+// an active challenge slot for nearly two minutes; partial proposals proceed.
+const councilTimeout = 45 * time.Second
 
 // councilMaxTokens is the most output tokens one proposal may take, reasoning
 // included. A proposal is a few sentences; a thinking model spends much more
@@ -89,13 +89,28 @@ type proposal struct {
 	Approach string
 }
 
-// councilRolesFor is the roles asked for a proposal on a challenge: the role
-// its track calls for first, then the others, up to councilSize.
+const (
+	SeatThesis     = "thesis_deepener"
+	SeatAntithesis = "antithesis_challenger"
+)
+
+var dialecticSeats = map[string]string{
+	SeatThesis: "deepen the highest-evidence partially verified lead on the board: pinpoint the exact missing technical prerequisite (session/CSRF state, content-type, parameter encoding, or version quirk) and design one decisive scripted check without repeating confirmed DEAD_ENDS",
+	SeatAntithesis: "challenge the dominant stalled path as a potential blind alley: identify unverified assumptions, overlooked secondary endpoints/ports/parsers, or cross-branch fact combinations (e.g. pairing a token/config from one operator with an endpoint from another) to open a genuinely orthogonal lane",
+}
+// councilRolesFor selects the roles asked for a proposal on a challenge:
+// 2 distinct roles for focused single-domain tracks (web/binary/source) to trim
+// planning overhead, and up to councilSize (3) for intranet/full-chain/other tracks.
 func councilRolesFor(ch board.Challenge) []string {
+	limit := councilSize
+	switch ch.Track {
+	case board.TrackWeb, board.TrackBinary, board.TrackSource:
+		limit = 2
+	}
 	first := roleForChallenge(ch)
 	roles := []string{first}
 	for _, role := range []string{RoleExploit, RoleNeuroSym, RolePivot, RolePsychRedTeam} {
-		if len(roles) >= councilSize {
+		if len(roles) >= limit {
 			break
 		}
 		if role != first {
@@ -112,17 +127,26 @@ func councilRolesFor(ch board.Challenge) []string {
 // prompt (the built-in rehearsal model) knows this question from the queen's.
 func holdCouncil(ctx context.Context, completer Completer, req PlanRequest, noFlags bool) []proposal {
 	roles := councilRolesFor(req.Challenge)
+	if req.Dialectic {
+		roles = []string{SeatThesis, SeatAntithesis}
+	}
 	question := planUserPrompt(req)
 	var wg sync.WaitGroup
 	answers := make([]proposal, len(roles))
 	budget, cancel := context.WithTimeout(ctx, councilTimeout)
 	defer cancel()
 	for i, role := range roles {
+		var pinned string
+		if len(req.CouncilProfiles) >= 2 {
+			pinned = req.CouncilProfiles[i%len(req.CouncilProfiles)]
+		} else if len(req.CouncilProfiles) == 1 {
+			pinned = req.CouncilProfiles[0]
+		}
 		wg.Add(1)
-		go func(i int, role string) {
+		go func(i int, role, pinned string) {
 			defer wg.Done()
-			answers[i] = askProposal(budget, completer, req, role, question, noFlags)
-		}(i, role)
+			answers[i] = askProposal(budget, completer, req, role, pinned, question, noFlags)
+		}(i, role, pinned)
 	}
 	wg.Wait()
 	var out []proposal
@@ -136,14 +160,15 @@ func holdCouncil(ctx context.Context, completer Completer, req PlanRequest, noFl
 
 // askProposal asks one role how it would go on. A proposal that does not come
 // back, or whose answer holds no approach, is an empty proposal.
-func askProposal(ctx context.Context, completer Completer, req PlanRequest, role, question string, noFlags bool) proposal {
+func askProposal(ctx context.Context, completer Completer, req PlanRequest, role, pinnedProfileID, question string, noFlags bool) proposal {
 	if completer == nil {
 		return proposal{}
 	}
 	resp, err := completer.Complete(ctx, llm.CompletionRequest{
-		ChallengeID: req.Challenge.ID,
-		BeeID:       "queen",
-		Tier:        planTier,
+		ChallengeID:     req.Challenge.ID,
+		BeeID:           "queen",
+		Tier:            planTier,
+		PinnedProfileID: pinnedProfileID,
 		Messages: []llm.Message{
 			{Role: "system", Content: proposalQuestion(role, noFlags)},
 			{Role: "user", Content: question},
@@ -174,8 +199,12 @@ func askProposal(ctx context.Context, completer Completer, req PlanRequest, role
 // for, with proposalMark at its end. On a range that takes no flag the
 // opening and the rule about flags differ, as in the queen's own question.
 func proposalQuestion(role string, noFlags bool) string {
+	what := planRoles[role]
+	if d, ok := dialecticSeats[role]; ok {
+		what = d
+	}
 	system := proposalSystemPrompt
-	for _, swap := range [][2]string{{"ROLE", role}, {"WHAT", planRoles[role]}} {
+	for _, swap := range [][2]string{{"ROLE", role}, {"WHAT", what}} {
 		system = strings.ReplaceAll(system, swap[0], swap[1])
 	}
 	if noFlags {

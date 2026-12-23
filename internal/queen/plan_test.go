@@ -318,12 +318,12 @@ func TestWithAutonomyThePlanNamesDirectionsAndNoLeads(t *testing.T) {
 	// The question asks for the leads to be left to the bees, and no longer
 	// offers the old wording under which every line named one.
 	prompt := planner.lastPrompt()
-	if !strings.Contains(prompt, "leaves the choice of lead to the bee") || !strings.Contains(prompt, `"signal_id":"leave empty`) || strings.Contains(prompt, `"signal_id":"sig_... or empty"`) {
+	if !strings.Contains(prompt, "leaves the choice of lead to the operator") || !strings.Contains(prompt, `"signal_id":"leave empty`) || strings.Contains(prompt, `"signal_id":"sig_... or empty"`) {
 		t.Fatalf("the model is asked for directions and not for leads: %q", prompt)
 	}
 	// Off: the question is the one there was.
 	plain := NewModelPlanner(model)
-	if _, err := plain.Plan(context.Background(), req); err != nil || strings.Contains(plain.lastPrompt(), "leaves the choice of lead to the bee") {
+	if _, err := plain.Plan(context.Background(), req); err != nil || strings.Contains(plain.lastPrompt(), "leaves the choice of lead to the operator") {
 		t.Fatalf("with autonomy off the question is unchanged: %v", err)
 	}
 	// A line may still name a lead when the queen is sure of it.
@@ -1070,5 +1070,209 @@ func TestTheQueenIsToldOfUnansweredHelpAndOpenDisputes(t *testing.T) {
 	}
 	if p := plannerOff.lastPrompt(); strings.Contains(p, "HELP NOBODY ANSWERED") || strings.Contains(p, "DISPUTES NOBODY SETTLED") {
 		t.Fatalf("with the switch off the model is not told what the room left open: %q", p)
+	}
+}
+
+func TestComputeQuotasSchemeBCapsAndMultiFlagPriority(t *testing.T) {
+	cfg := QueenConfig{
+		MaxTotalOperators:        15,
+		MinOperatorsPerChallenge: 1,
+		MaxOperatorsPerChallenge: 8,
+	}
+	candidates := []board.Challenge{
+		{ID: "c-03", Track: board.TrackWeb, Difficulty: board.DiffEasy, BasePoints: 100, TargetEndpoints: []string{"10.0.1.5:3000"}},
+		{ID: "f2-05", Track: board.TrackBinary, Difficulty: board.DiffHard, BasePoints: 500, TargetEndpoints: []string{"10.0.1.6:8080"}},
+		{ID: "b-02", Track: board.TrackIntranet, Difficulty: board.DiffHard, BasePoints: 1800, TargetEndpoints: []string{"10.0.1.7:80"}},
+	}
+	quotas := ComputeQuotas(candidates, cfg, nil, func(id string) (int, int) {
+		if id == "b-02" {
+			return 1, 6
+		}
+		return 0, 1
+	})
+	if quotas["b-02"] != 8 {
+		t.Fatalf("multi-flag intranet challenge should scale to cap 8, got %d (%v)", quotas["b-02"], quotas)
+	}
+	if quotas["f2-05"] != 3 {
+		t.Fatalf("narrow single-file binary challenge should stay lean at 3 without idle-pool stuffing, got %d (%v)", quotas["f2-05"], quotas)
+	}
+	if quotas["c-03"] != 2 {
+		t.Fatalf("narrow easy single-flag web challenge should stay lean at 2 without idle-pool stuffing, got %d (%v)", quotas["c-03"], quotas)
+	}
+	if sum := quotas["b-02"] + quotas["f2-05"] + quotas["c-03"]; sum > 15 {
+		t.Fatalf("total allocated operators %d exceeds pool 15: %v", sum, quotas)
+	}
+}
+
+func TestComputeQuotasExpandsOnWideBoardTopologyAndConvergesOnStall(t *testing.T) {
+	cfg := QueenConfig{
+		MaxTotalOperators:        10,
+		MinOperatorsPerChallenge: 1,
+		MaxOperatorsPerChallenge: 8,
+	}
+	cand := []board.Challenge{
+		{ID: "web-1", Track: board.TrackWeb, Difficulty: board.DiffHard, BasePoints: 400, TargetEndpoints: []string{"10.0.2.10:80"}},
+	}
+	// Narrow initial surface: stays at 3 even with 10 slots available in pool.
+	q0 := ComputeQuotasWithTopology(cand, cfg, nil, nil, nil)
+	if q0["web-1"] != 3 {
+		t.Fatalf("narrow single-target task must not be greedily stuffed to 6-8, got %d", q0["web-1"])
+	}
+	// Stalled narrow task converges smoothly 3 -> 2 -> 1.
+	qStall1 := ComputeQuotasWithTopology(cand, cfg, map[string]int{"web-1": 1}, nil, nil)
+	qStall2 := ComputeQuotasWithTopology(cand, cfg, map[string]int{"web-1": 2}, nil, nil)
+	if qStall1["web-1"] != 2 || qStall2["web-1"] != 1 {
+		t.Fatalf("expected stalled narrow task to converge 3 -> 2 -> 1, got np1=%d np2=%d", qStall1["web-1"], qStall2["web-1"])
+	}
+	// Once blackboard facts reveal internal subnet hosts or a foothold, wide mode unlocks 8 operators.
+	facts := []board.Fact{
+		{ID: "f1", Kind: "service", Title: "Internal vault at 172.20.0.4:8200", Summary: "Reached from 172.20.0.2 pivot"},
+	}
+	if !DetectWideBoardTopology(facts, nil) {
+		t.Fatal("expected DetectWideBoardTopology=true when 2 non-gateway internal hosts appear")
+	}
+	qWide := ComputeQuotasWithTopology(cand, cfg, nil, nil, map[string]bool{"web-1": true})
+	if qWide["web-1"] != 8 {
+		t.Fatalf("board-expanded wide topology should burst to cap 8, got %d", qWide["web-1"])
+	}
+	// Stalled wide topology also steps down concurrency (8 -> 4 -> 3) instead of burning 8 slots forever.
+	qWideStall := ComputeQuotasWithTopology(cand, cfg, map[string]int{"web-1": 2}, nil, map[string]bool{"web-1": true})
+	if qWideStall["web-1"] != 4 {
+		t.Fatalf("stalled wide topology at np=2 should shrink to 4, got %d", qWideStall["web-1"])
+	}
+}
+
+func TestArsenalAdvisoryExemptFromConfirmedDeadSuppression(t *testing.T) {
+	req := PlanRequest{
+		Challenge:     board.Challenge{ID: "c-03", Track: board.TrackWeb},
+		MaxBees:       4,
+		ArsenalHints:  "- [NEXTJS-CVE-2025-55182] nextjs (>=15.0.0,<15.5.7): App Router Flight decodeReply\n",
+		ConfirmedDead: []string{"nextjs next-action server actions unreachable in client chunks"},
+	}
+	raw := `{"rationale":"re-verify advisory","roles":[
+		{"role":"vanguard","lane":"proto-variant","scope_key":"apps:multipart","focus":"nextjs next-action server actions Flight multipart check","goal":"Verify CVE-2025-55182 multipart decodeReply"},
+		{"role":"vanguard","lane":"injection-rce","scope_key":"unrelated","focus":"nextjs static login brute","goal":"unrelated"}
+	]}`
+	plan, why := planFromAnswer(req, raw, true)
+	if plan == nil {
+		t.Fatalf("planFromAnswer failed: %s", why)
+	}
+	foundProto := false
+	for _, r := range plan.Roles {
+		if r.Lane == LaneProtoVariant {
+			foundProto = true
+		}
+	}
+	if !foundProto {
+		t.Fatalf("expected version-matched CVE advisory lane to survive ConfirmedDead filter, got roles=%+v", plan.Roles)
+	}
+}
+
+func TestPlanFromAnswerDropsConfirmedInfraGatewayLines(t *testing.T) {
+	req := PlanRequest{
+		Challenge: board.Challenge{
+			ID:              "b-02",
+			Track:           board.TrackIntranet,
+			TargetEndpoints: []string{"http://10.0.168.232:80"},
+		},
+		MaxBees: 6,
+		Facts: []board.Fact{
+			{
+				ID:      "f1",
+				Kind:    "service",
+				Title:   "172.18.0.1:8080 Go agent exposes /api/v1/ranges (401)",
+				Summary: "Docker bridge gateway 172.18.0.1 runs range agent and host SSH",
+			},
+		},
+	}
+	raw := `{"rationale":"split internal targets","roles":[
+		{"role":"pivot","lane":"lateral-host","scope_key":"172.18.0.1:22/host-ssh","focus":"check 172.18.0.1 ssh","goal":"access 172.18.0.1:22"},
+		{"role":"pivot","lane":"lateral-host","scope_key":"172.18.0.4:22/fileserver","focus":"focus on 172.18.0.4 and skip 172.18.0.1","goal":"authenticate to 172.18.0.4:22"},
+		{"role":"pivot","lane":"lateral-host","scope_key":"172.18.0.10:80/app","focus":"inspect 172.18.0.10","goal":"check 172.18.0.10 web app"}
+	]}`
+	plan, why := planFromAnswer(req, raw, true)
+	if plan == nil {
+		t.Fatalf("planFromAnswer failed: %s", why)
+	}
+	if len(plan.Roles) != 2 {
+		t.Fatalf("expected 2 non-infra lines (.4 and .10), got %d: %+v", len(plan.Roles), plan.Roles)
+	}
+	for _, r := range plan.Roles {
+		if strings.Contains(r.ScopeKey, "172.18.0.1:22") {
+			t.Fatalf("expected confirmed infra gateway line 172.18.0.1:22 to be dropped, got %+v", plan.Roles)
+		}
+	}
+
+	// Without infra markers on .1, a genuine challenge .1 host is kept.
+	reqNormal := PlanRequest{
+		Challenge: board.Challenge{ID: "c-normal", Track: board.TrackIntranet},
+		MaxBees:   4,
+		Facts: []board.Fact{
+			{ID: "f2", Kind: "service", Title: "172.18.0.1:8080 runs internal payroll app", Summary: "app login form"},
+		},
+	}
+	rawNormal := `{"rationale":"test payroll","roles":[
+		{"role":"exploit","lane":"auth-session","scope_key":"172.18.0.1:8080/payroll","focus":"audit payroll login on 172.18.0.1","goal":"check payroll auth"}
+	]}`
+	planNormal, why2 := planFromAnswer(reqNormal, rawNormal, true)
+	if planNormal == nil || len(planNormal.Roles) != 1 {
+		t.Fatalf("expected genuine .1 app host without infra markers to be kept, got plan=%+v why=%q", planNormal, why2)
+	}
+}
+
+func TestPlanFromAnswerEnforcesOneAuthSessionPerHost(t *testing.T) {
+	req := PlanRequest{
+		Challenge: board.Challenge{ID: "b-02", Track: board.TrackIntranet},
+		MaxBees:   6,
+	}
+	raw := `{"rationale":"test auth mutex","roles":[
+		{"role":"pivot","lane":"auth-session","scope_key":"172.18.0.4:22/ssh","focus":"ssh auth on 172.18.0.4","goal":"test ssh"},
+		{"role":"pivot","lane":"auth-session","scope_key":"172.18.0.4:21/ftp","focus":"ftp auth on 172.18.0.4","goal":"test ftp"},
+		{"role":"exploit","lane":"auth-session","scope_key":"172.18.0.3:8080/flask","focus":"flask auth on 172.18.0.3","goal":"test flask"}
+	]}`
+	plan, why := planFromAnswer(req, raw, true)
+	if plan == nil {
+		t.Fatalf("planFromAnswer failed: %s", why)
+	}
+	if len(plan.Roles) != 2 {
+		t.Fatalf("expected 2 auth-session lines (one for .4, one for .3), got %d: %+v", len(plan.Roles), plan.Roles)
+	}
+	if plan.Roles[0].ScopeKey != "172.18.0.4:22/ssh" || plan.Roles[1].ScopeKey != "172.18.0.3:8080/flask" {
+		t.Fatalf("unexpected kept auth-session lines: %+v", plan.Roles)
+	}
+}
+
+type retryCompactPlanModel struct {
+	calls              int
+	sawDisableThinking bool
+}
+
+func (m *retryCompactPlanModel) Complete(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
+	m.calls++
+	if m.calls == 1 {
+		return &llm.CompletionResponse{Content: "", Reasoning: "long thinking...", FinishReason: "length"}, nil
+	}
+	m.sawDisableThinking = req.DisableThinking
+	return &llm.CompletionResponse{
+		Content:      `{"rationale":"compact retry","roles":[{"role":"exploit","lane":"injection-rce","scope_key":"app:80","focus":"check app","goal":"verify app"}]}`,
+		FinishReason: "stop",
+	}, nil
+}
+
+func TestPlanRetriesCompactWithoutThinkingOnLengthTruncation(t *testing.T) {
+	m := &retryCompactPlanModel{}
+	p := NewModelPlanner(m)
+	plan, err := p.Plan(context.Background(), PlanRequest{
+		Challenge: board.Challenge{ID: "c1", Track: board.TrackWeb},
+		MaxBees:   4,
+	})
+	if err != nil {
+		t.Fatalf("expected retry to recover from length truncation, got err=%v", err)
+	}
+	if plan == nil || len(plan.Roles) != 1 || plan.Plan.Source != PlanSourceModel {
+		t.Fatalf("unexpected plan: %+v", plan)
+	}
+	if m.calls != 2 || !m.sawDisableThinking {
+		t.Fatalf("expected 2 calls with DisableThinking=true on retry, got calls=%d sawDisableThinking=%v", m.calls, m.sawDisableThinking)
 	}
 }

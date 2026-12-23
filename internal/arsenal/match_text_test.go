@@ -19,6 +19,9 @@ func TestMatchTextFindsPostCutoffCVEs(t *testing.T) {
 		{"ComfyUI 0.9.2 with ComfyUI-Manager V3.37 exposed on 8188", "COMFYUI-CVE-2025-67303"},
 		{"Standalone Dify 1.9.2 web portal on port 3000", "DIFY-VER-002"},
 		{"Langflow version 1.2.0 unauthenticated API", "LANGFLOW-CVE-2025-3248"},
+		{"Downloaded validator: ELF 64-bit LSB pie executable, stripped", "BINARY-O2-DCE-001"},
+		{"Response header Set-Cookie: session=eyJ1c2VyIjoiZ3Vlc3QifQ.sig", "FLASK-SESSION-001"},
+		{"Foothold /etc/hosts lists 172.18.0.3 file-server and 172.18.0.4 core", "INTRANET-PIVOT-001"},
 	}
 	for _, tc := range cases {
 		hits := cat.MatchText(tc.text, 4)

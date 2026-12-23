@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -29,15 +32,17 @@ type Router struct {
 	cooldown map[string]time.Time
 	streaks  map[string]int
 	sems     map[string]chan struct{}
+	apiKeys  map[string]string // optional in-memory/UI key overrides by profile ID
 }
 
 func NewRouter(profiles []config.ModelProfile, recorder TokenRecorder) *Router {
 	return &Router{
-		profiles: profiles,
+		profiles: append([]config.ModelProfile(nil), profiles...),
 		recorder: recorder,
 		cooldown: make(map[string]time.Time),
 		streaks:  make(map[string]int),
 		sems:     make(map[string]chan struct{}),
+		apiKeys:  make(map[string]string),
 	}
 }
 
@@ -68,14 +73,159 @@ func (r *Router) noteFailure(p config.ModelProfile, req CompletionRequest, err e
 }
 
 func (r *Router) Profiles() []config.ModelProfile {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return append([]config.ModelProfile(nil), r.profiles...)
 }
 
+// SetProfiles atomically replaces the active model profiles and rebuilds
+// semaphores for profiles whose MaxConcurrency changed (in-flight callers hold
+// a release closure to the exact channel they acquired).
+func (r *Router) SetProfiles(profiles []config.ModelProfile) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	next := append([]config.ModelProfile(nil), profiles...)
+	keep := make(map[string]int, len(next))
+	for _, p := range next {
+		n := effectiveConcurrency(p.MaxConcurrency)
+		keep[p.ID] = n
+		if cur, ok := r.sems[p.ID]; ok && cap(cur) != n {
+			r.sems[p.ID] = make(chan struct{}, n)
+		}
+	}
+	for id := range r.sems {
+		if _, ok := keep[id]; !ok {
+			delete(r.sems, id)
+		}
+	}
+	r.profiles = next
+}
+
+// SetAPIKey stores an optional runtime API key override for a profile ID.
+func (r *Router) SetAPIKey(profileID, key string) {
+	if profileID == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.apiKeys == nil {
+		r.apiKeys = make(map[string]string)
+	}
+	if key == "" {
+		delete(r.apiKeys, profileID)
+	} else {
+		r.apiKeys[profileID] = key
+	}
+	r.mu.Unlock()
+}
+
+// APIKeysSnapshot returns a copy of stored runtime API key overrides.
+func (r *Router) APIKeysSnapshot() map[string]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string]string, len(r.apiKeys))
+	for k, v := range r.apiKeys {
+		out[k] = v
+	}
+	return out
+}
+
+// HasAPIKey reports whether a profile currently has either an override key or
+// a non-empty environment variable set.
+func (r *Router) HasAPIKey(p config.ModelProfile) bool {
+	r.mu.Lock()
+	_, hasOverride := r.apiKeys[p.ID]
+	r.mu.Unlock()
+	if hasOverride {
+		return true
+	}
+	return p.APIKeyEnv != "" && os.Getenv(p.APIKeyEnv) != ""
+}
+
+// CooldownUntil returns the Unix timestamp until which profile id is cooling
+// down, or 0 if it is currently ready.
+func (r *Router) CooldownUntil(id string) int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if until, ok := r.cooldown[id]; ok && time.Now().Before(until) {
+		return until.Unix()
+	}
+	return 0
+}
+
+// TestProfile performs a minimal non-ledger connectivity probe against p.
+func (r *Router) TestProfile(ctx context.Context, p config.ModelProfile, keyOverride string) (time.Duration, error) {
+	if keyOverride == "" {
+		r.mu.Lock()
+		keyOverride = r.apiKeys[p.ID]
+		r.mu.Unlock()
+	}
+	hc := &http.Client{Timeout: 25 * time.Second}
+	start := time.Now()
+	_, err := callOpenAICompatWithKey(ctx, hc, p, CompletionRequest{
+		Tier:       p.Tier,
+		MaxTokens:  16,
+		SkipLedger: true,
+		Messages:   []Message{{Role: "user", Content: "Reply with OK."}},
+	}, keyOverride)
+	return time.Since(start), err
+}
+
 func (r *Router) ProfilesByTier(tier string) []config.ModelProfile {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var out []config.ModelProfile
 	for _, p := range r.profiles {
 		if p.Tier == tier {
 			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// CanonicalModelKey normalizes a configured model identifier so duplicate
+// profiles serving the same underlying model across tiers or backup gateways
+// (e.g. "jd/deepseek-v4.1-flash-1214" vs "deepseek-v4.1-flash-1214") collapse
+// to a single canonical key.
+func CanonicalModelKey(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(s, '/'); idx >= 0 && idx+1 < len(s) {
+		s = s[idx+1:]
+	}
+	return s
+}
+
+// DistinctPlanningProfiles returns healthy (non-cooling-down) profile IDs
+// across planning-capable tiers ("code" first, then "reason"), deduplicated by
+// canonical underlying model identity.
+func (r *Router) DistinctPlanningProfiles() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	seen := make(map[string]bool, len(r.profiles))
+	var out []string
+	for _, tier := range []string{"code", "reason"} {
+		for _, p := range r.profiles {
+			if p.Tier != tier || p.ID == "" {
+				continue
+			}
+			if until, ok := r.cooldown[p.ID]; ok && now.Before(until) {
+				continue
+			}
+			key := CanonicalModelKey(p.Model)
+			if key == "" {
+				key = strings.ToLower(strings.TrimSpace(p.ID))
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, p.ID)
 		}
 	}
 	return out
@@ -120,20 +270,41 @@ func (r *Router) Available() bool {
 }
 
 func (r *Router) candidates(req CompletionRequest) []config.ModelProfile {
+	r.mu.Lock()
+	profiles := append([]config.ModelProfile(nil), r.profiles...)
+	load := make(map[string]int, len(profiles))
+	for _, p := range profiles {
+		if sem := r.sems[p.ID]; sem != nil {
+			load[p.ID] = len(sem)
+		}
+	}
+	r.mu.Unlock()
 	if req.PinnedProfileID != "" {
-		for _, p := range r.profiles {
+		for _, p := range profiles {
 			if p.ID == req.PinnedProfileID {
 				return []config.ModelProfile{p}
 			}
 		}
 		return nil
 	}
-	var out []config.ModelProfile
-	for _, p := range r.profiles {
-		if p.Tier == req.Tier {
-			out = append(out, p)
+	// Balance across multiple profiles in the same tier by lowest active load,
+	// preserving configured priority order on equal load (e.g. primary before
+	// backup when idle).
+	pickTier := func(tier string) []config.ModelProfile {
+		var list []config.ModelProfile
+		for _, p := range profiles {
+			if p.Tier == tier {
+				list = append(list, p)
+			}
 		}
+		if len(list) > 1 {
+			sort.SliceStable(list, func(i, j int) bool {
+				return load[list[i].ID] < load[list[j].ID]
+			})
+		}
+		return list
 	}
+	out := pickTier(req.Tier)
 	var lower []string
 	switch req.Tier {
 	case "reason":
@@ -142,11 +313,7 @@ func (r *Router) candidates(req CompletionRequest) []config.ModelProfile {
 		lower = []string{"fast"}
 	}
 	for _, tier := range lower {
-		for _, p := range r.profiles {
-			if p.Tier == tier {
-				out = append(out, p)
-			}
-		}
+		out = append(out, pickTier(tier)...)
 	}
 	return out
 }
@@ -201,29 +368,45 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (*Completi
 			continue
 		}
 		for attempt := 0; attempt < 3; attempt++ {
-			if err := r.acquire(ctx, p); err != nil {
+			rel, err := r.acquire(ctx, p)
+			if err != nil {
 				return nil, err
 			}
-			resp, err := callOpenAICompat(ctx, defaultHTTPClient, p, req)
-			r.release(p)
+			r.mu.Lock()
+			keyOverride := r.apiKeys[p.ID]
+			r.mu.Unlock()
+			resp, err := callOpenAICompatWithKey(ctx, defaultHTTPClient, p, req, keyOverride)
+			rel()
 			if err == nil {
-				r.recordSuccess(p.ID)
+				if !req.SkipCircuit {
+					r.recordSuccess(p.ID)
+				}
 				fillEstimatedUsage(resp, req)
-				if r.recorder != nil {
+				if r.recorder != nil && !req.SkipLedger {
 					cost := (float64(resp.PromptTokens)*p.InputCostPer1M + float64(resp.CompletionTokens)*p.OutputCostPer1M) / 1e6
 					r.recorder.RecordTokens(ctx, req.ChallengeID, req.BeeID, p.ID, p.Tier, resp.PromptTokens, resp.CompletionTokens, cost)
 				}
 				return resp, nil
 			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			lastErr = err
 			r.noteFailure(p, req, err, attempt)
 			ae, ok := isAPIError(err)
 			if ok && ae.QuotaExhausted {
-				r.tripCircuit(p.ID, 30*time.Minute)
+				if !req.SkipCircuit {
+					r.tripCircuit(p.ID, 30*time.Minute)
+				}
 				break
 			}
 			if ok && ae.Committed {
 				break
+			}
+			if ok && ae.StatusCode == http.StatusBadRequest {
+				// 400 is a malformed request; do not cascade across lower tiers
+				// or trip their cooldown streaks.
+				return nil, fmt.Errorf("%w: %w", ErrExhausted, lastErr)
 			}
 			if ok && ae.Retryable && attempt < 2 {
 				select {
@@ -233,7 +416,9 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (*Completi
 				}
 				continue
 			}
-			r.recordFailure(p.ID)
+			if !req.SkipCircuit {
+				r.recordFailure(p.ID)
+			}
 			break
 		}
 	}
@@ -268,11 +453,17 @@ func fillEstimatedUsage(resp *CompletionResponse, req CompletionRequest) {
 	}
 }
 
-func (r *Router) acquire(ctx context.Context, p config.ModelProfile) error {
-	n := p.MaxConcurrency
+func effectiveConcurrency(n int) int {
 	if n <= 0 {
-		n = 2
+		// Default 16 so the 15-operator dynamic pool is never artificially
+		// bottlenecked at 2 when max_concurrency is omitted/0.
+		return 16
 	}
+	return n
+}
+
+func (r *Router) acquire(ctx context.Context, p config.ModelProfile) (func(), error) {
+	n := effectiveConcurrency(p.MaxConcurrency)
 	r.mu.Lock()
 	sem, ok := r.sems[p.ID]
 	if !ok {
@@ -282,22 +473,17 @@ func (r *Router) acquire(ctx context.Context, p config.ModelProfile) error {
 	r.mu.Unlock()
 	select {
 	case sem <- struct{}{}:
-		return nil
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				select {
+				case <-sem:
+				default:
+				}
+			})
+		}, nil
 	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (r *Router) release(p config.ModelProfile) {
-	r.mu.Lock()
-	sem := r.sems[p.ID]
-	r.mu.Unlock()
-	if sem == nil {
-		return
-	}
-	select {
-	case <-sem:
-	default:
+		return nil, ctx.Err()
 	}
 }
 

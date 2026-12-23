@@ -81,17 +81,17 @@ const texts = [];
 (function walk(n) { if (!n || typeof n !== "object") return; if (n.text) texts.push(n.text); for (const c of n.children) walk(c); })(root);
 const page = texts.join("\n");
 // A request for a bee is told apart from a request for help, and says which role.
-for (const w of ["求蜂 · pivot", "BEE REQUEST (pivot): a credential for the internal host was found", "A pivot bee is sent with this plan."]) {
+for (const w of ["增援 · pivot", "BEE REQUEST (pivot): a credential for the internal host was found", "A pivot bee is sent with this plan."]) {
   if (page.indexOf(w) < 0) { console.log("not on the page: " + w + "\nthe page:\n" + page); process.exit(1); }
 }
 // Only the one request for a bee is marked as one. The ordinary request for
 // help keeps the label the page always gave it: the word of its kind, which
 // this stand-in of the page's word tables hands back as the kind's own name.
-const asked = page.split("求蜂 · ").length - 1;
+const asked = page.split("增援 · ").length - 1;
 const helpAt = page.indexOf("how do I get past the WAF?");
 const helpHead = page.slice(Math.max(0, helpAt - 40), helpAt);
 if (asked !== 1 || helpAt < 0 || helpHead.indexOf("\nhelp\n") < 0) {
-  console.log("one request for a bee and one for help, each marked as what it is (求蜂 " + asked + " times):\n" + page); process.exit(1);
+  console.log("one request for a bee and one for help, each marked as what it is (增援 " + asked + " times):\n" + page); process.exit(1);
 }
 console.log("a request for a bee is drawn as text, apart from a request for help");
 `

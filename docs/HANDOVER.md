@@ -2,6 +2,7 @@
 
 更新日期：2026-12-16
 仓库：`/Users/lensen/Desktop/project/HiveStrike`，分支 `feat/multi-range`，最近一次提交 `a0a2828`
+运行模式（`ctf` / `ui` / `view`）与在线翻译开关说明见 [RUN_MODES.md](./RUN_MODES.md)。
 
 ---
 

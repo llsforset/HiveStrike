@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -111,20 +112,33 @@ type SessionConfig struct {
 	// for a technique the operator forbade, and the model is not asked for
 	// a last word. A nil Guard lets every call through.
 	Guard func(call llm.ToolCall) (refusal string, stop bool)
+	// MaxTurns bounds total turns in one session (0 = unlimited). Reaching it
+	// exits cleanly into the ConcludeBudget wrap-up so a runaway worker cannot
+	// spin 300+ turns burning tokens.
+	MaxTurns int
+	// CheckpointEvery injects a concise hypothesis-review prompt every N turns
+	// (0 = off) to raise reasoning density per tool call.
+	CheckpointEvery int
+	// WarmContinue, when non-nil, is asked once before accepting a premature
+	// final JSON exit; returning a non-empty prompt keeps the warm session
+	// running on the next hypothesis instead of cold-restarting a new worker.
+	WarmContinue func(elapsed time.Duration, turns int) string
 }
 
 type Session struct {
-	cfg         SessionConfig
-	toolMap     map[string]Tool
-	mu          sync.Mutex
-	steerQ      []string
-	traces      []TraceEvent
-	messages    []llm.Message
-	nudges      int
-	lostAnswers int
-	truncations int
-	softStop    chan struct{}
-	softOnce    sync.Once
+	cfg           SessionConfig
+	toolMap       map[string]Tool
+	mu            sync.Mutex
+	steerQ        []string
+	traces        []TraceEvent
+	messages      []llm.Message
+	nudges        int
+	warmContinues int
+	lostAnswers   int
+	truncations   int
+	initSized     bool
+	softStop      chan struct{}
+	softOnce      sync.Once
 }
 
 const maxNudges = 2
@@ -290,7 +304,7 @@ func (s *Session) toolDefs(excludeBash bool) []llm.ToolDef {
 // on every turn. With this room a run spends more on input than with a
 // smaller one, and a run that should spend less gives bee_history_room a
 // smaller number.
-const HistoryRoom = 100_000
+const HistoryRoom = 48_000
 
 // compactIfNeeded folds older turns into one summary once the history is
 // larger than the bee's room, or than 70% of the model's context window
@@ -310,14 +324,11 @@ func (s *Session) compactIfNeeded() {
 	if limit := window * 7 / 10; room > limit {
 		room = limit
 	}
-	if llm.EstimateTokens(s.messages, nil) < room {
-		return
-	}
-	keep := 1
-	if len(s.messages) > 1 && s.messages[1].Role == "user" {
-		keep = 2 // system prompt and the mission
-		// Guard against an oversized initial board snapshot permanently starving
-		// working history (leaving no room for recent turns).
+	// Size an oversized initial board snapshot at most once — before the very
+	// first model call — so [messages[0], messages[1]] stays byte-identical
+	// across the entire session for Prefix KV-Cache reuse.
+	if !s.initSized && len(s.messages) > 1 && s.messages[1].Role == "user" {
+		s.initSized = true
 		maxInitTokens := room * 35 / 100
 		if maxInitTokens < 1000 {
 			maxInitTokens = 1000
@@ -334,13 +345,21 @@ func (s *Session) compactIfNeeded() {
 			}
 		}
 	}
+	if llm.EstimateTokens(s.messages, s.toolDefs(false)) < room {
+		return
+	}
+	keep := 1
+	if len(s.messages) > 1 && s.messages[1].Role == "user" {
+		keep = 2 // system prompt and the mission
+	}
 	if len(s.messages) <= keep+compactTail {
 		return
 	}
 	tailStart := s.roundStart(keep)
-	// The kept turns themselves may fill most of a small room. Give them back
-	// until they fit in two fifths of it.
-	for tailStart < len(s.messages)-2 && llm.EstimateTokens(s.messages[tailStart:], nil) > room*4/10 {
+	// Hysteresis low-watermark: keep compactRounds whole turns while bounding
+	// the verbatim tail to <=38% of room so compaction reclaims ~50%+ headroom
+	// for multi-turn append-only KV-Cache reuse.
+	for tailStart < len(s.messages)-2 && llm.EstimateTokens(s.messages[tailStart:], nil) > room*38/100 {
 		tailStart++
 	}
 	// The tail must not open on a tool result whose request was folded away.
@@ -371,11 +390,11 @@ func (s *Session) compactIfNeeded() {
 	// the rest away, a quarter of them being the words that say where the
 	// whole of each is read back.
 	summaryCap := window / 8
-	if room/4 < summaryCap {
-		summaryCap = room / 4
+	if room/5 < summaryCap {
+		summaryCap = room / 5
 	}
-	if summaryCap > 12000 {
-		summaryCap = 12000
+	if summaryCap > 6000 {
+		summaryCap = 6000
 	}
 	if summaryCap < 500 {
 		summaryCap = 500
@@ -428,7 +447,16 @@ func clipRunes(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
+func (s *Session) closeTools() {
+	for _, t := range s.cfg.Tools {
+		if c, ok := t.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
+}
+
 func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, error) {
+	defer s.closeTools()
 	s.loadTranscript()
 	if len(s.messages) == 0 {
 		s.appendMsg(llm.Message{Role: "system", Content: s.cfg.SystemPrompt})
@@ -450,26 +478,28 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 	}
 
 	res := RunResult{}
-	// One turn a step, for as long as the bee's time lasts: no bee is stopped
-	// by its number of turns.
+	loopStart := time.Now()
 	for turn := 1; ; turn++ {
 		if ctx.Err() != nil {
 			res.TerminatedBy = "cancelled"
 			return res, ctx.Err()
 		}
-		if runCtx.Err() != nil {
+		if runCtx.Err() != nil || (s.cfg.MaxTurns > 0 && turn > s.cfg.MaxTurns) {
 			res.TimedOut = true
 			break
 		}
 		if steer, ok := s.drainSteer(); ok {
-			s.appendMsg(llm.Message{Role: "user", Content: "[OBSERVER_STEER]\n" + steer})
+			s.appendUserMsg("[OBSERVER_STEER]\n" + steer)
+		}
+		if s.cfg.CheckpointEvery > 0 && turn > 1 && (turn-1)%s.cfg.CheckpointEvery == 0 {
+			s.appendUserMsg("[HYPOTHESIS CHECKPOINT] Pause before your next bash call: review your latest artifact (read_artifact) or board_read, state (1) what is proven vs disproven, (2) your highest-value remaining hypothesis, and (3) one decisive scripted experiment instead of micro-probing.")
 		}
 		// What the room said since the last call. It arrives before the request
 		// and in place of nothing, so a bee that asked for help reads the answer
 		// without being interrupted in what it was doing.
 		if s.cfg.Inbox != nil {
 			if inbox := s.cfg.Inbox(); inbox != "" {
-				s.appendMsg(llm.Message{Role: "user", Content: inbox})
+				s.appendUserMsg(inbox)
 			}
 		}
 		s.compactIfNeeded()
@@ -487,10 +517,16 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 			return res, err
 		}
 		res.Turns = turn
-		if resp.FinishReason == "length" && s.truncations < maxNudges {
+		if resp.FinishReason == "length" {
 			s.truncations++
 			res.Truncations = s.truncations
 			s.appendTruncated(resp)
+			if s.truncations > maxNudges {
+				// Never append/execute a truncated assistant tool call after
+				// repeated cutoffs; conclude cleanly instead of poisoning history.
+				res.TimedOut = true
+				break
+			}
 			continue
 		}
 		s.truncations = 0
@@ -505,6 +541,13 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 				res.Nudges = s.nudges
 				s.appendMsg(llm.Message{Role: "user", Content: "[CONTINUE] That reply was not the final JSON. Keep working with tools, or output ONLY the final JSON object."})
 				continue
+			}
+			if s.cfg.WarmContinue != nil && s.warmContinues == 0 {
+				if prompt := s.cfg.WarmContinue(time.Since(loopStart), turn); prompt != "" {
+					s.warmContinues++
+					s.appendUserMsg(prompt)
+					continue
+				}
 			}
 			res.FinalText = resp.Content
 			res.TerminatedBy = "completed"
@@ -619,6 +662,17 @@ func (s *Session) complete(ctx context.Context, withTools bool) (*llm.Completion
 func (s *Session) appendTruncated(resp *llm.CompletionResponse) {
 	_ = resp
 	s.appendMsg(llm.Message{Role: "user", Content: truncateNotice})
+}
+
+// appendUserMsg appends a user message, merging into the previous message if it
+// is already an injected user message (index > 1, never mutating the initial
+// mission prompt at index 1).
+func (s *Session) appendUserMsg(content string) {
+	if n := len(s.messages); n > 2 && s.messages[n-1].Role == "user" {
+		s.messages[n-1].Content += "\n\n" + content
+		return
+	}
+	s.appendMsg(llm.Message{Role: "user", Content: content})
 }
 
 // refuseForbidden asks the guard of every call of one turn before any of

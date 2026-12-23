@@ -82,7 +82,14 @@ func (q *Queen) correctDifficulty(ctx context.Context, c board.Challenge) board.
 // noteRound says that the challenge was sent a round of the swarm with the
 // plan: when no bee of it runs any more, the round is over.
 func (q *Queen) noteRound(challengeID string) {
+	startFlags := 0
+	if q.board != nil {
+		startFlags = q.board.ProgressSnapshot(context.Background(), challengeID).Flags
+	}
 	q.mu.Lock()
+	if !q.roundOpen[challengeID] {
+		q.roundStartFlags[challengeID] = startFlags
+	}
 	q.roundOpen[challengeID] = true
 	q.mu.Unlock()
 }

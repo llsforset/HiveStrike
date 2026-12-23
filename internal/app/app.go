@@ -5,6 +5,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -60,6 +61,9 @@ type Options struct {
 	ReportPath string
 	// UntilSolved stops the run as soon as every synced challenge is solved.
 	UntilSolved bool
+	// CheckOnly validates configuration and wiring without mutating persisted
+	// run history (no CloseStaleRuns or StartRun).
+	CheckOnly bool
 	// Console serves the management page beside the swarm. Without it the
 	// engine opens no listener at all, which is what a competition run needs.
 	Console bool
@@ -74,6 +78,14 @@ type Options struct {
 	// was: a request from another machine could not be told from the
 	// operator's own tools then.
 	ConsolePassword []byte
+	// ConsoleTranslate enables online chat translation over the router's fast
+	// tier when Console is true and TranslateStandalone is not configured.
+	// Defaults to false so competition runs never spend platform tokens on UI
+	// translation unless explicitly requested.
+	ConsoleTranslate bool
+	// TranslateStandalone, when configured, routes console chat translation to
+	// a dedicated OpenAI-compatible endpoint instead of the primary LLM router.
+	TranslateStandalone StandaloneTranslateConfig
 	// Range is a range built by the caller, in place of the one the
 	// configuration names. It is for a test that brings its own.
 	Range arena.Range
@@ -103,6 +115,7 @@ type App struct {
 	opts  Options
 	logf  func(format string, args ...any)
 	mode  string
+	runID string
 	start time.Time
 
 	board  *board.Board
@@ -414,6 +427,14 @@ func Wire(opts Options) (*App, error) {
 		// TSecBench range, the one range today whose targets are started by
 		// the engine; it holds for any range with a lifecycle. A range that
 		// starts nothing holds no target to reset.
+		if n, err := b.AbortOrphanBeeRuns(context.Background()); err == nil && n > 0 {
+			logf("[hivestrike] closed %d orphaned running operator row(s) from prior exit", n)
+		}
+		if counts, err := b.LoadResetCounts(context.Background()); err == nil && len(counts) > 0 {
+			a.coord.LoadResets(counts)
+		}
+		a.coord.OnStart = func(id string) { _ = b.IncrementContainerStarts(context.Background(), id) }
+		a.coord.OnReset = func(id string) { _ = b.IncrementResetCount(context.Background(), id) }
 		a.coord.MaxResets = cfg.TSecBench.ResetsPerChallenge
 		if a.coord.MaxResets > 0 && rng.Capabilities().HasLifecycle {
 			logf("[hivestrike] a challenge's target is reset at most %d times after its bees leave it unusable", a.coord.MaxResets)
@@ -469,10 +490,56 @@ func Wire(opts Options) (*App, error) {
 		}
 	} else {
 		profiles = cfg.Models
+		if overlay, ok, oerr := config.LoadModelsOverlay(cfg.DataDir); oerr != nil {
+			logf("[models] WARNING: could not read models.yaml overlay: %v", oerr)
+		} else if ok && len(overlay) > 0 {
+			llmGatewayEnv := strings.TrimSpace(os.Getenv("LLM_GATEWAY_URL"))
+			if cfg.LLMGatewayURL != "" {
+				for i := range overlay {
+					if llmGatewayEnv != "" || strings.TrimSpace(overlay[i].BaseURL) == "" {
+						overlay[i].BaseURL = cfg.LLMGatewayURL
+					}
+				}
+			}
+			profiles = overlay
+			cfg.Models = overlay
+			scope.DenyHosts(a.credentialHosts())
+			logf("[models] loaded %d profile(s) from models.yaml overlay", len(overlay))
+		}
 	}
 	a.router = llm.NewRouter(profiles, tokenRecorder{b: b})
-	a.filter = rtk.NewFilter(b, filepath.Join(cfg.DataDir, "artifacts"), 16000)
+	if !opts.Scripted {
+		if secrets, serr := config.LoadModelSecrets(cfg.DataDir); serr == nil && len(secrets) > 0 {
+			for id, k := range secrets {
+				a.router.SetAPIKey(id, k)
+			}
+			a.sealCredentials(filepath.Join(cfg.DataDir, "models.secrets"))
+		}
+	}
+	// Close any orphaned runs from a prior crash and start tracking this run.
+	if !opts.CheckOnly {
+		_, _ = b.CloseStaleRuns(context.Background())
+		if !opts.Local || opts.Console || opts.ReportPath != "" {
+			allowJSON, _ := json.Marshal(cfg.EffectiveAllowlist())
+			modelIDs := make([]string, 0, len(profiles))
+			for _, p := range profiles {
+				modelIDs = append(modelIDs, p.ID)
+			}
+			modelsJSON, _ := json.Marshal(modelIDs)
+			if rec, rerr := b.StartRun(context.Background(), board.RunRecord{
+				Mode:          a.mode,
+				StartedAt:     a.start.Unix(),
+				Status:        "running",
+				AllowlistJSON: string(allowJSON),
+				ModelsJSON:    string(modelsJSON),
+			}); rerr == nil {
+				a.runID = rec.ID
+			}
+		}
+	}
+	a.filter = rtk.NewFilter(b, filepath.Join(cfg.DataDir, "artifacts"), 6000)
 	a.observer = observer.New(a.router, b)
+	a.observer.SetLookEvery(4 * time.Minute)
 	val := validator.New(b, a.ledger)
 	if cfg.FlagRegex != "" {
 		if re, err := regexp.Compile(cfg.FlagRegex); err == nil {
@@ -506,7 +573,7 @@ func Wire(opts Options) (*App, error) {
 	a.spawner = bees.NewSwarmRunner(
 		b, a.router, a.filter, a.observer, val, extraTools, a.mcpMgr, scope,
 		filepath.Join(cfg.DataDir, "workspaces"),
-		"http://"+proxy.Addr(), "socks5://"+socks.Addr(), cfg.MaxBeesPerChallenge,
+		"http://"+proxy.Addr(), "socks5://"+socks.Addr(), cfg.EffectiveMaxOperatorsPerChallenge(),
 	)
 	a.spawner.SetFeatures(cfg.Features)
 	a.spawner.SetMaxNotes(cfg.MaxNotes)
@@ -571,16 +638,32 @@ func Wire(opts Options) (*App, error) {
 		if _, err := consoleListenAddress(opts); err != nil {
 			return fail(fmt.Errorf("management page: %w", err))
 		}
+		tr, trDesc, err := buildTranslator(opts.ConsoleTranslate, opts.TranslateStandalone, a.router)
+		if err != nil {
+			return fail(fmt.Errorf("translation: %w", err))
+		}
 		a.console = console.New(a.board, consoleState{app: a})
 		a.console.SetRange(consoleState{app: a})
 		a.console.SetOperator(&operator{app: a})
+		a.console.SetHistoryDir(filepath.Join(cfg.DataDir, "history"))
+		a.console.SetModelStore(&appModelStore{app: a})
+		if tr != nil {
+			a.console.SetTranslator(tr)
+		}
+		a.console.SetDedupHits(a.spawner.DedupHits)
 		a.console.SetPassword(opts.ConsolePassword)
+		// Block bees from reaching the engine's own management console port via
+		// loopback (prevents self-scraping /api/graph and cross-challenge leaks).
+		if _, port, err := net.SplitHostPort(a.ConsoleAddr()); err == nil && port != "" {
+			scope.DenyLocalPorts(port)
+		}
 		c := a.console
 		a.logf = func(format string, args ...any) {
 			logf(format, args...)
 			c.Logf(format, args...)
 		}
 		a.spawner.SetLogf(a.logf)
+		a.logf("[hivestrike] console translation: %s", trDesc)
 	}
 	// A call the gateway did not serve is in no other record. The log says
 	// which profile, for which bee, and what the gateway answered: it is how
@@ -594,15 +677,23 @@ func Wire(opts Options) (*App, error) {
 	a.sealCredentials(dbPath, dbPath+"-wal", dbPath+"-shm")
 
 	a.queen = queen.New(b, a.arena, a.spawner, queen.QueenConfig{
-		MaxConcurrentChallenges: cfg.MaxConcurrentChallenges,
-		MaxScoutConcurrency:     cfg.MaxScoutConcurrency,
-		ReasonBudgetRatio:       cfg.ReasonTokenBudgetRatio,
-		DisableFastPath:         !cfg.Features.FastPath,
-		// A plan names no more bees than the swarm would run on one challenge.
-		MaxBeesPerChallenge: cfg.MaxBeesPerChallenge,
-		// How much active time a challenge is given before it is parked.
-		ChallengeBudget: cfg.ChallengeBudget,
+		MaxConcurrentChallenges:  cfg.MaxConcurrentChallenges,
+		MaxScoutConcurrency:      cfg.MaxScoutConcurrency,
+		ReasonBudgetRatio:        cfg.ReasonTokenBudgetRatio,
+		DisableFastPath:          !cfg.Features.FastPath,
+		MaxBeesPerChallenge:      cfg.EffectiveMaxOperatorsPerChallenge(),
+		MaxTotalOperators:        cfg.MaxTotalOperators,
+		MinOperatorsPerChallenge: cfg.MinOperatorsPerChallenge,
+		MaxOperatorsPerChallenge: cfg.MaxOperatorsPerChallenge,
+		ChallengeBudget:          cfg.ChallengeBudget,
 	})
+	if allow := cfg.EffectiveAllowlist(); len(allow) > 0 {
+		a.queen.SetAllowlist(allow)
+		a.logf("[commander] challenge allowlist active (%d): %s", len(allow), strings.Join(allow, ", "))
+	}
+	if cfg.PeerGrace > 0 {
+		a.queen.SetPeerGrace(cfg.PeerGrace)
+	}
 	// The queen asks a model how to divide the work of a swarm stage. When no
 	// profile answers, or the answer is not usable, it divides by rule.
 	planner := queen.NewModelPlanner(a.router)
@@ -624,8 +715,25 @@ func Wire(opts Options) (*App, error) {
 	a.queen.SetVotes(cfg.Features.Votes)
 	// The queen reads what the room left open before it plans.
 	a.queen.SetDisputes(cfg.Features.Disputes)
-	// The first plan of a challenge is made after a short meeting.
-	a.queen.SetCouncil(cfg.Features.Council)
+	// Deliberation council policy: adaptive stall-triggered heterogeneous mode
+	// ("auto") by default in live runs, classic "first" in scripted rehearsals.
+	councilMode := queen.CouncilAuto
+	rawMode := strings.ToLower(strings.TrimSpace(cfg.Features.CouncilMode))
+	switch {
+	case !cfg.Features.Council || rawMode == "off":
+		councilMode = queen.CouncilOff
+	case rawMode == "first" || (opts.Scripted && rawMode == ""):
+		councilMode = queen.CouncilFirst
+	}
+	a.queen.SetCouncilPolicy(councilMode, a.router.DistinctPlanningProfiles)
+	if councilMode == queen.CouncilAuto {
+		distinct := a.router.DistinctPlanningProfiles()
+		if len(distinct) < 2 {
+			a.logf("[queen] council mode=auto (%d distinct planning model configured -> bypassed on fresh waves; 2-seat dialectic on deep stall or 0-pt retry)", len(distinct))
+		} else {
+			a.logf("[queen] council mode=auto (armed with %d distinct planning models: %s)", len(distinct), strings.Join(distinct, ", "))
+		}
+	}
 	// The difficulty of a challenge is corrected as the work goes.
 	a.queen.SetAdaptiveDifficulty(cfg.Features.Difficulty)
 	// On a range that takes no flag the queen's question says that a target
@@ -643,6 +751,20 @@ func Wire(opts Options) (*App, error) {
 		var warmMu sync.Mutex
 		warmSince := map[string]time.Time{}
 		warmReady := map[string]string{}
+		clearWarm := func(id string) {
+			warmMu.Lock()
+			delete(warmReady, id)
+			delete(warmSince, id)
+			warmMu.Unlock()
+		}
+		prevReset := a.coord.OnReset
+		a.coord.OnReset = func(id string) {
+			clearWarm(id)
+			if prevReset != nil {
+				prevReset(id)
+			}
+		}
+		a.coord.OnRelease = func(id string) { clearWarm(id) }
 		const maxWarmup = 90 * time.Second
 		a.queen.SetSpawnGate(func(ctx context.Context, id string) error {
 			if a.coord.Over() {
@@ -709,6 +831,7 @@ func Wire(opts Options) (*App, error) {
 			taken, total, _, _ := a.flagProgress(id)
 			return taken, total
 		})
+		a.spawner.SetMultiFlagBonus(a.queen.MultiFlagBonus)
 	}
 	if cfg.Target == config.TargetTSecBench {
 		// A hint on this range costs score by a share the range does not
@@ -719,14 +842,30 @@ func Wire(opts Options) (*App, error) {
 		// Before a challenge is parked, its target may be started again; once
 		// parked, its target is released so waiting challenges get the slot.
 		a.queen.SetResetter(a.coord.Reset)
+		a.queen.SetCanReset(a.coord.CanReset)
 		a.queen.SetReleaser(a.coord.Release)
+		if !opts.Local && !opts.Scripted {
+			a.queen.SetTargetHealthCheck(func(hctx context.Context, endpoints []string) bool {
+				for attempt := 0; attempt < 3; attempt++ {
+					if anyTCPReady(endpoints, 2*time.Second) {
+						return true
+					}
+					select {
+					case <-hctx.Done():
+						return false
+					case <-time.After(1 * time.Second):
+					}
+				}
+				return false
+			})
+		}
 	}
 	// While no profile can take a request the queen holds the ladder: bees
 	// spawned into an outage would only burn every challenge's active budget.
 	a.queen.SetHealthProbe(a.router.Available)
 
 	if cat != nil {
-		a.queen.SetArsenalMatcher(func(text string) string {
+		matcher := func(text string) string {
 			hits := cat.MatchText(text, 4)
 			if len(hits) == 0 {
 				return ""
@@ -737,13 +876,40 @@ func Wire(opts Options) (*App, error) {
 					h.ID, h.Product, strings.Join(h.Versions, ", "), h.Pitfall, h.VerifyTemplate, h.SuccessOracle)
 			}
 			return sb.String()
-		})
+		}
+		a.queen.SetArsenalMatcher(matcher)
+		if a.observer != nil {
+			a.observer.SetArsenalMatcher(matcher)
+		}
 	}
 	a.guardWG.Add(1)
 	go a.writeGuardEvents()
+	var denyMu sync.Mutex
+	denyLast := map[string]time.Time{}
+	denySuppressed := map[string]int{}
 	scope.OnDenyWithChallenge(func(challengeID, kind, host, detail string) {
 		if host != "" {
 			detail = host + ": " + detail
+		}
+		if kind == "scope_dial" {
+			key := challengeID + "|" + host
+			now := time.Now()
+			denyMu.Lock()
+			if prev, ok := denyLast[key]; ok && now.Sub(prev) < 10*time.Second {
+				denySuppressed[key]++
+				denyMu.Unlock()
+				return
+			}
+			if sup := denySuppressed[key]; sup > 0 {
+				detail = fmt.Sprintf("%s (+%d suppressed in 10s)", detail, sup)
+				denySuppressed[key] = 0
+			}
+			if len(denyLast) > 2048 {
+				denyLast = map[string]time.Time{}
+				denySuppressed = map[string]int{}
+			}
+			denyLast[key] = now
+			denyMu.Unlock()
 		}
 		if challengeID != "" {
 			a.logf("[guard] refused %s chal=%s: %s", kind, challengeID, detail)
@@ -945,6 +1111,7 @@ func (a *App) credentialHosts() []string {
 		add(a.cfg.BenchmarkBaseURL)
 	}
 	add(a.cfg.LLMGatewayURL)
+	add(a.opts.TranslateStandalone.BaseURL)
 	for _, p := range a.cfg.Models {
 		add(p.BaseURL)
 	}
@@ -1277,13 +1444,12 @@ func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) erro
 			a.logf("[range] %v", err)
 		}
 	}
-	err := a.queen.Tick(ctx, now, delta)
-	// The caps are looked at after the queen has sent its bees of this tick:
-	// nothing of this tick is spent before it is counted, and a challenge
-	// over its cap is parked before the next tick sends another bee.
+	// Evaluate token caps BEFORE queen.Tick so a capped challenge is marked
+	// capped and released rather than unfreezing every tick.
 	if capErr := a.holdTokenCaps(ctx); capErr != nil {
 		a.logf("[hivestrike] the token caps could not be read: %v", capErr)
 	}
+	err := a.queen.Tick(ctx, now, delta)
 	if summaryDue {
 		a.logf("[run] %s", a.summary())
 	}
@@ -1293,19 +1459,40 @@ func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) erro
 	return err
 }
 
-// allSolved reports whether the board holds at least one challenge and none of
-// them is still open.
+// allSolved reports whether every in-scope challenge (the allowlist when set,
+// otherwise all synced challenges) is solved.
 func (a *App) allSolved(ctx context.Context) bool {
 	chals, err := a.board.ListChallenges(ctx)
 	if err != nil || len(chals) == 0 {
 		return false
 	}
+	allow := a.cfg.EffectiveAllowlist()
+	if a.queen != nil {
+		if qa := a.queen.Allowlist(); len(qa) > 0 {
+			allow = qa
+		}
+	}
+	var allowSet map[string]bool
+	if len(allow) > 0 {
+		allowSet = make(map[string]bool, len(allow))
+		for _, id := range allow {
+			allowSet[id] = true
+		}
+	}
+	matched := 0
 	for _, c := range chals {
+		if allowSet != nil && !allowSet[c.ID] {
+			continue
+		}
+		matched++
 		if c.Status != board.StatusSolved {
 			return false
 		}
 	}
-	return true
+	if allowSet != nil {
+		return matched == len(allowSet)
+	}
+	return matched > 0
 }
 
 // hasFastModel says whether a profile of the fast tier is configured. The
@@ -1480,15 +1667,38 @@ func (a *App) Run(ctx context.Context) error {
 	go a.watchTicks(runCtx, &watch, stuckAfter)
 
 	// The first sync happens before the first tick, so the very first decision
-	// already sees the challenge list.
+	// already sees the challenge list. In hosted sandboxes the platform API or
+	// task state may take a few seconds to become ready right after container
+	// boot, so retry briefly before falling back to the periodic sync interval.
 	a.mu.Lock()
 	a.lastSync = time.Now()
 	a.lastSummary = time.Now()
 	a.lastTrim = time.Now()
 	a.mu.Unlock()
-	watch.begin(time.Now())
-	firstSyncErr := a.SyncChallenges(runCtx)
-	watch.end()
+	var firstSyncErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		watch.begin(time.Now())
+		firstSyncErr = a.SyncChallenges(runCtx)
+		watch.end()
+		if firstSyncErr == nil {
+			break
+		}
+		if a.coord != nil && a.coord.Over() {
+			break
+		}
+		if a.opts.Local || attempt == 5 {
+			break
+		}
+		a.logf("[arena] startup sync attempt %d/6 failed, retrying in 5s: %v", attempt+1, firstSyncErr)
+		select {
+		case <-runCtx.Done():
+			break
+		case <-time.After(5 * time.Second):
+		}
+		if runCtx.Err() != nil {
+			break
+		}
+	}
 	if err := firstSyncErr; err != nil {
 		a.logf("[arena] first sync failed, retrying every %s: %v", a.cfg.ArenaSyncInterval, err)
 	}
@@ -1514,8 +1724,8 @@ func (a *App) Run(ctx context.Context) error {
 			a.logf("[hivestrike] stopping: the scoring task has ended on the range")
 			return a.Finish()
 		}
-		if a.opts.UntilSolved && a.allSolved(runCtx) {
-			a.logf("[hivestrike] stopping: every challenge on the board is solved")
+		if a.cfg.ShouldExitWhenDone(a.opts.UntilSolved) && a.allSolved(runCtx) {
+			a.logf("[hivestrike] stopping: every target challenge is solved")
 			return a.Finish()
 		}
 		if a.runCapped() {
@@ -1571,6 +1781,23 @@ func (a *App) Finish() error {
 	}
 
 	report := a.Report()
+	if a.board != nil && a.runID != "" {
+		sumMap := map[string]any{
+			"solved":       report.Solved,
+			"total":        len(report.Challenges),
+			"tokens":       report.Tokens.Tokens,
+			"cost_usd":     report.Tokens.CostUSD,
+			"llm_calls":    report.Tokens.Calls,
+			"flags_valid":  report.Flags.Accepted,
+			"duration_sec": int64(report.EndedAt.Sub(report.StartedAt).Seconds()),
+		}
+		sumJSON, _ := json.Marshal(sumMap)
+		status := "completed"
+		if report.Capped == "run" {
+			status = "capped"
+		}
+		_ = a.board.EndRun(context.Background(), a.runID, status, string(sumJSON))
+	}
 	a.mu.Lock()
 	a.report = report
 	a.mu.Unlock()
@@ -1707,8 +1934,8 @@ func (a *App) Report() *Report {
 		if c.FlagSubmitted != "" {
 			cr.Flag = maskFlag(c.FlagSubmitted)
 		}
-		if facts, err := a.board.ListFacts(ctx, c.ID, 500); err == nil {
-			cr.Facts = len(facts)
+		if nFacts, err := a.board.CountFacts(ctx, c.ID); err == nil {
+			cr.Facts = int(nFacts)
 		}
 		if dead, err := a.board.CountDeadEnds(ctx, c.ID); err == nil {
 			cr.DeadEnds = int(dead)
@@ -1737,6 +1964,7 @@ func (a *App) Report() *Report {
 	}
 	r.Runner = stats
 	r.Tokens, r.ByTier, _ = a.board.TokenTotalsAfter(ctx, a.floor.Token)
+	r.AllTimeTokens, _, _ = a.board.TokenTotalsAfter(ctx, 0)
 	r.Guard, _ = a.board.GuardEventCounts(ctx, a.floor.GuardEvent)
 	r.GuardDropped = int(a.guardDrops.Load())
 	r.ObserverSteers, r.ObserverKills = a.observer.Stats()

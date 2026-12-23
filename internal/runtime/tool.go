@@ -93,7 +93,7 @@ func (b *BashTool) Execute(ctx context.Context, argsJSON string) (string, error)
 		return err.Error(), nil
 	}
 	if why := b.deadWayRefusal(ctx, in.Command); why != "" {
-		return "HIVESTRIKE_CMD_GUARD: command not run. " + why, nil
+		return "[HIVESTRIKE_CMD_GUARD: command not run. " + why + "]", nil
 	}
 	timeout := bashTimeout(in.TimeoutSec)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -293,6 +293,13 @@ func (r *ReadFileTool) Execute(_ context.Context, argsJSON string) (string, erro
 	if !pathAllowed(p, r.roots) {
 		return "read rejected: path is outside the challenge workspace", nil
 	}
+	const maxReadFileBytes = 2 << 20
+	const maxReadLineRunes = 2000
+	if fi, err := os.Stat(p); err != nil {
+		return fmt.Sprintf("read error: %v", err), nil
+	} else if fi.Size() > maxReadFileBytes {
+		return fmt.Sprintf("(file is %d bytes, over %d-byte limit; inspect slices with bash using head/tail/sed/rg/strings)", fi.Size(), maxReadFileBytes), nil
+	}
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		return fmt.Sprintf("read error: %v", err), nil
@@ -316,7 +323,15 @@ func (r *ReadFileTool) Execute(_ context.Context, argsJSON string) (string, erro
 	if end > len(lines) {
 		end = len(lines)
 	}
-	wrapped, _ := firewall.WrapUntrusted("read_file", fmt.Sprintf("[lines %d-%d of %d]\n", start+1, end, len(lines))+strings.Join(lines[start:end], "\n"))
+	clipped := make([]string, 0, end-start)
+	for _, ln := range lines[start:end] {
+		if rs := []rune(ln); len(rs) > maxReadLineRunes {
+			clipped = append(clipped, string(rs[:maxReadLineRunes])+fmt.Sprintf("... [line truncated, %d runes total]", len(rs)))
+		} else {
+			clipped = append(clipped, ln)
+		}
+	}
+	wrapped, _ := firewall.WrapUntrusted("read_file", fmt.Sprintf("[lines %d-%d of %d]\n", start+1, end, len(lines))+strings.Join(clipped, "\n"))
 	return wrapped, nil
 }
 

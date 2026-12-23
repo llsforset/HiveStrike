@@ -1,9 +1,20 @@
-.PHONY: test test-race test-short vet fmt py-test build linux-amd64 image image-amd64 rehearsal check requirements clean
+.PHONY: test test-race test-short vet fmt py-test build linux-amd64 image image-amd64 hosted-image hosted-export local-run rehearsal check requirements clean
 
 GO ?= go
 IMAGE ?= hivestrike
 TAG ?= dev
-MIRROR ?= https://mirrors.aliyun.com/debian
+HOSTED_TAG ?= tsecbench-v7-amd64
+HOSTED_ARCHIVE ?= dist/$(IMAGE)-$(HOSTED_TAG).tar.gz
+MIRROR ?= https://mirrors.tuna.tsinghua.edu.cn/debian
+ENV_FILE ?= .env
+VPN ?=
+DATA_VOL ?= hivestrike-local-data
+UI_PORT ?= 8765
+LOCAL_GATEWAY ?= https://modelservice.jdcloud.com/v1
+LOCAL_MODE ?= ui
+LOCAL_TRANSLATE ?= 1
+LOCAL_CHALLENGES ?=
+LOCAL_BUDGET ?= 45m
 
 # Everything the repository can check without a model key.
 test:
@@ -41,6 +52,36 @@ image:
 image-amd64:
 	docker build --platform linux/amd64 --build-arg DEBIAN_MIRROR=$(MIRROR) -t $(IMAGE):$(TAG)-amd64 .
 
+# Build the linux/amd64 hosted competition image (zero secrets, unified config.tsecbench.yaml).
+hosted-image:
+	docker build --platform linux/amd64 --build-arg DEBIAN_MIRROR=$(MIRROR) --build-arg CONFIG_FILE=config.tsecbench.yaml -t $(IMAGE):$(HOSTED_TAG) .
+
+# Export the linux/amd64 hosted image as a gzipped tar archive and assert <= 3 GB.
+hosted-export:
+	mkdir -p $(dir $(HOSTED_ARCHIVE))
+	docker save $(IMAGE):$(HOSTED_TAG) | gzip -6 > $(HOSTED_ARCHIVE)
+	@SIZE=$$(stat -f%z $(HOSTED_ARCHIVE) 2>/dev/null || stat -c%s $(HOSTED_ARCHIVE)); \
+	  echo "Exported $(HOSTED_ARCHIVE) ($$((SIZE / 1048576)) MiB / $$SIZE bytes)"; \
+	  test "$$SIZE" -lt 3221225472 || { echo "ERROR: archive exceeds 3 GiB limit" >&2; exit 1; }
+
+# Run the exact same image locally with VPN auto-detection, direct model gateway override, and Web UI.
+# Example: make local-run TAG=tsecbench-v7-amd64 VPN=/path/to/task.ovpn LOCAL_CHALLENGES=b-02,c-03
+local-run:
+	docker run --rm -it \
+	  --pids-limit=16384 \
+	  --env-file $(ENV_FILE) \
+	  -e LLM_GATEWAY_URL=$(LOCAL_GATEWAY) \
+	  -e HIVESTRIKE_MODE=$(LOCAL_MODE) \
+	  -e HIVESTRIKE_UI_TRANSLATE=$(LOCAL_TRANSLATE) \
+	  -e HIVESTRIKE_UI_LISTEN=127.0.0.1:8766 \
+	  -e HIVESTRIKE_UI_FORWARD_PORT=$(UI_PORT) \
+	  -e HIVESTRIKE_CHALLENGES=$(LOCAL_CHALLENGES) \
+	  -e HIVESTRIKE_CHALLENGE_BUDGET=$(LOCAL_BUDGET) \
+	  -p 127.0.0.1:$(UI_PORT):$(UI_PORT) \
+	  -v $(DATA_VOL):/var/lib/hivestrike \
+	  $(if $(VPN),--cap-add=NET_ADMIN --device=/dev/net/tun -v $(VPN):/run/vpn-src/task.ovpn:ro,) \
+	  $(IMAGE):$(TAG)
+
 # Pin and hash the Python packages of the built image into requirements.txt.
 # Read the diff before rebuilding with it.
 requirements:
@@ -49,7 +90,7 @@ requirements:
 
 # The whole engine in the finished image, without a model key and without a platform.
 rehearsal:
-	docker run --rm $(IMAGE):$(TAG) -local -scripted -tick 300ms -duration 180s -until-solved -report /tmp/report.md
+	docker run --rm $(IMAGE):$(TAG) -local -target local -scripted -tick 300ms -duration 180s -until-solved -report /tmp/report.md
 
 # Configuration, keys and wiring only.
 check:

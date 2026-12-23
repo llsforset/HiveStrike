@@ -29,15 +29,24 @@ type BackgroundRegistry struct {
 	filter      *rtk.Filter
 	onFlags     FlagsFunc
 
-	mu    sync.Mutex
-	procs map[string]*bgProc
+	mu     sync.Mutex
+	closed bool
+	procs  map[string]*bgProc
 }
 
+const (
+	maxBgProcs          = 6
+	bgScannerMaxRuntime = 4 * time.Minute
+)
+
+var reBgScanner = regexp.MustCompile(`(?i)\b(ffuf|gobuster|feroxbuster|dirsearch|wfuzz|nuclei|hydra|medusa|httpx|sqlmap|nikto|nmap|masscan)\b`)
+
 type bgProc struct {
-	cmd  *exec.Cmd
-	log  *capBuffer
-	dir  string
-	name string
+	cmd         *exec.Cmd
+	log         *capBuffer
+	dir         string
+	name        string
+	lastFlagLen int
 	// done is closed once Wait has returned, so readers never race the reaper.
 	done chan struct{}
 }
@@ -80,6 +89,7 @@ func (r *BackgroundRegistry) KillAll() { r.killAll() }
 
 func (r *BackgroundRegistry) killAll() {
 	r.mu.Lock()
+	r.closed = true
 	procs := r.procs
 	r.procs = map[string]*bgProc{}
 	r.mu.Unlock()
@@ -101,7 +111,7 @@ type bgStart struct{ r *BackgroundRegistry }
 func (b *bgStart) Def() llm.ToolDef {
 	return llm.ToolDef{
 		Name:        "bg_start",
-		Description: "Start a long-lived process that survives later bash calls. It is killed when the challenge ends.",
+		Description: "Start a long-lived process that survives later bash calls. Tunnels/listeners survive until the challenge ends; background scanners/fuzzers are auto-stopped after 4m.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -129,6 +139,24 @@ func (b *bgStart) Execute(ctx context.Context, args string) (string, error) {
 	if b.r.ctx.Err() != nil {
 		return "background registry closed for this challenge pass", nil
 	}
+	b.r.mu.Lock()
+	if b.r.closed {
+		b.r.mu.Unlock()
+		return "background registry closed for this challenge pass", nil
+	}
+	if _, replacing := b.r.procs[in.Name]; !replacing {
+		alive := 0
+		for _, ep := range b.r.procs {
+			if !ep.exited() {
+				alive++
+			}
+		}
+		if alive >= maxBgProcs {
+			b.r.mu.Unlock()
+			return fmt.Sprintf("background process limit reached (%d active); stop one with bg_stop first", maxBgProcs), nil
+		}
+	}
+	b.r.mu.Unlock()
 	if err := firewall.CheckCommandForChallenge(in.Command, b.r.scope, b.r.challengeID); err != nil {
 		return err.Error(), nil
 	}
@@ -145,15 +173,35 @@ func (b *bgStart) Execute(ctx context.Context, args string) (string, error) {
 	}
 	p := &bgProc{cmd: cmd, log: log, dir: b.r.dir, name: in.Name, done: make(chan struct{})}
 	b.r.mu.Lock()
+	if b.r.closed || b.r.ctx.Err() != nil {
+		b.r.mu.Unlock()
+		p.kill()
+		go func() { _ = cmd.Wait(); close(p.done) }()
+		return "background registry closed for this challenge pass", nil
+	}
 	if old := b.r.procs[in.Name]; old != nil {
 		old.kill()
 	}
 	b.r.procs[in.Name] = p
 	b.r.mu.Unlock()
+	isScanner := reBgScanner.MatchString(in.Command)
 	go func() { // reap, and release the log and pipes once the process is gone
 		_ = cmd.Wait()
 		close(p.done)
 	}()
+	if isScanner {
+		go func() {
+			t := time.NewTimer(bgScannerMaxRuntime)
+			defer t.Stop()
+			select {
+			case <-p.done:
+			case <-t.C:
+				_, _ = fmt.Fprintf(log, "\n[bg_start: auto-stopped %s after %s scanner TTL]\n", in.Name, bgScannerMaxRuntime)
+				p.kill()
+			}
+		}()
+		return fmt.Sprintf("started %s pid=%d (scanner TTL %s)", in.Name, cmd.Process.Pid, bgScannerMaxRuntime), nil
+	}
 	return fmt.Sprintf("started %s pid=%d", in.Name, cmd.Process.Pid), nil
 }
 
@@ -187,14 +235,28 @@ func (b *bgLogs) Execute(ctx context.Context, args string) (string, error) {
 		return "no such background process", nil
 	}
 	text := p.log.String()
-	// A flag that shows up in a listener or tunnel log is a real capture.
-	if b.r.filter != nil && b.r.onFlags != nil && len(rtk.ExtractCandidateFlags(text)) > 0 {
-		if res, err := b.r.filter.Process(ctx, b.r.challengeID, "bg_logs", "bg_logs "+in.Name, text); err == nil && len(res.DetectedFlags) > 0 {
-			b.r.onFlags(res.DetectedFlags, res.ArtifactID, "bg_logs "+in.Name)
+	statusLine := "[status: running]\n"
+	if p.exited() {
+		statusLine = "[status: exited]\n"
+	}
+	// Only scan newly appended bytes for candidate flags so repeated bg_logs
+	// polls never spam duplicate artifacts or re-trigger onFlags.
+	b.r.mu.Lock()
+	prevLen := p.lastFlagLen
+	if len(text) > prevLen {
+		p.lastFlagLen = len(text)
+	}
+	b.r.mu.Unlock()
+	if len(text) > prevLen && b.r.filter != nil && b.r.onFlags != nil {
+		delta := text[prevLen:]
+		if len(rtk.ExtractCandidateFlags(delta)) > 0 {
+			if res, err := b.r.filter.Process(ctx, b.r.challengeID, "bg_logs", "bg_logs "+in.Name, delta); err == nil && len(res.DetectedFlags) > 0 {
+				b.r.onFlags(res.DetectedFlags, res.ArtifactID, "bg_logs "+in.Name)
+			}
 		}
 	}
 	body := text
-	note := ""
+	note := statusLine
 	if r := []rune(text); len(r) > bgLogTailRunes {
 		path := filepath.Join(p.dir, ".bg", p.name+".log")
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err == nil && os.WriteFile(path, []byte(text), 0o644) == nil {

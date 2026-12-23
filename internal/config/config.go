@@ -90,12 +90,13 @@ type Features struct {
 	// of max_bees_per_challenge and the most a plan may hold. Without it the
 	// grade stays as it was classified and every plan has the limit.
 	Difficulty bool `yaml:"difficulty"`
-	// Council makes the queen hold a short meeting before the first plan of
-	// a challenge: bees of different roles are asked how they would go on,
-	// and the queen divides the work with their proposals in hand. It costs
-	// three short model calls for each challenge. Without it the first plan
-	// is made as every plan was, from one question to the queen's model.
-	Council bool `yaml:"council"`
+	// Council makes the queen hold a short meeting before dividing swarm work:
+	// roles are asked how they would proceed, and the planner reads their
+	// proposals. CouncilMode ("auto" | "first" | "off", default "auto" in live
+	// runs when Council is true) selects adaptive stall-triggered heterogeneous
+	// deliberation ("auto"), first-plan deliberation ("first"), or disabled ("off").
+	Council     bool   `yaml:"council"`
+	CouncilMode string `yaml:"council_mode,omitempty"`
 	// DeadMethodGuard makes the command fence refuse a command that uses a
 	// method recorded as dead on the bee's challenge, and tell the bee what
 	// was tried on it. A method is known in a command by the words the bee
@@ -107,6 +108,12 @@ type Features struct {
 	// other words. The bees are also told of dead methods in their missions
 	// and on the board.
 	DeadMethodGuard bool `yaml:"deadmethodguard"`
+	// Stigmergy switches worker coordination to quiet blackboard-mediated mode:
+	// workers persist live findings via record_finding instead of broadcast room
+	// chatter, solo scout/blitz omit chat tools, and inboxes deliver only causal
+	// DAG news, key-asset breakthroughs, operator hints, direct replies, and
+	// explicit @bee/@lane mentions.
+	Stigmergy bool `yaml:"stigmergy"`
 }
 
 func DefaultFeatures() Features {
@@ -200,29 +207,30 @@ type Config struct {
 	Manual    ManualSettings    `yaml:"manual"`
 	// TokenInFile says a token was read from the YAML and not from the
 	// environment. The file then holds a secret, and who can read it matters.
-	TokenInFile             bool          `yaml:"-"`
-	LLMGatewayURL           string        `yaml:"llm_gateway_url"`
-	ProxyListenAddr         string        `yaml:"proxy_listen_addr"`
+	TokenInFile              bool          `yaml:"-"`
+	LLMGatewayURL            string        `yaml:"llm_gateway_url"`
+	ProxyListenAddr          string        `yaml:"proxy_listen_addr"`
 	MaxConcurrentChallenges  int           `yaml:"max_concurrent_challenges"`
 	MaxBeesPerChallenge      int           `yaml:"max_bees_per_challenge"`
 	MaxTotalOperators        int           `yaml:"max_total_operators"`
 	MinOperatorsPerChallenge int           `yaml:"min_operators_per_challenge"`
 	MaxOperatorsPerChallenge int           `yaml:"max_operators_per_challenge"`
+	PeerGrace                time.Duration `yaml:"peer_grace"`
 	ChallengeAllowlist       []string      `yaml:"challenge_allowlist"`
 	ExitWhenDone             *bool         `yaml:"exit_when_done"`
-	ReasonTokenBudgetRatio  float64       `yaml:"reason_token_budget_ratio"`
-	DailyRunDuration        time.Duration `yaml:"daily_run_duration"`
-	FlagRegex               string        `yaml:"flag_regex"`
-	MaxScoutConcurrency     int           `yaml:"max_scout_concurrency"`
-	Features                Features      `yaml:"features"`
+	ReasonTokenBudgetRatio   float64       `yaml:"reason_token_budget_ratio"`
+	DailyRunDuration         time.Duration `yaml:"daily_run_duration"`
+	FlagRegex                string        `yaml:"flag_regex"`
+	MaxScoutConcurrency      int           `yaml:"max_scout_concurrency"`
+	Features                 Features      `yaml:"features"`
 	// MaxNotes is how many findings and notes a bee may post in the rooms in
 	// one run. A help request, an answer and a rebuttal are not counted.
 	MaxNotes int            `yaml:"max_notes"`
 	Models   []ModelProfile `yaml:"models"`
 }
 
-// NormalizeChallengeIDs trims, lowercases (preserving exact code if needed via
-// TrimSpace), deduplicates, and preserves order.
+// NormalizeChallengeIDs trims whitespace, deduplicates, and preserves order
+// (and exact casing, since challenge IDs can be case-sensitive).
 func NormalizeChallengeIDs(ids []string) []string {
 	if len(ids) == 0 {
 		return nil
@@ -338,8 +346,26 @@ func Load(yamlPath string) (*Config, error) {
 	if v := os.Getenv("BENCHMARK_TOKEN"); v != "" {
 		cfg.BenchmarkToken = v
 	}
-	if v := os.Getenv("LLM_GATEWAY_URL"); v != "" {
-		cfg.LLMGatewayURL = v
+	llmGatewayEnv := strings.TrimSpace(os.Getenv("LLM_GATEWAY_URL"))
+	if llmGatewayEnv != "" {
+		cfg.LLMGatewayURL = llmGatewayEnv
+	}
+	if cfg.LLMGatewayURL != "" {
+		for i := range cfg.Models {
+			if llmGatewayEnv != "" || strings.TrimSpace(cfg.Models[i].BaseURL) == "" {
+				cfg.Models[i].BaseURL = cfg.LLMGatewayURL
+			}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("HIVESTRIKE_CHALLENGES")); v != "" {
+		cfg.ChallengeAllowlist = NormalizeChallengeIDs(strings.Split(v, ","))
+	}
+	if v := strings.TrimSpace(os.Getenv("HIVESTRIKE_CHALLENGE_BUDGET")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid HIVESTRIKE_CHALLENGE_BUDGET=%q: %w", v, err)
+		}
+		cfg.ChallengeBudget = d
 	}
 	if v := os.Getenv("HIVESTRIKE_PROXY_ADDR"); v != "" {
 		cfg.ProxyListenAddr = v
@@ -398,6 +424,8 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.Difficulty = false
 			case "deadmethodguard":
 				cfg.Features.DeadMethodGuard = false
+			case "stigmergy":
+				cfg.Features.Stigmergy = false
 			}
 		}
 	}
@@ -471,6 +499,18 @@ func (c *Config) Validate() error {
 			problems = append(problems, "model profile "+p.ID+" sets both thinking_type and enable_thinking; keep the one its gateway takes")
 		}
 	}
+	if c.MaxTotalOperators < 0 {
+		problems = append(problems, "max_total_operators must be >= 0")
+	}
+	if c.MinOperatorsPerChallenge < 0 {
+		problems = append(problems, "min_operators_per_challenge must be >= 0")
+	}
+	if c.MaxOperatorsPerChallenge < 0 {
+		problems = append(problems, "max_operators_per_challenge must be >= 0")
+	}
+	if c.MinOperatorsPerChallenge > 0 && c.MaxOperatorsPerChallenge > 0 && c.MinOperatorsPerChallenge > c.MaxOperatorsPerChallenge {
+		problems = append(problems, "min_operators_per_challenge must be <= max_operators_per_challenge")
+	}
 	if err := c.validateRange(); err != nil {
 		problems = append(problems, err.Error())
 	}
@@ -492,7 +532,7 @@ func (c *Config) Warnings() []string {
 		if p.APIKeyEnv != "" && os.Getenv(p.APIKeyEnv) == "" {
 			out = append(out, "model profile "+p.ID+": environment variable "+p.APIKeyEnv+" is empty, calls go out without a key")
 		}
-		if p.BaseURL == "" && os.Getenv("LLM_GATEWAY_URL") == "" {
+		if p.BaseURL == "" && c.LLMGatewayURL == "" && os.Getenv("LLM_GATEWAY_URL") == "" {
 			out = append(out, "model profile "+p.ID+": no base_url and LLM_GATEWAY_URL is unset")
 		}
 		if p.ContextWindow <= 0 {

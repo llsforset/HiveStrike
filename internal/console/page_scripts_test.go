@@ -61,7 +61,7 @@ const before = new Set(Object.getOwnPropertyNames(global));
 // app.js, the shell, is not loaded: it wires the page to its elements and
 // polls the engine from the moment it loads, so it never comes to an end
 // here. What it hands the factories is the kit below.
-for (const file of ["pages.js", "graph.js", "detail.js", "range.js"]) {
+for (const file of ["pages.js", "graph.js", "detail.js", "range.js", "telemetry.js", "models.js"]) {
   try {
     new Function(fs.readFileSync(file, "utf8") + "\n//# sourceURL=" + file)();
   } catch (e) {
@@ -87,7 +87,8 @@ const kit = new Proxy(shared, { get: (t, key) => {
 // reads length and filter on each before it looks at what is in it.
 const emptyState = () => ({ view: "overview", challenge: null, room: "global", tab: "graph", overview: null, range: null,
   challenges: [], detail: null, graph: { nodes: [], edges: [], bees: [], challenges: [] }, roomData: { channel: "global", messages: [] },
-  rooms: [], logs: [], help: [], busy: false });
+  rooms: [], logs: [], help: [], runs: [], runID: "all", telemetry: null, allowlist: [], models: [], modelsCanControl: false,
+  translations: {}, chatLang: "en", busy: false });
 kit.state = emptyState();
 // The factories are built once and answer their real functions, and each
 // is handed the others' real ones: a page calls the range card and the graph

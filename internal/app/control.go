@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/HiveStrike/internal/config"
 	"github.com/llsforset/HiveStrike/internal/console"
 )
 
@@ -75,6 +77,9 @@ func (o *operator) Hint(challengeID, text string) error {
 	}); err != nil {
 		return fmt.Errorf("put the hint on the board for %s: %w", challengeID, err)
 	}
+	if o.app.queen != nil {
+		o.app.queen.NotifyHintReceived(challengeID)
+	}
 	o.app.logf("[operator] a hint for %s was written from the management page (%d characters)", challengeID, len([]rune(text)))
 	return nil
 }
@@ -90,7 +95,7 @@ func (o *operator) Redispatch(challengeID string) error {
 		return console.Refused("这道题不在黑板上了")
 	}
 	if ch.Status == board.StatusSolved {
-		return console.Refused("这道题已经解出，不再派蜂")
+		return console.Refused("这道题已经解出，不再派遣")
 	}
 	stopped := o.app.spawner.Redispatch(challengeID)
 	// A challenge that was parked is given time to work in, as the endgame
@@ -114,21 +119,71 @@ func (o *operator) Redispatch(challengeID string) error {
 // The room refuses the same line twice, whoever sends it, so the same words are
 // not handed to a bee a second time.
 func (o *operator) Say(text string) error {
+	return o.SayIn(board.GlobalChannel, text, "")
+}
+
+// SayIn writes the operator's words into a specific channel ("global" or a
+// challenge room), optionally replying to an existing message ref/id.
+func (o *operator) SayIn(channel, text, replyTo string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	text = strings.TrimSpace(text)
 	if text == "" {
 		return console.Refused("这句话是空的")
 	}
+	channel = strings.TrimSpace(channel)
+	if channel == "" {
+		channel = board.GlobalChannel
+	}
+	if channel != board.GlobalChannel {
+		if _, err := o.app.board.GetChallenge(ctx, channel); err != nil {
+			return console.Refused("目标讨论室不存在")
+		}
+	}
+	kind := board.MsgNote
+	replyTo = strings.TrimSpace(replyTo)
+	if replyTo != "" {
+		kind = board.MsgReply
+	}
 	_, _, err := o.app.board.PostMessage(ctx, board.ChatMessage{
-		Channel: board.GlobalChannel, AuthorBee: "operator", AuthorRole: "operator", Kind: board.MsgNote, Body: text,
+		Channel: channel, AuthorBee: "operator", AuthorRole: "operator", Kind: kind, Body: text, ReplyTo: replyTo,
 	})
 	if errors.Is(err, board.ErrDuplicateMessage) {
 		return console.Refused("这句话已经发过了")
 	}
-	if err != nil {
-		return fmt.Errorf("write the operator's line into the global room: %w", err)
+	if errors.Is(err, board.ErrInvalidReplyTarget) {
+		return console.Refused("要回复的消息不在该频道中")
 	}
-	o.app.logf("[operator] a line for every bee was written from the management page (%d characters)", len([]rune(text)))
+	if err != nil {
+		return fmt.Errorf("write the operator's line into %s: %w", channel, err)
+	}
+	o.app.logf("[operator] posted to %s from console (%d characters)", channel, len([]rune(text)))
+	return nil
+}
+
+// Allowlist returns the currently active challenge allowlist (empty = all).
+func (o *operator) Allowlist() []string {
+	if o.app.queen == nil {
+		return nil
+	}
+	return o.app.queen.Allowlist()
+}
+
+// SetAllowlist updates the Commander's active challenge allowlist at runtime.
+func (o *operator) SetAllowlist(ids []string) error {
+	if o.app.queen == nil {
+		return console.Refused("指挥官尚未初始化")
+	}
+	norm := config.NormalizeChallengeIDs(ids)
+	o.app.queen.SetAllowlist(norm)
+	o.app.mu.Lock()
+	o.app.cfg.ChallengeAllowlist = norm
+	o.app.mu.Unlock()
+	if len(norm) == 0 {
+		o.app.logf("[operator] allowlist cleared: all challenges enabled")
+	} else {
+		o.app.logf("[operator] allowlist updated: %s", strings.Join(norm, ", "))
+	}
 	return nil
 }
 

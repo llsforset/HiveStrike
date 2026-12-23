@@ -46,7 +46,7 @@ window.makeRangePage = function (k) {
     flagMeter.appendChild(fill);
     flagLine.appendChild(flagMeter);
     if (goals) {
-      // 每个目标的目标都达成、经另一只工蜂检查，这个目标才算完成。
+      // 每个目标的目标都达成、经另一名干员检查，这个目标才算完成。
       flagLine.appendChild(el("div", "range-sub", r.completed + " / " + r.challenges + " 个目标的目标全部达成并经过检查"));
     } else {
       // 两个数口径不同，都是实情：Flag 是引擎已被接受的，完成是靶场清单上的。
@@ -87,13 +87,13 @@ window.makeRangePage = function (k) {
     const rules = el("div", "range-rules");
     if (goals) {
       // 渗透测试：没有 Flag、没有提交、没有靶场提示。有被禁的手法时列出来。
-      rules.appendChild(el("span", "chip", "不取 Flag：目标达成并经另一只工蜂检查才算完成"));
+      rules.appendChild(el("span", "chip", "不取 Flag：目标达成并经另一名干员检查才算完成"));
       const forbidden = r.forbidden || [];
       for (const word of forbidden) rules.appendChild(el("span", "chip bad-ink", "禁止：" + word));
-      rules.appendChild(el("span", "chip", forbidden.length ? "用了被禁手法的工蜂会被终止" : "范围文件里没有写禁止的手法"));
+      rules.appendChild(el("span", "chip", forbidden.length ? "用了被禁手法的干员会被终止" : "范围文件里没有写禁止的手法"));
     } else {
       rules.appendChild(el("span", "chip", r.penalises ? "错交或重复提交按扣分处理" : "提交不扣分"));
-      rules.appendChild(el("span", "chip", r.capture_path ? "工具输出里见到 Flag 就提交" : "只由工蜂主动提交 Flag"));
+      rules.appendChild(el("span", "chip", r.capture_path ? "工具输出里见到 Flag 就提交" : "只由干员主动提交 Flag"));
       rules.appendChild(el("span", "chip", r.hints === "never" ? "不读靶场提示" : "提示只在最后关头读"));
     }
     body.appendChild(rules);
@@ -140,8 +140,8 @@ window.makeRangePage = function (k) {
     row("靶场", RANGE_NAME[r.name] || r.name || "—");
     if (r.goals) {
       row("目标", r.completed + " / " + r.challenges + " 个靶标的目标全部达成并经过检查");
-      row("完成", "一个靶标的目标达成并经另一只工蜂检查才算完成；不取 Flag");
-      if (r.forbidden && r.forbidden.length) row("禁止的手法", r.forbidden.join("；") + "（用了的工蜂会被终止）");
+      row("完成", "一个靶标的目标达成并经另一名干员检查才算完成；不取 Flag");
+      if (r.forbidden && r.forbidden.length) row("禁止的手法", r.forbidden.join("；") + "（用了的干员会被终止）");
       return;
     }
     row("Flag", "已接受 " + r.flags_taken + " / " + r.flags + " 面，靶场判定完成 " + r.completed + " / " + r.challenges + " 道");

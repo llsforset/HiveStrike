@@ -405,3 +405,91 @@ func TestAFailedCallIsWrittenToTheLog(t *testing.T) {
 		t.Fatalf("the cooldown is written once, when the profile is taken out, got %d times:\n%s", cooled, joined)
 	}
 }
+
+func TestSkipCircuitLeavesStreakAndCooldownUntouched(t *testing.T) {
+	status := http.StatusForbidden
+	body := `{"error":{"message":"forbidden"}}`
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		st, b := status, body
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(st)
+		_, _ = w.Write([]byte(b))
+	}))
+	defer srv.Close()
+
+	router := NewRouter([]config.ModelProfile{{ID: "fast-1", Tier: "fast", Model: "x", BaseURL: srv.URL}}, nil)
+	ctx := context.Background()
+
+	// Repeated non-retryable failures and 402 quota errors with SkipCircuit must
+	// not trip cooldown or mark the fast tier unavailable.
+	for i := 0; i < 4; i++ {
+		_, _ = router.Complete(ctx, CompletionRequest{
+			Tier: "fast", SkipCircuit: true, Messages: []Message{{Role: "user", Content: "hi"}},
+		})
+	}
+	mu.Lock()
+	status, body = http.StatusPaymentRequired, `{"error":{"message":"insufficient_quota"}}`
+	mu.Unlock()
+	_, _ = router.Complete(ctx, CompletionRequest{
+		Tier: "fast", SkipCircuit: true, Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	if !router.Available() || router.CooldownUntil("fast-1") != 0 {
+		t.Fatalf("SkipCircuit calls must not trip cooldown: available=%v until=%d", router.Available(), router.CooldownUntil("fast-1"))
+	}
+
+	// Build 2 normal failures (one away from tripping), then a SkipCircuit success
+	// must NOT clear that streak.
+	mu.Lock()
+	status, body = http.StatusForbidden, `{"error":{"message":"forbidden"}}`
+	mu.Unlock()
+	for i := 0; i < 2; i++ {
+		_, _ = router.Complete(ctx, CompletionRequest{Tier: "fast", Messages: []Message{{Role: "user", Content: "hi"}}})
+	}
+	mu.Lock()
+	status, body = http.StatusOK, `{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`
+	mu.Unlock()
+	if _, err := router.Complete(ctx, CompletionRequest{Tier: "fast", SkipCircuit: true, Messages: []Message{{Role: "user", Content: "hi"}}}); err != nil {
+		t.Fatalf("unexpected SkipCircuit success error: %v", err)
+	}
+	mu.Lock()
+	status, body = http.StatusForbidden, `{"error":{"message":"forbidden"}}`
+	mu.Unlock()
+	_, _ = router.Complete(ctx, CompletionRequest{Tier: "fast", Messages: []Message{{Role: "user", Content: "hi"}}})
+	if router.Available() {
+		t.Fatal("third normal failure should have tripped cooldown; SkipCircuit success must not reset streak")
+	}
+}
+
+func TestDistinctPlanningProfilesDeduplicatesAndSkipsCooldown(t *testing.T) {
+	single := NewRouter([]config.ModelProfile{
+		{ID: "ds-fast", Tier: "fast", Model: "jd/deepseek-v4.1-flash-1214"},
+		{ID: "ds-code", Tier: "code", Model: "jd/deepseek-v4.1-flash-1214"},
+		{ID: "ds-reason", Tier: "reason", Model: "deepseek-v4.1-flash-1214"},
+	}, nil)
+	if got := single.DistinctPlanningProfiles(); len(got) != 1 || got[0] != "ds-code" {
+		t.Fatalf("same underlying model across tiers/prefixes must collapse to 1 profile, got %v", got)
+	}
+
+	hetero := NewRouter([]config.ModelProfile{
+		{ID: "fast-flash", Tier: "fast", Model: "jd/deepseek-v4.1-flash-1214"},
+		{ID: "code-ds", Tier: "code", Model: "jd/deepseek-v4.1"},
+		{ID: "code-ds-backup", Tier: "code", Model: "ark/deepseek-v4.1"},
+		{ID: "code-qwen", Tier: "code", Model: "qwen3-coder-plus"},
+		{ID: "reason-r1", Tier: "reason", Model: "deepseek-r1"},
+	}, nil)
+	got := hetero.DistinctPlanningProfiles()
+	want := []string{"code-ds", "code-qwen", "reason-r1"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("DistinctPlanningProfiles = %v, want %v", got, want)
+	}
+
+	// Putting code-qwen into cooldown removes it dynamically from distinct seats.
+	hetero.tripCircuit("code-qwen", time.Minute)
+	gotAfter := hetero.DistinctPlanningProfiles()
+	if len(gotAfter) != 2 || gotAfter[0] != "code-ds" || gotAfter[1] != "reason-r1" {
+		t.Fatalf("cooling-down profile must be excluded dynamically, got %v", gotAfter)
+	}
+}

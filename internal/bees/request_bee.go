@@ -59,8 +59,9 @@ func (t *requestBeeTool) Execute(ctx context.Context, argsJSON string) (string, 
 	if t.asked {
 		return "this bee has already asked the queen for a bee in this run; one request a run", nil
 	}
-	role := strings.ToLower(strings.TrimSpace(in.Role))
-	if !queenRole(role) {
+	norm, ok := NormalizeRole(in.Role)
+	role := string(norm)
+	if !ok || !queenRole(role) {
 		return fmt.Sprintf("unknown role %q: ask for exploit, neuro_sym, psych_redteam or pivot", in.Role), nil
 	}
 	reason := strings.TrimSpace(in.Reason)

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -41,7 +42,21 @@ func isQuotaExhausted(status int, body string) bool {
 	return false
 }
 
+// CompleteProfile sends a single request directly to p without going through a
+// Router (no shared semaphore, circuit breaker, or token ledger). Used by
+// standalone auxiliary callers such as the optional console translator.
+func CompleteProfile(ctx context.Context, hc *http.Client, p config.ModelProfile, req CompletionRequest, keyOverride string) (*CompletionResponse, error) {
+	if hc == nil {
+		hc = defaultHTTPClient
+	}
+	return callOpenAICompatWithKey(ctx, hc, p, req, keyOverride)
+}
+
 func callOpenAICompat(ctx context.Context, hc *http.Client, p config.ModelProfile, req CompletionRequest) (*CompletionResponse, error) {
+	return callOpenAICompatWithKey(ctx, hc, p, req, "")
+}
+
+func callOpenAICompatWithKey(ctx context.Context, hc *http.Client, p config.ModelProfile, req CompletionRequest, keyOverride string) (*CompletionResponse, error) {
 	if p.BaseURL == "" {
 		p.BaseURL = os.Getenv("LLM_GATEWAY_URL")
 	}
@@ -53,23 +68,33 @@ func callOpenAICompat(ctx context.Context, hc *http.Client, p config.ModelProfil
 	if maxTok <= 0 {
 		maxTok = 4096
 	}
+	thinkingOff := p.ThinkingOff() || req.DisableThinking
 	payload := map[string]any{
 		"model":      p.Model,
-		"messages":   encodeMessages(req.Messages),
+		"messages":   encodeMessagesFor(req.Messages, !thinkingOff),
 		"max_tokens": maxTok,
 		"stream":     true,
 	}
 	if req.Temperature != nil {
 		payload["temperature"] = *req.Temperature
 	}
-	if p.ReasoningEffort != "" {
+	if p.ReasoningEffort != "" && !req.DisableThinking {
 		payload["reasoning_effort"] = p.ReasoningEffort
 	}
-	if p.ThinkingType != "" {
-		payload["thinking"] = map[string]any{"type": p.ThinkingType}
-	}
-	if p.EnableThinking != nil {
-		payload["enable_thinking"] = *p.EnableThinking
+	if req.DisableThinking {
+		if p.ThinkingType != "" {
+			payload["thinking"] = map[string]any{"type": "disabled"}
+		}
+		if p.EnableThinking != nil {
+			payload["enable_thinking"] = false
+		}
+	} else {
+		if p.ThinkingType != "" {
+			payload["thinking"] = map[string]any{"type": p.ThinkingType}
+		}
+		if p.EnableThinking != nil {
+			payload["enable_thinking"] = *p.EnableThinking
+		}
 	}
 	if p.StreamUsage {
 		payload["stream_options"] = map[string]any{"include_usage": true}
@@ -97,11 +122,18 @@ func callOpenAICompat(ctx context.Context, hc *http.Client, p config.ModelProfil
 		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if key := os.Getenv(p.APIKeyEnv); key != "" {
+	key := keyOverride
+	if key == "" && p.APIKeyEnv != "" {
+		key = os.Getenv(p.APIKeyEnv)
+	}
+	if key != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+key)
 	}
 	resp, err := hc.Do(httpReq)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, &apiError{StatusCode: 0, Body: err.Error(), Retryable: true}
 	}
 	defer resp.Body.Close()
@@ -111,7 +143,7 @@ func callOpenAICompat(ctx context.Context, hc *http.Client, p config.ModelProfil
 		retryable := !q && (resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode >= 500)
 		return nil, &apiError{StatusCode: resp.StatusCode, Body: string(rawBody), QuotaExhausted: q, Retryable: retryable}
 	}
-	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		return parseSSE(resp.Body, p.ID)
 	}
 	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -158,6 +190,9 @@ func parseJSONCompletion(rawBody []byte, modelID string) (*CompletionResponse, e
 		out.ToolCalls = append(out.ToolCalls, ToolCall{ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments})
 	}
 	if out.Content == "" && len(out.ToolCalls) == 0 {
+		if out.FinishReason == "length" && out.Reasoning != "" {
+			return out, nil
+		}
 		return nil, &apiError{StatusCode: 200, Body: "empty content and tool_calls", Retryable: true}
 	}
 	return out, nil
@@ -166,14 +201,14 @@ func parseJSONCompletion(rawBody []byte, modelID string) (*CompletionResponse, e
 func parseSSE(body io.Reader, modelID string) (*CompletionResponse, error) {
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	st := &sseState{modelID: modelID, calls: map[int]*ToolCall{}}
+	st := &sseState{modelID: modelID, calls: map[int]*sseToolCall{}}
 	committed := func() bool { return st.committed }
 
-	// The reader closes the channel at EOF. A closed channel is the only end
-	// signal, so buffered lines are always drained before the stream is judged,
-	// even when a short response arrives in one piece.
+	// The reader closes the channel at EOF. Closing done on exit guarantees the
+	// scanner goroutine cannot leak on early [DONE] or idle timeout returns.
 	lines := make(chan string, 64)
 	done := make(chan struct{})
+	defer close(done)
 	var readErr error
 	go func() {
 		for sc.Scan() {
@@ -190,7 +225,10 @@ func parseSSE(body io.Reader, modelID string) (*CompletionResponse, error) {
 	idle := time.NewTimer(45 * time.Second)
 	defer idle.Stop()
 	ended := func() error {
-		if st.content == "" && len(st.calls) == 0 {
+		if st.content.Len() == 0 && len(st.calls) == 0 {
+			if st.finish == "length" && st.reasoning.Len() > 0 {
+				return nil
+			}
 			return &apiError{StatusCode: 200, Body: "empty stream", Retryable: !st.committed, Committed: st.committed}
 		}
 		if readErr != nil {
@@ -233,20 +271,44 @@ func parseSSE(body io.Reader, modelID string) (*CompletionResponse, error) {
 	}
 }
 
+type sseToolCall struct {
+	id   string
+	name strings.Builder
+	args strings.Builder
+}
+
 type sseState struct {
 	modelID            string
-	content, reasoning string
+	content, reasoning strings.Builder
 	finish             string
-	calls              map[int]*ToolCall
+	calls              map[int]*sseToolCall
 	prompt, completion int
 	committed          bool
 }
 
 func (s *sseState) result() *CompletionResponse {
-	out := &CompletionResponse{ModelID: s.modelID, Content: s.content, Reasoning: s.reasoning, FinishReason: s.finish, PromptTokens: s.prompt, CompletionTokens: s.completion}
-	for i := 0; i < len(s.calls); i++ {
-		if tc := s.calls[i]; tc != nil {
-			out.ToolCalls = append(out.ToolCalls, *tc)
+	out := &CompletionResponse{
+		ModelID:          s.modelID,
+		Content:          s.content.String(),
+		Reasoning:        s.reasoning.String(),
+		FinishReason:     s.finish,
+		PromptTokens:     s.prompt,
+		CompletionTokens: s.completion,
+	}
+	if len(s.calls) > 0 {
+		idxs := make([]int, 0, len(s.calls))
+		for k := range s.calls {
+			idxs = append(idxs, k)
+		}
+		sort.Ints(idxs)
+		for _, k := range idxs {
+			if tc := s.calls[k]; tc != nil {
+				out.ToolCalls = append(out.ToolCalls, ToolCall{
+					ID:        tc.id,
+					Name:      tc.name.String(),
+					Arguments: tc.args.String(),
+				})
+			}
 		}
 	}
 	return out
@@ -263,6 +325,9 @@ func (s *sseState) feed(raw string) (*CompletionResponse, bool) {
 	if data == "[DONE]" {
 		out := s.result()
 		if out.Content == "" && len(out.ToolCalls) == 0 {
+			if out.FinishReason == "length" && out.Reasoning != "" {
+				return out, true
+			}
 			return nil, true
 		}
 		return out, true
@@ -302,34 +367,47 @@ func (s *sseState) feed(raw string) (*CompletionResponse, bool) {
 	}
 	d := chunk.Choices[0].Delta
 	if d.Content != "" {
-		s.content += d.Content
+		s.content.WriteString(d.Content)
 		s.committed = true
 	}
-	s.reasoning += d.ReasoningContent
+	if d.ReasoningContent != "" {
+		s.reasoning.WriteString(d.ReasoningContent)
+	}
 	for _, tc := range d.ToolCalls {
 		cur := s.calls[tc.Index]
 		if cur == nil {
-			cur = &ToolCall{}
+			cur = &sseToolCall{}
 			s.calls[tc.Index] = cur
 		}
 		if tc.ID != "" {
-			cur.ID = tc.ID
+			cur.id = tc.ID
 		}
-		cur.Name += tc.Function.Name
-		cur.Arguments += tc.Function.Arguments
+		cur.name.WriteString(tc.Function.Name)
+		cur.args.WriteString(tc.Function.Arguments)
 		s.committed = true
 	}
 	return nil, false
 }
 
 func encodeMessages(msgs []Message) []map[string]any {
+	return encodeMessagesFor(msgs, true)
+}
+
+func encodeMessagesFor(msgs []Message, keepReasoning bool) []map[string]any {
+	// Only assistant turns after the most recent user message need their
+	// reasoning_content passed back (DeepSeek thinking-mode contract). Earlier
+	// user-turn reasoning wastes prompt tokens across every subsequent step.
+	lastUser := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			lastUser = i
+			break
+		}
+	}
 	out := make([]map[string]any, 0, len(msgs))
-	for _, m := range msgs {
+	for i, m := range msgs {
 		obj := map[string]any{"role": m.Role, "content": m.Content}
-		if m.Reasoning != "" {
-			// What a thinking model thought before this message. Some gateways
-			// refuse a request that leaves it out (DeepSeek: 400, "The
-			// reasoning_content in the thinking mode must be passed back").
+		if keepReasoning && m.Reasoning != "" && i > lastUser {
 			obj["reasoning_content"] = m.Reasoning
 		}
 		if m.ToolCallID != "" {
@@ -364,7 +442,7 @@ func isAPIError(err error) (*apiError, bool) {
 func EstimateTokens(msgs []Message, tools []ToolDef) int {
 	total := 0
 	for _, m := range msgs {
-		total += 8 + estimateString(m.Content)
+		total += 8 + estimateString(m.Content) + estimateString(m.Reasoning)
 		for _, tc := range m.ToolCalls {
 			total += 12 + estimateString(tc.Name) + estimateString(tc.Arguments)
 		}
@@ -395,4 +473,9 @@ func estimateString(s string) int {
 // earlier by the idle timeout in parseSSE, and a runaway bee by its budget.
 const maxCallTime = 10 * time.Minute
 
-var defaultHTTPClient = &http.Client{Timeout: maxCallTime}
+var defaultHTTPClient = func() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 128
+	tr.MaxIdleConnsPerHost = 64
+	return &http.Client{Timeout: maxCallTime, Transport: tr}
+}()

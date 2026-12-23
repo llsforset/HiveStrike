@@ -120,3 +120,33 @@ func TestFileContainsAcrossBlockBoundary(t *testing.T) {
 		t.Fatalf("an absent flag must not be found")
 	}
 }
+
+func TestSelfEchoedArtifactRejectedUnlessNonEchoedProofExists(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	b, _ := board.Open(filepath.Join(tmp, "hive.db"))
+	defer b.Close()
+	_ = b.UpsertChallenge(ctx, board.Challenge{ID: "f2-05", Title: "validator"})
+
+	echoLog := filepath.Join(tmp, "echo.log")
+	_ = os.WriteFile(echoLog, []byte("flag{self_echo_guess}\n"), 0o644)
+	_ = os.WriteFile(echoLog+".echoed", []byte("flag{self_echo_guess}\n"), 0o644)
+	echoArt, _ := b.AddArtifact(ctx, board.Artifact{ChallengeID: "f2-05", Kind: "command_output", FilePath: echoLog, SHA256: "e", SizeBytes: 22})
+
+	v := New(b, arena.NewFlagLedger(b, acceptAllArena{}))
+
+	ok, _, reason, err := v.VerifyAndSubmitArtifact(ctx, "f2-05", "flag{self_echo_guess}", echoArt)
+	if err != nil || ok || !strings.Contains(reason, "echoed literally") {
+		t.Fatalf("self-echoed candidate must be rejected: ok=%v reason=%q err=%v", ok, reason, err)
+	}
+
+	// If an independent solver artifact genuinely computed/captured the same flag without echoing it in the command, fallback accepts it.
+	realLog := filepath.Join(tmp, "solver.log")
+	_ = os.WriteFile(realLog, []byte("decoded: flag{self_echo_guess}\n"), 0o644)
+	realArt, _ := b.AddArtifact(ctx, board.Artifact{ChallengeID: "f2-05", Kind: "command_output", FilePath: realLog, SHA256: "r", SizeBytes: 31})
+
+	ok2, proven, _, err := v.VerifyAndSubmitArtifact(ctx, "f2-05", "flag{self_echo_guess}", echoArt)
+	if err != nil || !ok2 || proven != realArt {
+		t.Fatalf("non-echoed solver artifact must prove the flag: ok=%v proven=%q want=%q err=%v", ok2, proven, realArt, err)
+	}
+}

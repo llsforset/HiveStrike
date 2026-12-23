@@ -2,8 +2,12 @@ package board
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -49,18 +53,19 @@ func migrateSchema(db *sql.DB) error {
 		}
 	}
 	idxs := []string{
-		`CREATE INDEX IF NOT EXISTS idx_bee_calls_bee ON bee_calls(bee_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_guard_events_chal ON guard_events(challenge_id, kind)`,
 		`CREATE INDEX IF NOT EXISTS idx_bee_looks_chal ON bee_looks(challenge_id, action)`,
 		`CREATE INDEX IF NOT EXISTS idx_chat_messages_chan_kind ON chat_messages(channel, kind)`,
 		`CREATE INDEX IF NOT EXISTS idx_flag_ledger_chal ON flag_ledger(challenge_id, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_dead_way_parts_chal ON dead_way_parts(challenge_id, dead_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_token_ledger_chal_at ON token_ledger(challenge_id, created_at)`,
 	}
 	for _, stmt := range idxs {
 		if _, err := db.Exec(stmt); err != nil {
 			return err
 		}
 	}
-	return nil
+	return migrateRunsSchema(db, addCol)
 }
 
 func (b *Board) IncrementContainerStarts(ctx context.Context, challengeID string) error {
@@ -109,7 +114,7 @@ func (b *Board) ProgressSnapshot(ctx context.Context, challengeID string) Progre
 	var s ProgressSnapshot
 	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM facts WHERE challenge_id = ?`, challengeID).Scan(&s.Facts)
 	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM signals WHERE challenge_id = ?`, challengeID).Scan(&s.Signals)
-	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM flag_ledger WHERE challenge_id = ? AND status = 'accepted' AND (last_response IS NULL OR last_response != 'duplicate')`, challengeID).Scan(&s.Flags)
+	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM flag_ledger WHERE challenge_id = ? AND status = 'accepted' AND LOWER(TRIM(COALESCE(last_response,''))) != 'duplicate'`, challengeID).Scan(&s.Flags)
 	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dead_ends WHERE challenge_id = ?`, challengeID).Scan(&s.DeadEnds)
 	return s
 }
@@ -137,7 +142,7 @@ func (b *Board) DecayUnverifiedDeadEnds(ctx context.Context, challengeID string)
 // HasProvenPrimitive reports whether the board holds a non-refuted breakthrough
 // fact (e.g. RCE, uid=0, arbitrary file read) for challengeID.
 func (b *Board) HasProvenPrimitive(ctx context.Context, challengeID string) bool {
-	facts, err := b.ListFacts(ctx, challengeID, 60)
+	facts, err := b.ListRecentFacts(ctx, challengeID, 80)
 	if err != nil || len(facts) == 0 {
 		return false
 	}
@@ -179,73 +184,473 @@ func (b *Board) UpdateBeeTurns(ctx context.Context, beeID string, turns int) {
 	_, _ = b.db.ExecContext(ctx, `UPDATE bee_runs SET turns = ? WHERE id = ? AND ended_at = 0`, turns, beeID)
 }
 
-// GraphFor returns a lightweight single-challenge clue graph. When includeReads
-// is false, noisy "read" edges are omitted unless needed. When includeCalls is
-// false, per-operator tool calls are left empty so callers can lazy-load them.
+// GraphFor returns a fast, single-challenge clue graph queried directly by
+// challenge_id (never loading the entire blackboard). When includeReads is
+// false, noisy "read" edges are skipped in SQL. When includeCalls is false,
+// per-operator tool calls are left empty (with aggregate counts preserved) so
+// callers can lazy-load them via GET /api/bees/{id}/calls.
 func (b *Board) GraphFor(ctx context.Context, challengeID string, includeReads, includeCalls bool) (*Graph, error) {
-	full, err := b.Graph(ctx)
+	ch, err := b.GetChallenge(ctx, challengeID)
 	if err != nil {
 		return nil, err
 	}
-	out := &Graph{}
-	for _, c := range full.Challenges {
-		if c.ID == challengeID {
-			out.Challenges = append(out.Challenges, c)
-		}
+	endpoints := ch.TargetEndpoints
+	if endpoints == nil {
+		endpoints = []string{}
 	}
-	nodeSet := make(map[string]bool)
-	for _, n := range full.Nodes {
-		if n.Chal == challengeID {
-			out.Nodes = append(out.Nodes, n)
-			nodeSet[n.ID] = true
-		}
+	g := &Graph{
+		Challenges: []GraphChallenge{{
+			ID: ch.ID, Title: ch.Title, Track: string(ch.Track), Difficulty: string(ch.Difficulty),
+			Status: string(ch.Status), Points: ch.BasePoints, Endpoints: endpoints, Description: ch.Description,
+		}},
+		Nodes: []GraphNode{},
+		Edges: []GraphEdge{},
+		Bees:  []GraphBee{},
 	}
-	for _, e := range full.Edges {
-		if !nodeSet[e.From] || !nodeSet[e.To] {
-			continue
-		}
-		if !includeReads && e.Kind == EdgeRead {
-			continue
-		}
-		out.Edges = append(out.Edges, e)
-	}
-	for _, bee := range full.Bees {
-		if bee.Chal != challengeID {
-			continue
-		}
-		if !includeCalls {
-			bee.Calls = nil
-		}
-		out.Bees = append(out.Bees, bee)
-	}
-	return out, nil
-}
 
-// BeeCallsOf returns the recorded tool calls of one operator run, in order.
-func (b *Board) BeeCallsOf(ctx context.Context, beeID string) ([]GraphCall, error) {
-	rows, err := b.db.QueryContext(ctx, `SELECT turn, tool, arguments, result FROM bee_calls WHERE bee_id = ? ORDER BY idx ASC`, beeID)
+	artifactNS := map[string]int64{}
+	var firstNS int64
+	hasFirst := false
+	note := func(ns int64) {
+		if ns <= 0 {
+			return
+		}
+		if !hasFirst || ns < firstNS {
+			firstNS = ns
+			hasFirst = true
+		}
+	}
+	if rows, err := b.db.QueryContext(ctx, `SELECT id, file_path, created_at FROM artifacts WHERE challenge_id = ?`, challengeID); err == nil {
+		for rows.Next() {
+			var id, path string
+			var created int64
+			if err := rows.Scan(&id, &path, &created); err == nil {
+				ns := artifactTimeNS(path, created)
+				artifactNS[id] = ns
+				note(ns)
+			}
+		}
+		rows.Close()
+	}
+
+	var facts, signals, deads []graphRecord
+	readRecs := func(query string, into *[]graphRecord) error {
+		rows, err := b.db.QueryContext(ctx, query, challengeID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r graphRecord
+			r.chal = challengeID
+			if err := rows.Scan(&r.id, &r.label, &r.kind, &r.summary, &r.artifact, &r.creator, &r.created); err != nil {
+				return err
+			}
+			note(r.created * 1e9)
+			*into = append(*into, r)
+		}
+		return rows.Err()
+	}
+	if err := readRecs(`SELECT id, title, kind, summary, evidence_artifact_id, creator_bee, created_at FROM facts WHERE challenge_id = ?`, &facts); err != nil {
+		return nil, err
+	}
+	if err := readRecs(`SELECT id, title, kind, payload_json, evidence_artifact_id, creator_bee, created_at FROM signals WHERE challenge_id = ?`, &signals); err != nil {
+		return nil, err
+	}
+	if err := readRecs(`SELECT id, fingerprint, '', reason, '', creator_bee, created_at FROM dead_ends WHERE challenge_id = ?`, &deads); err != nil {
+		return nil, err
+	}
+	runs, err := b.BeeRunsOf(ctx, challengeID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []GraphCall
-	for rows.Next() {
-		var turn int
-		var tool, args, res string
-		if err := rows.Scan(&turn, &tool, &args, &res); err != nil {
-			return nil, err
+	for _, r := range runs {
+		if r.StartedNS > 0 {
+			note(r.StartedNS)
+		} else if r.StartedAt > 0 {
+			note(r.StartedAt * 1e9)
 		}
-		out = append(out, GraphCall{
-			Turn:      turn,
-			Tool:      tool,
-			Arguments: args,
-			Result:    res,
-			Refused:   strings.Contains(res, markGuard) || strings.Contains(res, markScope),
-			Cancelled: strings.Contains(res, markCancel),
-			Failed:    strings.HasPrefix(strings.TrimSpace(res), markToolFail),
+	}
+
+	when := func(ns int64) *int64 {
+		if !hasFirst {
+			return nil
+		}
+		t := (ns - firstNS) / 1e9
+		if t < 0 {
+			t = 0
+		}
+		return &t
+	}
+	add := func(kind, id, label string, t *int64, detail any) string {
+		raw, _ := json.Marshal(detail)
+		nid := node(kind, id)
+		g.Nodes = append(g.Nodes, GraphNode{ID: nid, Kind: kind, Chal: challengeID, Label: label, T: t, Detail: raw})
+		return nid
+	}
+	zero := int64(0)
+	add(NodeTarget, ch.ID, ch.Title, &zero, graphTargetDetail{
+		Track: string(ch.Track), Difficulty: string(ch.Difficulty), Status: string(ch.Status),
+		Points: ch.BasePoints, Endpoints: endpoints,
+	})
+
+	for _, r := range facts {
+		if r.kind == "loot" && r.label == "flag captured" {
+			continue
+		}
+		at := when(artifactOr(r.artifact, artifactNS, r.created*1e9))
+		add(NodeFact, r.id, r.label, at, graphRecordDetail{Kind: r.kind, Summary: r.summary, Artifact: r.artifact, Creator: r.creator})
+	}
+
+	tried := map[string]*graphTried{}
+	if b.hasTable(ctx, "signal_attempts") {
+		if rows, err := b.db.QueryContext(ctx, `SELECT a.signal_id, a.outcome, COUNT(*) FROM signal_attempts a JOIN signals s ON s.id = a.signal_id WHERE s.challenge_id = ? GROUP BY a.signal_id, a.outcome`, challengeID); err == nil {
+			for rows.Next() {
+				var sid, outcome string
+				var n int
+				if rows.Scan(&sid, &outcome, &n) == nil {
+					t := tried[sid]
+					if t == nil {
+						t = &graphTried{}
+						tried[sid] = t
+					}
+					t.Tries += n
+					switch outcome {
+					case OutcomeOpen:
+						t.Open += n
+					case OutcomeFailed:
+						t.Failed += n
+					case OutcomeProgress:
+						t.Worked = true
+					}
+				}
+			}
+			rows.Close()
+		}
+	}
+	voted := map[string]*graphVoted{}
+	if b.hasTable(ctx, "record_votes") {
+		if rows, err := b.db.QueryContext(ctx, `SELECT record_id, vote, COUNT(*) FROM record_votes WHERE challenge_id = ? GROUP BY record_id, vote`, challengeID); err == nil {
+			for rows.Next() {
+				var rid, vote string
+				var n int
+				if rows.Scan(&rid, &vote, &n) == nil {
+					v := voted[rid]
+					if v == nil {
+						v = &graphVoted{}
+						voted[rid] = v
+					}
+					if vote == "question" {
+						v.Questions += n
+					} else if vote == "confirm" {
+						v.Confirms += n
+					}
+				}
+			}
+			rows.Close()
+		}
+	}
+	for _, r := range signals {
+		at := when(artifactOr(r.artifact, artifactNS, r.created*1e9))
+		add(NodeSignal, r.id, r.label, at, graphRecordDetail{
+			Kind: r.kind, Artifact: r.artifact, Creator: r.creator,
+			Tried: tried[r.id], Takes: BountyTakes(r.kind, r.summary), Voted: voted[r.id],
 		})
 	}
-	return out, rows.Err()
+	for _, r := range deads {
+		add(NodeDead, r.id, r.label, when(r.created*1e9), graphRecordDetail{Summary: r.summary, Creator: r.creator})
+	}
+
+	// Accepted non-duplicate flags: emit a distinct NodeFlag card per flag so
+	// multi-flag challenges display every captured milestone clearly (never the
+	// raw flag value).
+	type flagEntry struct {
+		nodeKey  string
+		artifact string
+		created  int64
+		index    int
+	}
+	var flagEntries []flagEntry
+	if rows, err := b.db.QueryContext(ctx, `SELECT artifact_id, created_at FROM flag_ledger WHERE challenge_id = ? AND status = 'accepted' AND LOWER(TRIM(COALESCE(last_response,''))) != 'duplicate' ORDER BY created_at ASC`, challengeID); err == nil {
+		for rows.Next() {
+			var art string
+			var created int64
+			if rows.Scan(&art, &created) == nil {
+				idx := len(flagEntries) + 1
+				key := challengeID
+				if idx > 1 {
+					key = fmt.Sprintf("%s#%d", challengeID, idx)
+				}
+				flagEntries = append(flagEntries, flagEntry{nodeKey: key, artifact: art, created: created, index: idx})
+			}
+		}
+		rows.Close()
+	}
+	for _, fe := range flagEntries {
+		label := "Flag"
+		if len(flagEntries) > 1 {
+			label = fmt.Sprintf("Flag #%d", fe.index)
+		}
+		at := when(artifactOr(fe.artifact, artifactNS, fe.created*1e9))
+		add(NodeFlag, fe.nodeKey, label, at, map[string]any{"artifact": fe.artifact, "index": fe.index})
+	}
+
+	links, err := b.ListLinks(ctx, challengeID)
+	if err != nil {
+		return nil, err
+	}
+	linkedChat := map[string]bool{}
+	for _, l := range links {
+		if l.SrcKind == RecChat {
+			linkedChat[l.SrcID] = true
+		}
+		if l.DstKind == RecChat {
+			linkedChat[l.DstID] = true
+		}
+	}
+	chatIDs := make([]string, 0, len(linkedChat))
+	for id := range linkedChat {
+		chatIDs = append(chatIDs, id)
+	}
+	sort.Strings(chatIDs)
+	for _, id := range chatIDs {
+		if m, err := b.Message(ctx, id); err == nil && m != nil {
+			add(NodeChat, m.ID, clipRunes(m.Body, 80), when(m.CreatedAt*1e9), graphChatDetail{Kind: m.Kind, Author: m.AuthorBee, Body: m.Body})
+		}
+	}
+
+	// Batch bee token totals for this challenge.
+	tokByBee := map[string]int64{}
+	if rows, err := b.db.QueryContext(ctx, `SELECT bee_id, COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger WHERE challenge_id = ? GROUP BY bee_id`, challengeID); err == nil {
+		for rows.Next() {
+			var bid string
+			var tot int64
+			if rows.Scan(&bid, &tot) == nil {
+				tokByBee[bid] = tot
+			}
+		}
+		rows.Close()
+	}
+
+	type callAgg struct {
+		count   int
+		refused int
+		stopped bool
+	}
+	aggByBee := map[string]callAgg{}
+	if !includeCalls && len(runs) > 0 {
+		if rows, err := b.db.QueryContext(ctx, `SELECT c.bee_id, COUNT(*),
+			COALESCE(SUM(CASE WHEN TRIM(c.result) LIKE '[HIVESTRIKE_CMD_GUARD%' OR TRIM(c.result) LIKE '[HIVESTRIKE_SCOPE_GUARD%' THEN 1 ELSE 0 END), 0),
+			COALESCE(MAX(CASE WHEN TRIM(c.result) = '[command cancelled]' THEN 1 ELSE 0 END), 0)
+			FROM bee_calls c JOIN bee_runs r ON r.id = c.bee_id WHERE r.challenge_id = ? GROUP BY c.bee_id`, challengeID); err == nil {
+			for rows.Next() {
+				var bid string
+				var cnt, ref, st int
+				if rows.Scan(&bid, &cnt, &ref, &st) == nil {
+					aggByBee[bid] = callAgg{count: cnt, refused: ref, stopped: st == 1}
+				}
+			}
+			rows.Close()
+		}
+	}
+
+	produced := map[string]map[string]bool{}
+	for _, r := range runs {
+		gb := GraphBee{ID: r.ID, Chal: r.ChallengeID, Role: r.Role, Tier: r.Tier, Tokens: tokByBee[r.ID], Calls: []GraphCall{}}
+		callCount := 0
+		if includeCalls {
+			calls, err := b.BeeCallsOf(ctx, r.ID)
+			if err != nil {
+				return nil, err
+			}
+			produced[r.ID] = map[string]bool{}
+			for _, c := range calls {
+				gc := graphCall(c)
+				gb.Calls = append(gb.Calls, gc)
+				if gc.Refused {
+					gb.Refused++
+				}
+				if gc.Cancelled {
+					gb.Stopped = true
+				}
+				for _, m := range reArtifactRef.FindAllStringSubmatch(c.Result, -1) {
+					produced[r.ID][m[1]] = true
+				}
+			}
+			callCount = len(gb.Calls)
+		} else {
+			ag := aggByBee[r.ID]
+			callCount = ag.count
+			gb.Refused = ag.refused
+			gb.Stopped = ag.stopped
+		}
+		g.Bees = append(g.Bees, gb)
+		ns := r.StartedNS
+		if ns == 0 {
+			ns = r.StartedAt * 1e9
+		}
+		add(NodeBee, r.ID, r.ID, when(ns), graphBeeDetail{
+			Role: r.Role, Tier: r.Tier, Outcome: r.Outcome, Turns: r.Turns,
+			Claimed: r.Claimed, Mission: r.Mission, Refused: gb.Refused, Stopped: gb.Stopped,
+			Tokens: gb.Tokens, Calls: callCount,
+		})
+	}
+
+	nodeSet := make(map[string]bool, len(g.Nodes))
+	for _, n := range g.Nodes {
+		nodeSet[n.ID] = true
+	}
+	best := map[[2]string]string{}
+	link := func(from, to, kind string) {
+		if from == "" || to == "" || from == to || !nodeSet[from] || !nodeSet[to] {
+			return
+		}
+		pair := [2]string{from, to}
+		if old, ok := best[pair]; !ok || edgeRank[kind] < edgeRank[old] {
+			best[pair] = kind
+		}
+	}
+	beeNode := func(creator string) string {
+		// Handle comma-separated deduplicated creators by taking the first owner.
+		if idx := strings.IndexByte(creator, ','); idx >= 0 {
+			creator = strings.TrimSpace(creator[:idx])
+		}
+		if strings.HasPrefix(creator, "observer:") {
+			return node(NodeBee, strings.TrimPrefix(creator, "observer:"))
+		}
+		return node(NodeBee, creator)
+	}
+	if len(runs) > 0 {
+		link(node(NodeTarget, ch.ID), node(NodeBee, runs[0].ID), EdgeLaunched)
+	}
+	for _, r := range facts {
+		if r.kind == "loot" && r.label == "flag captured" {
+			continue
+		}
+		link(beeNode(r.creator), node(NodeFact, r.id), wroteKind(r.creator))
+	}
+	for _, r := range signals {
+		link(beeNode(r.creator), node(NodeSignal, r.id), wroteKind(r.creator))
+	}
+	for _, r := range deads {
+		link(beeNode(r.creator), node(NodeDead, r.id), wroteKind(r.creator))
+	}
+	if includeCalls {
+		artOf := map[string]string{}
+		for _, r := range facts {
+			if r.artifact != "" && !(r.kind == "loot" && r.label == "flag captured") {
+				artOf[node(NodeFact, r.id)] = r.artifact
+			}
+		}
+		for _, r := range signals {
+			if r.artifact != "" {
+				artOf[node(NodeSignal, r.id)] = r.artifact
+			}
+		}
+		for bee, arts := range produced {
+			for card, art := range artOf {
+				if arts[art] {
+					link(node(NodeBee, bee), card, EdgeEvidence)
+				}
+			}
+		}
+	}
+	for _, r := range runs {
+		if includeReads {
+			if reads, err := b.BeeReads(ctx, r.ID); err == nil {
+				for _, ref := range reads {
+					link(node(ref.Kind, ref.ID), node(NodeBee, r.ID), EdgeRead)
+				}
+			}
+		}
+		if r.Claimed != "" {
+			link(node(NodeSignal, r.Claimed), node(NodeBee, r.ID), EdgeClaimed)
+		}
+	}
+	// Link each captured flag to the bee that produced its artifact (via
+	// loot fact creator first, then bee_calls LIKE match for exact artifact_id).
+	lootBeeByArt := map[string]string{}
+	for _, r := range facts {
+		if r.kind == "loot" && r.label == "flag captured" && r.artifact != "" && r.creator != "" {
+			lootBeeByArt[r.artifact] = r.creator
+		}
+	}
+	for _, fe := range flagEntries {
+		if fe.artifact == "" {
+			continue
+		}
+		linked := false
+		if includeCalls {
+			for bee, arts := range produced {
+				if arts[fe.artifact] {
+					link(node(NodeBee, bee), node(NodeFlag, fe.nodeKey), EdgeCaptured)
+					linked = true
+				}
+			}
+		} else {
+			if bid, ok := lootBeeByArt[fe.artifact]; ok {
+				link(beeNode(bid), node(NodeFlag, fe.nodeKey), EdgeCaptured)
+				linked = true
+			} else {
+				var bid string
+				if err := b.db.QueryRowContext(ctx, `SELECT c.bee_id FROM bee_calls c JOIN bee_runs r ON r.id = c.bee_id WHERE r.challenge_id = ? AND c.result LIKE ? LIMIT 1`,
+					challengeID, "%artifact_id="+fe.artifact+"%").Scan(&bid); err == nil && bid != "" {
+					link(node(NodeBee, bid), node(NodeFlag, fe.nodeKey), EdgeCaptured)
+					linked = true
+				}
+			}
+		}
+		if !linked && len(runs) > 0 {
+			link(node(NodeTarget, ch.ID), node(NodeFlag, fe.nodeKey), EdgeCaptured)
+		}
+	}
+	for _, l := range links {
+		link(node(l.SrcKind, l.SrcID), node(l.DstKind, l.DstID), l.Kind)
+	}
+	for pair, kind := range best {
+		g.Edges = append(g.Edges, GraphEdge{From: pair[0], To: pair[1], Kind: kind})
+	}
+	sort.Slice(g.Edges, func(i, j int) bool {
+		a, b := g.Edges[i], g.Edges[j]
+		return a.From < b.From || (a.From == b.From && a.To < b.To)
+	})
+	return g, nil
+}
+
+// AbortOrphanBeeRuns closes any bee_runs left with ended_at = 0 from a prior
+// crashed engine process so they do not pollute running-operator counts or
+// othersAtWork prompts.
+func (b *Board) AbortOrphanBeeRuns(ctx context.Context) (int64, error) {
+	now := time.Now().Unix()
+	res, err := b.db.ExecContext(ctx, `
+		UPDATE bee_runs
+		SET ended_at = CASE WHEN started_at > 0 AND started_at <= ? THEN ? ELSE ? END,
+		    outcome = 'aborted'
+		WHERE ended_at = 0`, now, now, now)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// MarkTopologyStale tags facts referencing Docker bridge / internal IPs after a
+// target reset so operators re-verify topology instead of hitting swapped IPs.
+func (b *Board) MarkTopologyStale(ctx context.Context, challengeID string) (int64, error) {
+	res, err := b.db.ExecContext(ctx, `
+		UPDATE facts
+		SET summary = '[stale-topology: re-verify after reset] ' || summary
+		WHERE challenge_id = ?
+		  AND (title LIKE '%172.1%' OR title LIKE '%172.2%' OR title LIKE '%172.3%'
+		       OR summary LIKE '%172.18.%' OR summary LIKE '%172.19.%' OR summary LIKE '%172.20.%')
+		  AND summary NOT LIKE '[stale-topology:%'`, challengeID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		b.bumpVersion(ctx, challengeID)
+	}
+	return n, nil
 }
 
 // PeerReplyCount reports how many non-commander/non-operator replies exist for
@@ -255,11 +660,36 @@ func (b *Board) PeerReplyCount(ctx context.Context, channel, replyTo string) int
 		return 0
 	}
 	var n int
-	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chat_messages WHERE channel = ? AND reply_to = ? AND author_role NOT IN ('queen','commander','operator')`, channel, replyTo).Scan(&n)
+	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chat_messages WHERE channel = ? AND reply_to = ? AND author_role NOT IN ('queen','commander','operator','system')`, channel, replyTo).Scan(&n)
 	return n
 }
 
-// ChallengeTelemetry holds aggregated metrics for a single challenge.
+// FlagTelemetry holds per-flag incremental telemetry for a captured (valid),
+// duplicate, or rejected flag ledger entry. Raw flag values are NEVER exposed;
+// FlagMask uses an opaque index + short SHA-256 tag.
+type FlagTelemetry struct {
+	FlagIndex       int     `json:"flag_index"`
+	FlagMask        string  `json:"flag_mask"`
+	ChallengeID     string  `json:"challenge_id"`
+	Status          string  `json:"status"` // "valid" | "duplicate" | "rejected" | "pending"
+	CapturedAt      int64   `json:"captured_at"`
+	ElapsedSec      int64   `json:"elapsed_sec"`
+	DeltaSec        int64   `json:"delta_sec"`
+	TokensDelta     int64   `json:"tokens_delta"`
+	PromptDelta     int64   `json:"prompt_delta"`
+	CompletionDelta int64   `json:"completion_delta"`
+	CostUSDDelta    float64 `json:"cost_usd_delta"`
+	LLMCallsDelta   int     `json:"llm_calls_delta"`
+	ToolCallsDelta  int     `json:"tool_calls_delta"`
+	OperatorsDelta  int     `json:"operators_delta"`
+	CapturedByBee   string  `json:"captured_by_bee"`
+	CapturedByRole  string  `json:"captured_by_role"`
+	PointsDelta     float64 `json:"points_delta"`
+	LastResponse    string  `json:"last_response"`
+}
+
+// ChallengeTelemetry holds aggregated metrics for a single challenge plus its
+// per-flag incremental breakdown.
 type ChallengeTelemetry struct {
 	ChallengeID       string           `json:"challenge_id"`
 	Title             string           `json:"title"`
@@ -268,11 +698,15 @@ type ChallengeTelemetry struct {
 	Status            string           `json:"status"`
 	Points            int              `json:"points"`
 	ActiveSec         int64            `json:"active_sec"`
+	WallElapsedSec    int64            `json:"wall_elapsed_sec"`
 	ContainerStarts   int              `json:"container_starts"`
 	ResetCount        int              `json:"reset_count"`
 	ParkCount         int              `json:"park_count"`
 	FirstStartedAt    int64            `json:"first_started_at"`
 	FirstFlagSec      *int64           `json:"time_to_first_flag_sec,omitempty"`
+	LastFlagAt        int64            `json:"last_flag_at"`
+	AvgFlagSec        *int64           `json:"avg_flag_sec,omitempty"`
+	TokensPerFlag     *int64           `json:"tokens_per_flag,omitempty"`
 	TokensTotal       int64            `json:"tokens_total"`
 	TokensPrompt      int64            `json:"tokens_prompt"`
 	TokensCompletion  int64            `json:"tokens_completion"`
@@ -281,10 +715,15 @@ type ChallengeTelemetry struct {
 	TokensByTier      map[string]int64 `json:"tokens_by_tier"`
 	LLMCalls          int              `json:"llm_calls"`
 	ToolCalls         int              `json:"tool_calls"`
+	ToolsByName       map[string]int   `json:"tools_by_name"`
 	OperatorsTotal    int              `json:"operators_total"`
 	OperatorsActive   int              `json:"operators_active"`
+	AvgOperatorTurns  float64          `json:"avg_operator_turns"`
 	OperatorsByRole   map[string]int   `json:"operators_by_role"`
 	OperatorsByStatus map[string]int   `json:"operators_by_outcome"`
+	FactsCount        int              `json:"facts_count"`
+	SignalsCount      int              `json:"signals_count"`
+	DeadEndsCount     int              `json:"dead_ends_count"`
 	OverwatchSteers   int              `json:"overwatch_steers"`
 	OverwatchKills    int              `json:"overwatch_kills"`
 	GuardCmdRefused   int              `json:"guard_cmd_refused"`
@@ -295,6 +734,7 @@ type ChallengeTelemetry struct {
 	ChatMessages      int              `json:"chat_messages"`
 	PeerReplies       int              `json:"peer_replies"`
 	HelpRequests      int              `json:"help_requests"`
+	Flags             []FlagTelemetry  `json:"flags"`
 }
 
 // TimelinePoint marks a cumulative score/token milestone for charting.
@@ -307,39 +747,101 @@ type TimelinePoint struct {
 
 // TelemetryReport is the full run telemetry snapshot for the console.
 type TelemetryReport struct {
-	GeneratedAt     int64                `json:"generated_at"`
-	TokensTotal     int64                `json:"tokens_total"`
-	TokensPrompt    int64                `json:"tokens_prompt"`
-	TokensOut       int64                `json:"tokens_completion"`
-	MaxPromptTokens int64                `json:"max_prompt_tokens"`
-	CostUSD         float64              `json:"cost_usd"`
-	TokensByTier    map[string]int64     `json:"tokens_by_tier"`
-	LLMCalls        int                  `json:"llm_calls"`
-	ToolCalls       int                  `json:"tool_calls"`
-	OperatorsTotal  int                  `json:"operators_total"`
-	OperatorsActive int                  `json:"operators_active"`
-	ContainerStarts int                  `json:"container_starts"`
-	ResetCount      int                  `json:"reset_count"`
-	ChatTotal       int                  `json:"chat_total"`
-	GlobalMessages  int                  `json:"global_messages"`
-	PeerReplies     int                  `json:"peer_replies"`
-	Challenges      []ChallengeTelemetry `json:"challenges"`
-	Timeline        []TimelinePoint      `json:"timeline"`
+	GeneratedAt           int64                `json:"generated_at"`
+	RunID                 string               `json:"run_id"`
+	StartedAt             int64                `json:"started_at"`
+	EndedAt               int64                `json:"ended_at"`
+	DurationSec           int64                `json:"duration_sec"`
+	Status                string               `json:"status"`
+	Mode                  string               `json:"mode"`
+	SolvedChallenges      int                  `json:"solved_challenges"`
+	TotalChallenges       int                  `json:"total_challenges"`
+	FlagsValid            int                  `json:"flags_valid"`
+	FlagsDuplicate        int                  `json:"flags_duplicate"`
+	FlagsRejected         int                  `json:"flags_rejected"`
+	TokensTotal           int64                `json:"tokens_total"`
+	TokensPrompt          int64                `json:"tokens_prompt"`
+	TokensOut             int64                `json:"tokens_completion"`
+	MaxPromptTokens       int64                `json:"max_prompt_tokens"`
+	CostUSD               float64              `json:"cost_usd"`
+	PromptCompletionRatio float64              `json:"prompt_completion_ratio"`
+	TokensPerMin          float64              `json:"tokens_per_min"`
+	PointsPer1MTokens     float64              `json:"points_per_1m_tokens"`
+	AvgTimeToFlagSec      *int64               `json:"avg_time_to_flag_sec,omitempty"`
+	PeerReplyRate         float64              `json:"peer_reply_rate"`
+	DedupHits             int64                `json:"dedup_hits"`
+	TokensByTier          map[string]int64     `json:"tokens_by_tier"`
+	TokensByModel         map[string]int64     `json:"tokens_by_model"`
+	ToolsByName           map[string]int       `json:"tools_by_name"`
+	OperatorsByOutcome    map[string]int       `json:"operators_by_outcome"`
+	LLMCalls              int                  `json:"llm_calls"`
+	ToolCalls             int                  `json:"tool_calls"`
+	OperatorsTotal        int                  `json:"operators_total"`
+	OperatorsActive       int                  `json:"operators_active"`
+	ContainerStarts       int                  `json:"container_starts"`
+	ResetCount            int                  `json:"reset_count"`
+	ChatTotal             int                  `json:"chat_total"`
+	GlobalMessages        int                  `json:"global_messages"`
+	PeerReplies           int                  `json:"peer_replies"`
+	Challenges            []ChallengeTelemetry `json:"challenges"`
+	Timeline              []TimelinePoint      `json:"timeline"`
 }
 
-// Telemetry aggregates per-challenge and global operational metrics directly
-// from SQLite. Safe to call on older blackboards.
-func (b *Board) Telemetry(ctx context.Context) (*TelemetryReport, error) {
-	rep := &TelemetryReport{
-		GeneratedAt:  time.Now().Unix(),
-		TokensByTier: map[string]int64{},
+func opaqueFlagMask(idx int, rawFlag string) string {
+	sum := sha256.Sum256([]byte(rawFlag))
+	if idx > 0 {
+		return fmt.Sprintf("#%d · %s", idx, hex.EncodeToString(sum[:4]))
 	}
+	return hex.EncodeToString(sum[:4])
+}
+
+func normalizeCallSec(ts int64) int64 {
+	if ts > 1e12 {
+		return ts / 1e9
+	}
+	return ts
+}
+
+// Telemetry aggregates per-challenge, per-flag, and global operational metrics
+// across the entire blackboard.
+func (b *Board) Telemetry(ctx context.Context) (*TelemetryReport, error) {
+	return b.TelemetryForRun(ctx, "")
+}
+
+// TelemetryForRun aggregates dual-granularity (per-challenge + per-flag
+// incremental) telemetry scoped to runID (or all-time when runID is "" or "all").
+// Safe to call on legacy read-only blackboards without v2/run_id columns.
+func (b *Board) TelemetryForRun(ctx context.Context, runID string) (*TelemetryReport, error) {
+	run, err := b.resolveRun(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	rep := &TelemetryReport{
+		GeneratedAt:        now,
+		RunID:              runID,
+		TokensByTier:       map[string]int64{},
+		TokensByModel:      map[string]int64{},
+		ToolsByName:        map[string]int{},
+		OperatorsByOutcome: map[string]int{},
+		Challenges:         []ChallengeTelemetry{},
+		Timeline:           []TimelinePoint{},
+	}
+	if run != nil {
+		rep.RunID = run.ID
+		rep.StartedAt = run.StartedAt
+		rep.EndedAt = run.EndedAt
+		rep.Status = run.Status
+		rep.Mode = run.Mode
+	}
+
 	chals, err := b.ListChallenges(ctx)
 	if err != nil {
 		return nil, err
 	}
 	byID := make(map[string]*ChallengeTelemetry, len(chals))
 	order := make([]string, 0, len(chals))
+	totalPointsSolved := 0.0
 	for _, c := range chals {
 		ct := &ChallengeTelemetry{
 			ChallengeID:       c.ID,
@@ -354,45 +856,81 @@ func (b *Board) Telemetry(ctx context.Context) (*TelemetryReport, error) {
 			ParkCount:         c.ParkCount,
 			FirstStartedAt:    c.FirstStartedAt,
 			TokensByTier:      map[string]int64{},
+			ToolsByName:       map[string]int{},
 			OperatorsByRole:   map[string]int{},
 			OperatorsByStatus: map[string]int{},
+			Flags:             []FlagTelemetry{},
 		}
 		byID[c.ID] = ct
 		order = append(order, c.ID)
+		rep.TotalChallenges++
+		if c.Status == StatusSolved {
+			rep.SolvedChallenges++
+			totalPointsSolved += float64(c.BasePoints)
+		}
 		rep.ContainerStarts += c.ContainerStarts
 		rep.ResetCount += c.ResetCount
 	}
 
-	// Token ledger aggregation.
-	if rows, err := b.db.QueryContext(ctx, `SELECT challenge_id, tier, COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), COALESCE(MAX(prompt_tokens),0), COALESCE(SUM(cost_usd),0), COUNT(*) FROM token_ledger GROUP BY challenge_id, tier`); err == nil {
+	var minEventTS, maxEventTS int64
+	noteTS := func(ts int64) {
+		if ts <= 0 {
+			return
+		}
+		if minEventTS == 0 || ts < minEventTS {
+			minEventTS = ts
+		}
+		if ts > maxEventTS {
+			maxEventTS = ts
+		}
+	}
+
+	// Token ledger rows (ordered for O(N) cumulative timeline & per-flag delta slicing).
+	type tokRow struct {
+		cid  string
+		pt   int64
+		ct   int64
+		cost float64
+		at   int64
+	}
+	var tokEvents []tokRow
+	tokByChal := map[string][]tokRow{}
+	tokWhere, tokArgs := runScopeClause(run, "", "created_at", b.hasColumn(ctx, "token_ledger", "run_id"))
+	if rows, err := b.db.QueryContext(ctx, `SELECT challenge_id, model_id, tier, prompt_tokens, completion_tokens, cost_usd, created_at FROM token_ledger WHERE `+tokWhere+` ORDER BY created_at ASC, id ASC`, tokArgs...); err == nil {
 		for rows.Next() {
-			var cid, tier string
-			var pt, ct, mp int64
+			var cid, model, tier string
+			var pt, ct, at int64
 			var cost float64
-			var calls int
-			if err := rows.Scan(&cid, &tier, &pt, &ct, &mp, &cost, &calls); err != nil {
+			if err := rows.Scan(&cid, &model, &tier, &pt, &ct, &cost, &at); err != nil {
 				continue
 			}
 			tot := pt + ct
+			noteTS(at)
 			rep.TokensTotal += tot
 			rep.TokensPrompt += pt
 			rep.TokensOut += ct
 			rep.CostUSD += cost
-			rep.LLMCalls += calls
-			if mp > rep.MaxPromptTokens {
-				rep.MaxPromptTokens = mp
+			rep.LLMCalls++
+			if pt > rep.MaxPromptTokens {
+				rep.MaxPromptTokens = pt
 			}
 			if tier != "" {
 				rep.TokensByTier[tier] += tot
 			}
+			if model != "" {
+				rep.TokensByModel[model] += tot
+			}
+			tr := tokRow{cid: cid, pt: pt, ct: ct, cost: cost, at: at}
+			tokEvents = append(tokEvents, tr)
+			tokByChal[cid] = append(tokByChal[cid], tr)
 			if item, ok := byID[cid]; ok {
 				item.TokensTotal += tot
 				item.TokensPrompt += pt
 				item.TokensCompletion += ct
 				item.CostUSD += cost
-				item.LLMCalls += calls
-				if mp > item.MaxPromptTokens {
-					item.MaxPromptTokens = mp
+				item.LLMCalls++
+				if pt > item.MaxPromptTokens {
+					item.MaxPromptTokens = pt
 				}
 				if tier != "" {
 					item.TokensByTier[tier] += tot
@@ -402,19 +940,55 @@ func (b *Board) Telemetry(ctx context.Context) (*TelemetryReport, error) {
 		rows.Close()
 	}
 
-	// Bee/operator runs.
-	if rows, err := b.db.QueryContext(ctx, `SELECT challenge_id, role, outcome, ended_at FROM bee_runs`); err == nil {
+	// Operator / bee runs.
+	type beeMeta struct {
+		id      string
+		cid     string
+		role    string
+		started int64
+		ended   int64
+	}
+	beeByID := map[string]beeMeta{}
+	beesByChal := map[string][]beeMeta{}
+	turnsSum := map[string]int{}
+	firstBeeStart := map[string]int64{}
+	lastBeeEnd := map[string]int64{}
+	beeWhere, beeArgs := runScopeClause(run, "", "started_at", b.hasColumn(ctx, "bee_runs", "run_id"))
+	if rows, err := b.db.QueryContext(ctx, `SELECT id, challenge_id, role, outcome, turns, started_at, ended_at FROM bee_runs WHERE `+beeWhere+` ORDER BY started_at ASC`, beeArgs...); err == nil {
 		for rows.Next() {
-			var cid, role, outcome string
-			var ended int64
-			if err := rows.Scan(&cid, &role, &outcome, &ended); err != nil {
+			var id, cid, role, outcome string
+			var turns int
+			var started, ended int64
+			if err := rows.Scan(&id, &cid, &role, &outcome, &turns, &started, &ended); err != nil {
 				continue
 			}
+			noteTS(started)
+			if ended > 0 {
+				noteTS(ended)
+			}
+			bm := beeMeta{id: id, cid: cid, role: role, started: started, ended: ended}
+			beeByID[id] = bm
+			beesByChal[cid] = append(beesByChal[cid], bm)
+			if started > 0 && (firstBeeStart[cid] == 0 || started < firstBeeStart[cid]) {
+				firstBeeStart[cid] = started
+			}
+			endTS := ended
+			if endTS == 0 {
+				endTS = now
+			}
+			if endTS > lastBeeEnd[cid] {
+				lastBeeEnd[cid] = endTS
+			}
 			rep.OperatorsTotal++
-			active := ended == 0
+			active := ended == 0 && outcome != "aborted"
 			if active {
 				rep.OperatorsActive++
 			}
+			st := outcome
+			if st == "" {
+				st = "running"
+			}
+			rep.OperatorsByOutcome[st]++
 			if item, ok := byID[cid]; ok {
 				item.OperatorsTotal++
 				if active {
@@ -423,25 +997,84 @@ func (b *Board) Telemetry(ctx context.Context) (*TelemetryReport, error) {
 				if role != "" {
 					item.OperatorsByRole[role]++
 				}
-				st := outcome
-				if st == "" {
-					st = "running"
-				}
 				item.OperatorsByStatus[st]++
+				turnsSum[cid] += turns
 			}
 		}
 		rows.Close()
 	}
 
-	// Tool calls per challenge (join bee_calls -> bee_runs).
-	if rows, err := b.db.QueryContext(ctx, `SELECT r.challenge_id, COUNT(*) FROM bee_calls c JOIN bee_runs r ON c.bee_id = r.id GROUP BY r.challenge_id`); err == nil {
+	// Tool calls (scoped by bee_runs in this run).
+	callsByChal := map[string][]int64{}
+	callWhere, callArgs := runScopeClause(run, "r", "started_at", b.hasColumn(ctx, "bee_runs", "run_id"))
+	if rows, err := b.db.QueryContext(ctx, `SELECT r.challenge_id, c.tool, c.at FROM bee_calls c JOIN bee_runs r ON c.bee_id = r.id WHERE `+callWhere, callArgs...); err == nil {
+		for rows.Next() {
+			var cid, tool string
+			var atRaw int64
+			if err := rows.Scan(&cid, &tool, &atRaw); err != nil {
+				continue
+			}
+			rep.ToolCalls++
+			if tool != "" {
+				rep.ToolsByName[tool]++
+			}
+			at := normalizeCallSec(atRaw)
+			callsByChal[cid] = append(callsByChal[cid], at)
+			if item, ok := byID[cid]; ok {
+				item.ToolCalls++
+				if tool != "" {
+					item.ToolsByName[tool]++
+				}
+			}
+		}
+		rows.Close()
+	}
+	for cid := range callsByChal {
+		sort.Slice(callsByChal[cid], func(i, j int) bool { return callsByChal[cid][i] < callsByChal[cid][j] })
+	}
+
+	// Facts / signals / dead_ends counts + loot flag-capture creator mapping.
+	lootCreator := map[string]string{}
+	if rows, err := b.db.QueryContext(ctx, `SELECT challenge_id, COUNT(*) FROM facts GROUP BY challenge_id`); err == nil {
 		for rows.Next() {
 			var cid string
 			var n int
-			if err := rows.Scan(&cid, &n); err == nil {
-				rep.ToolCalls += n
+			if rows.Scan(&cid, &n) == nil {
 				if item, ok := byID[cid]; ok {
-					item.ToolCalls = n
+					item.FactsCount = n
+				}
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := b.db.QueryContext(ctx, `SELECT evidence_artifact_id, creator_bee FROM facts WHERE kind = 'loot' AND title = 'flag captured' AND evidence_artifact_id != ''`); err == nil {
+		for rows.Next() {
+			var art, bee string
+			if rows.Scan(&art, &bee) == nil {
+				lootCreator[art] = bee
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := b.db.QueryContext(ctx, `SELECT challenge_id, COUNT(*) FROM signals GROUP BY challenge_id`); err == nil {
+		for rows.Next() {
+			var cid string
+			var n int
+			if rows.Scan(&cid, &n) == nil {
+				if item, ok := byID[cid]; ok {
+					item.SignalsCount = n
+				}
+			}
+		}
+		rows.Close()
+	}
+	if rows, err := b.db.QueryContext(ctx, `SELECT challenge_id, COUNT(*) FROM dead_ends GROUP BY challenge_id`); err == nil {
+		for rows.Next() {
+			var cid string
+			var n int
+			if rows.Scan(&cid, &n) == nil {
+				if item, ok := byID[cid]; ok {
+					item.DeadEndsCount = n
 				}
 			}
 		}
@@ -449,33 +1082,42 @@ func (b *Board) Telemetry(ctx context.Context) (*TelemetryReport, error) {
 	}
 
 	// Observer/Overwatch looks.
-	if rows, err := b.db.QueryContext(ctx, `SELECT challenge_id, action, COUNT(*) FROM bee_looks GROUP BY challenge_id, action`); err == nil {
-		for rows.Next() {
-			var cid, action string
-			var n int
-			if err := rows.Scan(&cid, &action, &n); err == nil {
-				if item, ok := byID[cid]; ok {
-					if action == "steer" {
-						item.OverwatchSteers += n
-					} else if action == "kill" {
-						item.OverwatchKills += n
+	if b.hasTable(ctx, "bee_looks") {
+		lookWhere, lookArgs := "1=1", []any(nil)
+		if run != nil {
+			lookWhere = `(at >= ? AND (? = 0 OR at <= ?))`
+			lookArgs = []any{run.StartedAt, run.EndedAt, run.EndedAt}
+		}
+		if rows, err := b.db.QueryContext(ctx, `SELECT challenge_id, action, COUNT(*) FROM bee_looks WHERE `+lookWhere+` GROUP BY challenge_id, action`, lookArgs...); err == nil {
+			for rows.Next() {
+				var cid, action string
+				var n int
+				if rows.Scan(&cid, &action, &n) == nil {
+					if item, ok := byID[cid]; ok {
+						if action == "steer" {
+							item.OverwatchSteers += n
+						} else if action == "kill" {
+							item.OverwatchKills += n
+						}
 					}
 				}
 			}
+			rows.Close()
 		}
-		rows.Close()
 	}
 
 	// Guard events.
-	if rows, err := b.db.QueryContext(ctx, `SELECT challenge_id, kind, COUNT(*) FROM guard_events GROUP BY challenge_id, kind`); err == nil {
+	gWhere, gArgs := runScopeClause(run, "", "created_at", b.hasColumn(ctx, "guard_events", "run_id"))
+	if rows, err := b.db.QueryContext(ctx, `SELECT challenge_id, kind, COUNT(*) FROM guard_events WHERE `+gWhere+` GROUP BY challenge_id, kind`, gArgs...); err == nil {
 		for rows.Next() {
 			var cid, kind string
 			var n int
-			if err := rows.Scan(&cid, &kind, &n); err == nil {
+			if rows.Scan(&cid, &kind, &n) == nil {
 				if item, ok := byID[cid]; ok {
-					if kind == "cmd_guard" {
+					switch kind {
+					case "cmd_guard":
 						item.GuardCmdRefused += n
-					} else {
+					case "scope_dial", "socks_deny":
 						item.GuardScopeDenied += n
 					}
 				}
@@ -484,48 +1126,204 @@ func (b *Board) Telemetry(ctx context.Context) (*TelemetryReport, error) {
 		rows.Close()
 	}
 
-	// Flag ledger.
-	if rows, err := b.db.QueryContext(ctx, `SELECT challenge_id, status, last_response, created_at FROM flag_ledger ORDER BY created_at ASC`); err == nil {
-		validCum := 0
-		firstFlagAt := map[string]int64{}
+	// Flag ledger + per-flag incremental telemetry.
+	type rawFlag struct {
+		val  string
+		cid  string
+		art  string
+		stat string
+		resp string
+		at   int64
+	}
+	var allFlags []rawFlag
+	fWhere, fArgs := runScopeClause(run, "", "created_at", b.hasColumn(ctx, "flag_ledger", "run_id"))
+	if rows, err := b.db.QueryContext(ctx, `SELECT flag_value, challenge_id, artifact_id, status, COALESCE(last_response,''), created_at FROM flag_ledger WHERE `+fWhere+` ORDER BY created_at ASC`, fArgs...); err == nil {
 		for rows.Next() {
-			var cid, status, resp string
-			var at int64
-			if err := rows.Scan(&cid, &status, &resp, &at); err != nil {
-				continue
-			}
-			item := byID[cid]
-			switch {
-			case status == "accepted" && resp == "duplicate":
-				if item != nil {
-					item.FlagsDuplicate++
-				}
-			case status == "accepted":
-				validCum++
-				if item != nil {
-					item.FlagsValid++
-				}
-				if _, seen := firstFlagAt[cid]; !seen {
-					firstFlagAt[cid] = at
-				}
-				rep.Timeline = append(rep.Timeline, TimelinePoint{At: at, ChallengeID: cid, ValidFlags: validCum})
-			case status == "rejected":
-				if item != nil {
-					item.FlagsRejected++
-				}
+			var rf rawFlag
+			if rows.Scan(&rf.val, &rf.cid, &rf.art, &rf.stat, &rf.resp, &rf.at) == nil {
+				allFlags = append(allFlags, rf)
+				noteTS(rf.at)
 			}
 		}
 		rows.Close()
-		for cid, at := range firstFlagAt {
-			if item, ok := byID[cid]; ok && item.FirstStartedAt > 0 && at >= item.FirstStartedAt {
-				dt := at - item.FirstStartedAt
-				item.FirstFlagSec = &dt
+	}
+
+	validCum := 0
+	tokCursor := 0
+	var tokCum int64
+	advanceTokens := func(until int64) int64 {
+		for tokCursor < len(tokEvents) && tokEvents[tokCursor].at <= until {
+			tokCum += tokEvents[tokCursor].pt + tokEvents[tokCursor].ct
+			tokCursor++
+		}
+		return tokCum
+	}
+
+	prevValidAt := map[string]int64{}
+	validIdxByChal := map[string]int{}
+	firstFlagAt := map[string]int64{}
+	var sumTimeToFlag int64
+	var countTimeToFlag int64
+	for _, rf := range allFlags {
+		item := byID[rf.cid]
+		isDup := rf.stat == "accepted" && strings.EqualFold(strings.TrimSpace(rf.resp), "duplicate")
+		normStatus := rf.stat
+		switch {
+		case isDup:
+			normStatus = "duplicate"
+			rep.FlagsDuplicate++
+			if item != nil {
+				item.FlagsDuplicate++
+			}
+		case rf.stat == "accepted":
+			normStatus = "valid"
+			validCum++
+			rep.FlagsValid++
+			validIdxByChal[rf.cid]++
+			idx := validIdxByChal[rf.cid]
+			if item != nil {
+				item.FlagsValid++
+				item.LastFlagAt = rf.at
+			}
+			if _, seen := firstFlagAt[rf.cid]; !seen {
+				firstFlagAt[rf.cid] = rf.at
+			}
+			rep.Timeline = append(rep.Timeline, TimelinePoint{
+				At:          rf.at,
+				ChallengeID: rf.cid,
+				ValidFlags:  validCum,
+				TokensTotal: advanceTokens(rf.at),
+			})
+
+			// Compute incremental deltas for this valid flag in window (winStart, rf.at].
+			winStart := prevValidAt[rf.cid]
+			prevValidAt[rf.cid] = rf.at
+			chalStart := firstBeeStart[rf.cid]
+			if item != nil && item.FirstStartedAt > 0 && (chalStart == 0 || item.FirstStartedAt < chalStart) {
+				chalStart = item.FirstStartedAt
+			}
+			elapsedSec := int64(0)
+			if chalStart > 0 && rf.at >= chalStart {
+				elapsedSec = rf.at - chalStart
+			}
+			deltaBase := winStart
+			if deltaBase == 0 {
+				deltaBase = chalStart
+			}
+			deltaSec := int64(0)
+			if deltaBase > 0 && rf.at >= deltaBase {
+				deltaSec = rf.at - deltaBase
+			}
+			var ptD, ctD int64
+			var costD float64
+			llmD := 0
+			for _, tr := range tokByChal[rf.cid] {
+				if tr.at > winStart && tr.at <= rf.at {
+					ptD += tr.pt
+					ctD += tr.ct
+					costD += tr.cost
+					llmD++
+				}
+			}
+			toolD := 0
+			for _, cts := range callsByChal[rf.cid] {
+				if cts > winStart && cts <= rf.at {
+					toolD++
+				}
+			}
+			opsD := 0
+			for _, bm := range beesByChal[rf.cid] {
+				if bm.started > winStart && bm.started <= rf.at {
+					opsD++
+				}
+			}
+			capBee := lootCreator[rf.art]
+			capRole := ""
+			if capBee == "" && rf.art != "" {
+				_ = b.db.QueryRowContext(ctx, `SELECT c.bee_id FROM bee_calls c JOIN bee_runs r ON r.id = c.bee_id WHERE r.challenge_id = ? AND c.result LIKE ? LIMIT 1`,
+					rf.cid, "%artifact_id="+rf.art+"%").Scan(&capBee)
+			}
+			if capBee != "" {
+				if bm, ok := beeByID[capBee]; ok {
+					capRole = bm.role
+				}
+			}
+			if item != nil {
+				item.Flags = append(item.Flags, FlagTelemetry{
+					FlagIndex:       idx,
+					FlagMask:        opaqueFlagMask(idx, rf.val),
+					ChallengeID:     rf.cid,
+					Status:          normStatus,
+					CapturedAt:      rf.at,
+					ElapsedSec:      elapsedSec,
+					DeltaSec:        deltaSec,
+					TokensDelta:     ptD + ctD,
+					PromptDelta:     ptD,
+					CompletionDelta: ctD,
+					CostUSDDelta:    costD,
+					LLMCallsDelta:   llmD,
+					ToolCallsDelta:  toolD,
+					OperatorsDelta:  opsD,
+					CapturedByBee:   capBee,
+					CapturedByRole:  capRole,
+					LastResponse:    clipRunes(rf.resp, 160),
+				})
+			}
+			continue
+		case rf.stat == "rejected":
+			rep.FlagsRejected++
+			if item != nil {
+				item.FlagsRejected++
+			}
+		}
+		if item != nil && (isDup || rf.stat == "rejected") {
+			item.Flags = append(item.Flags, FlagTelemetry{
+				FlagIndex:    0,
+				FlagMask:     opaqueFlagMask(0, rf.val),
+				ChallengeID:  rf.cid,
+				Status:       normStatus,
+				CapturedAt:   rf.at,
+				LastResponse: clipRunes(rf.resp, 160),
+			})
+		}
+	}
+	// Backfill proportional points_delta per valid flag and add a final token anchor point if needed.
+	for _, ct := range byID {
+		if ct.FlagsValid > 0 && ct.Points > 0 {
+			per := float64(ct.Points) / float64(ct.FlagsValid)
+			for i := range ct.Flags {
+				if ct.Flags[i].Status == "valid" {
+					ct.Flags[i].PointsDelta = per
+				}
 			}
 		}
 	}
+	for cid, at := range firstFlagAt {
+		if item, ok := byID[cid]; ok {
+			start := item.FirstStartedAt
+			if start == 0 {
+				start = firstBeeStart[cid]
+			}
+			if start > 0 && at >= start {
+				dt := at - start
+				item.FirstFlagSec = &dt
+				sumTimeToFlag += dt
+				countTimeToFlag++
+			}
+		}
+	}
+	if len(tokEvents) > 0 && (len(rep.Timeline) == 0 || rep.Timeline[len(rep.Timeline)-1].TokensTotal < rep.TokensTotal) {
+		lastTS := tokEvents[len(tokEvents)-1].at
+		rep.Timeline = append(rep.Timeline, TimelinePoint{
+			At:          lastTS,
+			ValidFlags:  validCum,
+			TokensTotal: rep.TokensTotal,
+		})
+	}
 
 	// Chat stats.
-	if rows, err := b.db.QueryContext(ctx, `SELECT channel, author_role, kind, CASE WHEN reply_to != '' THEN 1 ELSE 0 END, COUNT(*) FROM chat_messages GROUP BY 1, 2, 3, 4`); err == nil {
+	cWhere, cArgs := runScopeClause(run, "", "created_at", b.hasColumn(ctx, "chat_messages", "run_id"))
+	if rows, err := b.db.QueryContext(ctx, `SELECT channel, author_role, kind, CASE WHEN reply_to != '' THEN 1 ELSE 0 END, COUNT(*) FROM chat_messages WHERE `+cWhere+` GROUP BY 1, 2, 3, 4`, cArgs...); err == nil {
 		for rows.Next() {
 			var ch, role, kind string
 			var hasReply, n int
@@ -537,7 +1335,7 @@ func (b *Board) Telemetry(ctx context.Context) (*TelemetryReport, error) {
 				rep.GlobalMessages += n
 				continue
 			}
-			isPeerReply := kind == MsgReply && hasReply == 1 && role != "queen" && role != "commander" && role != "operator"
+			isPeerReply := kind == MsgReply && hasReply == 1 && role != "queen" && role != "commander" && role != "operator" && role != "system"
 			if isPeerReply {
 				rep.PeerReplies += n
 			}
@@ -554,9 +1352,65 @@ func (b *Board) Telemetry(ctx context.Context) (*TelemetryReport, error) {
 		rows.Close()
 	}
 
+	// Run-level timing & derived efficiency ratios.
+	if rep.StartedAt == 0 {
+		rep.StartedAt = minEventTS
+	}
+	if rep.EndedAt == 0 {
+		if rep.Status == "running" {
+			rep.EndedAt = now
+		} else if maxEventTS > 0 {
+			rep.EndedAt = maxEventTS
+		}
+	}
+	if rep.StartedAt > 0 && rep.EndedAt >= rep.StartedAt {
+		rep.DurationSec = rep.EndedAt - rep.StartedAt
+	}
+	if rep.TokensOut > 0 {
+		rep.PromptCompletionRatio = float64(rep.TokensPrompt) / float64(rep.TokensOut)
+	}
+	if rep.DurationSec > 0 {
+		rep.TokensPerMin = float64(rep.TokensTotal) / (float64(rep.DurationSec) / 60.0)
+	}
+	if rep.TokensTotal > 0 && totalPointsSolved > 0 {
+		rep.PointsPer1MTokens = totalPointsSolved / (float64(rep.TokensTotal) / 1_000_000.0)
+	}
+	if countTimeToFlag > 0 {
+		avg := sumTimeToFlag / countTimeToFlag
+		rep.AvgTimeToFlagSec = &avg
+	}
+	if rep.ChatTotal > 0 {
+		rep.PeerReplyRate = float64(rep.PeerReplies) / float64(rep.ChatTotal)
+	}
+
+	// Finalize per-challenge derived averages.
 	rep.Challenges = make([]ChallengeTelemetry, 0, len(order))
 	for _, id := range order {
-		rep.Challenges = append(rep.Challenges, *byID[id])
+		ct := byID[id]
+		if ct.FirstStartedAt == 0 {
+			ct.FirstStartedAt = firstBeeStart[id]
+		}
+		if ct.FirstStartedAt > 0 {
+			endTS := lastBeeEnd[id]
+			if ct.LastFlagAt > endTS {
+				endTS = ct.LastFlagAt
+			}
+			if endTS >= ct.FirstStartedAt {
+				ct.WallElapsedSec = endTS - ct.FirstStartedAt
+			}
+		}
+		if ct.OperatorsTotal > 0 {
+			ct.AvgOperatorTurns = float64(turnsSum[id]) / float64(ct.OperatorsTotal)
+		}
+		if ct.FlagsValid > 0 {
+			if ct.ActiveSec > 0 {
+				avg := ct.ActiveSec / int64(ct.FlagsValid)
+				ct.AvgFlagSec = &avg
+			}
+			tpf := ct.TokensTotal / int64(ct.FlagsValid)
+			ct.TokensPerFlag = &tpf
+		}
+		rep.Challenges = append(rep.Challenges, *ct)
 	}
 	return rep, nil
 }

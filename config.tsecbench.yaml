@@ -1,0 +1,95 @@
+# HiveStrike / BLACKLANCE v7 — Unified TSecBench Configuration (Hosted <-> Local).
+#
+# Zero secrets in file: BENCHMARK_BASE_URL, BENCHMARK_TOKEN, and HIVESTRIKE_MODEL_KEY
+# are supplied strictly via environment variables.
+#
+# Hosted mode (default, zero extra env vars or CLI flags):
+#   - Uses llm_gateway_url below (http://modelservice.jdcloud.com.tsecbench.gw/v1)
+#   - Starts in -mode ctf (no Web UI listener, online translation disabled)
+#   - Runs all 50 challenges over 8h with 24m single-flag / 42m multi-flag Pass-1 slices
+#
+# Local mode (same image + same file, switched via env vars):
+#   - LLM_GATEWAY_URL=https://modelservice.jdcloud.com/v1  (overrides all profile base_urls)
+#   - HIVESTRIKE_MODE=ui                                   (enable Web UI; +HIVESTRIKE_UI_TRANSLATE=1 optional)
+#   - HIVESTRIKE_CHALLENGES=b-02,c-03                      (optional subset allowlist)
+#   - HIVESTRIKE_CHALLENGE_BUDGET=45m                      (optional per-challenge slice override)
+#   - Mount -v task.ovpn:/run/vpn-src/task.ovpn:ro         (entrypoint auto-starts OpenVPN)
+
+data_dir: /var/lib/hivestrike/data
+mcp_dir: /app/mcp
+bee_user: bee
+target: tsecbench
+
+# Default hosted model gateway (overridden for all profiles when LLM_GATEWAY_URL env is set).
+llm_gateway_url: http://modelservice.jdcloud.com.tsecbench.gw/v1
+
+task_deadline: 8h
+daily_run_duration: 8h
+plan_max_tokens: 16384
+exit_when_done: true
+
+# Hosted sandbox: 8 CPU / 16 GB RAM / 20 GB Disk; 3 concurrent target slots.
+max_concurrent_challenges: 3
+max_bees_per_challenge: 8
+max_total_operators: 10
+min_operators_per_challenge: 1
+max_operators_per_challenge: 8
+max_scout_concurrency: 3
+peer_grace: 150s
+
+# Pass 1 sweeps all 50 challenges (24m single-flag / 42m multi-flag), then ROI Endgame Unfreeze.
+challenge_budget: 24m
+bee_budget_scale: 1.5
+bee_history_room: 24000
+challenge_token_cap: 800000000
+run_token_cap: 5000000000
+reason_token_budget_ratio: 0.35
+disk_min_free_mb: 2048
+
+bee_limits:
+  memory_mb: 3072
+  processes: 2048
+  file_mb: 512
+  cpu_sec: 3600
+
+max_notes: 3
+
+features:
+  verification: false
+  deadmethodguard: false
+  stigmergy: true
+  rebuttals: false
+  disputes: false
+
+tsecbench:
+  hints: never
+  resets_per_challenge: 1
+
+models:
+  - id: ds-flash
+    tier: fast
+    family: deepseek
+    model: jd/deepseek-v4.1-flash-1214
+    api_key_env: HIVESTRIKE_MODEL_KEY
+    max_tokens: 4096
+    context_window: 128000
+    max_concurrency: 30
+    thinking_type: disabled
+  - id: ds-flash-code
+    tier: code
+    family: deepseek
+    model: jd/deepseek-v4.1-flash-1214
+    api_key_env: HIVESTRIKE_MODEL_KEY
+    max_tokens: 16384
+    context_window: 128000
+    max_concurrency: 30
+    thinking_type: enabled
+  - id: ds-flash-reason
+    tier: reason
+    family: deepseek
+    model: jd/deepseek-v4.1-flash-1214
+    api_key_env: HIVESTRIKE_MODEL_KEY
+    max_tokens: 16384
+    context_window: 128000
+    max_concurrency: 30
+    thinking_type: enabled

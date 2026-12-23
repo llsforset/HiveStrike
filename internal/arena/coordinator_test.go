@@ -286,6 +286,38 @@ func TestAnEndedTaskIsRemembered(t *testing.T) {
 	}
 }
 
+func TestTransientStartupInvalidStateDoesNotAbortImmediately(t *testing.T) {
+	f := newFixture(t, 3)
+	f.r.add("c1")
+	f.r.listErr = fmt.Errorf("%w: task initializing", ErrTaskOver)
+	if err := f.c.Sync(context.Background()); !errors.Is(err, ErrTaskOver) {
+		t.Fatalf("sync 1: %v", err)
+	}
+	if f.c.Over() {
+		t.Fatal("first startup invalid_state before any sync must not abort the run")
+	}
+	if err := f.c.Sync(context.Background()); !errors.Is(err, ErrTaskOver) {
+		t.Fatalf("sync 2: %v", err)
+	}
+	if f.c.Over() {
+		t.Fatal("second startup invalid_state before any sync must not abort the run")
+	}
+	// If the task recovers on attempt 3, it stays alive.
+	f.r.listErr = nil
+	if err := f.c.Sync(context.Background()); err != nil {
+		t.Fatalf("sync 3 recovery: %v", err)
+	}
+	if f.c.Over() {
+		t.Fatal("recovered task must not be marked over")
+	}
+	// Once synced, an ended task is recognized immediately.
+	f.r.listErr = ErrTaskOver
+	_ = f.c.Sync(context.Background())
+	if !f.c.Over() {
+		t.Fatal("ended task after a prior sync must be marked over immediately")
+	}
+}
+
 // A token the range does not know is not the end of the task: nothing was
 // ever scored. The start-up check refuses on it.
 func TestAnUnknownTokenIsNotAnEndedTask(t *testing.T) {
@@ -442,5 +474,33 @@ func TestReleaseAllAsksForNothingWhenNothingIsHeld(t *testing.T) {
 	f.r.mu.Unlock()
 	if lists != 0 || stops != 0 {
 		t.Fatalf("a coordinator that holds nothing must ask for no list and close nothing: lists=%d stops=%d", lists, stops)
+	}
+}
+
+func TestTakeoverRepopulatesHostsWhenBoardAlreadyHasEndpoints(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, 3)
+	f.r.add("c1")
+	f.bringUp(t)
+	addrs, err := f.c.EnsureStarted(ctx, "c1")
+	if err != nil || len(addrs) == 0 {
+		t.Fatalf("initial start failed: addrs=%v err=%v", addrs, err)
+	}
+	// Simulate a process restart: same persisted board and running range target,
+	// fresh in-memory Coordinator and empty scope hosts map.
+	freshHosts := map[string][]string{}
+	c2 := NewCoordinator(f.r, f.b)
+	c2.Wait = time.Millisecond
+	c2.SetHosts = func(id string, hosts []string) { freshHosts[id] = hosts }
+	if err := c2.Sync(ctx); err != nil {
+		t.Fatalf("sync after restart: %v", err)
+	}
+	if len(freshHosts["c1"]) == 0 {
+		if got, err := c2.EnsureStarted(ctx, "c1"); err != nil || len(got) == 0 {
+			t.Fatalf("EnsureStarted after restart failed: got=%v err=%v", got, err)
+		}
+	}
+	if len(freshHosts["c1"]) == 0 {
+		t.Fatalf("takeover must repopulate in-memory SetHosts even when board already persists endpoints")
 	}
 }

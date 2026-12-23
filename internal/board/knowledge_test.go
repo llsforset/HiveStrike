@@ -481,10 +481,10 @@ func TestReplyIsJoinedOnlyInsideItsRoom(t *testing.T) {
 		}
 		return ls
 	}
-	// A reply in k1 to a message that lives in k2.
+	// A reply in k1 to a message that lives in k2 is refused explicitly.
 	reply, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_b", Kind: MsgReply, Body: "try a name with ../", ReplyTo: inK2.ID})
-	if err != nil || reply.ReplyTo != "" {
-		t.Fatalf("a reply to another room must not keep the reference: %+v err=%v", reply, err)
+	if !errors.Is(err, ErrInvalidReplyTarget) {
+		t.Fatalf("a reply to another room must be rejected with ErrInvalidReplyTarget: %+v err=%v", reply, err)
 	}
 	if ls := linksOf("k1"); len(ls) != 0 || len(linksOf("k2")) != 0 {
 		t.Fatalf("no link may be written across rooms: %+v", ls)

@@ -36,6 +36,14 @@ type CompletionRequest struct {
 	Tools           []ToolDef
 	MaxTokens       int
 	Temperature     *float64
+	SkipLedger      bool
+	// SkipCircuit keeps auxiliary callers (such as console UI translation) from
+	// mutating a profile's failure streak or cooldown, so they cannot trip the
+	// queen's gateway health probe and pause the swarm.
+	SkipCircuit bool
+	// DisableThinking overrides a thinking-enabled profile for one compact call
+	// (e.g. a planner JSON retry after a thinking-budget length truncation).
+	DisableThinking bool
 }
 
 type CompletionResponse struct {

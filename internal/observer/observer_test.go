@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/HiveStrike/internal/llm"
 	"github.com/llsforset/HiveStrike/internal/runtime"
 )
 
@@ -158,5 +159,37 @@ func TestOnCourseTrueWithSteerActionDoesNotSteer(t *testing.T) {
 	d := obs.Inspect(ctx, "c01", "b1", ranFor(time.Minute, variedCalls(8, 0)))
 	if d.Action != "ok" {
 		t.Fatalf("on_course=true must not steer, got %+v", d)
+	}
+}
+
+func TestObserverDisablesThinkingSkipsScoutAndRelaxesBlitzCadence(t *testing.T) {
+	ctx := context.Background()
+	var seenReqs []bool
+	comp := runtime.CompleterFunc(func(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
+		seenReqs = append(seenReqs, req.DisableThinking)
+		return &llm.CompletionResponse{Content: `{"action":"ok","on_course":true,"working":"steady","reason":"ok"}`}, nil
+	})
+	obs := New(comp, openBoard(t))
+	obs.SetLookEvery(2 * time.Minute)
+
+	// 1. Scout never invokes LLM observer check (0 supervision model calls), while repeatRule still works.
+	scoutView := BeeView{Ran: 3 * time.Minute, Role: "scout", Trace: variedCalls(8, 0)}
+	if d := obs.Inspect(ctx, "c01", "scout-1", scoutView); d.Action != "ok" || len(seenReqs) != 0 {
+		t.Fatalf("scout must skip model look, action=%s calls=%d", d.Action, len(seenReqs))
+	}
+	if d := obs.Inspect(ctx, "c01", "scout-loop", BeeView{Ran: time.Minute, Role: "scout", Trace: sameCall(4)}); d.Action != "steer" {
+		t.Fatalf("scout deterministic repeatRule must still fire, got %+v", d)
+	}
+
+	// 2. Unsteered Blitz relaxes cadence from 2m to 3m (1.5x), and sets DisableThinking=true.
+	blitzAt2m := BeeView{Ran: 2 * time.Minute, Role: "blitz", Trace: variedCalls(8, 0)}
+	obs.Inspect(ctx, "c01", "blitz-1", blitzAt2m)
+	if len(seenReqs) != 0 {
+		t.Fatalf("unsteered blitz should not invoke model look at 2m (relaxed to 3m), calls=%d", len(seenReqs))
+	}
+	blitzAt3m := BeeView{Ran: 3 * time.Minute, Role: "blitz", Trace: variedCalls(8, 0)}
+	obs.Inspect(ctx, "c01", "blitz-1", blitzAt3m)
+	if len(seenReqs) != 1 || !seenReqs[0] {
+		t.Fatalf("blitz at 3m must invoke 1 model look with DisableThinking=true, got %v", seenReqs)
 	}
 }

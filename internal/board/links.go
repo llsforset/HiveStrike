@@ -247,9 +247,9 @@ type BeeRun struct {
 // the signal it claimed. Later rows can then say "the bee wrote this" from
 // creator_bee, and "it read this" from bee_reads.
 func (b *Board) StartBeeRun(ctx context.Context, r BeeRun) error {
-	_, err := b.db.ExecContext(ctx, `INSERT INTO bee_runs (id, challenge_id, role, tier, started_at, started_ns, mission, claimed_signal_id, profile_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.ID, r.ChallengeID, r.Role, r.Tier, r.StartedAt, r.StartedNS, clipRunes(r.Mission, 2000), r.Claimed, r.ProfileID)
+	_, err := b.db.ExecContext(ctx, `INSERT INTO bee_runs (id, challenge_id, role, tier, started_at, started_ns, mission, claimed_signal_id, profile_id, run_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.ChallengeID, r.Role, r.Tier, r.StartedAt, r.StartedNS, clipRunes(r.Mission, 2000), r.Claimed, r.ProfileID, b.CurrentRunID())
 	return err
 }
 
@@ -492,8 +492,8 @@ func (b *Board) SavePlan(ctx context.Context, p Plan, roles []PlanRole) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO plans (id, challenge_id, action, tier, source, rationale, division, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, p.ID, p.Challenge, p.Action, p.Tier, p.Source, clipRunes(p.Rationale, 2000), clipRunes(strings.Join(p.Division, "\n"), 4000), p.CreatedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO plans (id, challenge_id, action, tier, source, rationale, division, created_at, run_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, p.ID, p.Challenge, p.Action, p.Tier, p.Source, clipRunes(p.Rationale, 2000), clipRunes(strings.Join(p.Division, "\n"), 4000), p.CreatedAt, b.CurrentRunID()); err != nil {
 		return err
 	}
 	for i, r := range roles {

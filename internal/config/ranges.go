@@ -70,7 +70,7 @@ const (
 	// context window, whatever this number is: with the assumed window of
 	// 128,000 a request is folded from 89,600 tokens. What a larger room
 	// costs is written at runtime.HistoryRoom.
-	DefaultBeeHistoryRoom = 100_000
+	DefaultBeeHistoryRoom = 48_000
 	// DefaultChallengeTokenCap is how many tokens one challenge may spend in
 	// a run, and DefaultRunTokenCap how many the whole run may spend, before
 	// the engine stops and says so. They are insurance, set wide. The second

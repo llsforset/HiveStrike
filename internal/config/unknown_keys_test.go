@@ -52,6 +52,24 @@ func TestEveryKeyOfTheExampleIsKnown(t *testing.T) {
 	}
 }
 
+func TestTSecBenchConfigLoadsWithStigmergyDefaults(t *testing.T) {
+	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BENCHMARK_BASE_URL", "http://127.0.0.1:19999")
+	t.Setenv("BENCHMARK_TOKEN", "tok")
+	t.Setenv("HIVESTRIKE_MODEL_KEY", "key")
+	path := filepath.Join("..", "..", "config.tsecbench.yaml")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("config.tsecbench.yaml failed to load: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("config.tsecbench.yaml failed validation: %v", err)
+	}
+	if !cfg.Features.Stigmergy || cfg.Features.Rebuttals || cfg.Features.Disputes || cfg.MaxNotes != 3 {
+		t.Fatalf("unexpected v8.5 stigmergy settings in config.tsecbench.yaml: features=%+v max_notes=%d", cfg.Features, cfg.MaxNotes)
+	}
+}
+
 // The three budget settings and the thinking switch are read under the names
 // the documents give them.
 func TestTheBudgetsAndTheThinkingSwitchAreReadUnderTheirNames(t *testing.T) {
@@ -90,14 +108,14 @@ func TestTheHistoryRoomHasADefaultAndRefusesWhatCannotWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the file was refused: %v", err)
 	}
-	if cfg.BeeHistoryRoom != 100000 {
-		t.Fatalf("a file that names no room gives a bee a room of %d, not 100000", cfg.BeeHistoryRoom)
+	if cfg.BeeHistoryRoom != 48000 {
+		t.Fatalf("a file that names no room gives a bee a room of %d, not 48000", cfg.BeeHistoryRoom)
 	}
 	cfg, err = Load(write("bee_history_room: 0\n" + models))
 	if err != nil {
 		t.Fatalf("a room of 0 means the default and was refused: %v", err)
 	}
-	if cfg.BeeHistoryRoom != 100000 {
+	if cfg.BeeHistoryRoom != 48000 {
 		t.Fatalf("a room of 0 means the default, got %d", cfg.BeeHistoryRoom)
 	}
 	// What cannot work is refused by the check the engine runs before it

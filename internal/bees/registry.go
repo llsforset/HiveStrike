@@ -43,11 +43,11 @@ type RoleSpec struct {
 // neuro_sym, which reads binaries and source, is the largest.
 var RoleRegistry = map[BeeRole]RoleSpec{
 	RoleScout:        {Role: RoleScout, DefaultTier: "fast", RunBudget: 2 * time.Minute, ConcludeBudget: 20 * time.Second},
-	RoleBlitz:        {Role: RoleBlitz, DefaultTier: "fast", RunBudget: 9 * time.Minute, ConcludeBudget: 45 * time.Second},
-	RoleExploit:      {Role: RoleExploit, DefaultTier: "code", RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second},
-	RoleNeuroSym:     {Role: RoleNeuroSym, DefaultTier: "code", RunBudget: 15 * time.Minute, ConcludeBudget: 60 * time.Second, MCPServers: []string{"gdb-mcp", "ast-audit-mcp", "re-mcp"}},
+	RoleBlitz:        {Role: RoleBlitz, DefaultTier: "code", RunBudget: 9 * time.Minute, ConcludeBudget: 45 * time.Second, MCPServers: []string{"ast-audit-mcp", "browser-mcp", "gdb-mcp", "re-mcp"}},
+	RoleExploit:      {Role: RoleExploit, DefaultTier: "code", RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second, MCPServers: []string{"ast-audit-mcp", "browser-mcp", "gdb-mcp", "re-mcp"}},
+	RoleNeuroSym:     {Role: RoleNeuroSym, DefaultTier: "code", RunBudget: 15 * time.Minute, ConcludeBudget: 60 * time.Second, MCPServers: []string{"gdb-mcp", "ast-audit-mcp", "browser-mcp", "re-mcp"}},
 	RolePsychRedTeam: {Role: RolePsychRedTeam, DefaultTier: "code", RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second, MCPServers: []string{"redteam-mcp"}},
-	RolePivot:        {Role: RolePivot, DefaultTier: "code", RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second},
+	RolePivot:        {Role: RolePivot, DefaultTier: "code", RunBudget: 12 * time.Minute, ConcludeBudget: 45 * time.Second, MCPServers: []string{"ast-audit-mcp", "browser-mcp", "gdb-mcp", "re-mcp"}},
 }
 
 // DefaultBudgetScale is how many times the base budget a bee may spend when
@@ -143,6 +143,27 @@ func roleForTrack(ch board.Challenge) BeeRole {
 	}
 }
 
+// NormalizeRole maps BLACKLANCE tactical role aliases (vanguard, cipher, ghost,
+// specter) and legacy role names to the canonical BeeRole.
+func NormalizeRole(raw string) (BeeRole, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(RoleScout):
+		return RoleScout, true
+	case string(RoleBlitz):
+		return RoleBlitz, true
+	case string(RoleExploit), "vanguard", "striker":
+		return RoleExploit, true
+	case string(RoleNeuroSym), "cipher", "analyst":
+		return RoleNeuroSym, true
+	case string(RolePivot), "ghost", "breacher", "infiltrator":
+		return RolePivot, true
+	case string(RolePsychRedTeam), "specter", "redteam":
+		return RolePsychRedTeam, true
+	default:
+		return "", false
+	}
+}
+
 // bountyRoleOf reads the role a bounty asks for out of its payload. A bounty
 // that names no role the swarm has leaves the choice to the track.
 func bountyRoleOf(payloadJSON string, fallback BeeRole) BeeRole {
@@ -152,9 +173,11 @@ func bountyRoleOf(payloadJSON string, fallback BeeRole) BeeRole {
 	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
 		return fallback
 	}
-	switch r := BeeRole(strings.TrimSpace(payload.Role)); r {
-	case RoleExploit, RoleNeuroSym, RolePsychRedTeam, RolePivot:
-		return r
+	if r, ok := NormalizeRole(payload.Role); ok {
+		switch r {
+		case RoleExploit, RoleNeuroSym, RolePsychRedTeam, RolePivot:
+			return r
+		}
 	}
 	return fallback
 }

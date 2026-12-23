@@ -107,7 +107,19 @@ func checkAim(mission string) string {
 // written any other way.
 func planGoalText(mission string) string {
 	mission = strings.TrimSpace(mission)
+	// Strip optional leading "[LANE: ...] ... @<lane>. " directive emitted by planGoal.
+	if strings.HasPrefix(mission, "[LANE:") {
+		if idx := strings.Index(mission, "The Commander's plan"); idx >= 0 {
+			mission = mission[idx:]
+		} else if idx := strings.Index(mission, "The queen's plan"); idx >= 0 {
+			mission = mission[idx:]
+		} else if end := strings.Index(mission, "] "); end >= 0 {
+			mission = strings.TrimSpace(mission[end+2:])
+		}
+	}
 	for _, opening := range []string{
+		"The Commander's plan for this challenge sends you at this signal: ",
+		"The Commander's plan for this challenge asks this of you: ",
 		"The queen's plan for this challenge sends you at this signal: ",
 		"The queen's plan for this challenge asks this of you: ",
 	} {

@@ -92,3 +92,39 @@ func isOrphanZombieStat(stat string) bool {
 	}
 	return fields[0] == "Z" && fields[1] == "1"
 }
+
+// KillWorkspaceProcesses terminates any lingering process (such as detached
+// nohup/setsid background jobs) whose current working directory is inside
+// workDir. Never kills PID 1 or the engine process itself.
+func KillWorkspaceProcesses(workDir string) int {
+	workDir = strings.TrimRight(workDir, "/")
+	if workDir == "" || workDir == "/" {
+		return 0
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	self := os.Getpid()
+	killed := 0
+	prefix := workDir + "/"
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 1 || pid == self {
+			continue
+		}
+		cwd, err := os.Readlink("/proc/" + e.Name() + "/cwd")
+		if err != nil {
+			continue
+		}
+		if cwd == workDir || strings.HasPrefix(cwd, prefix) {
+			if syscall.Kill(pid, syscall.SIGKILL) == nil {
+				killed++
+			}
+		}
+	}
+	return killed
+}

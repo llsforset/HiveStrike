@@ -31,11 +31,15 @@ func (b *BashTool) SetDeadWays(fn DeadWaysFunc) { b.deadWays = fn }
 // not the method. A method with no words is not known in a command, and
 // nothing is refused on a guess.
 func (b *BashTool) deadWayRefusal(ctx context.Context, command string) string {
-	if b.deadWays == nil {
+	return matchDeadWays(ctx, b.deadWays, command)
+}
+
+func matchDeadWays(ctx context.Context, fn DeadWaysFunc, command string) string {
+	if fn == nil {
 		return ""
 	}
 	low := strings.ToLower(command)
-	for _, w := range b.deadWays(ctx) {
+	for _, w := range fn(ctx) {
 		if len(w.Matches) == 0 {
 			continue
 		}

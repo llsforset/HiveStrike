@@ -279,3 +279,74 @@ func (pageTool) IsReadOnly() bool { return true }
 func (pageTool) Execute(_ context.Context, _ string) (string, error) {
 	return strings.Repeat("x", 16000), nil
 }
+
+// Hysteresis compaction drops history well below HistoryRoom (~40-50%) so
+// subsequent turns append cleanly without compacting on every single request,
+// and keeps [messages[0], messages[1]] byte-identical across compactions.
+func TestHysteresisCompactionLeavesMultiTurnHeadroomAndFrozenPrefix(t *testing.T) {
+	var mu sync.Mutex
+	var sizes []int
+	var firstMsg1 string
+	turns := 0
+
+	comp := CompleterFunc(func(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
+		mu.Lock()
+		turns++
+		n := turns
+		sizes = append(sizes, llm.EstimateTokens(req.Messages, req.Tools))
+		if len(req.Messages) > 1 {
+			if firstMsg1 == "" {
+				firstMsg1 = req.Messages[1].Content
+			} else if req.Messages[1].Content != firstMsg1 {
+				mu.Unlock()
+				t.Fatalf("messages[1] mutated after first request, breaking KV-cache prefix stability")
+			}
+		}
+		mu.Unlock()
+		if n > 25 || strings.Contains(req.Messages[len(req.Messages)-1].Content, "BUDGET EXHAUSTED") {
+			return &llm.CompletionResponse{Content: `{"done":true}`, FinishReason: "stop"}, nil
+		}
+		return &llm.CompletionResponse{ToolCalls: []llm.ToolCall{{ID: "x", Name: "long_tool", Arguments: `{}`}}}, nil
+	})
+
+	room := 16000
+	s := NewSession(SessionConfig{
+		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "system-fixed",
+		HistoryRoom: room,
+		RunBudget:   20 * time.Second, ConcludeBudget: time.Second, Completer: comp, Tools: []Tool{pageTool{}},
+	})
+	// Normal-sized mission verifies post-compaction drops into the low band (<=55% of room).
+	if _, err := s.Run(context.Background(), "HEADER\n### MISSION\ndo work"); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+
+	compactions := 0
+	for i := 1; i < len(sizes); i++ {
+		if sizes[i] < sizes[i-1] {
+			compactions++
+			if sizes[i] > room*55/100 {
+				t.Fatalf("post-compaction request size %d did not drop into hysteresis low band (room=%d)", sizes[i], room)
+			}
+		}
+	}
+	if compactions == 0 || compactions > 10 {
+		t.Fatalf("expected periodic hysteresis compactions (1..10) over 25 page-sized turns, got %d (sizes=%v)", compactions, sizes)
+	}
+
+	// Oversized initial snapshot is sized once before Turn 1 and remains frozen across all turns.
+	firstMsg1 = ""
+	turns = 0
+	sizes = nil
+	s2 := NewSession(SessionConfig{
+		ChallengeID: "c02", BeeID: "b2", Tier: "code", SystemPrompt: "system-fixed",
+		HistoryRoom: room,
+		RunBudget:   20 * time.Second, ConcludeBudget: time.Second, Completer: comp, Tools: []Tool{pageTool{}},
+	})
+	bigInit := "HEADER\n" + strings.Repeat("board-line ", 3000) + "\n### MISSION\ndo work"
+	if _, err := s2.Run(context.Background(), bigInit); err != nil {
+		t.Fatalf("run oversized init: %v", err)
+	}
+	if !strings.Contains(firstMsg1, "[initial board snapshot compacted to fit history_room") {
+		t.Fatalf("expected oversized initial snapshot to be sized once before turn 1")
+	}
+}

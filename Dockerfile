@@ -41,7 +41,7 @@ RUN set -eux; \
     apt-get update -o Acquire::Retries=5 -o Acquire::http::Timeout=30; \
     apt-get install -y --no-install-recommends \
       ca-certificates curl wget git jq unzip ripgrep file binutils gdb tini \
-      dnsutils iputils-ping netcat-openbsd nmap patchelf \
+      dnsutils iputils-ping iproute2 netcat-openbsd nmap patchelf openvpn \
       proxychains4 socat openssh-client smbclient gcc g++ strace; \
     if [ "${TARGETARCH:-}" = "arm64" ]; then \
       apt-get install -y --no-install-recommends qemu-user libc6-amd64-cross && \
@@ -191,10 +191,11 @@ RUN set -eux; \
     left="$(find / -xdev \( -perm -4000 -o -perm -2000 \) -print | head -n 1)"; \
     test -z "$left"
 
+ARG CONFIG_FILE=config.example.yaml
 WORKDIR /app
 COPY --from=builder /out/hivestrike /app/hivestrike
 COPY entrypoint.sh /app/entrypoint.sh
-COPY config.example.yaml /app/config.yaml
+COPY ${CONFIG_FILE} /app/config.yaml
 COPY mcp/ /app/mcp/
 COPY arsenal/ /app/arsenal/
 ENV QEMU_LD_PREFIX=/usr/x86_64-linux-gnu
@@ -222,7 +223,7 @@ RUN runuser -u bee -- env HOME=/tmp/bee-check python3 -c "import pwn, angr, caps
 # the privilege drop, the scrubbed environment, the command guard, the artifact
 # pipeline and the flag gate on this image, without a model key.
 RUN set -eux; \
-    /app/hivestrike -local -scripted -tick 300ms -duration 240s -until-solved \
+    /app/hivestrike -local -target local -scripted -tick 300ms -duration 240s -until-solved \
       -data /tmp/rehearsal -report /tmp/rehearsal/report.json > /tmp/rehearsal.log 2>&1 \
       || { tail -n 80 /tmp/rehearsal.log; exit 1; }; \
     grep -q '"privilege_separation": "subprocesses run as bee"' /tmp/rehearsal/report.json; \

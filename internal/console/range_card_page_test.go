@@ -112,8 +112,8 @@ func TestTheRangeCardOfAPenetrationTestSpeaksOfGoals(t *testing.T) {
 	if !readingIs(t, card, "1 / 3 个目标") {
 		t.Fatalf("the big reading counts the targets whose goals are all reached and checked:\n%s", strings.Join(card, "\n"))
 	}
-	for _, want := range []string{"人工渗透", "1 / 3 个目标的目标全部达成并经过检查", "不取 Flag：目标达成并经另一只工蜂检查才算完成",
-		"禁止：denial of service", "禁止：changing data", "用了被禁手法的工蜂会被终止", "Portal"} {
+	for _, want := range []string{"人工渗透", "1 / 3 个目标的目标全部达成并经过检查", "不取 Flag：目标达成并经另一名干员检查才算完成",
+		"禁止：denial of service", "禁止：changing data", "用了被禁手法的干员会被终止", "Portal"} {
 		if !has(t, card, want) {
 			t.Fatalf("the card says %q:\n%s", want, strings.Join(card, "\n"))
 		}
@@ -131,7 +131,7 @@ func TestTheRangeCardOfAFlagRangeIsTheOneItWas(t *testing.T) {
 	if !readingIs(t, card, "4 / 9 面") {
 		t.Fatalf("the big reading counts the flags on a range that takes them:\n%s", strings.Join(card, "\n"))
 	}
-	for _, want := range []string{"TSecBench 靶场", "靶场判定完成 2 / 7 道", "靶场判定完成 2 / 7 道", "错交或重复提交按扣分处理", "只由工蜂主动提交 Flag", "提示只在最后关头读", "任务时限", "1 道题在排队"} {
+	for _, want := range []string{"TSecBench 靶场", "靶场判定完成 2 / 7 道", "靶场判定完成 2 / 7 道", "错交或重复提交按扣分处理", "只由干员主动提交 Flag", "提示只在最后关头读", "任务时限", "1 道题在排队"} {
 		if !has(t, card, want) {
 			t.Fatalf("the card says %q:\n%s", want, strings.Join(card, "\n"))
 		}

@@ -120,7 +120,7 @@ func TestTheOverviewAndTheSettingsSpeakOfAPenetrationTest(t *testing.T) {
 	if !says(words.Overview, "对阵：人工渗透") || says(words.Overview, "对阵：arena") {
 		t.Fatalf("the line under the title of a penetration test names the range: %q", words.Overview)
 	}
-	for _, want := range []string{"靶场 | 人工渗透", "1 / 3 个靶标的目标全部达成并经过检查", "经另一只工蜂检查才算完成", "禁止的手法 | denial of service；changing data"} {
+	for _, want := range []string{"靶场 | 人工渗透", "1 / 3 个靶标的目标全部达成并经过检查", "经另一名干员检查才算完成", "禁止的手法 | denial of service；changing data"} {
 		if !says(words.Settings, want) {
 			t.Fatalf("the settings page of a penetration test says %q: %q", want, words.Settings)
 		}

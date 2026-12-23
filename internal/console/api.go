@@ -43,6 +43,10 @@ type challengeView struct {
 	// range holds no target for it.
 	RangeState   string `json:"range_state,omitempty"`
 	FirstStarted int64  `json:"first_started_at"`
+	// BeesActive is how many operators are currently running on this challenge;
+	// BeesDone is how many have finished.
+	BeesActive int `json:"bees_active"`
+	BeesDone   int `json:"bees_done"`
 }
 
 func viewOf(c board.Challenge) challengeView {
@@ -58,6 +62,8 @@ func viewOf(c board.Challenge) challengeView {
 // not count flags for shows none, and is read as solved or not by its status.
 func (c *Console) viewWithRange(ctx context.Context, ch board.Challenge) challengeView {
 	v := viewOf(ch)
+	v.Title = c.quiet(v.Title)
+	v.Description = c.quiet(v.Description)
 	if c.ranges == nil {
 		return v
 	}
@@ -91,6 +97,9 @@ type overviewView struct {
 	// CanControl says whether the page can act on the engine. A console over a
 	// board alone can only show, and its page shows no controls.
 	CanControl bool `json:"can_control"`
+	// CanTranslate reports whether an online translator is attached. When
+	// false, the page hides the EN/ZH toggle and issues no translate requests.
+	CanTranslate bool `json:"can_translate"`
 	// Switches is what features the swarm runs with, by the name
 	// HIVESTRIKE_DISABLE knows. Empty for a console over a board alone.
 	Switches map[string]bool `json:"switches"`
@@ -147,6 +156,7 @@ func (c *Console) apiOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	v.CanControl = c.operator != nil
+	v.CanTranslate = c.translator != nil
 	v.Switches = map[string]bool{}
 	if c.state != nil {
 		for name, on := range c.state.Switches() {
@@ -157,14 +167,19 @@ func (c *Console) apiOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Console) apiChallenges(w http.ResponseWriter, r *http.Request) {
-	challenges, err := c.board.ListChallenges(r.Context())
+	ctx := r.Context()
+	challenges, err := c.board.ListChallenges(ctx)
 	if err != nil {
 		apiError(w, err)
 		return
 	}
+	activeBees, doneBees, _ := c.board.BeeCountsByChallenge(ctx)
 	out := make([]challengeView, 0, len(challenges))
 	for _, ch := range challenges {
-		out = append(out, c.viewWithRange(r.Context(), ch))
+		v := c.viewWithRange(ctx, ch)
+		v.BeesActive = activeBees[ch.ID]
+		v.BeesDone = doneBees[ch.ID]
+		out = append(out, v)
 	}
 	writeJSON(w, out)
 }
@@ -220,7 +235,7 @@ func writeJSON(w http.ResponseWriter, v any) {
 // no pattern is configured. What a page sends is read by people, so a flag of
 // that shape is taken out of it whatever the board holds; the flags the board
 // knows by name go first.
-var rePageFlag = regexp.MustCompile(`(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`)
+var rePageFlag = regexp.MustCompile(`(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()\x{2026}]{4,128}\}`)
 
 // quiet takes every flag out of a text a page will show. The board already
 // takes the flags out of the tool calls it keeps; this is the second gate, on
@@ -405,16 +420,17 @@ type messageView struct {
 	// ID is the id the board knows the message by. The relations between
 	// the records of a challenge name a message by it, so the page needs
 	// it to say which message a relation starts or ends at.
-	ID      string            `json:"id"`
-	Ref     string            `json:"ref"`
-	Seq     int64             `json:"seq"`
-	Author  string            `json:"author"`
-	Role    string            `json:"role,omitempty"`
-	Kind    string            `json:"kind"`
-	Body    string            `json:"body"`
-	ReplyTo string            `json:"reply_to,omitempty"`
-	BasedOn []board.RecordRef `json:"based_on,omitempty"`
-	At      int64             `json:"at"`
+	ID         string            `json:"id"`
+	Ref        string            `json:"ref"`
+	Seq        int64             `json:"seq"`
+	Author     string            `json:"author"`
+	Role       string            `json:"role,omitempty"`
+	Kind       string            `json:"kind"`
+	Body       string            `json:"body"`
+	ReplyTo    string            `json:"reply_to,omitempty"`
+	ArtifactID string            `json:"artifact_id,omitempty"`
+	BasedOn    []board.RecordRef `json:"based_on,omitempty"`
+	At         int64             `json:"at"`
 }
 
 // planView is the plan in use for a challenge.
@@ -503,7 +519,7 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 	d := &challengeDetailView{Challenge: c.viewWithRange(ctx, *ch), Facts: []factView{}, Signals: []signalView{}, DeadEnds: []deadView{},
 		Bees: []beeView{}, Room: []messageView{}, Links: []board.Link{}, Artifacts: []artifactView{}}
 	running := c.running(ctx)
-	facts, err := c.board.ListFacts(ctx, id, 200)
+	facts, err := c.board.ListRecentFacts(ctx, id, 200)
 	if err != nil {
 		return nil, err
 	}
@@ -618,6 +634,11 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 			}
 			bv.Calls = append(bv.Calls, gc)
 		}
+		if bv.Running {
+			d.Challenge.BeesActive++
+		} else {
+			d.Challenge.BeesDone++
+		}
 		d.Bees = append(d.Bees, bv)
 	}
 	room, err := c.board.MessagesOf(ctx, id, 0)
@@ -701,7 +722,7 @@ func (c *Console) messageViews(msgs []board.ChatMessage) []messageView {
 	for _, m := range msgs {
 		out = append(out, messageView{
 			ID: m.ID, Ref: m.Ref(), Seq: m.Seq, Author: m.AuthorBee, Role: m.AuthorRole, Kind: m.Kind,
-			Body: c.quiet(m.Body), ReplyTo: m.ReplyTo, BasedOn: m.BasedOn, At: m.CreatedAt,
+			Body: c.quiet(m.Body), ReplyTo: m.ReplyTo, ArtifactID: m.ArtifactID, BasedOn: m.BasedOn, At: m.CreatedAt,
 		})
 	}
 	return out

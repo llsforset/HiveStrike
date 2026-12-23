@@ -56,6 +56,7 @@ func (v *Validator) VerifyAndSubmitArtifact(ctx context.Context, challengeID, ca
 	if v.flagRe != nil && v.flagRe.FindString(flag) != flag {
 		return false, "", "INVALID_FLAG_FORMAT: candidate does not match flag regex — do not submit raw access keys, filenames, or partial tokens", nil
 	}
+	sawSelfEcho := false
 	if artifactID != "" {
 		art, err := v.board.GetArtifact(ctx, artifactID)
 		if err == nil && art.ChallengeID != challengeID {
@@ -64,7 +65,11 @@ func (v *Validator) VerifyAndSubmitArtifact(ctx context.Context, challengeID, ca
 		if err == nil {
 			holds, rerr := fileContains(art.FilePath, flag)
 			if rerr == nil && holds {
-				return v.submit(ctx, challengeID, flag, artifactID)
+				if isSelfEchoed(art.FilePath, flag) {
+					sawSelfEcho = true
+				} else {
+					return v.submit(ctx, challengeID, flag, artifactID)
+				}
 			}
 		}
 	}
@@ -75,8 +80,15 @@ func (v *Validator) VerifyAndSubmitArtifact(ctx context.Context, challengeID, ca
 	for _, art := range arts {
 		holds, rerr := fileContains(art.FilePath, flag)
 		if rerr == nil && holds {
+			if isSelfEchoed(art.FilePath, flag) {
+				sawSelfEcho = true
+				continue
+			}
 			return v.submit(ctx, challengeID, flag, art.ID)
 		}
+	}
+	if sawSelfEcho {
+		return false, "", "PROVENANCE_REJECTED: candidate flag was echoed literally by your own command rather than emitted by the target or computed by a solver", nil
 	}
 	return false, "", "PROVENANCE_REJECTED: flag does not appear verbatim in any artifact output of this challenge", nil
 }
@@ -129,4 +141,22 @@ func fileContains(path, needle string) (bool, error) {
 			return false, rerr
 		}
 	}
+}
+
+// isSelfEchoed checks the sidecar written by rtk.Filter when a flag-shaped
+// token appeared literally in the operator's own command string.
+func isSelfEchoed(artPath, candidateFlag string) bool {
+	if artPath == "" || candidateFlag == "" {
+		return false
+	}
+	raw, err := os.ReadFile(artPath + ".echoed")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if s := strings.TrimSpace(line); s != "" && strings.EqualFold(s, candidateFlag) {
+			return true
+		}
+	}
+	return false
 }

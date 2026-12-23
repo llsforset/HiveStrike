@@ -16,9 +16,10 @@ import (
 // asks, and keeps what it was asked. A proposal is asked for with the words
 // of the proposal question; the division with the words of the plan question.
 type councilModel struct {
-	mu        sync.Mutex
-	proposals []string // the system prompt and the question of each call that asked for a proposal
-	plans     []string // the system prompt and the question of each call that asked for a division
+	mu             sync.Mutex
+	proposals      []string // the system prompt and the question of each call that asked for a proposal
+	pinnedProfiles []string // PinnedProfileID observed on each proposal call
+	plans          []string // the system prompt and the question of each call that asked for a division
 	// division is what the model answers when it is asked to divide the work.
 	division string
 	// silent are the roles whose proposal does not come back: the call fails.
@@ -41,6 +42,7 @@ func (m *councilModel) Complete(_ context.Context, req llm.CompletionRequest) (*
 	}
 	if strings.Contains(system, proposalMark) {
 		m.proposals = append(m.proposals, asked.String())
+		m.pinnedProfiles = append(m.pinnedProfiles, req.PinnedProfileID)
 		if m.silent[roleOfQuestion(system)] {
 			return nil, errors.New("no answer from this role")
 		}
@@ -56,7 +58,7 @@ func (m *councilModel) Complete(_ context.Context, req llm.CompletionRequest) (*
 // roleOfQuestion is the role a proposal was asked in the name of, read back
 // out of the question.
 func roleOfQuestion(system string) string {
-	for _, role := range []string{RoleExploit, RoleNeuroSym, RolePsychRedTeam, RolePivot} {
+	for _, role := range []string{RoleExploit, RoleNeuroSym, RolePsychRedTeam, RolePivot, SeatThesis, SeatAntithesis} {
 		if strings.Contains(system, "Answer as the "+role+" of the swarm") {
 			return role
 		}
@@ -222,25 +224,29 @@ func TestAMeetingWhosePlanFellBackOnTheRulesIsHeldAgain(t *testing.T) {
 // does not have.
 func TestAMeetingGoesOnWithTheProposalsThatCameBack(t *testing.T) {
 	ctx := context.Background()
-	track := board.TrackWeb
+	track := board.TrackIntranet
 	roles := councilRolesFor(board.Challenge{Track: track})
 	// One role is silent: the other two are put to the queen.
 	silent := map[string]bool{roles[1]: true}
 	model := &councilModel{division: twoWays, silent: silent}
 	q, b, _ := councilQueen(t, model, true)
+	_ = b.SetClassification(ctx, "c1", track, board.DiffHard)
 	if err := q.Tick(ctx, time.Now(), 0); err != nil {
 		t.Fatal(err)
 	}
 	if len(model.plans) != 1 {
 		t.Fatalf("the work is divided once: %d", len(model.plans))
 	}
-	for _, want := range []string{roles[0] + ": get in", roles[2] + ": get in"} {
-		if !strings.Contains(model.plans[0], want) {
-			t.Fatalf("the queen is given the proposal of %s:\n%s", want, model.plans[0])
+	for i, r := range roles {
+		if i == 1 {
+			if strings.Contains(model.plans[0], r+": get in") {
+				t.Fatalf("the queen is given a proposal that did not come back:\n%s", model.plans[0])
+			}
+			continue
 		}
-	}
-	if strings.Contains(model.plans[0], roles[1]+": get in") {
-		t.Fatalf("the queen is given a proposal that did not come back:\n%s", model.plans[0])
+		if !strings.Contains(model.plans[0], r+": get in") {
+			t.Fatalf("the queen is given the proposal of %s:\n%s", r, model.plans[0])
+		}
 	}
 	plan, _, err := b.LatestPlan(ctx, "c1")
 	if err != nil || plan == nil || plan.Source != PlanSourceCouncil {
@@ -248,8 +254,13 @@ func TestAMeetingGoesOnWithTheProposalsThatCameBack(t *testing.T) {
 	}
 
 	// Every role is silent: the plan is made as it would have been.
-	all := &councilModel{division: twoWays, silent: map[string]bool{roles[0]: true, roles[1]: true, roles[2]: true}}
+	silentAll := map[string]bool{}
+	for _, r := range roles {
+		silentAll[r] = true
+	}
+	all := &councilModel{division: twoWays, silent: silentAll}
 	q2, b2, _ := councilQueen(t, all, true)
+	_ = b2.SetClassification(ctx, "c1", track, board.DiffHard)
 	if err := q2.Tick(ctx, time.Now(), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -295,4 +306,166 @@ func TestTheProposalAndThePlanQuestionDoNotOpenAlike(t *testing.T) {
 // written out as the model reads it.
 func proposalAsked(role string, noFlags bool) string {
 	return proposalQuestion(role, noFlags)
+}
+
+func TestAutoCouncilBypassesSingleModel(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	sp := &capturingSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 3})
+	model := &councilModel{division: `{"rationale":"direct division","roles":[{"role":"exploit","count":1,"goal":"test login endpoint"}]}`}
+	q.SetPlanner(NewModelPlanner(model))
+	q.SetCouncilPolicy(CouncilAuto, func() []string { return []string{"ds-flash-code"} })
+
+	now := time.Unix(1_700_000_000, 0)
+	if err := q.Tick(ctx, now, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Wave 1 runs, then ends with 0 flags (stalled); replan after PlanMinInterval.
+	sp.running = 1
+	if err := q.Tick(ctx, now.Add(10*time.Second), 0); err != nil {
+		t.Fatal(err)
+	}
+	sp.running = 0
+	if err := q.Tick(ctx, now.Add(PlanMinInterval+20*time.Second), 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(model.proposals) != 0 {
+		t.Fatalf("single planning model must auto-bypass council, got %d proposal calls", len(model.proposals))
+	}
+}
+
+func TestAutoCouncilTriggersOnStallAndPinsDistinctProfiles(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+	sp := &capturingSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 3})
+	model := &councilModel{division: `{"rationale":"heterogeneous split","roles":[{"role":"exploit","count":1,"goal":"check login handler"},{"role":"neuro_sym","count":1,"goal":"audit token verification"}]}`}
+	q.SetPlanner(NewModelPlanner(model))
+	q.SetCouncilPolicy(CouncilAuto, func() []string { return []string{"profile-deepseek", "profile-qwen"} })
+
+	now := time.Unix(1_700_000_000, 0)
+	// Plan 1: fresh challenge -> straight through with 0 council overhead.
+	if err := q.Tick(ctx, now, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(model.proposals) != 0 {
+		t.Fatalf("Plan 1 in CouncilAuto must bypass meeting, got %d proposals", len(model.proposals))
+	}
+	plan1, _, _ := b.LatestPlan(ctx, "c1")
+	if plan1 == nil || plan1.Source != PlanSourceModel {
+		t.Fatalf("Plan 1 want source=%s, got %+v", PlanSourceModel, plan1)
+	}
+
+	// Wave 1 runs, then ends with 0 captured flags -> Plan 2 convenes heterogeneous council once!
+	sp.running = 1
+	if err := q.Tick(ctx, now.Add(10*time.Second), 0); err != nil {
+		t.Fatal(err)
+	}
+	sp.running = 0
+	t2 := now.Add(PlanMinInterval + 20*time.Second)
+	if err := q.Tick(ctx, t2, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(model.proposals) != 2 {
+		t.Fatalf("web track stalled Plan 2 should ask 2 distinct roles, got %d", len(model.proposals))
+	}
+	pinnedSet := map[string]bool{}
+	for _, pid := range model.pinnedProfiles {
+		pinnedSet[pid] = true
+	}
+	if !pinnedSet["profile-deepseek"] || !pinnedSet["profile-qwen"] {
+		t.Fatalf("expected each proposal seat pinned to a distinct profile, got %v", model.pinnedProfiles)
+	}
+	plan2, _, _ := b.LatestPlan(ctx, "c1")
+	if plan2 == nil || plan2.Source != PlanSourceCouncil {
+		t.Fatalf("stalled Plan 2 want source=%s, got %+v", PlanSourceCouncil, plan2)
+	}
+
+	// Wave 2 runs and ends -> Plan 3 must NOT hold a second council meeting.
+	sp.running = 1
+	if err := q.Tick(ctx, t2.Add(10*time.Second), 0); err != nil {
+		t.Fatal(err)
+	}
+	sp.running = 0
+	t3 := t2.Add(PlanMinInterval + 20*time.Second)
+	if err := q.Tick(ctx, t3, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(model.proposals) != 2 {
+		t.Fatalf("council must convene at most once per challenge, total proposals=%d", len(model.proposals))
+	}
+}
+
+func TestSingleModelDialecticTriggersOnDeepStallAndCrossBranchPuzzleSynthesis(t *testing.T) {
+	ctx := context.Background()
+	b := openQueenBoard(t)
+	swarmChallenge(t, b)
+
+	// Seed two cross-branch facts discovered by distinct operators.
+	artID, err := b.AddArtifact(ctx, board.Artifact{ID: "art_cb1", ChallengeID: "c1", Kind: "command_output", FilePath: "/tmp/cb", SHA256: "11", SizeBytes: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = b.AddFact(ctx, board.Fact{
+		ChallengeID: "c1", Kind: "cred", Title: "Leaked internal JWT signing secret",
+		Summary: "JWT_SECRET found in .env backup", EvidenceArtifactID: artID, CreatorBee: "c1_exploit_lane1_1",
+	})
+	_, _ = b.AddFact(ctx, board.Fact{
+		ChallengeID: "c1", Kind: "endpoint", Title: "Protected /api/admin/export endpoint",
+		Summary: "requires Bearer JWT with role=staff", EvidenceArtifactID: artID, CreatorBee: "c1_neuro_sym_lane2_2",
+	})
+
+	sp := &capturingSpawner{}
+	q := New(b, nil, sp, QueenConfig{MaxBeesPerChallenge: 3})
+	model := &councilModel{division: `{"rationale":"dialectic synthesis","roles":[{"role":"exploit","count":1,"goal":"sign staff JWT and call /api/admin/export"},{"role":"neuro_sym","count":1,"goal":"audit export handler parameters"}]}`}
+	q.SetPlanner(NewModelPlanner(model))
+	q.SetCouncilPolicy(CouncilAuto, func() []string { return []string{"ds-flash-code"} })
+
+	now := time.Unix(1_700_000_000, 0)
+	// Plan 1 (stalled=0): single-model CouncilAuto bypasses council.
+	if err := q.Tick(ctx, now, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Verify cross-branch puzzle synthesis appeared in the planner prompt!
+	if len(model.plans) != 1 || !strings.Contains(model.plans[0], "CROSS-BRANCH PUZZLE CANDIDATES") {
+		t.Fatalf("expected CROSS-BRANCH PUZZLE CANDIDATES in planner prompt:\n%s", model.plans[0])
+	}
+
+	// Wave 1 ends without flags (stalled=1) -> Plan 2 still bypasses single-model council.
+	sp.running = 1
+	_ = q.Tick(ctx, now.Add(10*time.Second), 0)
+	sp.running = 0
+	t2 := now.Add(PlanMinInterval + 20*time.Second)
+	if err := q.Tick(ctx, t2, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(model.proposals) != 0 {
+		t.Fatalf("ordinary Plan 2 (stalled=1) on single model must bypass council, got %d", len(model.proposals))
+	}
+
+	// Wave 2 ALSO ends without flags (stalled=2) -> Plan 3 convenes 2-seat Dialectical Debate!
+	sp.running = 1
+	_ = q.Tick(ctx, t2.Add(10*time.Second), 0)
+	sp.running = 0
+	t3 := t2.Add(PlanMinInterval + 20*time.Second)
+	if err := q.Tick(ctx, t3, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(model.proposals) != 2 {
+		t.Fatalf("deep stall (stalled=2) on single model must convene 2-seat dialectic council, got %d", len(model.proposals))
+	}
+	seats := map[string]bool{}
+	for _, p := range model.proposals {
+		seats[roleOfQuestion(p)] = true
+	}
+	if !seats[SeatThesis] || !seats[SeatAntithesis] {
+		t.Fatalf("expected thesis_deepener and antithesis_challenger seats, got %v", seats)
+	}
+	plan3, _, _ := b.LatestPlan(ctx, "c1")
+	if plan3 == nil || plan3.Source != PlanSourceCouncil {
+		t.Fatalf("expected Plan 3 source=%s, got %+v", PlanSourceCouncil, plan3)
+	}
 }

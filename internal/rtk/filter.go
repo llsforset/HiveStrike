@@ -38,7 +38,7 @@ type Filter struct {
 
 func NewFilter(b *board.Board, artifactDir string, maxChars int) *Filter {
 	if maxChars <= 0 {
-		maxChars = 16000
+		maxChars = 6000
 	}
 	_ = os.MkdirAll(artifactDir, 0o755)
 	return &Filter{board: b, artifactDir: artifactDir, maxChars: maxChars, compress: true}
@@ -85,6 +85,9 @@ func (f *Filter) Process(ctx context.Context, challengeID, toolName, command, ra
 	bodyWithRef := fmt.Sprintf("artifact_id=%s\n%s", artID, compressed)
 	wrapped, _ := firewall.WrapUntrusted(toolName, bodyWithRef)
 	detected, echoed := splitEchoedFlags(ExtractCandidateFlags(rawOutput), command)
+	if len(echoed) > 0 {
+		_ = os.WriteFile(fullPath+".echoed", []byte(strings.Join(echoed, "\n")+"\n"), 0o644)
+	}
 	return FilteredResult{
 		ArtifactID:    artID,
 		ArtifactPath:  fullPath,

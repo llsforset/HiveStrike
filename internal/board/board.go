@@ -37,8 +37,18 @@ type Board struct {
 	mu     sync.RWMutex
 	notify map[string][]chan struct{}
 
-	cacheMu sync.RWMutex
-	cache   map[string]cachedView
+	cacheMu       sync.RWMutex
+	cache         map[string]cachedView
+	deadWaysCache map[string]cachedDeadWays
+
+	runMu        sync.RWMutex
+	currentRunID string
+	legacySchema bool
+}
+
+type cachedDeadWays struct {
+	version int64
+	ways    []DeadWay
 }
 
 type cachedView struct {
@@ -75,9 +85,10 @@ func Open(dbPath string) (*Board, error) {
 	// The ledger holds every accepted flag. Only the engine user needs to read it.
 	_ = os.Chmod(dbPath, 0o600)
 	return &Board{
-		db:     db,
-		notify: make(map[string][]chan struct{}),
-		cache:  make(map[string]cachedView),
+		db:            db,
+		notify:        make(map[string][]chan struct{}),
+		cache:         make(map[string]cachedView),
+		deadWaysCache: make(map[string]cachedDeadWays),
 	}, nil
 }
 
@@ -152,6 +163,19 @@ const challengeSelect = `
 	       container_starts, reset_count, park_count, flag_submitted, board_version
 	FROM challenges`
 
+const challengeSelectLegacy = `
+	SELECT id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status,
+	       base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, active_elapsed_sec, budget_bonus_sec,
+	       0, 0, 0, flag_submitted, board_version
+	FROM challenges`
+
+func (b *Board) challengeSelectSQL() string {
+	if b.legacySchema {
+		return challengeSelectLegacy
+	}
+	return challengeSelect
+}
+
 func scanChallenge(scan func(dest ...any) error) (Challenge, error) {
 	var c Challenge
 	var epJSON, cidrJSON string
@@ -169,7 +193,7 @@ func scanChallenge(scan func(dest ...any) error) (Challenge, error) {
 }
 
 func (b *Board) ListChallenges(ctx context.Context) ([]Challenge, error) {
-	rows, err := b.db.QueryContext(ctx, challengeSelect+` ORDER BY base_points DESC, id ASC`)
+	rows, err := b.db.QueryContext(ctx, b.challengeSelectSQL()+` ORDER BY base_points DESC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +210,7 @@ func (b *Board) ListChallenges(ctx context.Context) ([]Challenge, error) {
 }
 
 func (b *Board) GetChallenge(ctx context.Context, id string) (*Challenge, error) {
-	row := b.db.QueryRowContext(ctx, challengeSelect+` WHERE id = ?`, id)
+	row := b.db.QueryRowContext(ctx, b.challengeSelectSQL()+` WHERE id = ?`, id)
 	c, err := scanChallenge(row.Scan)
 	if err != nil {
 		return nil, err
@@ -510,7 +534,7 @@ func (b *Board) RecordDeadEnd(ctx context.Context, d DeadEnd) (string, error) {
 func (b *Board) ListDeadEnds(ctx context.Context, challengeID string) ([]DeadEnd, error) {
 	rows, err := b.db.QueryContext(ctx, `
 		SELECT id, challenge_id, fingerprint, reason, creator_bee, created_at
-		FROM dead_ends WHERE challenge_id = ? ORDER BY created_at DESC LIMIT 64`, challengeID)
+		FROM dead_ends WHERE challenge_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 64`, challengeID)
 	if err != nil {
 		return nil, err
 	}
@@ -529,10 +553,10 @@ func (b *Board) ListDeadEnds(ctx context.Context, challengeID string) ([]DeadEnd
 }
 
 const (
-	maxCompactFacts    = 30
-	maxCompactDeadEnds = 25
-	maxCompactLinks    = 20
-	maxCompactRunes    = 28000
+	maxCompactFacts    = 15
+	maxCompactDeadEnds = 14
+	maxCompactLinks    = 8
+	maxCompactRunes    = 11500
 )
 
 func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now time.Time) (string, error) {
@@ -550,7 +574,12 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "## CHALLENGE %s (%s | track=%s | diff=%s | active=%ds)\nTargets: %s\nDescription:\n%s\n\n",
-		ch.ID, ch.Title, ch.Track, ch.Difficulty, ch.ActiveElapsedSec, strings.Join(ch.TargetEndpoints, ", "), clipRunes(ch.Description, 4000))
+		ch.ID, ch.Title, ch.Track, ch.Difficulty, ch.ActiveElapsedSec, strings.Join(ch.TargetEndpoints, ", "), clipRunes(ch.Description, 2000))
+
+	if sd, err := b.GetStateDigest(ctx, challengeID); err == nil && sd.Digest != "" {
+		fmt.Fprintf(&sb, "### LIVING STATE DIGEST (synthesized at %d facts — authoritative summary; do not redo verified work)\n%s\n\n",
+			sd.FactCount, clipRunes(sd.Digest, 2600))
+	}
 
 	mems, err := b.SearchCampaignMemory(ctx, ch.Title, 3)
 	if err != nil {
@@ -604,12 +633,12 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		}
 	}
 	if len(proven) > 0 {
-		if len(proven) > 6 {
-			proven = proven[len(proven)-6:]
+		if len(proven) > 4 {
+			proven = proven[len(proven)-4:]
 		}
 		sb.WriteString("### PROVEN PRIMITIVES (REPLAY FIRST AFTER ANY TARGET RESET)\n")
 		for _, f := range proven {
-			fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s)\n", f.ID, f.Kind, clipRunes(f.Title, 160), clipRunes(f.Summary, 260), f.EvidenceArtifactID)
+			fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s)\n", f.ID, f.Kind, clipRunes(f.Title, 110), clipRunes(f.Summary, 160), f.EvidenceArtifactID)
 		}
 		sb.WriteString("\n")
 	}
@@ -629,7 +658,7 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		case CheckUnknownState:
 			mark = "checked, finding unclear"
 		}
-		fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s) [%s]\n", f.ID, f.Kind, clipRunes(f.Title, 160), clipRunes(f.Summary, 350), f.EvidenceArtifactID, mark)
+		fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s) [%s]\n", f.ID, f.Kind, clipRunes(f.Title, 110), clipRunes(f.Summary, 180), f.EvidenceArtifactID, mark)
 	}
 	if len(facts) == 0 {
 		sb.WriteString("(none)\n")
@@ -651,15 +680,15 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		return "", err
 	}
 	for i, s := range sigs {
-		if i >= 25 {
+		if i >= 10 {
 			break
 		}
 		if s.Kind == SigBounty {
 			// A bounty says what role could prove it, in words a bee reads
 			// at once; the payload stays for whoever wants it.
-			fmt.Fprintf(&sb, "- [%s][w=%.2f][bounty] %s takes a %s bee payload=%s\n", s.ID, s.EffectiveWeight, clipRunes(s.Title, 140), bountyRoleName(s.PayloadJSON), clipRunes(s.PayloadJSON, 300))
+			fmt.Fprintf(&sb, "- [%s][w=%.2f][bounty] %s takes a %s bee payload=%s\n", s.ID, s.EffectiveWeight, clipRunes(s.Title, 110), bountyRoleName(s.PayloadJSON), clipRunes(s.PayloadJSON, 160))
 		} else {
-			fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, clipRunes(s.Title, 140), clipRunes(s.PayloadJSON, 300))
+			fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, clipRunes(s.Title, 110), clipRunes(s.PayloadJSON, 160))
 		}
 		if undermined[s.ID] {
 			sb.WriteString("  [rests on a refuted conclusion: no basis for work]\n")
@@ -686,17 +715,19 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 			}
 		}
 	}
-	startDead := 0
+	// ListDeadEnds returns newest first (ORDER BY created_at DESC). Keep the
+	// most recent maxCompactDeadEnds entries and drop the oldest tail.
+	shownDeads := deads
 	if len(deads) > maxCompactDeadEnds {
-		startDead = len(deads) - maxCompactDeadEnds
-		fmt.Fprintf(&sb, "- ... (%d older dead ends omitted to keep prompt bounded)\n", startDead)
+		fmt.Fprintf(&sb, "- ... (%d older dead ends omitted to keep prompt bounded)\n", len(deads)-maxCompactDeadEnds)
+		shownDeads = deads[:maxCompactDeadEnds]
 	}
-	for _, d := range deads[startDead:] {
+	for _, d := range shownDeads {
 		tag := "unverified — scoped to exact tried input"
 		if len(fpBees[strings.ToLower(strings.TrimSpace(d.Fingerprint))]) >= 2 {
 			tag = "confirmed dead"
 		}
-		fmt.Fprintf(&sb, "- [%s] %s :: %s [%s]\n", d.ID, clipRunes(d.Fingerprint, 120), clipRunes(d.Reason, 250), tag)
+		fmt.Fprintf(&sb, "- [%s] %s :: %s [%s]\n", d.ID, clipRunes(d.Fingerprint, 100), clipRunes(d.Reason, 140), tag)
 	}
 
 	// Which record grew out of which. Only links the board holds are listed:
@@ -730,29 +761,46 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		sb.WriteString("(none recorded yet)\n")
 	}
 
-	// What was said in this challenge's room. A line here is something a bee
-	// thought worth telling the others; the tool chat_read has the whole room.
-	sb.WriteString("\n### DISCUSSION ROOM (this challenge; chat_read has the whole room, chat_send posts to it)\n")
+	// What was said in this challenge's room. Exclude STARTING:/system noise and
+	// render only top-level messages chronologically with nested replies so
+	// replies are never duplicated and cannot crowd out the 12-item tail.
+	sb.WriteString("\n### DISCUSSION ROOM (this challenge; chat_read has the whole room, chat_send posts/replies using [ref])\n")
 	room, err := b.MessagesOf(ctx, challengeID, 0)
 	if err != nil {
 		return "", err
 	}
-	shown := 0
-	for i := len(room) - 1; i >= 0 && shown < 12; i-- {
-		m := room[i]
+	repliesByParent := make(map[string][]ChatMessage)
+	var roots []ChatMessage
+	for _, m := range room {
+		if m.Kind == MsgSystem || strings.HasPrefix(m.Body, "STARTING:") {
+			continue
+		}
+		if m.ReplyTo != "" {
+			repliesByParent[m.ReplyTo] = append(repliesByParent[m.ReplyTo], m)
+			continue
+		}
+		roots = append(roots, m)
+	}
+	if len(roots) > 6 {
+		roots = roots[len(roots)-6:]
+	}
+	for _, m := range roots {
 		author := m.AuthorBee
 		if m.AuthorRole != "" {
 			author = m.AuthorRole + " " + m.AuthorBee
 		}
-		fmt.Fprintf(&sb, "- [%s] %s: %s\n", m.Ref(), author, clipRunes(m.Body, 400))
-		for _, r := range room {
-			if r.ReplyTo == m.ID {
-				fmt.Fprintf(&sb, "  -> reply [%s] %s: %s\n", r.Ref(), r.AuthorRole, clipRunes(r.Body, 400))
+		fmt.Fprintf(&sb, "- [%s][%s] %s: %s\n", m.Ref(), m.Kind, author, clipRunes(m.Body, 240))
+		for _, r := range repliesByParent[m.ID] {
+			rAuthor := r.AuthorBee
+			if r.AuthorRole != "" && r.AuthorRole != r.AuthorBee {
+				rAuthor = r.AuthorRole + " " + r.AuthorBee
+			} else if r.AuthorRole != "" {
+				rAuthor = r.AuthorRole
 			}
+			fmt.Fprintf(&sb, "  -> [%s][%s] %s: %s\n", r.Ref(), r.Kind, rAuthor, clipRunes(r.Body, 200))
 		}
-		shown++
 	}
-	if shown == 0 {
+	if len(roots) == 0 {
 		sb.WriteString("(nothing said yet)\n")
 	}
 
@@ -827,9 +875,9 @@ func (b *Board) SearchCampaignMemory(ctx context.Context, query string, limit in
 
 func (b *Board) RecordTokenUsage(ctx context.Context, e TokenUsageEntry) error {
 	_, err := b.db.ExecContext(ctx, `
-		INSERT INTO token_ledger (challenge_id, bee_id, model_id, tier, prompt_tokens, completion_tokens, cost_usd, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		e.ChallengeID, e.BeeID, e.ModelID, e.Tier, e.PromptTokens, e.CompletionTokens, e.CostUSD, time.Now().Unix())
+		INSERT INTO token_ledger (challenge_id, bee_id, model_id, tier, prompt_tokens, completion_tokens, cost_usd, created_at, run_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.ChallengeID, e.BeeID, e.ModelID, e.Tier, e.PromptTokens, e.CompletionTokens, e.CostUSD, time.Now().Unix(), b.CurrentRunID())
 	return err
 }
 
@@ -968,6 +1016,120 @@ func (b *Board) CountDeadEnds(ctx context.Context, challengeID string) (int64, e
 	return n, err
 }
 
+func (b *Board) CountFacts(ctx context.Context, challengeID string) (int64, error) {
+	var n int64
+	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM facts WHERE challenge_id = ?`, challengeID).Scan(&n)
+	return n, err
+}
+
+// MaxBeeRunSeq returns the highest numeric suffix seen in bee_runs.id (or the
+// total row count, whichever is larger) so a restarted SwarmRunner never
+// collides with persisted bee_runs primary keys.
+func (b *Board) MaxBeeRunSeq(ctx context.Context) int64 {
+	if b == nil || b.db == nil {
+		return 0
+	}
+	var maxSeq int64
+	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bee_runs`).Scan(&maxSeq)
+	rows, err := b.db.QueryContext(ctx, `SELECT id FROM bee_runs`)
+	if err != nil {
+		return maxSeq
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			continue
+		}
+		if idx := strings.LastIndexByte(id, '_'); idx >= 0 && idx+1 < len(id) {
+			var n int64
+			ok := true
+			for _, ch := range id[idx+1:] {
+				if ch < '0' || ch > '9' {
+					ok = false
+					break
+				}
+				n = n*10 + int64(ch-'0')
+			}
+			if ok && n > maxSeq {
+				maxSeq = n
+			}
+		}
+	}
+	return maxSeq
+}
+
+// BeeCountsByChallenge returns per-challenge counts of active (ended_at = 0)
+// and completed (ended_at > 0) operator runs so the console UI can display
+// live active worker counts on each challenge card and detail header.
+func (b *Board) BeeCountsByChallenge(ctx context.Context) (active, done map[string]int, err error) {
+	active, done = map[string]int{}, map[string]int{}
+	if b == nil || b.db == nil {
+		return active, done, nil
+	}
+	rows, err := b.db.QueryContext(ctx, `SELECT challenge_id,
+		COALESCE(SUM(CASE WHEN ended_at = 0 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN ended_at > 0 THEN 1 ELSE 0 END), 0)
+		FROM bee_runs GROUP BY challenge_id`)
+	if err != nil {
+		return active, done, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var a, d int
+		if err := rows.Scan(&id, &a, &d); err != nil {
+			return active, done, err
+		}
+		active[id], done[id] = a, d
+	}
+	return active, done, rows.Err()
+}
+
+// ListRecentFacts returns all loot facts plus the newest `limit` facts for a
+// challenge, deduplicated and ordered chronologically (oldest first) so the
+// planner, compact board, and UI never go blind after a challenge passes 40–80
+// facts.
+func (b *Board) ListRecentFacts(ctx context.Context, challengeID string, limit int) ([]Fact, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	query := `
+		SELECT id, kind, title, summary, evidence_artifact_id, creator_bee, created_at, rowid
+		FROM (
+			SELECT id, kind, title, summary, evidence_artifact_id, creator_bee, created_at, rowid
+			FROM facts
+			WHERE challenge_id = ? AND kind = 'loot'
+			UNION
+			SELECT id, kind, title, summary, evidence_artifact_id, creator_bee, created_at, rowid
+			FROM (
+				SELECT id, kind, title, summary, evidence_artifact_id, creator_bee, created_at, rowid
+				FROM facts
+				WHERE challenge_id = ?
+				ORDER BY created_at DESC, rowid DESC
+				LIMIT ?
+			)
+		)
+		ORDER BY created_at ASC, rowid ASC`
+	rows, err := b.db.QueryContext(ctx, query, challengeID, challengeID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Fact
+	for rows.Next() {
+		var f Fact
+		var ts, rid int64
+		if err := rows.Scan(&f.ID, &f.Kind, &f.Title, &f.Summary, &f.EvidenceArtifactID, &f.CreatorBee, &ts, &rid); err != nil {
+			return nil, err
+		}
+		f.ChallengeID = challengeID
+		f.CreatedAt = time.Unix(ts, 0)
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
 func (b *Board) ListFacts(ctx context.Context, challengeID string, limit int) ([]Fact, error) {
 	if limit <= 0 {
 		limit = 40
@@ -1020,8 +1182,8 @@ func (b *Board) BeeCarried(ctx context.Context, beeID string) (Carried, error) {
 // RecordGuardEvent stores one refusal by the command or network fence so a run
 // can answer "did anything try to leave the scope" after the fact.
 func (b *Board) RecordGuardEvent(ctx context.Context, kind, challengeID, detail string) error {
-	_, err := b.db.ExecContext(ctx, `INSERT INTO guard_events (created_at, kind, challenge_id, detail) VALUES (?, ?, ?, ?)`,
-		time.Now().Unix(), kind, challengeID, clipRunes(detail, 400))
+	_, err := b.db.ExecContext(ctx, `INSERT INTO guard_events (created_at, kind, challenge_id, detail, run_id) VALUES (?, ?, ?, ?, ?)`,
+		time.Now().Unix(), kind, challengeID, clipRunes(detail, 400), b.CurrentRunID())
 	return err
 }
 

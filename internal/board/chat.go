@@ -35,9 +35,10 @@ const (
 
 // Help request states.
 const (
-	HelpOpen     = "open"
-	HelpAnswered = "answered"
-	HelpClosed   = "closed"
+	HelpOpen       = "open"
+	HelpQueenNoted = "queen_noted"
+	HelpAnswered   = "answered"
+	HelpClosed     = "closed"
 )
 
 // ChatMessage is one line of a discussion room.
@@ -165,30 +166,18 @@ func (b *Board) PostMessage(ctx context.Context, m ChatMessage) (posted ChatMess
 	// clearing it into an orphaned reply.
 	if m.ReplyTo != "" {
 		raw := m.ReplyTo
-		var resolved string
-		err := tx.QueryRowContext(ctx, `SELECT id FROM chat_messages WHERE id = ? AND channel = ?`, raw, m.Channel).Scan(&resolved)
-		if errors.Is(err, sql.ErrNoRows) {
-			seqStr := ""
-			if strings.HasPrefix(raw, m.Channel+"#") {
-				seqStr = strings.TrimPrefix(raw, m.Channel+"#")
-			} else if strings.HasPrefix(raw, "#") {
-				seqStr = strings.TrimPrefix(raw, "#")
-			}
-			if seqNum, perr := strconv.ParseInt(seqStr, 10, 64); perr == nil && seqNum > 0 {
-				err = tx.QueryRowContext(ctx, `SELECT id FROM chat_messages WHERE channel = ? AND seq = ?`, m.Channel, seqNum).Scan(&resolved)
-			}
-		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return m, nil, err
+		resolved, rerr := resolveMessageRef(ctx, tx, m.Channel, raw)
+		if rerr != nil {
+			return m, nil, rerr
 		}
 		if resolved == "" {
 			return m, nil, fmt.Errorf("%w: %q", ErrInvalidReplyTarget, raw)
 		}
 		m.ReplyTo = resolved
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO chat_messages (channel, seq, id, author_bee, author_role, kind, body, reply_to, based_on_json, artifact_id, relay_of, dedup_key, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.Channel, m.Seq, m.ID, clipRunes(m.AuthorBee, 80), m.AuthorRole, m.Kind, m.Body, m.ReplyTo, string(refsJSON), m.ArtifactID, m.RelayOf, key, m.CreatedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO chat_messages (channel, seq, id, author_bee, author_role, kind, body, reply_to, based_on_json, artifact_id, relay_of, dedup_key, created_at, run_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.Channel, m.Seq, m.ID, clipRunes(m.AuthorBee, 80), m.AuthorRole, m.Kind, m.Body, m.ReplyTo, string(refsJSON), m.ArtifactID, m.RelayOf, key, m.CreatedAt, b.CurrentRunID()); err != nil {
 		return m, nil, err
 	}
 	for _, r := range kept {
@@ -215,6 +204,57 @@ func (b *Board) PostMessage(ctx context.Context, m ChatMessage) (posted ChatMess
 		_ = b.OpenHelp(ctx, m)
 	}
 	return m, dropped, nil
+}
+
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// resolveMessageRef resolves a message reference within channel. It accepts an
+// exact msg_... id, "<channel>#<seq>", "#<seq>", or a bare positive integer seq.
+// Returns ("", nil) when no matching message exists in channel.
+func resolveMessageRef(ctx context.Context, q rowQuerier, channel, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	var resolved string
+	err := q.QueryRowContext(ctx, `SELECT id FROM chat_messages WHERE id = ? AND channel = ?`, raw, channel).Scan(&resolved)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	seqStr := raw
+	if strings.HasPrefix(raw, channel+"#") {
+		seqStr = strings.TrimPrefix(raw, channel+"#")
+	} else if strings.HasPrefix(raw, "#") {
+		seqStr = strings.TrimPrefix(raw, "#")
+	}
+	if seqNum, perr := strconv.ParseInt(seqStr, 10, 64); perr == nil && seqNum > 0 {
+		err = q.QueryRowContext(ctx, `SELECT id FROM chat_messages WHERE channel = ? AND seq = ?`, channel, seqNum).Scan(&resolved)
+		if err == nil {
+			return resolved, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+	}
+	return "", nil
+}
+
+// ResolveMessage resolves msg_..., "<channel>#<seq>", "#<seq>", or bare seq
+// inside channel and returns the full ChatMessage.
+func (b *Board) ResolveMessage(ctx context.Context, channel, raw string) (*ChatMessage, error) {
+	id, err := resolveMessageRef(ctx, b.db, channel, raw)
+	if err != nil {
+		return nil, err
+	}
+	if id == "" {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidReplyTarget, raw)
+	}
+	return b.Message(ctx, id)
 }
 
 func recordExistsTx(ctx context.Context, tx *sql.Tx, kind, id, challengeID string) (bool, error) {
@@ -252,10 +292,20 @@ func (b *Board) OpenHelp(ctx context.Context, m ChatMessage) error {
 	return err
 }
 
+// NoteQueenAck records that the commander acknowledged a help request without
+// claiming a peer operator already answered it, preventing repeated boilerplate
+// replies while keeping peer answers clearly distinguished.
+func (b *Board) NoteQueenAck(ctx context.Context, messageID string) error {
+	_, err := b.db.ExecContext(ctx, `UPDATE help_requests SET
+		status = CASE WHEN status = 'open' THEN ? ELSE status END, updated_at = ? WHERE message_id = ?`,
+		HelpQueenNoted, time.Now().Unix(), messageID)
+	return err
+}
+
 // NoteHelpReply counts a reply under its request and marks it answered.
 func (b *Board) NoteHelpReply(ctx context.Context, messageID string) error {
 	_, err := b.db.ExecContext(ctx, `UPDATE help_requests SET reply_count = reply_count + 1,
-		status = CASE WHEN status = 'open' THEN 'answered' ELSE status END, updated_at = ? WHERE message_id = ?`,
+		status = CASE WHEN status IN ('open', 'queen_noted') THEN 'answered' ELSE status END, updated_at = ? WHERE message_id = ?`,
 		time.Now().Unix(), messageID)
 	return err
 }
@@ -272,7 +322,7 @@ func (b *Board) CloseHelp(ctx context.Context, messageID, status string) error {
 
 // CloseHelpOf closes every open request of one bee, when the bee leaves.
 func (b *Board) CloseHelpOf(ctx context.Context, beeID string) error {
-	_, err := b.db.ExecContext(ctx, `UPDATE help_requests SET status = 'closed', updated_at = ? WHERE bee_id = ? AND status IN ('open', 'answered')`, time.Now().Unix(), beeID)
+	_, err := b.db.ExecContext(ctx, `UPDATE help_requests SET status = 'closed', updated_at = ? WHERE bee_id = ? AND status IN ('open', 'answered', 'queen_noted')`, time.Now().Unix(), beeID)
 	return err
 }
 
@@ -281,6 +331,63 @@ func (b *Board) CloseHelpOf(ctx context.Context, beeID string) error {
 func (b *Board) MarkBeeRead(ctx context.Context, beeID, messageID string) error {
 	_, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (bee_id, message_id) VALUES (?, ?)`, beeID, messageID)
 	return err
+}
+
+// MarkBeeReadBatch records multiple delivered message ids as read by beeID.
+func (b *Board) MarkBeeReadBatch(ctx context.Context, beeID string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := b.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO chat_reads (bee_id, message_id) VALUES (?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, err := stmt.ExecContext(ctx, beeID, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// IsRebuttal reports whether messageID was explicitly recorded as a rebuttal.
+func (b *Board) IsRebuttal(ctx context.Context, messageID string) bool {
+	if messageID == "" {
+		return false
+	}
+	var n int
+	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM rebuttals WHERE message_id = ?`, messageID).Scan(&n)
+	return n > 0
+}
+
+// ThreadDepth returns how many reply hops separate msgID from its root message
+// inside channel (0 for a top-level message).
+func (b *Board) ThreadDepth(ctx context.Context, channel, msgID string) int {
+	depth := 0
+	cur := strings.TrimSpace(msgID)
+	seen := map[string]bool{}
+	for cur != "" && depth < 16 {
+		if seen[cur] {
+			break
+		}
+		seen[cur] = true
+		var parent string
+		if err := b.db.QueryRowContext(ctx, `SELECT reply_to FROM chat_messages WHERE id = ? AND channel = ?`, cur, channel).Scan(&parent); err != nil || parent == "" {
+			break
+		}
+		depth++
+		cur = parent
+	}
+	return depth
 }
 
 // MarkAllReadFor seeds a newly spawned operator's read cursor to cover every
@@ -350,7 +457,7 @@ func (b *Board) UnreadFor(ctx context.Context, beeID, challengeID string) ([]Cha
 		WHERE m.channel IN (?, ?)
 		  AND NOT EXISTS (SELECT 1 FROM chat_reads r WHERE r.bee_id = ? AND r.message_id = m.id)
 		  AND m.author_bee <> ?
-		ORDER BY m.seq ASC`, challengeID, GlobalChannel, beeID, beeID)
+		ORDER BY m.created_at ASC, m.channel ASC, m.seq ASC`, challengeID, GlobalChannel, beeID, beeID)
 	if err != nil {
 		return nil, err
 	}

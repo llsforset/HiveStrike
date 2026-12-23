@@ -88,6 +88,22 @@ func TestEchoedFlagIsNotACapture(t *testing.T) {
 	if len(echoed) != 1 || echoed[0] != "flag{placeholder_example}" {
 		t.Fatalf("the echoed candidate must be reported separately, got %v", echoed)
 	}
+
+	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer b.Close()
+	_ = b.UpsertChallenge(context.Background(), board.Challenge{ID: "c01", Title: "t"})
+	f := NewFilter(b, filepath.Join(t.TempDir(), "artifacts"), 4000)
+	res, err := f.Process(context.Background(), "c01", "bash", `echo "flag{placeholder_example}"`, "flag{placeholder_example}\n")
+	if err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	sidecar, err := os.ReadFile(res.ArtifactPath + ".echoed")
+	if err != nil || !strings.Contains(string(sidecar), "flag{placeholder_example}") {
+		t.Fatalf("expected .echoed sidecar with echoed candidate, got err=%v body=%q", err, string(sidecar))
+	}
 }
 
 // The rtk switch asks for raw output, not for a bee without artifacts: a flag

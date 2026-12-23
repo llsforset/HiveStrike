@@ -18,7 +18,7 @@ import (
 
 // closedPathError is what a bee is told when its command names a file of the
 // engine: why it was refused, and what to use instead.
-const engineFileRefusal = "the engine's own files are not for the bees: read an earlier output back with read_artifact, and another bee's conclusions with board_read. Path: "
+const engineFileRefusal = "the engine's own files are not for the bees: read an earlier output back with read_artifact, and another bee's conclusions with board_read."
 
 // pathsInCommand lists the paths a command writes out, each cleaned and
 // made absolute. A relative path is read from the working directory of a
@@ -62,9 +62,20 @@ func pathsInCommand(cmd, workParent string) []string {
 		// never local paths of the engine: do not split them on '=', ':' or ','.
 		if !strings.Contains(tok, "://") && !strings.Contains(tok, "?") {
 			// The word after a redirection or an assignment is a path by itself.
-			for _, mark := range []string{">", "=", ":", ","} {
+			for _, mark := range []string{">", "="} {
 				if i := strings.LastIndex(tok, mark); i >= 0 && i+1 < len(tok) {
 					add(tok[i+1:])
+				}
+			}
+			// Colon and comma appear heavily in JSON, Python slices, and curl
+			// bodies (e.g. {"path":"../x"}, "a:.."). Only treat a suffix after
+			// ':' or ',' as a filesystem path when it is an absolute path ('/').
+			for _, mark := range []string{":", ","} {
+				if i := strings.LastIndex(tok, mark); i >= 0 && i+1 < len(tok) {
+					sub := strings.TrimLeft(tok[i+1:], "\"'")
+					if strings.HasPrefix(sub, "/") {
+						add(sub)
+					}
 				}
 			}
 			if strings.HasPrefix(tok, "-") && strings.Contains(tok, "=") {

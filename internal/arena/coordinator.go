@@ -54,13 +54,13 @@ type Coordinator struct {
 	MaxResets int
 
 	// Optional lifecycle persistence hooks (invoked outside Coordinator lock).
-	OnStart func(challengeID string)
-	OnReset func(challengeID string)
-	// and started again after the bees left it worse than they found it. Zero
-	// means never (see Reset).
-	MaxResets int
+	OnStart   func(challengeID string)
+	OnReset   func(challengeID string)
+	OnRelease func(challengeID string)
 
 	mu sync.Mutex
+	// inFlight tracks challenges with an active StartChallenge RPC in flight.
+	inFlight map[string]bool
 	// resets is how many times each challenge's target was reset.
 	resets map[string]int
 	// started is the set of challenges whose target the coordinator started
@@ -78,6 +78,11 @@ type Coordinator struct {
 	pendingStop map[string]bool
 	// over is set when the range said the scoring task has ended.
 	over bool
+	// synced records whether at least one List call has succeeded, and
+	// initialOverCount guards against transient startup invalid_state responses
+	// before the platform finishes moving a hosted task into running state.
+	synced           bool
+	initialOverCount int
 	// info is what the last Sync read, by challenge id.
 	info map[string]ChallengeInfo
 }
@@ -91,7 +96,7 @@ func NewCoordinator(rng Range, b *board.Board) *Coordinator {
 		rng: rng, board: b,
 		started: map[string]bool{}, want: map[string]bool{}, nextTry: map[string]time.Time{},
 		lastErr: map[string]error{}, pendingStop: map[string]bool{}, info: map[string]ChallengeInfo{},
-		resets: map[string]int{},
+		resets: map[string]int{}, inFlight: map[string]bool{},
 	}
 }
 
@@ -189,13 +194,22 @@ func (c *Coordinator) Sync(ctx context.Context) error {
 		}
 		if errors.Is(err, ErrTaskOver) {
 			c.mu.Lock()
-			c.over = true
+			if c.synced {
+				c.over = true
+			} else {
+				c.initialOverCount++
+				if c.initialOverCount >= 3 {
+					c.over = true
+				}
+			}
 			c.mu.Unlock()
 		}
 		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.synced = true
+	c.initialOverCount = 0
 	info := make(map[string]ChallengeInfo, len(chals))
 	for _, info1 := range chals {
 		info[info1.ID] = info1
@@ -207,7 +221,8 @@ func (c *Coordinator) Sync(ctx context.Context) error {
 	for id, ci := range info {
 		switch ci.State {
 		case ChRunning, ChPending, ChStopping:
-			if !c.started[id] {
+			tookOver := !c.started[id]
+			if tookOver {
 				// The range started it, or this process did before a restart.
 				c.started[id] = true
 				delete(c.want, id)
@@ -215,11 +230,18 @@ func (c *Coordinator) Sync(ctx context.Context) error {
 				delete(c.lastErr, id)
 				c.logf("[range] %s is %s on the range; taking it over", id, ci.State)
 			}
-			if ci.State == ChRunning && len(ci.Endpoints) > 0 && !sameList(c.addressesOf(id), ci.Endpoints) {
-				// Its addresses are the range's to give: what the range
-				// lists now is where the target is.
-				c.setHosts(id, ci.Endpoints)
-				_ = c.board.SetTargetEndpoints(context.WithoutCancel(ctx), id, ci.Endpoints)
+			if ci.State == ChRunning && len(ci.Endpoints) > 0 {
+				same := sameList(c.addressesOf(id), ci.Endpoints)
+				if tookOver || !same {
+					// On takeover the board may already hold these endpoints from
+					// a prior process while the in-memory scope is still empty.
+					c.setHosts(id, ci.Endpoints)
+				}
+				if !same {
+					// Its addresses are the range's to give: what the range
+					// lists now is where the target is.
+					_ = c.board.SetTargetEndpoints(context.WithoutCancel(ctx), id, ci.Endpoints)
+				}
 			}
 		default:
 			if c.started[id] {
@@ -321,10 +343,27 @@ func (c *Coordinator) EnsureStarted(ctx context.Context, id string) ([]string, e
 	}
 	if c.started[id] {
 		addrs := c.addressesOf(id)
-		c.mu.Unlock()
 		if len(addrs) > 0 {
+			// Re-apply to the in-memory scope in case this target was taken over
+			// from a prior process whose endpoints were already persisted.
+			c.setHosts(id, addrs)
+			c.mu.Unlock()
 			return addrs, nil
 		}
+		if t, ok := c.nextTry[id]; ok && time.Now().Before(t) {
+			err := c.lastErr[id]
+			c.mu.Unlock()
+			if err == nil {
+				err = errors.New("target container starting; awaiting endpoint")
+			}
+			return nil, err
+		}
+		if c.inFlight[id] {
+			c.mu.Unlock()
+			return nil, errors.New("target container start in flight")
+		}
+		c.inFlight[id] = true
+		c.mu.Unlock()
 		// Started, but the answer that carried its address was lost. The
 		// range answers the addresses of a running target to a start, and
 		// the start is idempotent: one more call finds them.
@@ -332,16 +371,22 @@ func (c *Coordinator) EnsureStarted(ctx context.Context, id string) ([]string, e
 		return c.afterStart(ctx, id, addrs, err)
 	}
 	c.want[id] = true
+	if c.inFlight[id] {
+		c.mu.Unlock()
+		return nil, errors.New("target container start in flight")
+	}
 	if t, ok := c.nextTry[id]; ok && time.Now().Before(t) {
 		err := c.lastErr[id]
 		c.mu.Unlock()
 		return nil, err
 	}
 	free := c.slotsLocked() > 0
-	c.mu.Unlock()
 	if !free {
+		c.mu.Unlock()
 		return nil, ErrQueueFull
 	}
+	c.inFlight[id] = true
+	c.mu.Unlock()
 	addrs, err := c.rng.StartChallenge(ctx, id)
 	return c.afterStart(ctx, id, addrs, err)
 }
@@ -357,13 +402,14 @@ func (c *Coordinator) slotsLocked() int {
 	if max <= 0 {
 		return 1
 	}
-	return max - len(c.started)
+	return max - len(c.started) - len(c.inFlight)
 }
 
 // afterStart records what a start came to.
 func (c *Coordinator) afterStart(ctx context.Context, id string, addrs []string, err error) ([]string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	delete(c.inFlight, id)
 	switch {
 	case err == nil:
 		delete(c.nextTry, id)
@@ -457,7 +503,11 @@ func (c *Coordinator) Release(ctx context.Context, id string) error {
 	delete(c.lastErr, id)
 	c.setHosts(id, nil)
 	_ = c.board.SetTargetEndpoints(context.WithoutCancel(ctx), id, nil)
+	onRelease := c.OnRelease
 	c.logf("[range] closed %s", id)
+	if onRelease != nil {
+		go onRelease(id)
+	}
 	return nil
 }
 
@@ -546,6 +596,13 @@ func (c *Coordinator) LoadResets(counts map[string]int) {
 	}
 }
 
+// CanReset reports whether id currently holds a started target with resets left.
+func (c *Coordinator) CanReset(challengeID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lifecycle() && c.started[challengeID] && c.resets[challengeID] < c.MaxResets
+}
+
 // ResetsLeft is how many more times the target of a challenge may be reset.
 func (c *Coordinator) ResetsLeft(challengeID string) int {
 	c.mu.Lock()
@@ -601,18 +658,33 @@ func (c *Coordinator) Flush(ctx context.Context) error {
 		stop bool
 	}
 	var queue []pending
+	queued := map[string]bool{}
 	now := time.Now()
-	for id, t := range c.nextTry {
-		if now.Before(t) || c.pendingStop[id] {
-			continue
-		}
-		queue = append(queue, pending{id, false})
-	}
 	for id, t := range c.nextTry {
 		if now.Before(t) || !c.pendingStop[id] {
 			continue
 		}
 		queue = append(queue, pending{id, true})
+		queued[id] = true
+	}
+	for id, t := range c.nextTry {
+		if now.Before(t) || c.pendingStop[id] || queued[id] {
+			continue
+		}
+		queue = append(queue, pending{id, false})
+		queued[id] = true
+	}
+	if c.slotsLocked() > 0 {
+		for id := range c.want {
+			if c.started[id] || c.inFlight[id] || queued[id] {
+				continue
+			}
+			if t, ok := c.nextTry[id]; ok && now.Before(t) {
+				continue
+			}
+			queue = append(queue, pending{id, false})
+			queued[id] = true
+		}
 	}
 	c.mu.Unlock()
 	var errs []error
