@@ -6,7 +6,7 @@
 # Hosted mode (default, zero extra env vars or CLI flags):
 #   - Uses llm_gateway_url below (http://modelservice.jdcloud.com.tsecbench.gw/v1)
 #   - Starts in -mode ctf (no Web UI listener, online translation disabled)
-#   - Runs all 50 challenges over 8h with 24m single-flag / 42m multi-flag Pass-1 slices
+#   - Runs all 50 challenges over 8h with fixed 25m active slices (+8m L2+ milestone lease, max 3 extensions)
 #
 # Local mode (same image + same file, switched via env vars):
 #   - LLM_GATEWAY_URL=https://modelservice.jdcloud.com/v1  (overrides all profile base_urls)
@@ -30,19 +30,21 @@ exit_when_done: true
 
 # Hosted sandbox: 8 CPU / 16 GB RAM / 20 GB Disk; 3 concurrent target slots.
 max_concurrent_challenges: 3
-max_total_operators: 12
+max_total_operators: 21
 min_operators_per_challenge: 1
 max_operators_per_challenge: 8
 max_scout_concurrency: 3
 peer_grace: 150s
 
-# 4-tier escalating rotation + output-driven milestone lease & deep uncompacted KV-cached waves:
-#   - Round 1: 15m fast sweep (zero-hint; +8m milestone extension on real L2/L3 breakthrough up to 60m)
-#   - Round 2: 30m second pass (crosses 24m Easy/Med & 40m Hard smart-hint floors cleanly)
-#   - Round 3: 60m deep crack (paired with Dialectical Council + official hint if unlocked)
-#   - Round 4+: 20m repeating review slices (no lifetime cap; 2 consecutive zero-progress reviews deprioritize)
+# Difficulty-first scheduling + fixed 25m active slices with milestone extensions:
+#   - Priority: untried challenges first in easy -> medium -> hard order, then fair
+#     parked re-entry in easy -> medium -> hard order; ROI breaks ties last.
+#   - Easy/Medium start with 1 bounded 8m Blitz operator, then hand off directly to
+#     multi-agent Squad; Hard, multi-flag, and re-entered challenges enter Squad directly.
+#   - Every visit gets a fixed 25m active slice; real L2+ breakthroughs extend +8m
+#     (at most 3 extensions = 49m max) before rotating, unless no waiting peers remain.
 #   - 734,000-token KV-cached history room (70% of full 1M context window) keeps deep waves uncompacted.
-challenge_budget: 15m
+challenge_budget: 25m
 operator_budget_scale: 1.25
 operator_history_room: 734000
 challenge_token_cap: 800000000
@@ -63,6 +65,7 @@ features:
   boardsync: true
   rebuttals: false
   disputes: false
+  difficulty: false
 
 tsecbench:
   hints: smart

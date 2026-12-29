@@ -312,7 +312,7 @@ func proposalAsked(role string, noFlags bool) string {
 	return proposalQuestion(role, noFlags)
 }
 
-func TestAutoCouncilBypassesSingleModel(t *testing.T) {
+func TestAutoCouncilBypassesFreshSingleModelAndTriggersDialecticOnStall(t *testing.T) {
 	ctx := context.Background()
 	b := openCommanderBoard(t)
 	squadChallenge(t, b)
@@ -323,10 +323,14 @@ func TestAutoCouncilBypassesSingleModel(t *testing.T) {
 	q.SetCouncilPolicy(CouncilAuto, func() []string { return []string{"ds-flash-code"} })
 
 	now := time.Unix(1_700_000_000, 0)
+	// Fresh Wave 1 (stalled=0) on single model bypasses council for fast start.
 	if err := q.Tick(ctx, now, 0); err != nil {
 		t.Fatal(err)
 	}
-	// Wave 1 runs, then ends with 0 flags (stalled); replan after PlanMinInterval.
+	if len(model.proposals) != 0 {
+		t.Fatalf("fresh Wave 1 on single planning model must auto-bypass council, got %d proposal calls", len(model.proposals))
+	}
+	// Wave 1 runs, then ends with 0 flags (stalled=1) -> replan convenes 2-seat Dialectic council.
 	sp.running = 1
 	if err := q.Tick(ctx, now.Add(10*time.Second), 0); err != nil {
 		t.Fatal(err)
@@ -335,8 +339,8 @@ func TestAutoCouncilBypassesSingleModel(t *testing.T) {
 	if err := q.Tick(ctx, now.Add(PlanMinInterval+20*time.Second), 0); err != nil {
 		t.Fatal(err)
 	}
-	if len(model.proposals) != 0 {
-		t.Fatalf("single planning model must auto-bypass council, got %d proposal calls", len(model.proposals))
+	if len(model.proposals) != 2 {
+		t.Fatalf("first stall on single planning model must convene 2-seat dialectic council, got %d proposal calls", len(model.proposals))
 	}
 }
 
@@ -438,7 +442,7 @@ func TestSingleModelDialecticTriggersOnDeepStallAndCrossBranchPuzzleSynthesis(t 
 		t.Fatalf("expected CROSS-BRANCH PUZZLE CANDIDATES in planner prompt:\n%s", model.plans[0])
 	}
 
-	// Wave 1 ends without flags (stalled=1) -> Plan 2 still bypasses single-model council.
+	// Wave 1 ends without flags (stalled=1) -> Plan 2 immediately convenes 2-seat Dialectical Debate!
 	sp.running = 1
 	_ = q.Tick(ctx, now.Add(10*time.Second), 0)
 	sp.running = 0
@@ -446,20 +450,8 @@ func TestSingleModelDialecticTriggersOnDeepStallAndCrossBranchPuzzleSynthesis(t 
 	if err := q.Tick(ctx, t2, 0); err != nil {
 		t.Fatal(err)
 	}
-	if len(model.proposals) != 0 {
-		t.Fatalf("ordinary Plan 2 (stalled=1) on single model must bypass council, got %d", len(model.proposals))
-	}
-
-	// Wave 2 ALSO ends without flags (stalled=2) -> Plan 3 convenes 2-seat Dialectical Debate!
-	sp.running = 1
-	_ = q.Tick(ctx, t2.Add(10*time.Second), 0)
-	sp.running = 0
-	t3 := t2.Add(PlanMinInterval + 20*time.Second)
-	if err := q.Tick(ctx, t3, 0); err != nil {
-		t.Fatal(err)
-	}
 	if len(model.proposals) != 2 {
-		t.Fatalf("deep stall (stalled=2) on single model must convene 2-seat dialectic council, got %d", len(model.proposals))
+		t.Fatalf("first stall (stalled=1) on single model must convene 2-seat dialectic council, got %d", len(model.proposals))
 	}
 	seats := map[string]bool{}
 	for _, p := range model.proposals {
@@ -468,8 +460,8 @@ func TestSingleModelDialecticTriggersOnDeepStallAndCrossBranchPuzzleSynthesis(t 
 	if !seats[SeatThesis] || !seats[SeatAntithesis] {
 		t.Fatalf("expected thesis_deepener and antithesis_challenger seats, got %v", seats)
 	}
-	plan3, _, _ := b.LatestPlan(ctx, "c1")
-	if plan3 == nil || plan3.Source != PlanSourceCouncil {
-		t.Fatalf("expected Plan 3 source=%s, got %+v", PlanSourceCouncil, plan3)
+	plan2, _, _ := b.LatestPlan(ctx, "c1")
+	if plan2 == nil || plan2.Source != PlanSourceCouncil {
+		t.Fatalf("expected Plan 2 source=%s, got %+v", PlanSourceCouncil, plan2)
 	}
 }

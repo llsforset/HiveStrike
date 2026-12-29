@@ -116,14 +116,18 @@ func trackAllowsLane(track board.Track, lane string) bool {
 	return true
 }
 
-// trackMatrixGuide returns the 2D orthogonal (dimension x partition) matrix
-// prompt tailored to the challenge's track so up to 15 concurrent operators
-// divide work cleanly without duplication.
+// trackMatrixGuide returns the 4D orthogonal (surface x method x stance x tier)
+// matrix prompt tailored to the challenge's track so up to 8 concurrent operators
+// divide work cleanly across complementary dimensions without duplication.
 func trackMatrixGuide(track board.Track) string {
 	header := `
-BLACKLANCE 2D ORTHOGONAL FORMATION (DIMENSION x PARTITION — STRICT ANTI-DUPLICATION):
+BLACKLANCE 4D ORTHOGONAL FORMATION (SURFACE x METHOD x STANCE x TIER — HIGH CONCURRENCY, ZERO DUPLICATION):
 Assign EVERY line a distinct ("lane", "scope_key") pair. Two concurrent operators MUST NEVER share the same (lane, scope_key) — duplicates are dropped automatically.
-Populate up to MAXOPERATORS genuinely orthogonal lines where distinct hosts, endpoints, hypotheses, or search partitions exist (never pad with redundant micro-variants just to fill slots).
+Actively utilize ALL available MAXOPERATORS slots (do NOT under-allocate to 2-3 generic lines when MAXOPERATORS is 4-8) by spanning genuinely orthogonal axes:
+  1. SURFACE axis: distinct hosts, ports, routes, APIs, auth boundaries, file/config surfaces, parsers/proxies, or component advisories.
+  2. METHOD axis: mix active black-box probing, static white-box/JS/source/binary auditing (ast-audit-mcp / re-mcp), protocol/parser/encoding boundary testing, CVE advisory verification, and cross-branch synthesis — NEVER send 4 operators running the same black-box method.
+  3. STANCE axis: whenever MAXOPERATORS >= 4, dedicate at least 1 line to role="verifier", lane="devils-advocate" (independent assumption-challenging, overlooked attack classes, and cross-branch synthesis; automatically routed to the reason tier).
+  4. TIER axis: offensive strikers execute on the code tier, while verifier / static-audit / sym-exec / cross-branch-synth / devils-advocate lanes automatically leverage the reason tier for deeper analytical diversity.
 Preferred tactical roles: "striker" (unified full-stack specialist across web/RE/source/intranet) and "verifier" (independent verification, devils-advocate & post-hint breakthrough); domain aliases "vanguard", "cipher", and "ghost" remain accepted.
 `
 	switch track {
@@ -209,11 +213,13 @@ func DetectWideBoardTopology(facts []board.Fact, signals []board.RankedSignal) b
 	return false
 }
 
-// ComputeQuotasWithTopology scales concurrency by actual problem topology width:
-// narrow single-target tasks stay lean (1-3 operators, never greedily stuffed by
-// idle pool surplus, and converging down to 1 when stalled), whereas multi-flag,
-// multi-endpoint, intranet/source tracks, or targets where the blackboard
-// discovered wider internal topology dynamically expand up to 6-8 operators.
+// ComputeQuotasWithTopology scales concurrency across active challenges from the
+// shared operator pool (e.g. 21 operators across 3 concurrent targets): wide
+// topologies (multi-flag, intranet, full-chain, source, multi-endpoint, or
+// board-expanded internal networks) scale to 6-8 operators (floor 4), single-
+// entry Hard targets sustain 4-6 orthogonal operators (floor 3), and Medium/Easy
+// targets that graduated past single-agent Blitz run 3-5 orthogonal operators
+// (floor 2, never collapsing back to a lone operator).
 func ComputeQuotasWithTopology(
 	candidates []board.Challenge,
 	cfg CommanderConfig,
@@ -226,7 +232,7 @@ func ComputeQuotasWithTopology(
 	}
 	totalPool := cfg.MaxTotalOperators
 	if totalPool <= 0 {
-		totalPool = 15
+		totalPool = 21
 	}
 	hardMax := cfg.MaxOperatorsPerChallenge
 	if hardMax <= 0 {
@@ -243,6 +249,7 @@ func ComputeQuotasWithTopology(
 	type spec struct {
 		id     string
 		wide   bool
+		hard   bool
 		minQ   int
 		baseQ  int
 		capQ   int
@@ -271,13 +278,25 @@ func ComputeQuotasWithTopology(
 			np = noProgress[c.ID]
 		}
 
+		hard := c.Difficulty == board.DiffHard
 		var minQ, baseQ, capQ int
 		if wide {
-			minQ, baseQ, capQ = 3, 6, 8
-			// Stalled wide topologies smoothly step down concurrency (preserving
-			// relay + focused leads) rather than burning 8 operators in circles;
-			// any new fact/signal/flag resets noProgress and restores 6-8 slots.
-			if np >= 3 && capQ > 3 {
+			minQ, baseQ, capQ = 4, 6, 8
+			// Stalled wide topologies gently taper from 8 -> 5 -> 4 while preserving
+			// full multi-lane coverage (never dropping below 4).
+			if np >= 3 && capQ > 4 {
+				capQ = 4
+			} else if np >= 2 && capQ > 5 {
+				capQ = 5
+			}
+		} else if hard {
+			// Single-target Hard challenges sustain 4-6 orthogonal lanes (5 for
+			// single-file binary) and taper gently 6 -> 4 -> 3 on deep stalls.
+			minQ, baseQ, capQ = 4, 5, 6
+			if c.Track == board.TrackBinary && len(c.TargetEndpoints) <= 1 {
+				capQ = 5
+			}
+			if np >= 4 && capQ > 3 {
 				capQ = 3
 			} else if np >= 2 && capQ > 4 {
 				capQ = 4
@@ -285,31 +304,28 @@ func ComputeQuotasWithTopology(
 		} else {
 			switch c.Difficulty {
 			case board.DiffEasy:
-				minQ, baseQ, capQ = 1, 2, 2
-			case board.DiffMedium, board.DiffUnknown:
-				minQ, baseQ, capQ = 1, 2, 3
-			default: // DiffHard narrow single-target web/app or single-file binary
-				minQ, baseQ, capQ = 1, 3, 3
-			}
-			// Converge narrow single-target challenges down to 2 -> 1 operator
-			// on consecutive zero-progress rounds instead of padding companions.
-			if np >= 2 {
-				minQ, baseQ, capQ = 1, 1, 1
-			} else if np == 1 && baseQ > 2 {
-				baseQ, capQ = 2, 2
+				// Easy targets entering Squad already survived an 8m single-agent Blitz:
+				// fan out 3-4 orthogonal angles and keep at least 2 on stalls.
+				minQ, baseQ, capQ = 2, 3, 4
+				if np >= 2 && capQ > 2 {
+					capQ = 2
+				}
+			default: // DiffMedium, DiffUnknown
+				// Medium targets entering Squad already survived an 8m single-agent Blitz:
+				// sustain 4-5 orthogonal lanes and taper gently 5 -> 3 -> 2 (never 1).
+				minQ, baseQ, capQ = 3, 4, 5
+				if np >= 3 && capQ > 2 {
+					capQ = 2
+				} else if np >= 2 && capQ > 3 {
+					capQ = 3
+				}
 			}
 		}
 		if capQ > hardMax {
 			capQ = hardMax
 		}
-		// Allow stalled narrow tasks (np >= 2) to converge to 1 operator even if
-		// MinOperatorsPerChallenge was configured to 2.
-		effectiveMin := hardMin
-		if !wide && np >= 2 {
-			effectiveMin = 1
-		}
-		if minQ < effectiveMin {
-			minQ = effectiveMin
+		if minQ < hardMin {
+			minQ = hardMin
 		}
 		if minQ > capQ {
 			minQ = capQ
@@ -341,7 +357,7 @@ func ComputeQuotasWithTopology(
 			}
 			w /= math.Pow(decayBase, float64(min(np, 4)))
 		}
-		specs = append(specs, &spec{id: c.ID, wide: wide, minQ: minQ, baseQ: baseQ, capQ: capQ, weight: w})
+		specs = append(specs, &spec{id: c.ID, wide: wide, hard: hard, minQ: minQ, baseQ: baseQ, capQ: capQ, weight: w})
 	}
 	if len(specs) == 0 {
 		return map[string]int{}
@@ -356,7 +372,9 @@ func ComputeQuotasWithTopology(
 	})
 
 	used := 0
-	// Pass 1: allocate baseQ (or scale down to minQ if pool is tight).
+	// Pass 1: allocate baseQ when the pool comfortably fits all active challenges;
+	// under tight pools, guarantee every active candidate at least 1 slot first so
+	// no concurrent challenge starves at 0, then top up toward minQ by weight.
 	sumBase := 0
 	for _, s := range specs {
 		sumBase += s.baseQ
@@ -367,26 +385,54 @@ func ComputeQuotasWithTopology(
 			used += s.cur
 		}
 	} else {
-		// Guarantee minQ first (while budget permits), then distribute remaining by weight.
 		for _, s := range specs {
-			if used+s.minQ <= totalPool {
-				s.cur = s.minQ
-				used += s.cur
-			} else if used < totalPool {
+			if used < totalPool {
 				s.cur = 1
 				used++
 			}
 		}
+		for _, s := range specs {
+			need := s.minQ - s.cur
+			if need <= 0 || used >= totalPool {
+				continue
+			}
+			if used+need > totalPool {
+				need = totalPool - used
+			}
+			s.cur += need
+			used += need
+		}
 	}
 
-	// Pass 2: greedily allocate elastic surplus ONLY to wide-topology challenges
-	// (multi-flag, multi-host, intranet/source, or board-expanded surfaces) so
-	// narrow single-target tasks are never over-stuffed with redundant operators.
+	// Pass 2a: greedily allocate elastic surplus to wide-topology and Hard
+	// challenges up to capQ first so high-complexity targets saturate their lanes.
 	for used < totalPool {
 		var best *spec
 		bestScore := -1.0
 		for _, s := range specs {
-			if !s.wide || s.cur >= s.capQ {
+			if (!s.wide && !s.hard) || s.cur >= s.capQ {
+				continue
+			}
+			sc := s.weight / float64(s.cur+1)
+			if sc > bestScore {
+				bestScore = sc
+				best = s
+			}
+		}
+		if best == nil {
+			break
+		}
+		best.cur++
+		used++
+	}
+
+	// Pass 2b: if global pool slots remain idle after wide/Hard caps are filled,
+	// expand Medium/Easy Squad targets up to their orthogonal capQ too.
+	for used < totalPool {
+		var best *spec
+		bestScore := -1.0
+		for _, s := range specs {
+			if s.cur >= s.capQ {
 				continue
 			}
 			sc := s.weight / float64(s.cur+1)

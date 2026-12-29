@@ -20,7 +20,7 @@ import (
 const (
 	probeCacheTTL         = 10 * time.Minute
 	shortProbeCacheTTL    = 2 * time.Minute
-	maxHeavyPerChallenge  = 1
+	maxHeavyPerChallenge  = 2
 	destructiveLockTTL    = 60 * time.Second
 	maxCachedProbesPerCh  = 512
 	maxDedupSummaryLength = 260

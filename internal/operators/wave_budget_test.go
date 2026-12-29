@@ -68,8 +68,8 @@ func TestCommanderScheduledBlitzIsHardCappedAt5mAnd15Turns(t *testing.T) {
 	dec := commander.StageDecision{
 		Action:         commander.ActionBlitz,
 		Tier:           "code",
-		StageRemaining: 4 * time.Minute,
-		Remaining:      16 * time.Minute,
+		StageRemaining: 7 * time.Minute,
+		Remaining:      25 * time.Minute,
 	}
 	if err := runner.SpawnForStage(ctx, ch, dec); err != nil {
 		t.Fatalf("spawn: %v", err)
@@ -81,11 +81,53 @@ func TestCommanderScheduledBlitzIsHardCappedAt5mAnd15Turns(t *testing.T) {
 	if err != nil || len(runs) != 1 {
 		t.Fatalf("expected 1 run, got %+v (err=%v)", runs, err)
 	}
-	if runs[0].Turns != 15 {
-		t.Fatalf("expected Blitz capped at 15 turns, got %d", runs[0].Turns)
+	if runs[0].Turns != 24 {
+		t.Fatalf("expected Blitz capped at 24 turns, got %d", runs[0].Turns)
 	}
-	if !strings.Contains(logged.String(), "budget=4m0s") {
-		t.Fatalf("expected Blitz budget clamped to StageRemaining (4m0s <= 5m), log:\n%s", logged.String())
+	if !strings.Contains(logged.String(), "budget=7m0s") {
+		t.Fatalf("expected Blitz budget clamped to StageRemaining (7m0s <= 8m), log:\n%s", logged.String())
+	}
+}
+
+func TestWaveRosterAndCTFTierDiversityAndNoFirstWaveTrim(t *testing.T) {
+	// 1. formatWaveRoster renders compact sibling map for >=2 concurrent operators.
+	roles := []board.PlanRole{
+		{Role: "striker", Count: 1, Lane: "surface-enum", ScopeKey: "web:routes", Focus: "map endpoints"},
+		{Role: "striker", Count: 1, Lane: "auth-session", ScopeKey: "web:jwt", Focus: "audit jwt auth"},
+		{Role: "striker", Count: 1, Lane: "static-audit", ScopeKey: "src:app.py", Focus: "review source code"},
+		{Role: "verifier", Count: 1, Lane: "devils-advocate", ScopeKey: "independent-audit", Focus: "challenge assumptions"},
+		{Role: "striker", Count: 1, Lane: "cross-branch-synth", ScopeKey: "synth", Focus: "combine findings"},
+	}
+	// On live network CTF targets (localWorkspace=false, trimFirstWave=false),
+	// Wave 1 keeps ALL 4 parallel lanes instead of truncating to 2!
+	ordered, waveEnds := splitPlanWaves(roles, false, false)
+	if len(ordered) != 5 || len(waveEnds) != 2 || waveEnds[0] != 4 || waveEnds[1] != 5 {
+		t.Fatalf("expected Wave 1 to keep all 4 parallel CTF lanes before cross-branch-synth, got ordered=%d waveEnds=%v", len(ordered), waveEnds)
+	}
+	batch := make([]waveLaunchItem, 4)
+	for i := 0; i < 4; i++ {
+		batch[i] = waveLaunchItem{line: ordered[i], angle: fmt.Sprintf("plan%d", i)}
+	}
+	roster := formatWaveRoster(batch)
+	if !strings.Contains(roster, "SQUAD WAVE ROSTER — 4 concurrent orthogonal operators") ||
+		!strings.Contains(roster, "auth-session/web:jwt") ||
+		!strings.Contains(roster, "devils-advocate/independent-audit") {
+		t.Fatalf("unexpected wave roster:\n%s", roster)
+	}
+
+	// 2. selectCTFOperatorTier routes verifier and analytical/audit lanes to reason tier when configured.
+	router := llm.NewRouter([]config.ModelProfile{
+		{ID: "code-p", Tier: "code", Model: "m", BaseURL: "http://127.0.0.1:1"},
+		{ID: "reason-p", Tier: "reason", Model: "m", BaseURL: "http://127.0.0.1:1"},
+	}, nil)
+	if got := selectCTFOperatorTier(RoleVerifier, "[LANE: devils-advocate | SCOPE: independent-audit] check", "code", router); got != "reason" {
+		t.Fatalf("verifier should route to reason tier, got %s", got)
+	}
+	if got := selectCTFOperatorTier(RoleStriker, "[LANE: static-audit | SCOPE: src] inspect", "code", router); got != "reason" {
+		t.Fatalf("static-audit lane should route to reason tier, got %s", got)
+	}
+	if got := selectCTFOperatorTier(RoleStriker, "[LANE: injection-rce | SCOPE: api] probe", "code", router); got != "code" {
+		t.Fatalf("offensive injection-rce striker should stay on code tier, got %s", got)
 	}
 }
 
@@ -144,5 +186,21 @@ func TestWaveStragglerReaperStopsZeroOutputStragglerAndSparesBreakthrough(t *tes
 	runner.ReapStragglers(time.Now())
 	if !strings.Contains(logs.String(), "wave straggler soft-stop chal=strag operator=op_slow") {
 		t.Fatalf("expected straggler soft-stop when 0 new L2/L3 output landed, got:\n%s", logs.String())
+	}
+}
+
+func TestStragglerTimeoutStaysBoundedAtTenMinutesUnderScaledBudgets(t *testing.T) {
+	runner := NewSquadRunner(nil, nil, nil, nil, nil, nil, nil, t.TempDir(), "", "", 4)
+	runner.SetBudgetScale(1.0)
+	if got := runner.stragglerTimeout(); got != 9*time.Minute {
+		t.Fatalf("scale=1.0 stragglerTimeout = %s, want 9m", got)
+	}
+	runner.SetBudgetScale(1.25)
+	if got := runner.stragglerTimeout(); got != 10*time.Minute {
+		t.Fatalf("scale=1.25 stragglerTimeout = %s, want 10m cap (not 15m)", got)
+	}
+	runner.SetBudgetScale(1.5)
+	if got := runner.stragglerTimeout(); got != 10*time.Minute {
+		t.Fatalf("scale=1.5 stragglerTimeout = %s, want 10m cap", got)
 	}
 }

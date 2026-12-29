@@ -142,39 +142,16 @@ func TestMarkRuntimeStateStalePreservesStaticFacts(t *testing.T) {
 	}
 }
 
-func TestFourTierEscalatingRotationBudgetsAndScaling(t *testing.T) {
-	// 1. Standard 15m base -> 15m -> 30m -> 60m -> 20m -> 20m (no lifetime cap).
-	want15 := []struct {
-		round int
-		want  time.Duration
-	}{
-		{1, 15 * time.Minute},
-		{2, 30 * time.Minute},
-		{3, 60 * time.Minute},
-		{4, 20 * time.Minute},
-		{5, 20 * time.Minute},
+func TestFixedVisitBudgetAndMaxThreeMilestoneExtensions(t *testing.T) {
+	// 1. Fixed VisitBudget always returns the configured base slice (no 4-tier escalation).
+	if got := VisitBudget(25 * time.Minute); got != 25*time.Minute {
+		t.Fatalf("VisitBudget(25m) = %s, want 25m", got)
 	}
-	for _, tc := range want15 {
-		if got := RoundVisitBudget(tc.round, 15*time.Minute); got != tc.want {
-			t.Fatalf("RoundVisitBudget(%d, 15m) = %s, want %s", tc.round, got, tc.want)
-		}
+	if got := VisitBudget(15 * time.Minute); got != 15*time.Minute {
+		t.Fatalf("VisitBudget(15m) = %s, want 15m", got)
 	}
 
-	// 2. Short 8m base scales proportionally (1 : 2 : 4 : 4/3).
-	if got := RoundVisitBudget(1, 8*time.Minute); got != 8*time.Minute {
-		t.Fatalf("short R1 = %s, want 8m", got)
-	}
-	if got := RoundVisitBudget(2, 8*time.Minute); got != 16*time.Minute {
-		t.Fatalf("short R2 = %s, want 16m", got)
-	}
-	if got := RoundVisitBudget(3, 8*time.Minute); got != 32*time.Minute {
-		t.Fatalf("short R3 = %s, want 32m", got)
-	}
-	if got := RoundVisitBudget(4, 8*time.Minute); got != 10*time.Minute+40*time.Second {
-		t.Fatalf("short R4 = %s, want 10m40s", got)
-	}
-
-	// 3. Commander unfreeze follows 30m -> 60m -> 20m -> 20m and posts Round-N re-entry note.
+	// 2. Commander unfreeze always grants a fixed 25m slice and posts Round-N re-entry note.
 	ctx := context.Background()
 	b, err := board.Open(filepath.Join(t.TempDir(), "rot.db"))
 	if err != nil {
@@ -189,16 +166,15 @@ func TestFourTierEscalatingRotationBudgetsAndScaling(t *testing.T) {
 	}
 	q := New(b, nil, &recordSpawner{}, CommanderConfig{
 		MaxConcurrentChallenges:  1,
-		MaxTotalOperators:        8,
+		MaxTotalOperators:        21,
 		MinOperatorsPerChallenge: 1,
-		MaxOperatorsPerChallenge: 6,
-		ChallengeBudget:          15 * time.Minute,
+		MaxOperatorsPerChallenge: 8,
+		ChallengeBudget:          25 * time.Minute,
 	})
 
-	elapsed := 15 * time.Minute
-	expectedGrants := []time.Duration{30 * time.Minute, 60 * time.Minute, 20 * time.Minute, 20 * time.Minute}
-	for passIdx, wantGrant := range expectedGrants {
-		_ = b.IncrementParkCount(ctx, "c-rot") // ParkCount becomes 1, 2, 3, 4
+	elapsed := 25 * time.Minute
+	for passIdx := 0; passIdx < 3; passIdx++ {
+		_ = b.IncrementParkCount(ctx, "c-rot")
 		_ = b.SetStatus(ctx, "c-rot", board.StatusParked)
 		_ = b.SetActiveElapsed(ctx, "c-rot", int64(elapsed.Seconds()))
 		before, _ := b.GetChallenge(ctx, "c-rot")
@@ -210,10 +186,10 @@ func TestFourTierEscalatingRotationBudgetsAndScaling(t *testing.T) {
 			t.Fatalf("round %d: expected status=squad, got %s", passIdx+2, after.Status)
 		}
 		gotGrant := time.Duration(after.BudgetBonusSec-before.BudgetBonusSec) * time.Second
-		if gotGrant != wantGrant {
-			t.Fatalf("round %d (ParkCount=%d): grant = %s, want %s", passIdx+2, after.ParkCount, gotGrant, wantGrant)
+		if gotGrant != 25*time.Minute {
+			t.Fatalf("round %d (ParkCount=%d): grant = %s, want fixed 25m", passIdx+2, after.ParkCount, gotGrant)
 		}
-		elapsed += wantGrant
+		elapsed += 25 * time.Minute
 	}
 	msgs, _ := b.MessagesOf(ctx, "c-rot", 0)
 	reentryNotes := 0
@@ -226,85 +202,151 @@ func TestFourTierEscalatingRotationBudgetsAndScaling(t *testing.T) {
 		t.Fatalf("expected passive Round-N re-entry verification notes, got %d", reentryNotes)
 	}
 
-	// 4. In-place keep-alive (zero waiting peers) walks 30m -> 60m -> 20m without parking.
-	if err := b.UpsertChallenge(ctx, board.Challenge{
-		ID: "c-solo", Title: "Solo Target", Track: board.TrackWeb, Difficulty: board.DiffHard,
-		Status: board.StatusSquad, FirstStartedAt: 100, BasePoints: 500, TargetEndpoints: []string{"10.0.0.2:80"},
-	}); err != nil {
+	// 3. L2+ breakthroughs extend +8m at most 3 times per visit (25m -> 33m -> 41m -> 49m),
+	// then park to rotate when a waiting peer exists; with no waiting peer, keep-alive extends +25m in-place.
+	b2, err := board.Open(filepath.Join(t.TempDir(), "ext.db"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	chSolo, _ := b.GetChallenge(ctx, "c-solo")
-	if g := q.giveBudgetFor(ctx, *chSolo); g != 30*time.Minute {
-		t.Fatalf("keep-alive step 1 (R1->R2) = %s, want 30m", g)
+	defer b2.Close()
+	for _, c := range []board.Challenge{
+		{ID: "c-ext", Title: "Breakthrough Target", Track: board.TrackWeb, Difficulty: board.DiffHard, Status: board.StatusSquad, FirstStartedAt: 100, BasePoints: 500, TargetEndpoints: []string{"10.0.0.1:80"}},
+		{ID: "c-peer", Title: "Waiting Peer", Track: board.TrackWeb, Difficulty: board.DiffHard, Status: board.StatusParked, FirstStartedAt: 100, ParkCount: 1, BasePoints: 400, TargetEndpoints: []string{"10.0.0.2:80"}},
+	} {
+		if err := b2.UpsertChallenge(ctx, c); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if g := q.giveBudgetFor(ctx, *chSolo); g != 60*time.Minute {
-		t.Fatalf("keep-alive step 2 (R2->R3) = %s, want 60m", g)
+	q2 := New(b2, nil, &recordSpawner{}, CommanderConfig{
+		MaxConcurrentChallenges:  1,
+		MaxTotalOperators:        21,
+		MinOperatorsPerChallenge: 1,
+		MaxOperatorsPerChallenge: 8,
+		ChallengeBudget:          25 * time.Minute,
+	})
+	_ = b2.SetActiveElapsed(ctx, "c-ext", int64((2 * time.Minute).Seconds()))
+	if err := q2.Tick(ctx, time.Unix(1_700_000_010, 0), 0); err != nil {
+		t.Fatal(err)
 	}
-	if g := q.giveBudgetFor(ctx, *chSolo); g != 20*time.Minute {
-		t.Fatalf("keep-alive step 3 (R3->R4) = %s, want 20m", g)
+	artID, _ := b2.AddArtifact(ctx, board.Artifact{ChallengeID: "c-ext", Kind: "cmd", FilePath: filepath.Join(t.TempDir(), "a.log"), SHA256: "aa", SizeBytes: 4})
+	boundaries := []time.Duration{25 * time.Minute, 33 * time.Minute, 41 * time.Minute}
+	for i, at := range boundaries {
+		_, _ = b2.AddFact(ctx, board.Fact{
+			ChallengeID: "c-ext", Kind: "cred",
+			Title:              "breakthrough cred #" + string(rune('1'+i)),
+			Summary:            "verified credential",
+			EvidenceArtifactID: artID, CreatorOperator: "op1",
+		})
+		_ = b2.SetActiveElapsed(ctx, "c-ext", int64(at.Seconds()))
+		if err := q2.Tick(ctx, time.Unix(1_700_000_100+int64(i*100), 0), 0); err != nil {
+			t.Fatalf("extension #%d tick: %v", i+1, err)
+		}
+		ch, _ := b2.GetChallenge(ctx, "c-ext")
+		wantBonus := int64(((i + 1) * 8 * 60))
+		if ch.Status != board.StatusSquad || ch.BudgetBonusSec != wantBonus {
+			t.Fatalf("extension #%d: got status=%s bonus=%ds, want squad/%ds", i+1, ch.Status, ch.BudgetBonusSec, wantBonus)
+		}
+	}
+	// 4th breakthrough at 49m MUST NOT extend again because a waiting peer exists -> park!
+	_, _ = b2.AddFact(ctx, board.Fact{
+		ChallengeID: "c-ext", Kind: "cred", Title: "breakthrough cred #4", Summary: "4th cred",
+		EvidenceArtifactID: artID, CreatorOperator: "op1",
+	})
+	_ = b2.SetActiveElapsed(ctx, "c-ext", int64((49 * time.Minute).Seconds()))
+	if err := q2.Tick(ctx, time.Unix(1_700_000_500, 0), 0); err != nil {
+		t.Fatalf("4th boundary tick: %v", err)
+	}
+	chFinal, _ := b2.GetChallenge(ctx, "c-ext")
+	if chFinal.Status != board.StatusParked || chFinal.BudgetBonusSec != int64((24*time.Minute).Seconds()) {
+		t.Fatalf("after 3 extensions with waiting peer, challenge must park at 49m, got status=%s bonus=%ds", chFinal.Status, chFinal.BudgetBonusSec)
+	}
+
+	// 4. With zero waiting peers, keep-alive extends a full fixed 25m slice in-place.
+	_ = b2.SetStatus(ctx, "c-peer", board.StatusSolved)
+	_ = b2.SetStatus(ctx, "c-ext", board.StatusSquad)
+	_ = b2.SetActiveElapsed(ctx, "c-ext", int64((49 * time.Minute).Seconds()))
+	if err := q2.Tick(ctx, time.Unix(1_700_000_600, 0), 0); err != nil {
+		t.Fatalf("zero-peer keep-alive tick: %v", err)
+	}
+	chSolo, _ := b2.GetChallenge(ctx, "c-ext")
+	if chSolo.Status != board.StatusSquad || chSolo.BudgetBonusSec != int64((49*time.Minute).Seconds()) {
+		t.Fatalf("with zero waiting peers, expected in-place +25m keep-alive (bonus=49m), got status=%s bonus=%ds", chSolo.Status, chSolo.BudgetBonusSec)
 	}
 }
 
-func TestRound4ConsecutiveNoProgressDeprioritizationAndFairnessGuard(t *testing.T) {
+func TestDifficultyFirstUntriedThenROIScheduling(t *testing.T) {
 	ctx := context.Background()
-	b, err := board.Open(filepath.Join(t.TempDir(), "r4stale.db"))
+	b, err := board.Open(filepath.Join(t.TempDir(), "diffprio.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer b.Close()
+	// Untried easy (200pt) must beat untried medium (600pt), untried hard (1700pt),
+	// and already-tried easy; within same difficulty, higher ROI wins.
 	for _, c := range []board.Challenge{
-		{ID: "stale-r4", Title: "Stagnant R4", Track: board.TrackWeb, Difficulty: board.DiffHard, Status: board.StatusParked, FirstStartedAt: 100, BasePoints: 900, TargetEndpoints: []string{"10.0.0.1:80"}},
-		{ID: "healthy-r4", Title: "Healthy R4", Track: board.TrackWeb, Difficulty: board.DiffHard, Status: board.StatusParked, FirstStartedAt: 100, BasePoints: 100, TargetEndpoints: []string{"10.0.0.2:80"}},
+		{ID: "hard-high", Title: "Hard High", Track: board.TrackIntranet, Difficulty: board.DiffHard, Status: board.StatusPending, BasePoints: 1700, TargetEndpoints: []string{"10.0.0.1:80"}},
+		{ID: "med-high", Title: "Med High", Track: board.TrackWeb, Difficulty: board.DiffMedium, Status: board.StatusPending, BasePoints: 600, TargetEndpoints: []string{"10.0.0.2:80"}},
+		{ID: "easy-low", Title: "Easy Low", Track: board.TrackWeb, Difficulty: board.DiffEasy, Status: board.StatusPending, BasePoints: 200, TargetEndpoints: []string{"10.0.0.3:80"}},
+		{ID: "easy-high", Title: "Easy High", Track: board.TrackWeb, Difficulty: board.DiffEasy, Status: board.StatusPending, BasePoints: 300, TargetEndpoints: []string{"10.0.0.4:80"}},
+		{ID: "tried-easy", Title: "Tried Easy", Track: board.TrackWeb, Difficulty: board.DiffEasy, Status: board.StatusSquad, FirstStartedAt: 10, BasePoints: 500, TargetEndpoints: []string{"10.0.0.5:80"}},
 	} {
 		if err := b.UpsertChallenge(ctx, c); err != nil {
 			t.Fatal(err)
 		}
-		for i := 0; i < 3; i++ {
-			_ = b.IncrementParkCount(ctx, c.ID) // Enter Round 4 (ParkCount=3)
-		}
-		_ = b.SetActiveElapsed(ctx, c.ID, int64((105 * time.Minute).Seconds()))
 	}
-	// Make healthy-r4 have ParkCount=5 (2 ahead of stale-r4's ParkCount=3) to verify
-	// a deprioritized peer NEVER blocks healthy peers via the minParkCount+1 fairness guard.
-	_ = b.IncrementParkCount(ctx, "healthy-r4")
-	_ = b.IncrementParkCount(ctx, "healthy-r4")
-
-	q := New(b, nil, &recordSpawner{}, CommanderConfig{
+	sp := &documentPool{active: map[string]bool{}}
+	q := New(b, nil, sp, CommanderConfig{
 		MaxConcurrentChallenges:  1,
-		MaxTotalOperators:        6,
+		MaxTotalOperators:        21,
 		MinOperatorsPerChallenge: 1,
-		MaxOperatorsPerChallenge: 6,
-		ChallengeBudget:          15 * time.Minute,
+		MaxOperatorsPerChallenge: 8,
+		ChallengeBudget:          25 * time.Minute,
 	})
-	staleCh, _ := b.GetChallenge(ctx, "stale-r4")
+	// Tick 1: untried easy-high (300pt) beats easy-low (200pt), med-high (600pt), hard-high (1700pt), and tried-easy.
+	if err := q.Tick(ctx, time.Unix(1_700_000_000, 0), 0); err != nil {
+		t.Fatal(err)
+	}
+	if !sp.active["easy-high"] || sp.active["med-high"] || sp.active["hard-high"] {
+		t.Fatalf("expected untried easy-high dispatched first, active=%v", sp.active)
+	}
+	// Mark easy-high and easy-low solved -> next must be med-high (not hard-high).
+	sp.active["easy-high"] = false
+	_ = b.SetStatus(ctx, "easy-high", board.StatusSolved)
+	_ = b.SetStatus(ctx, "easy-low", board.StatusSolved)
+	if err := q.Tick(ctx, time.Unix(1_700_000_100, 0), 0); err != nil {
+		t.Fatal(err)
+	}
+	if !sp.active["med-high"] || sp.active["hard-high"] {
+		t.Fatalf("expected untried med-high ahead of hard-high, active=%v", sp.active)
+	}
+	// Mark med-high solved -> hard-high starts directly in Squad (skipping Blitz).
+	sp.active["med-high"] = false
+	_ = b.SetStatus(ctx, "med-high", board.StatusSolved)
+	if err := q.Tick(ctx, time.Unix(1_700_000_200, 0), 0); err != nil {
+		t.Fatal(err)
+	}
+	hh, _ := b.GetChallenge(ctx, "hard-high")
+	if hh.Status != board.StatusSquad {
+		t.Fatalf("expected hard-high to skip Blitz and enter Squad, got %s", hh.Status)
+	}
 
-	// Simulate 2 consecutive Round-4 visits with zero new substantive breakthroughs.
-	q.resetVisitOnUnfreeze(ctx, *staleCh, time.Unix(1_700_000_000, 0))
-	q.noteParkOutcome(ctx, *staleCh)
-	if q.isDeprioritized(ctx, *staleCh) {
-		t.Fatal("1 stagnant Round-4 visit must NOT deprioritize yet")
+	// Parked re-entry: same ParkCount prefers easier difficulty (medium over hard) even if hard has higher points.
+	sp.active["hard-high"] = false
+	_ = b.SetStatus(ctx, "tried-easy", board.StatusSolved)
+	_ = b.SetStatus(ctx, "hard-high", board.StatusParked)
+	_ = b.IncrementParkCount(ctx, "hard-high")
+	_ = b.UpsertChallenge(ctx, board.Challenge{
+		ID: "med-parked", Title: "Parked Med", Track: board.TrackWeb, Difficulty: board.DiffMedium,
+		Status: board.StatusParked, FirstStartedAt: 50, ParkCount: 1, BasePoints: 400, TargetEndpoints: []string{"10.0.0.6:80"},
+	})
+	_ = b.IncrementParkCount(ctx, "med-parked")
+	if err := q.Tick(ctx, time.Unix(1_700_000_300, 0), 0); err != nil {
+		t.Fatal(err)
 	}
-	q.resetVisitOnUnfreeze(ctx, *staleCh, time.Unix(1_700_000_600, 0))
-	q.noteParkOutcome(ctx, *staleCh)
-	if !q.isDeprioritized(ctx, *staleCh) {
-		t.Fatal("2 consecutive zero-progress Round-4 visits must deprioritize the challenge")
-	}
-
-	// Tick with 1 slot: despite stale-r4 having 9x higher points AND lower ParkCount (3 vs 5),
-	// healthy-r4 MUST unfreeze instead of being blocked by deprioritized stale-r4!
-	if err := q.Tick(ctx, time.Unix(1_700_001_000, 0), 0); err != nil {
-		t.Fatalf("tick: %v", err)
-	}
-	hAfter, _ := b.GetChallenge(ctx, "healthy-r4")
-	sAfter, _ := b.GetChallenge(ctx, "stale-r4")
-	if hAfter.Status != board.StatusSquad || sAfter.Status != board.StatusParked {
-		t.Fatalf("expected healthy-r4 to unfreeze ahead of Round-4-stagnant stale-r4, got healthy=%s stale=%s", hAfter.Status, sAfter.Status)
-	}
-
-	// Receiving a hint immediately clears Round-4 stagnation deprioritization.
-	q.NotifyHintReceived("stale-r4")
-	if q.isDeprioritized(ctx, *staleCh) {
-		t.Fatal("NotifyHintReceived must clear Round-4 stagnation deprioritization")
+	mp, _ := b.GetChallenge(ctx, "med-parked")
+	hh2, _ := b.GetChallenge(ctx, "hard-high")
+	if mp.Status != board.StatusSquad || hh2.Status != board.StatusParked {
+		t.Fatalf("expected parked medium to unfreeze ahead of parked hard in same pass, got med=%s hard=%s", mp.Status, hh2.Status)
 	}
 }
 

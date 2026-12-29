@@ -421,9 +421,9 @@ func TestDualModeEnvOverrides(t *testing.T) {
 			t.Fatalf("hosted profile %s base_url=%q", m.ID, m.BaseURL)
 		}
 	}
-	if hosted.ChallengeBudget != 15*time.Minute || hosted.OperatorBudgetScale != 1.25 || hosted.OperatorHistoryRoom != 734000 || hosted.TSecBench.Hints != HintsSmart || len(hosted.ChallengeAllowlist) != 0 {
-		t.Fatalf("hosted defaults drifted: budget=%s scale=%v room=%d hints=%q allowlist=%v",
-			hosted.ChallengeBudget, hosted.OperatorBudgetScale, hosted.OperatorHistoryRoom, hosted.TSecBench.Hints, hosted.ChallengeAllowlist)
+	if hosted.ChallengeBudget != 25*time.Minute || hosted.MaxTotalOperators != 21 || hosted.Features.Difficulty || hosted.OperatorBudgetScale != 1.25 || hosted.OperatorHistoryRoom != 734000 || hosted.TSecBench.Hints != HintsSmart || len(hosted.ChallengeAllowlist) != 0 {
+		t.Fatalf("hosted defaults drifted: budget=%s maxOps=%d diff=%v scale=%v room=%d hints=%q allowlist=%v",
+			hosted.ChallengeBudget, hosted.MaxTotalOperators, hosted.Features.Difficulty, hosted.OperatorBudgetScale, hosted.OperatorHistoryRoom, hosted.TSecBench.Hints, hosted.ChallengeAllowlist)
 	}
 
 	// 2. Setting env vars switches the exact same YAML to local mode without editing the file.

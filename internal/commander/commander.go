@@ -194,13 +194,6 @@ type Commander struct {
 	visitWrapUpNotified  map[string]bool
 	parkRotationSeq      uint64
 	lastZeroParkSeq      map[string]uint64
-	// 4-tier escalating rotation tracking:
-	// round4Stale counts consecutive Round-4+ (20m review) visits without new
-	// substantive progress (flag or L2/L3 breakthrough); >=2 deprioritizes the
-	// challenge behind active peers. keepAliveRound tracks in-place tier steps
-	// when zero waiting peers exist so warm containers still walk 15m->30m->60m->20m.
-	round4Stale    map[string]int
-	keepAliveRound map[string]int
 	// Non-blocking async planning state (enabled via SetAsyncPlanning):
 	asyncPlanning bool
 	planInFlight  map[string]*inFlightPlan
@@ -447,8 +440,6 @@ func New(b *board.Board, arenaClient arena.Client, spawner OperatorSpawner, cfg 
 		visitNoOutputWaves:   make(map[string]int),
 		visitWrapUpNotified:  make(map[string]bool),
 		lastZeroParkSeq:      make(map[string]uint64),
-		round4Stale:          make(map[string]int),
-		keepAliveRound:       make(map[string]int),
 		planInFlight:         make(map[string]*inFlightPlan),
 		readyPlans:           make(map[string]readyPlan),
 		planReady:            make(chan struct{}, 1),
@@ -516,7 +507,6 @@ func (q *Commander) NotifyHintReceived(challengeID string) {
 	delete(q.visitNoOutputWaves, challengeID)
 	delete(q.plateau, challengeID)
 	delete(q.capped, challengeID)
-	delete(q.round4Stale, challengeID)
 	q.mu.Unlock()
 	q.CancelPlan(challengeID)
 }
@@ -638,6 +628,7 @@ func (q *Commander) resetVisitOnUnfreeze(ctx context.Context, c board.Challenge,
 	}
 	q.mu.Lock()
 	q.visitStartSec[c.ID] = c.ActiveElapsedSec
+	delete(q.postHintStopSec, c.ID)
 	delete(q.visitWrapUpNotified, c.ID)
 	if c.LocalWorkflow(!q.takesFlags, q.startsTargets) {
 		// Reopening the queue entry does not yet give it a worker.
@@ -666,14 +657,7 @@ func (q *Commander) noteParkOutcome(ctx context.Context, c board.Challenge) {
 	} else {
 		delete(q.lastZeroParkSeq, c.ID)
 	}
-	if c.ParkCount >= 3 {
-		if score > baseSub {
-			q.round4Stale[c.ID] = 0
-		} else {
-			q.round4Stale[c.ID]++
-		}
-	}
-	delete(q.keepAliveRound, c.ID)
+	delete(q.postHintStopSec, c.ID)
 	delete(q.visitStartSec, c.ID)
 	delete(q.visitWallStart, c.ID)
 	delete(q.visitMilestoneStep, c.ID)
@@ -681,31 +665,26 @@ func (q *Commander) noteParkOutcome(ctx context.Context, c board.Challenge) {
 	q.mu.Unlock()
 }
 
-func (q *Commander) milestoneExtensionParams(visitLease time.Duration) (step time.Duration, maxVisit time.Duration) {
+const (
+	// MaxMilestoneExtensionsPerVisit caps how many +8m L2+ breakthrough lease
+	// extensions one visit may receive when waiting peers exist (25m + 3*8m = 49m).
+	MaxMilestoneExtensionsPerVisit = 3
+	// MilestoneExtensionStep is the lease extension granted per L2+ breakthrough.
+	MilestoneExtensionStep = 8 * time.Minute
+	// BlitzStageCap bounds single-agent Blitz duration before multi-agent handoff.
+	BlitzStageCap = 8 * time.Minute
+)
+
+func (q *Commander) milestoneExtensionParams(visitLease time.Duration) (step time.Duration, maxSteps int) {
 	base := ChallengeBudget(q.cfg.ChallengeBudget)
 	if base >= 15*time.Minute {
-		step = 8 * time.Minute
-		maxVisit = 60 * time.Minute
-		if visitLease >= maxVisit {
-			maxVisit = visitLease + step
-			if maxVisit > 75*time.Minute {
-				maxVisit = 75 * time.Minute
-			}
-		}
-		return step, maxVisit
+		return MilestoneExtensionStep, MaxMilestoneExtensionsPerVisit
 	}
 	step = base * 3 / 4
 	if step < time.Minute {
 		step = time.Minute
 	}
-	maxVisit = base * 3
-	if visitLease >= maxVisit {
-		maxVisit = visitLease + step
-	}
-	if maxVisit < 3*time.Minute {
-		maxVisit = 3 * time.Minute
-	}
-	return step, maxVisit
+	return step, MaxMilestoneExtensionsPerVisit
 }
 
 // hasAnyWaitingChallenge reports whether at least one other allowed, non-solved,
@@ -997,39 +976,18 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 		if ai != aj {
 			return ai
 		}
-		// 2. Finish Pass 1 on every untouched challenge (FirstStartedAt == 0)
-		// before giving already-tried/reset challenges a second slot.
+		// 2. Sweep all untouched challenges (Pending && FirstStartedAt == 0)
+		// first before re-entering already-tried challenges.
 		ui, uj := ci.FirstStartedAt == 0 && ci.Status == board.StatusPending, cj.FirstStartedAt == 0 && cj.Status == board.StatusPending
 		if ui != uj {
 			return ui
 		}
-		if ui {
-			// Partially-solved multi-flag chains (taken > 0 && taken < total) hold
-			// proven footholds/high remaining ROI; never starve them behind 0-flag
-			// hard single-flag targets (especially on unsolved-subset reruns).
-			if q.flagProgressFn != nil {
-				ti, totI := q.flagProgressFn(ci.ID)
-				tj, totJ := q.flagProgressFn(cj.ID)
-				pi := totI > 1 && ti > 0 && ti < totI
-				pj := totJ > 1 && tj > 0 && tj < totJ
-				if pi != pj {
-					return pi
-				}
-			}
-			// Two-wave Pass 1: sweep all single-flag challenges before untouched
-			// 0-flag multi-flag chains (flag_count > 1) so quick wins never starve.
-			mi, mj := q.flagCountOf(ci.ID) > 1, q.flagCountOf(cj.ID) > 1
-			if mi != mj {
-				return !mi
-			}
-			ri, rj := diffRank(ci.Difficulty), diffRank(cj.Difficulty)
-			if ri != rj {
-				return ri < rj
-			}
-			return ci.BasePoints > cj.BasePoints
+		// 3. Strictly order by difficulty: easy -> medium/unknown -> hard.
+		ri, rj := diffRank(ci.Difficulty), diffRank(cj.Difficulty)
+		if ri != rj {
+			return ri < rj
 		}
-		// 3. Among already-tried (e.g. reset) challenges waiting for a slot,
-		// prioritize remaining points per invested minute.
+		// 4. Within the same tried state and difficulty tier, rank by ROI last.
 		ra, rb := q.remainingPoints(ci), q.remainingPoints(cj)
 		if ra > 0 || rb > 0 {
 			sa := ra / (float64(ci.ActiveElapsedSec)/60.0 + 10.0)
@@ -1038,7 +996,10 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 				return sa > sb
 			}
 		}
-		return ci.BasePoints > cj.BasePoints
+		if ci.BasePoints != cj.BasePoints {
+			return ci.BasePoints > cj.BasePoints
+		}
+		return ci.ID < cj.ID
 	})
 	reasonShare, _ := q.board.TierTokenShare(ctx, "reason")
 
@@ -1107,11 +1068,16 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 			if ca.ParkCount != cb.ParkCount {
 				return ca.ParkCount < cb.ParkCount
 			}
+			// Within the same pass, prioritize easier challenges first (easy -> medium -> hard).
+			ri, rj := diffRank(ca.Difficulty), diffRank(cb.Difficulty)
+			if ri != rj {
+				return ri < rj
+			}
 			za, zb := zeroSeq[ca.ID], zeroSeq[cb.ID]
 			if (za > 0) != (zb > 0) {
 				return za == 0
 			}
-			// Within the same pass, prioritize evidence-weighted ROI with stagnation decay.
+			// Within the same pass & difficulty tier, rank by evidence-weighted ROI last.
 			ra, rb := q.remainingPoints(ca), q.remainingPoints(cb)
 			if ra > 0 || rb > 0 {
 				sa := ra / (float64(ca.ActiveElapsedSec)/60.0 + 10.0)
@@ -1142,7 +1108,10 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 			if ca.ActiveElapsedSec != cb.ActiveElapsedSec {
 				return ca.ActiveElapsedSec < cb.ActiveElapsedSec
 			}
-			return ca.BasePoints > cb.BasePoints
+			if ca.BasePoints != cb.BasePoints {
+				return ca.BasePoints > cb.BasePoints
+			}
+			return ca.ID < cb.ID
 		})
 		minParkCount := -1
 		for _, c := range challenges {
@@ -1372,6 +1341,15 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 		elapsed := time.Duration(c.ActiveElapsedSec) * time.Second
 		if (elapsed >= ScoutWindow || (q.spawner.RunningOperators(c.ID) == 0 && q.scoutsRun(ctx, c.ID) >= 1)) &&
 			(c.Track == board.TrackUnknown || c.Difficulty == board.DiffUnknown) {
+			// Re-read the challenge before applying fallback classification: a scout
+			// may have finished and persisted its track/difficulty between the top-of-tick
+			// snapshot and here.
+			if fresh, err := q.board.GetChallenge(ctx, c.ID); err == nil && fresh != nil {
+				c = *fresh
+			}
+		}
+		if (elapsed >= ScoutWindow || (q.spawner.RunningOperators(c.ID) == 0 && q.scoutsRun(ctx, c.ID) >= 1)) &&
+			(c.Track == board.TrackUnknown || c.Difficulty == board.DiffUnknown) {
 			// Either the scout window is over or a scout already ran and finished without
 			// emitting classification JSON: classify immediately instead of spawning a second scout.
 			track, diff := c.Track, c.Difficulty
@@ -1486,10 +1464,10 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 			}
 		} else {
 			dec = q.decideStage(c, elapsed, easyQueueEmpty, reasonShare)
-			// Hard and multi-goal challenges skip blind single-agent Blitz and go
-			// straight into bounded, structured Striker squad waves.
-			if dec.Action == ActionBlitz && (c.Difficulty == board.DiffHard || q.flagCountOf(c.ID) > 1) {
-				dec = StageDecision{Action: ActionSquad, Tier: "code", Note: "hard or multi-goal challenge: skip blitz directly to planned squad"}
+			// Hard, multi-goal, and previously parked challenges skip single-agent
+			// Blitz and enter structured multi-agent Squad waves directly.
+			if dec.Action == ActionBlitz && (c.Difficulty == board.DiffHard || q.flagCountOf(c.ID) > 1 || c.ParkCount > 0) {
+				dec = StageDecision{Action: ActionSquad, Tier: "code", Note: "hard, multi-goal, or re-entered challenge: skip blitz directly to planned squad"}
 			}
 			// Compute remaining active budget in the current slice so the spawner
 			// clamps new operators' RunBudget (leaving room for conclude before park).
@@ -1500,35 +1478,31 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 			visitStart := q.visitStartSec[c.ID]
 			visitWall := q.visitWallStart[c.ID]
 			baseSub := q.visitBaseSubstantive[c.ID]
+			visitSteps := q.visitMilestoneStep[c.ID]
 			noOutWaves = q.visitNoOutputWaves[c.ID]
 			q.mu.Unlock()
 			pastPostHintSprint = postHintStop > 0 && c.ActiveElapsedSec >= postHintStop
 
 			// Output-Driven Milestone Lease Extension (dynamic pool mode): when a
 			// challenge achieves NEW substantive L2/L3 breakthroughs during the current
-			// visit, automatically grant +8m step extensions (up to a 60m continuous
-			// visit ceiling) as the slice nears completion so productive chains finish
-			// without cold restarts.
+			// visit, automatically grant +8m extensions up to MaxMilestoneExtensionsPerVisit (3)
+			// times per visit (25m + 3*8m = 49m) before rotating to waiting peers.
 			if q.stickyNoContender && !pastPostHintSprint && c.Status != board.StatusPending && c.Status != board.StatusScouting && dec.Action != ActionScout {
 				curVisitLease := parkAfter - time.Duration(visitStart)*time.Second
-				stepDur, maxVisitDur := q.milestoneExtensionParams(curVisitLease)
+				stepDur, maxSteps := q.milestoneExtensionParams(curVisitLease)
 				nearBoundary := rem < 6*time.Minute || dec.Action == ActionPark || (q.spawner.RunningOperators(c.ID) == 0 && rem < 9*time.Minute)
 				visitElapsed := time.Duration(c.ActiveElapsedSec-visitStart) * time.Second
 				if visitElapsed < 0 {
 					visitElapsed = 0
 				}
-				if nearBoundary && visitElapsed < maxVisitDur {
+				if nearBoundary && visitSteps < maxSteps {
 					curSub := q.substantiveScore(ctx, c.ID)
 					if curSub > baseSub {
 						baseEnd := parkAfter
 						if elapsed > baseEnd {
 							baseEnd = elapsed
 						}
-						visitCapEnd := time.Duration(visitStart)*time.Second + maxVisitDur
 						targetEnd := baseEnd + stepDur
-						if targetEnd > visitCapEnd {
-							targetEnd = visitCapEnd
-						}
 						if grant := targetEnd - parkAfter; grant >= time.Minute {
 							_ = q.board.AddBudgetBonus(ctx, c.ID, int64(grant.Seconds()))
 							c.BudgetBonusSec += int64(grant.Seconds())
@@ -1540,14 +1514,15 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 							stepNum := q.visitMilestoneStep[c.ID]
 							q.visitNoOutputWaves[c.ID] = 0
 							baseSub = curSub
+							visitSteps = stepNum
 							noOutWaves = 0
 							q.mu.Unlock()
 							dec = q.decideStage(c, elapsed, easyQueueEmpty, reasonShare)
-							if dec.Action == ActionBlitz && (c.Difficulty == board.DiffHard || q.flagCountOf(c.ID) > 1) {
+							if dec.Action == ActionBlitz && (c.Difficulty == board.DiffHard || q.flagCountOf(c.ID) > 1 || c.ParkCount > 0) {
 								dec = StageDecision{Action: ActionSquad, Tier: "code", Note: "milestone extended squad"}
 							}
-							log.Printf("[commander] %s substantive milestone #%d (L2/L3=%d): extending lease +%s (visit=%s/%s)",
-								c.ID, stepNum, curSub, grant, visitElapsed.Round(time.Second), maxVisitDur)
+							log.Printf("[commander] %s substantive milestone #%d/%d (L2/L3=%d): extending lease +%s (visit=%s)",
+								c.ID, stepNum, maxSteps, curSub, grant, visitElapsed.Round(time.Second))
 						}
 					}
 				}
@@ -1558,24 +1533,30 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 				visitLease >= 5*time.Minute && now.Sub(visitWall) >= visitLease+6*time.Minute &&
 				c.Status != board.StatusPending && c.Status != board.StatusScouting && dec.Action != ActionScout &&
 				q.substantiveScore(ctx, c.ID) <= baseSub
+			// Anti-starvation redline: consecutive waves with zero new L2/L3 output
+			// yield the slot to waiting peers (post-hint allows 3 waves).
+			maxNoOutWaves := 2
+			if c.HintUnlocked {
+				maxNoOutWaves = 3
+			}
 			if pastPostHintSprint {
 				dec = StageDecision{Action: ActionPark, Tier: "fast", Note: "post-hint sprint window exhausted; parking to stop loss"}
 			} else if wallCapHit {
 				dec = StageDecision{Action: ActionPark, Tier: "fast", Note: "visit wall-clock ceiling reached without substantive breakthrough; rotating slot"}
 			} else if !hasUntouchedPending && c.Status == board.StatusSquad && q.spawner.RunningOperators(c.ID) == 0 &&
-				noOutWaves >= 2 && waitingPeers {
-				// Pass-2 anti-starvation redline: 2 consecutive waves with zero new L2/L3
-				// substantive output unconditionally yield the slot to waiting challenges.
-				dec = StageDecision{Action: ActionPark, Tier: "fast", Note: "2 consecutive waves without substantive breakthrough; rotating slot"}
+				noOutWaves >= maxNoOutWaves && waitingPeers {
+				// Pass-2+ anti-starvation redline: consecutive waves with zero new L2/L3
+				// substantive output yield the slot to waiting challenges.
+				dec = StageDecision{Action: ActionPark, Tier: "fast", Note: fmt.Sprintf("%d consecutive waves without substantive breakthrough; rotating slot", maxNoOutWaves)}
 			} else if q.stickyNoContender && c.Status != board.StatusPending && c.Status != board.StatusScouting &&
 				dec.Action != ActionScout && rem > 0 && rem < 4*time.Minute && !waitingPeers {
 				grant := q.giveBudgetFor(ctx, c)
 				c.BudgetBonusSec += int64(grant.Seconds())
 				parkAfter += grant
 				rem = parkAfter - elapsed
+				q.resetVisitOnUnfreeze(ctx, c, now)
 				if noOutWaves >= 2 {
 					q.mu.Lock()
-					q.visitNoOutputWaves[c.ID] = 0
 					delete(q.met, c.ID)
 					q.mu.Unlock()
 				}
@@ -1633,7 +1614,7 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 			dec = StageDecision{Action: ActionSquad, Tier: "code", Note: "fast path disabled"}
 		}
 		maxBlitz := BlitzOperatorsPerChallenge
-		if c.Difficulty == board.DiffHard {
+		if q.dynamicPoolActive() || c.Difficulty == board.DiffHard {
 			maxBlitz = 1
 		}
 		if dec.Action == ActionBlitz && q.blitzOperatorsRun(ctx, c.ID) >= maxBlitz {
@@ -1695,9 +1676,9 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 			grant := q.giveBudgetFor(ctx, c)
 			c.BudgetBonusSec += int64(grant.Seconds())
 			dec = StageDecision{Action: ActionSquad, Tier: "code", Note: "keep-alive extend: zero waiting peers"}
+			q.resetVisitOnUnfreeze(ctx, c, now)
 			if noOutWaves >= 2 {
 				q.mu.Lock()
-				q.visitNoOutputWaves[c.ID] = 0
 				delete(q.met, c.ID)
 				q.mu.Unlock()
 			}
@@ -1866,8 +1847,8 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 		}
 		if q.dynamicPoolActive() && dec.Action == ActionBlitz {
 			stageRem := BlitzUntil(q.cfg.ChallengeBudget) - elapsed
-			if stageRem <= 0 || stageRem > 5*time.Minute {
-				stageRem = 5 * time.Minute
+			if stageRem <= 0 || stageRem > BlitzStageCap {
+				stageRem = BlitzStageCap
 			}
 			if stageRem < 90*time.Second {
 				stageRem = 90 * time.Second
@@ -2118,18 +2099,9 @@ func (q *Commander) giveBudgetFor(ctx context.Context, c board.Challenge) time.D
 	budget := ChallengeBudget(q.cfg.ChallengeBudget)
 	bonus := EndgameTime(budget)
 	if q.stickyNoContender {
-		// 4-tier escalating rotation (Round 1: base/15m -> Round 2: 30m ->
-		// Round 3: 60m -> Round 4+: 20m repeating review slices with no lifetime
-		// cap). When extending in-place with zero waiting peers, advance through
-		// the exact same ladder without tearing down warm containers/footholds.
-		round := c.ParkCount + 1
-		if c.Status != board.StatusParked {
-			q.mu.Lock()
-			q.keepAliveRound[c.ID]++
-			round = c.ParkCount + 1 + q.keepAliveRound[c.ID]
-			q.mu.Unlock()
-		}
-		bonus = RoundVisitBudget(round, budget)
+		// Fixed per-visit slice (default 25m): every re-entry or zero-peer
+		// keep-alive extension receives one uniform VisitBudget slice.
+		bonus = VisitBudget(budget)
 	}
 	// Ensure unfreezing always yields a full fresh `bonus` of headroom even if
 	// ActiveElapsedSec slightly exceeded the previous slice deadline.
@@ -2169,12 +2141,6 @@ func (q *Commander) remainingPoints(c board.Challenge) float64 {
 // operators recorded that the target appears broken/unsolvable (e.g. pass branch
 // always returns uncaught HTTP 500 or compiler-stripped stub).
 func (q *Commander) isDeprioritized(ctx context.Context, c board.Challenge) bool {
-	q.mu.Lock()
-	r4Stale := q.round4Stale[c.ID]
-	q.mu.Unlock()
-	if r4Stale >= 2 {
-		return true
-	}
 	if q.flagCountOf(c.ID) > 1 {
 		return false
 	}
@@ -2467,6 +2433,9 @@ func (q *Commander) executePlan(ctx context.Context, c board.Challenge, dec Stag
 	if q.verification {
 		plan = withVerification(plan, req)
 	}
+	if q.dynamicPoolActive() && !refilling && !local {
+		plan = ensureOrthogonalStance(plan, req)
+	}
 	if q.adaptiveDifficulty {
 		plan.Plan.Rationale += fmt.Sprintf(" At most %d operators in a plan, by the difficulty of the challenge (%s).", req.MaxOperators, c.Difficulty)
 	}
@@ -2545,17 +2514,16 @@ func runningDue(last time.Time, now time.Time, running int) bool {
 	return running == 0 && now.Sub(last) >= PlanMinInterval
 }
 
-// refillDue enables continuous rolling refill when a high-concurrency plan drops
-// strictly below half its target quota and at least 240s have passed since the
-// last plan finished, preventing both straggler stalls and rapid replan churn.
+// refillDue enables continuous rolling refill when a multi-operator plan drops
+// below its target concurrency, keeping high-concurrency orthogonal waves full.
 func refillDue(last time.Time, now time.Time, running, target int) bool {
-	if last.IsZero() || target < 3 {
+	if last.IsZero() || target < 2 {
 		return false
 	}
-	if target == 3 {
-		return running <= 1 && now.Sub(last) >= 180*time.Second
+	if target <= 3 {
+		return running < target && now.Sub(last) >= 60*time.Second
 	}
-	return running < target/2 && now.Sub(last) >= 240*time.Second
+	return (running <= target-2 || running*3 < target*2) && now.Sub(last) >= 75*time.Second
 }
 
 func isBinaryLikeChallenge(c board.Challenge) bool {
@@ -2717,7 +2685,7 @@ func (q *Commander) planRequestWith(ctx context.Context, c board.Challenge, dec 
 					req.Council = true
 					req.CouncilProfiles = profiles
 				}
-			} else if stalled >= 2 || underminedDue || (c.ParkCount >= 1 && req.FlagTaken == 0) {
+			} else if stalled >= 1 || underminedDue || (c.ParkCount >= 1 && req.FlagTaken == 0) || (q.blitzOperatorsRun(ctx, c.ID) > 0 && req.FlagTaken == 0) {
 				req.Council = true
 				req.Dialectic = true
 				if len(profiles) == 1 {
@@ -2873,10 +2841,14 @@ func (q *Commander) unlockAndApplyHint(ctx context.Context, c *board.Challenge, 
 	}
 	parkAfter := ChallengeBudget(q.cfg.ChallengeBudget) + time.Duration(c.BudgetBonusSec)*time.Second
 	rem := parkAfter - elapsed
+	postWindow := sprint
 	if rem < sprint {
 		topUp := sprint - rem
 		_ = q.board.AddBudgetBonus(ctx, c.ID, int64(topUp.Seconds()))
 		c.BudgetBonusSec += int64(topUp.Seconds())
+	} else if rem > postWindow {
+		// Never truncate an existing deeper slice (e.g. Round 3 60m) down to 18m.
+		postWindow = rem
 	}
 	_ = q.board.SetStatus(ctx, c.ID, board.StatusSquad)
 	c.Status = board.StatusSquad
@@ -2886,7 +2858,7 @@ func (q *Commander) unlockAndApplyHint(ctx context.Context, c *board.Challenge, 
 	if q.postHintStopSec == nil {
 		q.postHintStopSec = make(map[string]int64)
 	}
-	q.postHintStopSec[c.ID] = c.ActiveElapsedSec + int64(sprint.Seconds())
+	q.postHintStopSec[c.ID] = c.ActiveElapsedSec + int64(postWindow.Seconds())
 	delete(q.plannedAt, c.ID)
 	q.mu.Unlock()
 

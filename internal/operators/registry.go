@@ -47,9 +47,9 @@ type RoleSpec struct {
 var fullStackMCPs = []string{"ast-audit-mcp", "browser-mcp", "gdb-mcp", "re-mcp"}
 
 // BlitzMaxRunBudget is the hard single-agent fast-path ceiling for Easy/Medium
-// targets at normal runtime scales: if a simple target does not fall within 5m,
-// Blitz flushes its recon/dead-ends and hands off immediately to Striker waves.
-const BlitzMaxRunBudget = 5 * time.Minute
+// targets at normal runtime scales: if a target does not fall within 8m, Blitz
+// flushes its recon/dead-ends and hands off immediately to multi-agent Squad waves.
+const BlitzMaxRunBudget = 8 * time.Minute
 
 var RoleRegistry = map[OperatorRole]RoleSpec{
 	RoleScout:        {Role: RoleScout, DefaultTier: "fast", RunBudget: 2 * time.Minute, ConcludeBudget: 20 * time.Second},

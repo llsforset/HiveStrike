@@ -93,44 +93,10 @@ func EndgameTime(budget time.Duration) time.Duration {
 	return scaleStage(ChallengeBudget(budget), EndgameBonus)
 }
 
-// RoundVisitBudget computes the 4-tier escalating rotation slice for visit
-// `round` (1-indexed: Round 1 = initial visit, Round 2 = first re-entry,
-// Round 3 = deep crack, Round 4+ = repeating review slices without a lifetime
-// cap):
-//   - Standard baseBudget >= 15m (e.g. 15m TSecBench/WFA):
-//       Round 1 = baseBudget (15m), Round 2 = 30m, Round 3 = 60m, Round 4+ = 20m
-//   - Short baseBudget < 15m (fast tests / tight benchmarks):
-//       scales proportionally using exact 1 : 2 : 4 : 4/3 ratios, clamped to
-//       the [min(3m, base), 20m/30m/60m] bounds.
-func RoundVisitBudget(round int, baseBudget time.Duration) time.Duration {
-	base := ChallengeBudget(baseBudget)
-	switch {
-	case round <= 1:
-		return base
-	case round == 2:
-		if d := base * 2; d < 30*time.Minute {
-			return d
-		}
-		return 30 * time.Minute
-	case round == 3:
-		if d := base * 4; d < 60*time.Minute {
-			return d
-		}
-		return 60 * time.Minute
-	default:
-		review := scaleStage(base, 4.0/3.0)
-		if review > 20*time.Minute {
-			review = 20 * time.Minute
-		}
-		floor := 3 * time.Minute
-		if base < floor {
-			floor = base
-		}
-		if review < floor {
-			review = floor
-		}
-		return review
-	}
+// VisitBudget returns the fixed active time slice granted to each visit of a
+// challenge (both initial visits and re-entries), replacing multi-tier rotation.
+func VisitBudget(baseBudget time.Duration) time.Duration {
+	return ChallengeBudget(baseBudget)
 }
 
 // scaleStage is the part of a challenge budget that a stage takes, rounded to
@@ -346,11 +312,9 @@ func diffRank(d board.Difficulty) int {
 	switch d {
 	case board.DiffEasy:
 		return 1
-	case board.DiffUnknown:
+	case board.DiffMedium, board.DiffUnknown, "":
 		return 2
-	case board.DiffMedium:
-		return 3
 	default:
-		return 4
+		return 3
 	}
 }

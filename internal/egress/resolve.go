@@ -6,8 +6,6 @@
 // LLM client, and forwarded tool wrappers.
 package egress
 
-import "strconv"
-
 // Kind is one class of BlackLance outbound traffic.
 type Kind string
 
@@ -135,11 +133,6 @@ func normalize(cfg Config) Config {
 		cfg.DNSPort = 0
 	}
 	return cfg
-}
-
-// Loopback returns 127.0.0.1:<port> (port 0 asks the OS for an ephemeral port).
-func Loopback(port int) string {
-	return "127.0.0.1:" + strconv.Itoa(port)
 }
 
 // ValidPort reports whether port is a valid TCP/UDP port (or 0 for ephemeral).

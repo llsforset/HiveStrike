@@ -746,7 +746,10 @@ func (sr *SquadRunner) WindDownChallenge(challengeID string) {
 	}
 }
 
-const defaultWaveStragglerCap = 9 * time.Minute
+const (
+	defaultWaveStragglerCap    = 9 * time.Minute
+	maxDefaultWaveStragglerCap = 10 * time.Minute
+)
 
 type waveState struct {
 	startedAt       time.Time
@@ -791,8 +794,15 @@ func (sr *SquadRunner) stragglerTimeout() time.Duration {
 	if d > 0 {
 		return d
 	}
-	if striker := BudgetFor(RoleStriker, scale).RunBudget; striker > defaultWaveStragglerCap {
+	if striker := BudgetFor(RoleStriker, scale).RunBudget; striker > 0 && striker < defaultWaveStragglerCap {
 		return striker
+	}
+	if scale > 1.0 {
+		scaled := time.Duration(float64(defaultWaveStragglerCap) * scale)
+		if scaled > maxDefaultWaveStragglerCap {
+			return maxDefaultWaveStragglerCap
+		}
+		return scaled
 	}
 	return defaultWaveStragglerCap
 }
@@ -1175,7 +1185,8 @@ func (sr *SquadRunner) launchPlan(ctx context.Context, ch board.Challenge, dec c
 		sr.launchWorkflow(ctx, ch, dec, plan)
 		return
 	}
-	orderedRoles, waveEnds := splitPlanWaves(plan.Roles, sr.noFlags || len(ch.TargetEndpoints) == 0, true)
+	isLocal := sr.noFlags || len(ch.TargetEndpoints) == 0
+	orderedRoles, waveEnds := splitPlanWaves(plan.Roles, isLocal, isLocal)
 	total := 0
 	for _, line := range orderedRoles {
 		total += line.Count
@@ -1233,8 +1244,9 @@ func (sr *SquadRunner) launchPlan(ctx context.Context, ch board.Challenge, dec c
 			a = ps[0].ID
 		}
 	}
-	// The operators of this tick go on from where the plan stopped being sent: the
-	// lines that were already sent are walked over, not sent again.
+	// Collect the active wave slice so every concurrent operator in this wave
+	// receives the full squad roster upfront and stays strictly inside its lane.
+	var batch []waveLaunchItem
 	n, left, skip := progress.sent, now, progress.sent
 	for _, line := range orderedRoles {
 		for i := 0; i < line.Count && left > 0; i++ {
@@ -1254,25 +1266,33 @@ func (sr *SquadRunner) launchPlan(ctx context.Context, ch board.Challenge, dec c
 			}
 			n++
 			left--
-			lineCopy := line
-			roleCopy := OperatorRole(lineCopy.Role)
-			profileCopy := profile
-			angleCopy := angle
-			laneOwner := fmt.Sprintf("%s:%s:%s", plan.Plan.ID, angleCopy, roleCopy)
-			if lineCopy.Lane != "" && sr.lanes != nil && !sr.lanes.AcquireLane(ch.ID, lineCopy.Lane, lineCopy.ScopeKey, laneOwner) {
-				sr.logf("[operator] skip duplicate occupied lane chal=%s lane=%s scope=%s", ch.ID, lineCopy.Lane, lineCopy.ScopeKey)
-				continue
-			}
-			// Count synchronously before spawning the goroutine so
-			// ActiveSolveChallenges() reflects this launch on the same tick.
-			sr.countOperator(ch.ID, roleCopy)
-			sr.goRun(func() {
-				if lineCopy.Lane != "" && sr.lanes != nil {
-					defer sr.lanes.ReleaseLane(ch.ID, lineCopy.Lane, lineCopy.ScopeKey, laneOwner)
-				}
-				sr.runOperator(ctx, ch, roleCopy, dec.Tier, profileCopy, angleCopy, lineCopy.Signal, planGoal(lineCopy))
-			})
+			batch = append(batch, waveLaunchItem{line: line, angle: angle, profile: profile})
 		}
+	}
+	waveRoster := ""
+	if !isLocal && len(batch) >= 2 {
+		waveRoster = formatWaveRoster(batch)
+	}
+	for _, item := range batch {
+		lineCopy := item.line
+		roleCopy := OperatorRole(lineCopy.Role)
+		profileCopy := item.profile
+		angleCopy := item.angle
+		rosterCopy := waveRoster
+		laneOwner := fmt.Sprintf("%s:%s:%s", plan.Plan.ID, angleCopy, roleCopy)
+		if lineCopy.Lane != "" && sr.lanes != nil && !sr.lanes.AcquireLane(ch.ID, lineCopy.Lane, lineCopy.ScopeKey, laneOwner) {
+			sr.logf("[operator] skip duplicate occupied lane chal=%s lane=%s scope=%s", ch.ID, lineCopy.Lane, lineCopy.ScopeKey)
+			continue
+		}
+		// Count synchronously before spawning the goroutine so
+		// ActiveSolveChallenges() reflects this launch on the same tick.
+		sr.countOperator(ch.ID, roleCopy)
+		sr.goRun(func() {
+			if lineCopy.Lane != "" && sr.lanes != nil {
+				defer sr.lanes.ReleaseLane(ch.ID, lineCopy.Lane, lineCopy.ScopeKey, laneOwner)
+			}
+			sr.runOperator(ctx, ch, roleCopy, dec.Tier, profileCopy, angleCopy, lineCopy.Signal, planGoalWithRoster(lineCopy, rosterCopy))
+		})
 	}
 }
 
@@ -1505,9 +1525,73 @@ type planProgress struct {
 	sent     int
 }
 
+type waveLaunchItem struct {
+	line    board.PlanRole
+	angle   string
+	profile string
+}
+
+// formatWaveRoster builds a compact roster of sibling operators deployed in the
+// same concurrent Squad wave so every operator sees all active lane/scope
+// boundaries on Turn 1 without waiting for chat startup chatter.
+func formatWaveRoster(batch []waveLaunchItem) string {
+	if len(batch) < 2 {
+		return ""
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[SQUAD WAVE ROSTER — %d concurrent orthogonal operators; stay strictly inside your own lane and hand off cross-lane leads via @<lane>]:", len(batch))
+	for i, it := range batch {
+		lane := strings.TrimSpace(it.line.Lane)
+		if lane == "" {
+			lane = it.line.Role
+		}
+		scope := strings.TrimSpace(it.line.ScopeKey)
+		summary := strings.TrimSpace(it.line.Focus)
+		if summary == "" {
+			summary = strings.TrimSpace(it.line.Goal)
+		}
+		summary = clip(strings.Join(strings.Fields(summary), " "), 96)
+		if scope != "" {
+			fmt.Fprintf(&sb, "\n- #%d %s (%s/%s): %s", i+1, it.line.Role, lane, scope, summary)
+		} else {
+			fmt.Fprintf(&sb, "\n- #%d %s (%s): %s", i+1, it.line.Role, lane, summary)
+		}
+	}
+	return sb.String()
+}
+
+// selectCTFOperatorTier routes analytical, audit, synthesis, and independent
+// verification seats to the reason tier whenever configured, while keeping
+// offensive striker lines on the code tier for 4D orthogonal Tier diversity.
+func selectCTFOperatorTier(role OperatorRole, mission, currentTier string, router *llm.Router) string {
+	if router == nil || len(router.ProfilesByTier("reason")) == 0 {
+		return currentTier
+	}
+	if role == RoleVerifier {
+		return "reason"
+	}
+	low := strings.ToLower(mission)
+	for _, lane := range []string{
+		"[lane: devils-advocate",
+		"[lane: static-audit",
+		"[lane: sym-exec",
+		"[lane: cross-branch-synth",
+		"[lane: dce-boundary-audit",
+	} {
+		if strings.Contains(low, lane) {
+			return "reason"
+		}
+	}
+	return currentTier
+}
+
 // planGoal is what the plan asks of one operator: the goal it was sent for, kept
 // apart from the signal it ends up holding.
 func planGoal(line board.PlanRole) string {
+	return planGoalWithRoster(line, "")
+}
+
+func planGoalWithRoster(line board.PlanRole, waveRoster string) string {
 	goal := line.Goal
 	if goal == "" {
 		goal = line.Focus
@@ -1524,13 +1608,21 @@ func planGoal(line board.PlanRole) string {
 	if chk := strings.TrimSpace(line.Check); chk != "" {
 		checkSuffix = " ACCEPTANCE CHECK: " + chk
 	}
+	var base string
 	if line.Signal != "" && goal != "" {
-		return fmt.Sprintf("%sThe Commander's plan for this challenge sends you at this signal: %s%s", lanePrefix, goal, checkSuffix)
+		base = fmt.Sprintf("%sThe Commander's plan for this challenge sends you at this signal: %s%s", lanePrefix, goal, checkSuffix)
+	} else if goal != "" {
+		base = lanePrefix + "The Commander's plan for this challenge asks this of you: " + goal + checkSuffix
+	} else {
+		base = strings.TrimSpace(lanePrefix + checkSuffix)
 	}
-	if goal != "" {
-		return lanePrefix + "The Commander's plan for this challenge asks this of you: " + goal + checkSuffix
+	if waveRoster == "" {
+		return base
 	}
-	return strings.TrimSpace(lanePrefix + checkSuffix)
+	if base == "" {
+		return waveRoster
+	}
+	return base + "\n" + waveRoster
 }
 
 // launchUnplanned is how a squad stage was launched before there were plans:
@@ -2053,6 +2145,11 @@ func (sr *SquadRunner) runAssignment(ctx context.Context, ch board.Challenge, ro
 				}
 			}
 		}
+	} else if pinnedProfile == "" && role != RoleScout && role != RoleBlitz && sr.router != nil {
+		// 4D orthogonal Tier diversity in CTF Squad waves: route verifier and
+		// deep analytical/audit/synthesis lanes to the reason tier whenever
+		// configured, while offensive striker lanes run on the code tier.
+		tier = selectCTFOperatorTier(role, mission, tier, sr.router)
 	}
 	var factsNow []board.Fact
 	var sigsNow []board.RankedSignal
@@ -2251,9 +2348,9 @@ func (sr *SquadRunner) runAssignment(ctx context.Context, ch board.Challenge, ro
 		checkpointEvery = 0
 	} else if role == RoleBlitz {
 		if boundedBlitz {
-			// Easy/Medium single-agent fast-path scheduled by Commander: hard-capped
-			// at <=5m / 15 turns so non-trivial targets pivot rapidly to Striker waves.
-			maxTurns = 15
+			// Easy/Medium single-agent fast-path scheduled by Commander: bounded
+			// to <=8m / 24 turns before handing off directly to multi-agent Squad.
+			maxTurns = 24
 			checkpointEvery = 8
 		} else {
 			maxTurns = 0

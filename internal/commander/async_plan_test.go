@@ -110,10 +110,11 @@ func TestAsyncPlanningDoesNotBlockSiblingChallenges(t *testing.T) {
 		ID: "c-blitz", Title: "Fast Blitz Target", Track: board.TrackWeb, Difficulty: board.DiffEasy,
 		Status: board.StatusBlitz, BasePoints: 100, TargetEndpoints: []string{"http://10.0.1.3:8080/"},
 	})
-	// c-wait sits behind MaxConcurrentChallenges=2 and must NOT steal c-plan's reserved slot.
+	// c-wait sits behind MaxConcurrentChallenges=2 (lower points in DiffHard)
+	// and must NOT steal c-plan's reserved slot.
 	_ = b.UpsertChallenge(ctx, board.Challenge{
-		ID: "c-wait", Title: "Queued Third Target", Track: board.TrackWeb, Difficulty: board.DiffEasy,
-		Status: board.StatusBlitz, BasePoints: 50, TargetEndpoints: []string{"http://10.0.1.4:8080/"},
+		ID: "c-wait", Title: "Queued Third Target", Track: board.TrackWeb, Difficulty: board.DiffHard,
+		Status: board.StatusSquad, BasePoints: 50, TargetEndpoints: []string{"http://10.0.1.4:8080/"},
 	})
 
 	model := &gatedPlanModel{

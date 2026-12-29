@@ -95,27 +95,6 @@ func idAround(s string, a, b int) (l, r int, ok bool) {
 	return l, r, true
 }
 
-// nameOfField says s[l:r] is a field's name, not its value: a JSON
-// object's key ({"5d41402abc4b2a76": {…}}), as data keyed by a hash has
-// it. A name is never a secret.
-func nameOfField(s string, l, r int) bool {
-	if l == 0 || s[l-1] != '"' {
-		return false
-	}
-	i := r
-	if i < len(s) && s[i] == '\\' {
-		i++
-	}
-	if i >= len(s) || s[i] != '"' {
-		return false
-	}
-	i++
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-		i++
-	}
-	return i < len(s) && s[i] == ':'
-}
-
 // elementToken says s[a:b] is an element token, or its snapshot's part
 // (s0000002a, where the secret rule's value stops, at the colon): s and 8
 // lowercase hex digits, then a colon and the index, with no letter, digit

@@ -1075,7 +1075,7 @@ func TestTheCommanderIsToldOfUnansweredHelpAndOpenDisputes(t *testing.T) {
 
 func TestComputeQuotasSchemeBCapsAndMultiFlagPriority(t *testing.T) {
 	cfg := CommanderConfig{
-		MaxTotalOperators:        15,
+		MaxTotalOperators:        21,
 		MinOperatorsPerChallenge: 1,
 		MaxOperatorsPerChallenge: 8,
 	}
@@ -1093,14 +1093,30 @@ func TestComputeQuotasSchemeBCapsAndMultiFlagPriority(t *testing.T) {
 	if quotas["b-02"] != 8 {
 		t.Fatalf("multi-flag intranet challenge should scale to cap 8, got %d (%v)", quotas["b-02"], quotas)
 	}
-	if quotas["f2-05"] != 3 {
-		t.Fatalf("narrow single-file binary challenge should stay lean at 3 without idle-pool stuffing, got %d (%v)", quotas["f2-05"], quotas)
+	if quotas["f2-05"] != 5 {
+		t.Fatalf("hard single-file binary challenge should utilize elastic Hard cap 5, got %d (%v)", quotas["f2-05"], quotas)
 	}
-	if quotas["c-03"] != 2 {
-		t.Fatalf("narrow easy single-flag web challenge should stay lean at 2 without idle-pool stuffing, got %d (%v)", quotas["c-03"], quotas)
+	if quotas["c-03"] != 4 {
+		t.Fatalf("easy squad challenge with idle 21-operator pool headroom should expand to cap 4, got %d (%v)", quotas["c-03"], quotas)
 	}
-	if sum := quotas["b-02"] + quotas["f2-05"] + quotas["c-03"]; sum > 15 {
-		t.Fatalf("total allocated operators %d exceeds pool 15: %v", sum, quotas)
+	if sum := quotas["b-02"] + quotas["f2-05"] + quotas["c-03"]; sum > 21 {
+		t.Fatalf("total allocated operators %d exceeds pool 21: %v", sum, quotas)
+	}
+
+	// Verify 3 concurrent Hard/multi-flag challenges saturate a 21-operator pool (7+7+7 or 8+7+6).
+	threeHeavy := []board.Challenge{
+		{ID: "h1", Track: board.TrackIntranet, Difficulty: board.DiffHard, BasePoints: 1700, TargetEndpoints: []string{"10.0.2.1:80"}},
+		{ID: "h2", Track: board.TrackIntranet, Difficulty: board.DiffHard, BasePoints: 1400, TargetEndpoints: []string{"10.0.2.2:80"}},
+		{ID: "h3", Track: board.TrackWeb, Difficulty: board.DiffHard, BasePoints: 800, TargetEndpoints: []string{"10.0.2.3:80"}},
+	}
+	q3 := ComputeQuotasWithTopology(threeHeavy, cfg, nil, func(id string) (int, int) {
+		if id == "h1" || id == "h2" {
+			return 0, 6
+		}
+		return 0, 1
+	}, nil)
+	if q3["h1"]+q3["h2"]+q3["h3"] != 21 || q3["h3"] < 5 {
+		t.Fatalf("expected 21-pool saturation across 3 heavy challenges, got %v", q3)
 	}
 }
 
@@ -1113,16 +1129,27 @@ func TestComputeQuotasExpandsOnWideBoardTopologyAndConvergesOnStall(t *testing.T
 	cand := []board.Challenge{
 		{ID: "web-1", Track: board.TrackWeb, Difficulty: board.DiffHard, BasePoints: 400, TargetEndpoints: []string{"10.0.2.10:80"}},
 	}
-	// Narrow initial surface: stays at 3 even with 10 slots available in pool.
+	// Narrow Hard web challenge bursts elastically up to its Hard cap (6).
 	q0 := ComputeQuotasWithTopology(cand, cfg, nil, nil, nil)
-	if q0["web-1"] != 3 {
-		t.Fatalf("narrow single-target task must not be greedily stuffed to 6-8, got %d", q0["web-1"])
+	if q0["web-1"] != 6 {
+		t.Fatalf("narrow hard single-target task should utilize elastic cap 6, got %d", q0["web-1"])
 	}
-	// Stalled narrow task converges smoothly 3 -> 2 -> 1.
-	qStall1 := ComputeQuotasWithTopology(cand, cfg, map[string]int{"web-1": 1}, nil, nil)
+	// Stalled Hard task converges gently 6 -> 4 -> 3 (never collapsing below 3).
 	qStall2 := ComputeQuotasWithTopology(cand, cfg, map[string]int{"web-1": 2}, nil, nil)
-	if qStall1["web-1"] != 2 || qStall2["web-1"] != 1 {
-		t.Fatalf("expected stalled narrow task to converge 3 -> 2 -> 1, got np1=%d np2=%d", qStall1["web-1"], qStall2["web-1"])
+	qStall4 := ComputeQuotasWithTopology(cand, cfg, map[string]int{"web-1": 4}, nil, nil)
+	if qStall2["web-1"] != 4 || qStall4["web-1"] != 3 {
+		t.Fatalf("expected stalled hard task to converge 6 -> 4 -> 3, got np2=%d np4=%d", qStall2["web-1"], qStall4["web-1"])
+	}
+	// Medium Squad target (post-Blitz) scales up to 5 with idle pool and tapers 5 -> 3 -> 2 (never 1).
+	med := []board.Challenge{{ID: "med-1", Track: board.TrackWeb, Difficulty: board.DiffMedium, BasePoints: 200, TargetEndpoints: []string{"10.0.2.11:80"}}}
+	if qMed := ComputeQuotasWithTopology(med, cfg, nil, nil, nil); qMed["med-1"] != 5 {
+		t.Fatalf("medium squad task should scale up to cap 5 when pool has surplus, got %d", qMed["med-1"])
+	}
+	if qMedStall2 := ComputeQuotasWithTopology(med, cfg, map[string]int{"med-1": 2}, nil, nil); qMedStall2["med-1"] != 3 {
+		t.Fatalf("stalled medium task at np=2 should taper to 3, got %d", qMedStall2["med-1"])
+	}
+	if qMedStall3 := ComputeQuotasWithTopology(med, cfg, map[string]int{"med-1": 3}, nil, nil); qMedStall3["med-1"] != 2 {
+		t.Fatalf("stalled medium task at np=3 should keep floor 2 (never 1), got %d", qMedStall3["med-1"])
 	}
 	// Once blackboard facts reveal internal subnet hosts or a foothold, wide mode unlocks 8 operators.
 	facts := []board.Fact{
@@ -1135,10 +1162,42 @@ func TestComputeQuotasExpandsOnWideBoardTopologyAndConvergesOnStall(t *testing.T
 	if qWide["web-1"] != 8 {
 		t.Fatalf("board-expanded wide topology should burst to cap 8, got %d", qWide["web-1"])
 	}
-	// Stalled wide topology also steps down concurrency (8 -> 4 -> 3) instead of burning 8 slots forever.
+	// Stalled wide topology gently steps down 8 -> 5 -> 4 (floor 4).
 	qWideStall := ComputeQuotasWithTopology(cand, cfg, map[string]int{"web-1": 2}, nil, map[string]bool{"web-1": true})
-	if qWideStall["web-1"] != 4 {
-		t.Fatalf("stalled wide topology at np=2 should shrink to 4, got %d", qWideStall["web-1"])
+	if qWideStall["web-1"] != 5 {
+		t.Fatalf("stalled wide topology at np=2 should shrink to 5, got %d", qWideStall["web-1"])
+	}
+	qWideStall3 := ComputeQuotasWithTopology(cand, cfg, map[string]int{"web-1": 3}, nil, map[string]bool{"web-1": true})
+	if qWideStall3["web-1"] != 4 {
+		t.Fatalf("stalled wide topology at np=3 should preserve floor 4, got %d", qWideStall3["web-1"])
+	}
+}
+
+func TestEnsureOrthogonalStanceAddsVerifierSeatForHeavySquad(t *testing.T) {
+	req := PlanRequest{
+		Challenge:    board.Challenge{ID: "c-hard", Track: board.TrackWeb, Difficulty: board.DiffHard, TargetEndpoints: []string{"10.0.0.9:80"}},
+		MaxOperators: 5,
+	}
+	base := &PlanWithRoles{
+		Plan: board.Plan{ID: "p1", Challenge: "c-hard", Source: PlanSourceModel},
+		Roles: []board.PlanRole{
+			{Role: RoleStriker, Count: 1, Lane: LaneSurfaceEnum, ScopeKey: "web:routes", Goal: "enum routes"},
+			{Role: RoleStriker, Count: 1, Lane: LaneAuthSession, ScopeKey: "web:jwt", Goal: "audit jwt"},
+			{Role: RoleStriker, Count: 1, Lane: LaneInjectionRCE, ScopeKey: "web:api", Goal: "test api"},
+		},
+	}
+	got := ensureOrthogonalStance(base, req)
+	if len(got.Roles) != 4 {
+		t.Fatalf("expected ensureOrthogonalStance to append 1 verifier seat, got %d roles", len(got.Roles))
+	}
+	last := got.Roles[len(got.Roles)-1]
+	if last.Role != RoleVerifier || last.Lane != LaneDevilsAdvocate {
+		t.Fatalf("expected appended verifier/devils-advocate seat, got %+v", last)
+	}
+	// Idempotent: calling again must NOT add a second verifier.
+	got2 := ensureOrthogonalStance(got, req)
+	if len(got2.Roles) != 4 {
+		t.Fatalf("ensureOrthogonalStance should not duplicate verifier seat, got %d", len(got2.Roles))
 	}
 }
 
