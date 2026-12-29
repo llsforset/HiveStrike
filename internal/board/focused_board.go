@@ -127,6 +127,14 @@ func (b *Board) RenderFocusedBoardUntrimmed(ctx context.Context, challengeID, fo
 		sb.WriteString("\n")
 	}
 
+	sigs, err := b.ActiveSignals(ctx, challengeID, now, 0.05)
+	if err != nil {
+		return "", err
+	}
+	if cp := renderStageCheckpoint(facts, states, sigs); cp != "" {
+		sb.WriteString(cp)
+	}
+
 	// Partition facts into in-cone full records vs folded sibling-branch index.
 	var coneFacts, otherFacts []Fact
 	for _, f := range facts {
@@ -197,10 +205,6 @@ func (b *Board) RenderFocusedBoardUntrimmed(ctx context.Context, challengeID, fo
 	}
 
 	sb.WriteString("\n### HOT SIGNALS (Priority Ranked)\n")
-	sigs, err := b.ActiveSignals(ctx, challengeID, now, 0.05)
-	if err != nil {
-		return "", err
-	}
 	leadIDs := make([]string, len(sigs))
 	for i, s := range sigs {
 		leadIDs[i] = s.ID
@@ -373,6 +377,65 @@ func (b *Board) RenderFocusedBoardUntrimmed(ctx context.Context, challengeID, fo
 	rendered := sb.String()
 	b.putFocusedCache(cacheKey, ch.BoardVersion, minute, rendered)
 	return rendered, nil
+}
+
+// renderStageCheckpoint pins confirmed non-refuted credentials, footholds,
+// pivots, and internal network reach at the top of board snapshots so
+// multi-stage relay waves never re-enumerate earlier stages after compaction.
+// Returns "" on simple single-stage challenges with zero stage anchors.
+func renderStageCheckpoint(facts []Fact, states map[string]CheckState, sigs []RankedSignal) string {
+	var creds, stages []string
+	seen := make(map[string]bool)
+	for _, f := range facts {
+		if states[f.ID] == CheckRefutedState {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(f.Kind))
+		if k != "cred" && k != "foothold" && k != "pivot" {
+			continue
+		}
+		dedupKey := k + "|" + strings.ToLower(strings.TrimSpace(f.Title))
+		if seen[dedupKey] {
+			continue
+		}
+		seen[dedupKey] = true
+		line := fmt.Sprintf("- [%s][%s] %s — %s (art=%s)\n", f.ID, f.Kind, clipRunes(f.Title, 100), clipRunes(f.Summary, 160), f.EvidenceArtifactID)
+		if k == "cred" {
+			creds = append(creds, line)
+		} else {
+			stages = append(stages, line)
+		}
+	}
+	for _, s := range sigs {
+		if s.Kind != SigInternalNet && s.Kind != SigShellSession {
+			continue
+		}
+		dedupKey := "sig|" + string(s.Kind) + "|" + strings.ToLower(strings.TrimSpace(s.Title))
+		if seen[dedupKey] {
+			continue
+		}
+		seen[dedupKey] = true
+		stages = append(stages, fmt.Sprintf("- [%s][%s] %s\n", s.ID, s.Kind, clipRunes(s.Title, 110)))
+	}
+	if len(creds) == 0 && len(stages) == 0 {
+		return ""
+	}
+	if len(creds) > 8 {
+		creds = creds[len(creds)-8:]
+	}
+	if len(stages) > 6 {
+		stages = stages[len(stages)-6:]
+	}
+	var sb strings.Builder
+	sb.WriteString("### STAGE CHECKPOINT (CONFIRMED CREDS, FOOTHOLDS & INTERNAL REACH — ADVANCE FROM HERE, DO NOT RE-ENUMERATE)\n")
+	for _, line := range creds {
+		sb.WriteString(line)
+	}
+	for _, line := range stages {
+		sb.WriteString(line)
+	}
+	sb.WriteByte('\n')
+	return sb.String()
 }
 
 // appendNonCTFBoardSections surfaces live checklist coverage and versioned

@@ -23,9 +23,10 @@ type Entry struct {
 	Versions       []string `yaml:"versions" json:"versions"`
 	AutoHint       bool     `yaml:"auto_hint,omitempty" json:"auto_hint,omitempty"`
 	Fingerprint    string   `yaml:"fingerprint" json:"fingerprint"`
-	VerifyTemplate string   `yaml:"verify_template" json:"verify_template"`
-	SuccessOracle  string   `yaml:"success_oracle" json:"success_oracle"`
-	Pitfall        string   `yaml:"pitfall" json:"pitfall"`
+	VerifyTemplate    string   `yaml:"verify_template" json:"verify_template"`
+	SuccessOracle     string   `yaml:"success_oracle" json:"success_oracle"`
+	Pitfall           string   `yaml:"pitfall" json:"pitfall"`
+	UnverifiedVersion bool     `yaml:"-" json:"unverified_version,omitempty"`
 }
 
 type Catalog struct {
@@ -295,17 +296,31 @@ func (c *Catalog) MatchText(text string, limit int) []Entry {
 	}
 	lower := strings.ToLower(text)
 	seenID := map[string]bool{}
-	var cveHits, otherHits []Entry
+	var cveHits, otherHits, unverifiedHits []Entry
 	add := func(e Entry) {
 		if seenID[e.ID] {
 			return
 		}
 		seenID[e.ID] = true
+		if e.UnverifiedVersion {
+			unverifiedHits = append(unverifiedHits, e)
+			return
+		}
 		if strings.Contains(strings.ToUpper(e.ID), "CVE-") {
 			cveHits = append(cveHits, e)
 		} else {
 			otherHits = append(otherHits, e)
 		}
+	}
+	// Avoid turning generic English words, role aliases, or bare runtimes into
+	// unverified-version product candidates.
+	genericWords := map[string]bool{
+		"craft": true, "ghost": true, "vault": true, "proxy": true, "send": true,
+		"plain": true, "stage": true, "admin": true, "panel": true, "portal": true,
+		"relay": true, "shelf": true, "notes": true, "board": true, "studio": true,
+		"pivot": true, "cipher": true, "vanguard": true, "specter": true,
+		"apache": true, "nginx": true, "mysql": true, "redis": true, "docker": true,
+		"linux": true, "python": true, "nodejs": true,
 	}
 	// Collect candidate product keywords (length >= 4, or exact distinct tokens like n8n/php/dify).
 	for _, e := range c.Entries {
@@ -316,6 +331,8 @@ func (c *Catalog) MatchText(text string, limit int) []Entry {
 		isWildcard := len(e.Versions) == 1 && strings.TrimSpace(e.Versions[0]) == "*"
 		names := append([]string{e.Product}, e.Aliases...)
 		matched := false
+		sawNearbyVersion := false
+		matchedUnambiguousName := false
 		for _, rawName := range names {
 			needle := strings.ToLower(strings.TrimSpace(rawName))
 			if len(needle) < 3 {
@@ -330,6 +347,9 @@ func (c *Catalog) MatchText(text string, limit int) []Entry {
 				add(e)
 				matched = true
 				break
+			}
+			if len(needle) >= 5 && !genericWords[needle] {
+				matchedUnambiguousName = true
 			}
 			// Inspect a window around the product mention for a version string.
 			// Snap wStart backward to a whitespace boundary so slicing never
@@ -357,6 +377,7 @@ func (c *Catalog) MatchText(text string, limit int) []Entry {
 				if loc[3]+1 < len(window) && window[loc[3]] == '.' && window[loc[3]+1] >= '0' && window[loc[3]+1] <= '9' && strings.Count(obs, ".") == 2 {
 					continue
 				}
+				sawNearbyVersion = true
 				for _, cv := range e.Versions {
 					if versionMatch(cv, obs) {
 						add(e)
@@ -368,13 +389,25 @@ func (c *Catalog) MatchText(text string, limit int) []Entry {
 		}
 		if !matched && isWildcard && e.AutoHint && matchesFingerprintClause(lower, e.Fingerprint) {
 			add(e)
+			matched = true
+		}
+		// When an unambiguous product name appears with NO version string anywhere
+		// nearby, emit as an explicitly marked unverified-version candidate so the
+		// operator knows to verify the exact release version first. Never emit when
+		// an explicit (patched) version was observed nearby.
+		if !matched && isCVE && !isWildcard && matchedUnambiguousName && !sawNearbyVersion {
+			cand := e
+			cand.UnverifiedVersion = true
+			add(cand)
 		}
 	}
-	// Prioritize CVE entries ahead of general tactical auto-hint entries while
-	// enforcing a fair per-product quota (max 2 per product on first pass,
-	// backfilling remaining slots from overflow) so one noisy product cannot
-	// crowd out advisories for a second observed product on multi-stack targets.
-	all := append(cveHits, otherHits...)
+	// Prioritize exact-version CVE entries ahead of tactical auto-hints, and
+	// append unverified-version candidates last (at most 1 per product unless
+	// backfilling) while enforcing a fair per-product quota on the first pass.
+	all := make([]Entry, 0, len(cveHits)+len(otherHits)+len(unverifiedHits))
+	all = append(all, cveHits...)
+	all = append(all, otherHits...)
+	all = append(all, unverifiedHits...)
 	out := make([]Entry, 0, limit)
 	perProd := make(map[string]int, limit)
 	var overflow []Entry

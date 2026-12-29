@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the tests of the three MCP servers without pytest.
+"""Runs the tests of all MCP servers without pytest.
 
 Each test module holds plain functions named test_*. A test that asks for
 tmp_path gets a fresh directory, the way pytest would supply one.
@@ -17,7 +17,7 @@ def main() -> int:
     failed = 0
     for server in sorted(p for p in here.iterdir() if p.is_dir() and (p / "test_server.py").exists()):
         # Every server has a module with the same name. Each one is loaded
-        # from its own file, or the first would stand in for all three.
+        # from its own file so one server's module does not shadow another.
         sys.path.insert(0, str(server))
         try:
             spec = importlib.util.spec_from_file_location(f"{server.name}_test_server", server / "test_server.py")

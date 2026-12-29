@@ -5,20 +5,25 @@ import (
 	"time"
 )
 
+func smartHintReady(n SmartHintNeed) bool {
+	ok, _ := SmartHintDecision(n)
+	return ok
+}
+
 func TestSmartHintReadyEnforcesAllFourTightGates(t *testing.T) {
 	base := SmartHintNeed{
 		ChallengeBudget:         24 * time.Minute,
 		ActiveElapsed:           26 * time.Minute,
 		StagnantSpecialistWaves: 2,
 	}
-	if !SmartHintReady(base) {
+	if !smartHintReady(base) {
 		t.Fatal("26m Easy/Medium challenge after Pass 1 with 2 stagnant waves and 0 breakthroughs should unlock hint")
 	}
 
 	// Gate 1: Pass-1 zero-hint sweep blocks while untouched challenges remain.
 	g1 := base
 	g1.HasUntouchedPending = true
-	if SmartHintReady(g1) {
+	if smartHintReady(g1) {
 		t.Fatal("Gate 1 failed: must never unlock hints during Pass 1 while untouched challenges are pending")
 	}
 
@@ -26,11 +31,11 @@ func TestSmartHintReadyEnforcesAllFourTightGates(t *testing.T) {
 	g2 := base
 	g2.IsHardOrMultiFlag = true
 	g2.ActiveElapsed = 35 * time.Minute
-	if SmartHintReady(g2) {
+	if smartHintReady(g2) {
 		t.Fatal("Gate 2 failed: 35m Hard/Multi-Flag challenge must NOT unlock hint before 40m free grind floor")
 	}
 	g2.ActiveElapsed = 41 * time.Minute
-	if !SmartHintReady(g2) {
+	if !smartHintReady(g2) {
 		t.Fatal("Gate 2 failed: 41m stagnant Hard/Multi-Flag challenge should pass 40m floor")
 	}
 
@@ -38,7 +43,7 @@ func TestSmartHintReadyEnforcesAllFourTightGates(t *testing.T) {
 	g3a := g2
 	g3a.HasBreakthrough = true
 	g3a.SinceLastBreakthrough = 9 * time.Minute
-	if SmartHintReady(g3a) {
+	if smartHintReady(g3a) {
 		t.Fatal("Gate 3a failed: recent breakthrough (<15m) must veto paid hint unlock")
 	}
 
@@ -47,14 +52,14 @@ func TestSmartHintReadyEnforcesAllFourTightGates(t *testing.T) {
 	g3b.HasBreakthrough = true
 	g3b.SinceLastBreakthrough = 20 * time.Minute
 	g3b.LastWaveHadBreakthrough = true
-	if SmartHintReady(g3b) {
+	if smartHintReady(g3b) {
 		t.Fatal("Gate 3b failed: breakthrough in latest wave must veto paid hint unlock")
 	}
 
 	// Gate 4: Must have >=2 stagnant specialist waves (1 wave is not enough).
 	g4 := g2
 	g4.StagnantSpecialistWaves = 1
-	if SmartHintReady(g4) {
+	if smartHintReady(g4) {
 		t.Fatal("Gate 4 failed: 1 specialist wave is insufficient; require >=2 stagnant specialist waves")
 	}
 
@@ -63,7 +68,7 @@ func TestSmartHintReadyEnforcesAllFourTightGates(t *testing.T) {
 	multiStuck.HasBreakthrough = true
 	multiStuck.SinceLastBreakthrough = 22 * time.Minute
 	multiStuck.StagnantSpecialistWaves = 2
-	if !SmartHintReady(multiStuck) {
+	if !smartHintReady(multiStuck) {
 		t.Fatal("Multi-flag challenge stuck 22m after Flag 1 with 2 stagnant waves should unlock hint")
 	}
 

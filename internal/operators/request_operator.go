@@ -117,7 +117,7 @@ func (t *requestOperatorTool) Execute(ctx context.Context, argsJSON string) (str
 	}
 	t.asked = true
 	if t.logf != nil {
-		t.logf("[operator] %s asked the Commander for a %s operator: %s", t.operatorID, role, clip(firstLine(reason), 160))
+		t.logf("[operator] %s asked the Commander for a %s operator: %s", t.operatorID, role, clip(board.FirstLine(reason), 160))
 	}
 	return fmt.Sprintf("you asked the Commander for a %s operator. It decides on its next step and answers you in the room; keep working meanwhile.", role), nil
 }

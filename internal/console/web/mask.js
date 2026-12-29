@@ -84,6 +84,7 @@ window.makeMaskPage = function (k) {
   }
 
   async function clearHits() {
+    if (!window.confirm("确定清空全部拦截记录吗？此操作无法撤销。")) return;
     try {
       await deleteJSON("/api/data-mask/hits");
       state.maskHits = [];
@@ -99,7 +100,7 @@ window.makeMaskPage = function (k) {
     if (!root) return;
     if (typeof document !== "undefined" && document.activeElement && typeof root.contains === "function" && root.contains(document.activeElement)) {
       const tag = String(document.activeElement.tagName || "").toUpperCase();
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if ((tag === "INPUT" && document.activeElement.type !== "checkbox") || tag === "TEXTAREA" || tag === "SELECT") return;
     }
     if (!dirty || !draft) {
       draft = cloneConfig(state.maskConfig);
@@ -112,8 +113,8 @@ window.makeMaskPage = function (k) {
     const head = el("div", "page-head");
     const hl = el("div");
     hl.append(
-      el("h1", null, "数据脱敏与敏感词过滤"),
-      el("p", "muted", "发往大模型的请求会在发出前自动把密钥、个人隐私和自定义敏感词替换为稳定占位符，模型回复及工具参数在落地前自动无感还原。默认关闭，零影响 CTF 性能。")
+      el("h1", null, "数据脱敏"),
+      el("p", "muted", "管理模型请求中的敏感信息，设置替换、告警或拦截规则。")
     );
     const hr = el("div", "btn-row");
     hr.appendChild(el("span", "chip " + (cfg.enabled ? "solved" : ""), cfg.enabled ? "脱敏已开启" : "脱敏已关闭"));

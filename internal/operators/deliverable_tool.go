@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/config"
 	"github.com/llsforset/blacklance/internal/llm"
 )
 
@@ -171,7 +172,7 @@ func (t *deliverableCommitTool) Execute(ctx context.Context, argsJSON string) (s
 	if err != nil {
 		return "destination path rejected: " + err.Error(), nil
 	}
-	if err := writeFileAtomic(destAbs, data); err != nil {
+	if err := config.WriteFileAtomic(destAbs, data, 0o644); err != nil {
 		return "write versioned deliverable failed: " + err.Error(), nil
 	}
 
@@ -459,36 +460,6 @@ func readFileCapped(p string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("file size %d exceeds %d byte cap", st.Size(), limit)
 	}
 	return os.ReadFile(p)
-}
-
-func writeFileAtomic(dest string, data []byte) error {
-	dir := filepath.Dir(dest)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".dlv-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, dest); err != nil {
-		return err
-	}
-	ok = true
-	return nil
 }
 
 func runBuiltInDeliverableChecks(logicalName string, data []byte) []board.AcceptanceCheck {

@@ -49,6 +49,10 @@ func BuildDynamicTacticalCards(ch board.Challenge, facts []board.Fact, sig board
 		sig.Kind == board.SigBinarySample || sig.Kind == board.SigSourceRepo ||
 		containsAnyWord(text, "elf", "firmware", ".so", "bytecode", "disassemble", "disassembly", "decompile", "rodata", ".data", "pwn", "angr", "gdb", "radare", ".jar", ".tar", "hmac", "cipher")
 
+	hasSourceSurface := ch.Track == board.TrackSource ||
+		sig.Kind == board.SigSourceRepo ||
+		containsAnyWord(text, "?source", "source-file", "source leak", "source code", "raw php source", "src.zip", "source.zip", ".git")
+
 	isLateral := ch.Track == board.TrackIntranet || ch.Track == board.TrackFullChain ||
 		flagTotal > 1 || hasCredOrFoothold ||
 		sig.Kind == board.SigCredential || sig.Kind == board.SigShellSession || sig.Kind == board.SigInternalNet ||
@@ -71,6 +75,10 @@ func BuildDynamicTacticalCards(ch board.Challenge, facts []board.Fact, sig board
 			"- Call re-mcp first (re_list_functions, re_decompile, re_read_bytes, re_strings_and_sections) + ast-audit-mcp/py_repl rather than manual objdump transcription.\n" +
 			"- Check exact .data/.rodata symbol addresses without leading zero alignment padding, include immediate bytecode constants in 8-bit transforms, and match both FLAG{ and flag{.\n" +
 			"- If a VM/binary reads ciphertext + key bytes but compiler -O2 dead-code elimination stubs out the output (e.g. prints constant dots), do NOT patch the ELF; write a fast Python/C transform-space search (XOR/ADD/SUB/ROL/ROR/RC4/CBC) cribbed against flag{/FLAG{.")
+	}
+	if hasSourceSurface {
+		out.WriteString("\n[TACTICAL CARD — SOURCE DISCLOSURE / WHITE-BOX PIVOT]\n" +
+			"- Source code or a source bundle is already accessible. Save the full source files into WORKSPACE first and inspect them directly with ast-audit-mcp (find_routes, scan_sinks, trace_dataflow) or targeted Python/rg scripts instead of blind black-box parameter guessing.")
 	}
 	if isLateral {
 		out.WriteString("\n[TACTICAL CARD — INTRANET LATERAL & FOOTHOLD PERSISTENCE]\n" +

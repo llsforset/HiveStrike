@@ -37,13 +37,13 @@ func TestRecordFindingEnforcesArtifactPersistsDAGAndPulsesKeyAssets(t *testing.T
 
 	// Under BoardSync, Blitz omits chat_send/chat_read while keeping record_finding;
 	// Exploit keeps chat_send/chat_read + record_finding.
-	blitzTools := sr.sharedTools(ch, "op_blitz", RoleBlitz)
+	blitzTools := sr.sharedToolsWithFocus(ch, "op_blitz", RoleBlitz, nil)
 	for _, tl := range blitzTools {
 		if tl.Def().Name == "chat_send" || tl.Def().Name == "chat_read" {
 			t.Fatalf("BoardSync blitz must not carry %s", tl.Def().Name)
 		}
 	}
-	exploitTools := sr.sharedTools(ch, "op_a", RoleExploit)
+	exploitTools := sr.sharedToolsWithFocus(ch, "op_a", RoleExploit, nil)
 	hasChat, hasRecord := false, false
 	var recTool runtime.Tool
 	for _, tl := range exploitTools {
@@ -67,7 +67,7 @@ func TestRecordFindingEnforcesArtifactPersistsDAGAndPulsesKeyAssets(t *testing.T
 
 	// Seed sibling inbox cursor before findings are written.
 	_ = b.MarkAllReadFor(ctx, "op_b", ch.ID)
-	inboxB := sr.inboxForWith("op_b", ch.ID, "exploit", "lane-auth")
+	inboxB := testInbox(sr, "op_b", ch.ID, "exploit", "lane-auth")
 
 	// Routine endpoint fact persists to board and mirrors [DAG] for UI, but does NOT interrupt op_b's inbox.
 	okFact, err := recTool.Execute(ctx, `{"kind":"fact","fact_kind":"endpoint","title":"Hidden export route /api/v2/export","summary":"returns 401 JSON","artifact_id":"`+artID+`"}`)

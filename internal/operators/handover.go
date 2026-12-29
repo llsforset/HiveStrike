@@ -56,7 +56,7 @@ func (sr *SquadRunner) postHandover(ctx context.Context, ch board.Challenge, ope
 		}
 		return
 	}
-	sr.logf("[chat] %s handed its work over: %s", operatorID, clip(firstLine(body), 160))
+	sr.logf("[chat] %s handed its work over: %s", operatorID, clip(board.FirstLine(body), 160))
 }
 
 // concludeNoteOfOperator is what the squad adds to the request for a operator's last

@@ -45,3 +45,20 @@ func TestBuildDynamicTacticalCardsSkippedForNonSecurityOfficeTasks(t *testing.T)
 		}
 	}
 }
+
+func TestBuildDynamicTacticalCardsIncludesSourceDisclosurePivot(t *testing.T) {
+	ch := board.Challenge{
+		ID: "src-01", Title: "Feedback App", Track: board.TrackWeb,
+		TargetEndpoints: []string{"http://10.0.1.5:80/"},
+	}
+	plain := BuildDynamicTacticalCards(ch, nil, board.Signal{}, "inspect routes", 1)
+	if strings.Contains(plain, "SOURCE DISCLOSURE / WHITE-BOX PIVOT") {
+		t.Fatalf("plain web target without source cue must not include source pivot card")
+	}
+	withSrc := BuildDynamicTacticalCards(ch, []board.Fact{
+		{Kind: "vuln", Title: "index.php /?source exposes full PHP source"},
+	}, board.Signal{}, "audit app", 1)
+	if !strings.Contains(withSrc, "SOURCE DISCLOSURE / WHITE-BOX PIVOT") || !strings.Contains(withSrc, "ast-audit-mcp") {
+		t.Fatalf("source disclosure fact should attach white-box ast-audit-mcp pivot card:\n%s", withSrc)
+	}
+}

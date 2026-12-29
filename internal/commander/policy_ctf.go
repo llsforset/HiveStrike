@@ -1,9 +1,6 @@
 package commander
 
-import (
-	"context"
-	"time"
-)
+import "context"
 
 // CTFPolicy wraps the original BlackLance CTF time-ladder scheduling with zero
 // behavioral changes: Scout -> Blitz -> Squad -> DualHetero -> Park.
@@ -32,10 +29,6 @@ func (CTFPolicy) SelectTier(role string, _ TaskSnapshot, dec StageDecision) stri
 
 func (CTFPolicy) EvaluateSlice(_ context.Context, _ TaskSnapshot) (SliceAction, string) {
 	return SliceContinue, ""
-}
-
-func (CTFPolicy) StragglerTimeout(_ TaskSnapshot, _ float64) time.Duration {
-	return 0 // use default Runner straggler policy
 }
 
 func (CTFPolicy) RequireVerification(_ TaskSnapshot) bool {

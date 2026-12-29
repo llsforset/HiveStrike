@@ -277,24 +277,9 @@ func (m *Manager) Close() {
 	}
 }
 
-func (m *Manager) DeferredTools(filter *rtk.Filter, challengeID string, onFlags runtime.FlagsFunc) []runtime.Tool {
-	return m.DeferredToolsFor(nil, filter, challengeID, onFlags)
-}
-
-// DeferredToolsFor exposes only the MCP servers listed in allow (or all servers
-// when allow is empty), sorted deterministically for prompt-prefix caching.
-func (m *Manager) DeferredToolsFor(allow []string, filter *rtk.Filter, challengeID string, onFlags runtime.FlagsFunc) []runtime.Tool {
-	return m.DeferredToolsWithProxy(allow, filter, challengeID, "", onFlags)
-}
-
-// DeferredToolsWithProxy is DeferredToolsFor with an optional egress proxy
-// URL passed strictly to network-capable MCP servers (browser-mcp).
-func (m *Manager) DeferredToolsWithProxy(allow []string, filter *rtk.Filter, challengeID, proxyURL string, onFlags runtime.FlagsFunc) []runtime.Tool {
-	return m.DeferredToolsInDir(allow, filter, challengeID, "", proxyURL, onFlags)
-}
-
-// DeferredToolsInDir is DeferredToolsWithProxy with an explicit per-challenge
-// workspace directory set as the working directory of per-challenge MCP servers.
+// DeferredToolsInDir exposes lazy-loaded MCP server discovery & invocation tools
+// for the servers listed in allow (or all servers when allow is empty), with an
+// explicit per-challenge workspace directory and optional egress proxy URL.
 func (m *Manager) DeferredToolsInDir(allow []string, filter *rtk.Filter, challengeID, workDir, proxyURL string, onFlags runtime.FlagsFunc) []runtime.Tool {
 	var allowSet map[string]bool
 	if len(allow) > 0 {

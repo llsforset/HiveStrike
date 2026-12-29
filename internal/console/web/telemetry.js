@@ -49,7 +49,7 @@ window.makeTelemetryPage = function (k) {
   }
 
   function renderTimeline(points) {
-    const box = card("累计趋势", "青线：累计 Token · 绿线：累计有效 Flag");
+    const box = card("累计趋势", "橙线为累计 Token，绿线为累计有效 Flag");
     const wrap = el("div", "chart-wrap");
     if (!points || !points.length) {
       wrap.appendChild(el("p", "muted", "暂无时间线数据。"));
@@ -320,7 +320,7 @@ window.makeTelemetryPage = function (k) {
     return c;
   }
 
-  function renderRunsTable() {
+  function renderRunsTable(workbench = false) {
     const c = card("历史运行记录", "支持当前库历次运行与 DataDir/history/*.db 只读归档");
     const runs = state.runs || [];
     if (!runs.length) {
@@ -331,7 +331,7 @@ window.makeTelemetryPage = function (k) {
     const tbl = el("table", "data");
     const thead = el("thead");
     const htr = el("tr");
-    for (const [label, isNum] of [["运行", false], ["模式", false], ["状态", false], ["开始时间", false], ["时长", true], ["解出", true], ["Tokens", true], ["操作", false]]) {
+    for (const [label, isNum] of [["运行", false], ["模式", false], ["状态", false], ["开始时间", false], ["时长", true], [workbench ? "已完成" : "解出", true], ["Tokens", true], ["操作", false]]) {
       htr.appendChild(el("th", isNum ? "num" : "", label));
     }
     thead.appendChild(htr);
@@ -362,7 +362,8 @@ window.makeTelemetryPage = function (k) {
       const bRoom = el("button", "btn btn-xs", "讨论");
       bRoom.type = "button";
       bRoom.addEventListener("click", () => { if (openRunRooms) openRunRooms(r.id, "global"); });
-      acts.append(bTel, bRoom);
+      acts.appendChild(bTel);
+      if (!workbench) acts.appendChild(bRoom);
       tdAct.appendChild(acts);
       tr.appendChild(tdAct);
       tbody.appendChild(tr);
@@ -418,6 +419,66 @@ window.makeTelemetryPage = function (k) {
     return c;
   }
 
+  // The manual workbench has usage and delivery records, independent of competition scoring.
+  function usage(root, rep) {
+    const totals = el("div", "grid usage-grid");
+    totals.append(
+      tile("Token 总量", compact(rep.tokens_total), num(rep.tokens_total) + " tokens", "accent"),
+      tile("运行时长", howLong(rep.duration_sec), "开始于 " + dateTime(rep.started_at)),
+      tile("模型调用", num(rep.llm_calls), "共 " + num(rep.operators_total) + " 个 Agent"),
+      tile("估算费用", money(rep.cost_usd), "按已配置的模型单价计算")
+    );
+    root.appendChild(totals);
+    const metrics = el("div", "grid usage-charts");
+    const io = card("输入与输出");
+    const box = el("div", "card-pad");
+    const prompt = Number(rep.tokens_prompt || 0), completion = Number(rep.tokens_completion || 0);
+    const sum = prompt + completion;
+    if (sum) {
+      const meter = el("div", "io-meter");
+      const fill = el("i");
+      fill.style.width = (100 * prompt / sum) + "%";
+      meter.appendChild(fill);
+      box.appendChild(meter);
+      for (const [label, value] of [["输入", prompt], ["输出", completion]]) {
+        const line = el("div", "io-row");
+        line.append(el("span", null, label), el("b", null, num(value)), el("span", "muted", (100 * value / sum).toFixed(1) + "%"));
+        box.appendChild(line);
+      }
+    } else box.appendChild(el("span", "muted", "暂无用量数据"));
+    io.appendChild(box);
+    metrics.append(io, renderBarsCard("各模型 Token 用量", rep.tokens_by_model, compact, null, "violet", 8));
+    root.appendChild(metrics);
+
+    const detail = card("任务用量");
+    const rows = rep.challenges || [];
+    if (rows.length) {
+      const wrap = el("div", "table-wrap");
+      const table = el("table", "data");
+      const header = el("tr");
+      for (const key of ["任务", "活跃时长", "输入 Token", "输出 Token", "模型调用", "预估费用"]) {
+        header.appendChild(el("th", key === "任务" ? "" : "num", key));
+      }
+      const thead = el("thead"), tbody = el("tbody");
+      thead.appendChild(header);
+      for (const row of rows) {
+        const tr = el("tr");
+        tr.appendChild(el("td", "usage-name", row.title || row.challenge_id));
+        for (const value of [howLong(row.active_sec), num(row.tokens_prompt), num(row.tokens_completion), num(row.llm_calls), money(row.cost_usd)]) {
+          tr.appendChild(el("td", "num", value));
+        }
+        tbody.appendChild(tr);
+      }
+      table.append(thead, tbody);
+      wrap.appendChild(table);
+      detail.appendChild(wrap);
+    } else detail.appendChild(el("p", "muted card-pad", "所选运行中还没有任务记录。"));
+    const group = el("div", "grid");
+    group.append(detail, renderRunsTable(true));
+    root.appendChild(group);
+  }
+
+
   function page(root) {
     if (!root) return;
     // 如果焦点在筛选框或白名单输入框内，不打断用户输入
@@ -427,8 +488,9 @@ window.makeTelemetryPage = function (k) {
     root.replaceChildren();
     const head = el("div", "page-head");
     const words = el("div");
-    words.appendChild(el("h1", null, "遥测与历史运行"));
-    words.appendChild(el("p", "muted", "按题目与每个 Flag 的双粒度监控耗时、Token、费用、调用次数与协作效率；支持切换任意历史运行或只读归档库。"));
+    const manual = (state.telemetry?.mode || state.overview?.mode) === "manual";
+    words.appendChild(el("h1", null, manual ? "用量与历史" : "遥测与历史运行"));
+    words.appendChild(el("p", "muted", manual ? "按运行记录查看任务时长、模型调用和费用。" : "查看当前运行或只读归档中的耗时、Token 和费用。"));
     head.appendChild(words);
     root.appendChild(head);
 
@@ -443,6 +505,12 @@ window.makeTelemetryPage = function (k) {
       sel.appendChild(opt);
     }
     const curRunID = state.runID || (runs[0] ? runs[0].id : "all");
+    if (!runs.length) {
+      const all = el("option", null, "全部记录");
+      all.value = curRunID;
+      sel.appendChild(all);
+      sel.disabled = true;
+    }
     sel.value = curRunID;
     sel.addEventListener("change", () => {
       if (openRunTelemetry) openRunTelemetry(sel.value);
@@ -456,12 +524,17 @@ window.makeTelemetryPage = function (k) {
     const toRooms = el("button", "btn btn-small", "查看本次讨论 →");
     toRooms.type = "button";
     toRooms.addEventListener("click", () => { if (openRunRooms) openRunRooms(curRunID === "all" ? "" : curRunID, "global"); });
-    bar.appendChild(toRooms);
+    if (!manual) bar.appendChild(toRooms);
     root.appendChild(bar);
 
     const rep = state.telemetry;
     if (!rep) {
       root.appendChild(el("div", "empty", "正在加载遥测数据…"));
+      return;
+    }
+
+    if (manual) {
+      usage(root, rep);
       return;
     }
 

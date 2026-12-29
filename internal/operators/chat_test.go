@@ -143,7 +143,7 @@ func TestTheGlobalRoomKeepsOnlyAGeneralTip(t *testing.T) {
 		t.Fatalf("a global tip is not a line of a challenge's room: %+v", msgs)
 	}
 	// A operator of another challenge reads the tip in its inbox.
-	inbox := (&SquadRunner{board: b}).inboxFor("op_far", "c2")
+	inbox := testInbox(&SquadRunner{board: b}, "op_far", "c2", "", "")
 	if out := inbox(); !strings.Contains(out, "global#1") || !strings.Contains(out, tip) {
 		t.Fatalf("a operator on any challenge is handed a tip of the global room, got:\n%s", out)
 	}
@@ -152,6 +152,17 @@ func TestTheGlobalRoomKeepsOnlyAGeneralTip(t *testing.T) {
 // A operator that is going in circles is asked for in the room under its own name,
 // so an answer is handed to it; the request carries what it kept doing and no
 // flag, and the same request is not posted twice.
+func testInbox(sr *SquadRunner, operatorID, challengeID, role, lane string) func() string {
+	fn := sr.inboxForWithAck(operatorID, challengeID, role, lane)
+	return func() string {
+		text, ack := fn()
+		if ack != nil {
+			ack()
+		}
+		return text
+	}
+}
+
 func TestARoomIsAskedForALoopingOperator(t *testing.T) {
 	runner, b, _ := roomRunner(t, "")
 	ctx := context.Background()
@@ -171,7 +182,7 @@ func TestARoomIsAskedForALoopingOperator(t *testing.T) {
 	// An answer reaches the looping operator, and nobody else, as an answer.
 	helper := &chatSendTool{board: b, challenge: "c1", operatorID: "op_help", role: "scout"}
 	call(t, helper, map[string]any{"kind": "reply", "body": "That path needs the cookie set first.", "reply_to": m.ID})
-	inbox := runner.inboxFor("op_loop", "c1")
+	inbox := testInbox(runner, "op_loop", "c1", "", "")
 	if out := inbox(); !strings.Contains(out, "ANSWER TO YOUR REQUEST") || !strings.Contains(out, "cookie set first") {
 		t.Fatalf("the looping operator is handed the answer first, got:\n%s", out)
 	}
@@ -257,7 +268,7 @@ func TestHelpRequestIsAnsweredIntoTheAskingOperatorsInbox(t *testing.T) {
 	ctx := context.Background()
 	asker := &chatSendTool{board: b, challenge: "c1", operatorID: "op_ask", role: "exploit"}
 	helper := &chatSendTool{board: b, challenge: "c1", operatorID: "op_help", role: "scout"}
-	inbox := runner.inboxFor("op_ask", "c1")
+	inbox := testInbox(runner, "op_ask", "c1", "", "")
 
 	asked := call(t, asker, map[string]any{"kind": "help", "body": "The payload is blocked at /login. What else should I try?"})
 	if !strings.Contains(asked, "posted as") {
@@ -272,7 +283,7 @@ func TestHelpRequestIsAnsweredIntoTheAskingOperatorsInbox(t *testing.T) {
 		t.Fatalf("the request must be open: %+v", open)
 	}
 	// Another operator is handed the request.
-	other := runner.inboxFor("op_other", "c1")
+	other := testInbox(runner, "op_other", "c1", "", "")
 	if out := other(); !strings.Contains(out, "(help request)") || !strings.Contains(out, "exploit op_ask") {
 		t.Fatalf("another operator must be handed the help request: %q", out)
 	}

@@ -15,7 +15,6 @@ var ErrVersionConflict = errors.New("deliverable version conflict: a newer revis
 
 // DeliverableStatus names the lifecycle state of one versioned output file.
 const (
-	DelivDraft          = "draft"
 	DelivChecking       = "checking"
 	DelivNeedsRevision  = "needs_revision"
 	DelivAwaitingReview = "awaiting_review"

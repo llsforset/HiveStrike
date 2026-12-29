@@ -198,9 +198,17 @@ func (sr *SquadRunner) launchWorkflow(ctx context.Context, ch board.Challenge, d
 	if dec.MaxOperators > 0 {
 		limit = min(limit, dec.MaxOperators)
 	}
+	maxWriters := 0
+	if sr.noFlags && ch.TaskKind != "" && ch.TaskKind != board.TaskCTF {
+		maxWriters = sr.missions().EffectiveConcurrency(ch.TaskKind).MaxWritersPerTask
+	}
+	workingWriters := 0
 	for _, l := range w.lines {
 		if l.status == working && l.exclusive {
 			return
+		}
+		if l.status == working && !l.readOnly {
+			workingWriters++
 		}
 	}
 	for idx := range w.lines {
@@ -215,12 +223,18 @@ func (sr *SquadRunner) launchWorkflow(ctx context.Context, ch board.Challenge, d
 		if line.exclusive && sr.running[ch.ID] != 0 {
 			continue
 		}
+		if !line.readOnly && maxWriters > 0 && workingWriters >= maxWriters {
+			continue
+		}
 		angle := fmt.Sprintf("plan%d", idx)
 		owner := plan.Plan.ID + ":" + angle + ":" + r.Role
 		if sr.lanes != nil && !sr.lanes.AcquireLane(ch.ID, r.Lane, r.ScopeKey, owner) {
 			continue
 		}
 		line.status = working
+		if !line.readOnly {
+			workingWriters++
+		}
 		p.sent++
 		role := OperatorRole(r.Role)
 		sr.countOperatorLocked(ch.ID, role)

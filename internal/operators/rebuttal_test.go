@@ -48,7 +48,7 @@ func TestARebuttalInAReportAnswersTheMessageItDisputes(t *testing.T) {
 	if r.Kind != board.MsgReply || r.ReplyTo != disputed || r.AuthorOperator != "op_rebutting" || !strings.Contains(r.Body, "the server strips the extension") {
 		t.Fatalf("the rebuttal answers the disputed message under the rebutting operator's name: %+v", r)
 	}
-	inbox := f.sr.inboxFor("operator_author", "c1")
+	inbox := testInbox(f.sr, "operator_author", "c1", "", "")
 	if out := inbox(); !strings.Contains(out, "YOUR MESSAGE") || !strings.Contains(out, "the server strips the extension") {
 		t.Fatalf("the author of the disputed message is handed the rebuttal first, got:\n%s", out)
 	}
@@ -134,7 +134,7 @@ func TestHowManyNotesAOperatorMayPostIsSettable(t *testing.T) {
 	// The room's tool as the runner gives it to a operator.
 	sr := &SquadRunner{board: b, maxNotes: 2}
 	var send *chatSendTool
-	for _, tool := range sr.sharedTools(board.Challenge{ID: "c1"}, "op_a", RoleExploit) {
+	for _, tool := range sr.sharedToolsWithFocus(board.Challenge{ID: "c1"}, "op_a", RoleExploit, nil) {
 		if s, ok := tool.(*chatSendTool); ok {
 			send = s
 		}

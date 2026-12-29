@@ -46,15 +46,6 @@ func (s *stubModelStore) ListModels() []ModelProfileView {
 	return out
 }
 
-func (s *stubModelStore) SaveModels(inputs []ModelProfileInput) (string, error) {
-	for _, in := range inputs {
-		if _, err := s.UpsertModel(in.ID, in); err != nil {
-			return "", err
-		}
-	}
-	return "models.yaml", nil
-}
-
 func (s *stubModelStore) UpsertModel(id string, in ModelProfileInput) (string, error) {
 	if strings.EqualFold(strings.TrimSpace(in.APIKeyEnv), "ARENA_TOKEN") {
 		return "", errors.New("api_key_env ARENA_TOKEN is forbidden")

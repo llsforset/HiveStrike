@@ -196,7 +196,7 @@ func askProposal(ctx context.Context, completer Completer, req PlanRequest, role
 	if approach == "" {
 		return proposal{}
 	}
-	return proposal{Role: role, Approach: clipRunes(approach, 1200)}
+	return proposal{Role: role, Approach: board.ClipRunes(approach, 1200)}
 }
 
 // proposalQuestion is the system prompt of the question one role is asked:

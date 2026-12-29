@@ -168,7 +168,7 @@ func TestWorkflowDirectedMessagesSurviveStartup(t *testing.T) {
 	post("earlier routine news")
 	sr.seedWorkflowInbox(t.Context(), c.ID, "editor", "", "")
 	post("@editor update the total")
-	inbox := sr.inboxFor("editor", c.ID)()
+	inbox := testInbox(sr, "editor", c.ID, "", "")()
 	if !strings.Contains(inbox, "correct the header") || !strings.Contains(inbox, "update the total") {
 		t.Fatal(inbox)
 	}

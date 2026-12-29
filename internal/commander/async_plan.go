@@ -8,8 +8,7 @@ import (
 )
 
 type inFlightPlan struct {
-	cancel    context.CancelFunc
-	startedAt time.Time
+	cancel context.CancelFunc
 }
 
 type readyPlan struct {
@@ -169,7 +168,7 @@ func (q *Commander) launchAsyncPlan(
 	need planNeed,
 ) bool {
 	planCtx, cancel := context.WithCancel(parentCtx)
-	ip := &inFlightPlan{cancel: cancel, startedAt: now}
+	ip := &inFlightPlan{cancel: cancel}
 
 	q.mu.Lock()
 	if q.planInFlight == nil {

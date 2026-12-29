@@ -52,7 +52,7 @@ func TestTheReasoningIsSentBackWithTheAnswerItBelongsTo(t *testing.T) {
 	t.Setenv("BLACKLANCE_TEST_KEY", "a-key-for-this-test")
 
 	profile := config.ModelProfile{ID: "thinker", Model: "thinking-model", BaseURL: server.URL, APIKeyEnv: "BLACKLANCE_TEST_KEY"}
-	_, err := callOpenAICompat(context.Background(), server.Client(), profile, CompletionRequest{
+	_, err := callOpenAICompatWithKey(context.Background(), server.Client(), profile, CompletionRequest{
 		Messages: []Message{
 			{Role: "system", Content: "You are a test operator."},
 			{Role: "user", Content: "start"},
@@ -60,7 +60,7 @@ func TestTheReasoningIsSentBackWithTheAnswerItBelongsTo(t *testing.T) {
 			{Role: "tool", ToolCallID: "tc1", Content: "a.txt"},
 			{Role: "assistant", Content: `{"status":"concluded"}`, Reasoning: "Enough has been seen."},
 		},
-	})
+	}, "")
 	if err != nil {
 		t.Fatalf("the gateway refused the request: %v", err)
 	}
@@ -96,13 +96,13 @@ func TestAModelThatDidNotReasonIsAskedWithoutAReasoningField(t *testing.T) {
 	defer server.Close()
 	t.Setenv("BLACKLANCE_TEST_KEY", "a-key-for-this-test")
 	profile := config.ModelProfile{ID: "plain", Model: "plain-model", BaseURL: server.URL, APIKeyEnv: "BLACKLANCE_TEST_KEY"}
-	_, err := callOpenAICompat(context.Background(), server.Client(), profile, CompletionRequest{
+	_, err := callOpenAICompatWithKey(context.Background(), server.Client(), profile, CompletionRequest{
 		Messages: []Message{
 			{Role: "user", Content: "start"},
 			{Role: "assistant", Content: "", ToolCalls: []ToolCall{{ID: "tc1", Name: "bash", Arguments: `{"command":"ls"}`}}},
 			{Role: "tool", ToolCallID: "tc1", Content: "a.txt"},
 		},
-	})
+	}, "")
 	if err != nil {
 		t.Fatalf("the call failed: %v", err)
 	}

@@ -82,18 +82,6 @@ func (r *Registry) List() []Pack {
 	return out
 }
 
-// ListLauncher returns packs visible in the interactive non-CTF task launcher.
-func (r *Registry) ListLauncher() []Pack {
-	all := r.List()
-	out := make([]Pack, 0, len(all))
-	for _, p := range all {
-		if !p.LauncherHidden {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
 // EffectiveConcurrency returns the active ConcurrencyPolicy for kind, applying
 // any persisted/hot-updated override on top of the pack's default.
 func (r *Registry) EffectiveConcurrency(kind board.TaskKind) ConcurrencyPolicy {

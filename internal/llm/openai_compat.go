@@ -55,10 +55,6 @@ func CompleteProfile(ctx context.Context, hc *http.Client, p config.ModelProfile
 	return callOpenAICompatWithKey(ctx, hc, p, req, keyOverride)
 }
 
-func callOpenAICompat(ctx context.Context, hc *http.Client, p config.ModelProfile, req CompletionRequest) (*CompletionResponse, error) {
-	return callOpenAICompatWithKey(ctx, hc, p, req, "")
-}
-
 func callOpenAICompatWithKey(ctx context.Context, hc *http.Client, p config.ModelProfile, req CompletionRequest, keyOverride string) (*CompletionResponse, error) {
 	if p.BaseURL == "" {
 		p.BaseURL = os.Getenv("LLM_GATEWAY_URL")

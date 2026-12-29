@@ -56,7 +56,6 @@ type ModelProfileInput struct {
 // ModelStore backs the Model Config page with hot-reload & persistence.
 type ModelStore interface {
 	ListModels() []ModelProfileView
-	SaveModels(inputs []ModelProfileInput) (string, error)
 	UpsertModel(id string, in ModelProfileInput) (string, error)
 	DeleteModel(id string) (string, error)
 	TestModel(ctx context.Context, id string, override *ModelProfileInput) (int64, error)
@@ -87,29 +86,6 @@ func (c *Console) apiModels(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, map[string]any{
 		"models":      list,
 		"can_control": canControl,
-	})
-}
-
-func (c *Console) apiModelsPut(w http.ResponseWriter, r *http.Request) {
-	if !c.requireModelControl(w, r) {
-		return
-	}
-	var in struct {
-		Models []ModelProfileInput `json:"models"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxModelsBody)).Decode(&in); err != nil {
-		writeControlError(w, &ControlError{Status: http.StatusBadRequest, Reason: "请求不是合法的 JSON"})
-		return
-	}
-	savedPath, err := c.models.SaveModels(in.Models)
-	if err != nil {
-		writeControlError(w, &ControlError{Status: http.StatusBadRequest, Reason: err.Error()})
-		return
-	}
-	writeJSON(w, map[string]any{
-		"ok":         true,
-		"saved_path": savedPath,
-		"models":     c.models.ListModels(),
 	})
 }
 

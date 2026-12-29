@@ -31,7 +31,7 @@ for line in sys.stdin:
 	})
 	defer mgr.Close()
 
-	tools := mgr.DeferredTools(nil, "c01", nil)
+	tools := mgr.DeferredToolsInDir(nil, nil, "c01", "", "", nil)
 	listOut, err := tools[0].Execute(context.Background(), `{"server":"gdb-mcp"}`)
 	if err != nil || !strings.Contains(listOut, "checksec") {
 		t.Fatalf("search_mcp_tools failed: out=%q err=%v", listOut, err)
@@ -66,7 +66,7 @@ for line in sys.stdin:
 		"env-mcp": {Command: "python3", Args: []string{"-u", "-c", pyServer}, Env: []string{"TOOL_SETTING=1"}},
 	})
 	defer mgr.Close()
-	tools := mgr.DeferredTools(nil, "c01", nil)
+	tools := mgr.DeferredToolsInDir(nil, nil, "c01", "", "", nil)
 	out, err := tools[1].Execute(context.Background(), `{"server":"env-mcp","tool":"env","arguments":{}}`)
 	if err != nil {
 		t.Fatalf("call: %v", err)
@@ -103,8 +103,8 @@ for line in sys.stdin:
 	defer mgr.Close()
 
 	// 1. Start browser-mcp for c01 and gdb-mcp for c01 & c02.
-	t1 := mgr.DeferredToolsWithProxy(nil, nil, "c01", "http://c:tok1@127.0.0.1:18888", nil)
-	t2 := mgr.DeferredToolsWithProxy(nil, nil, "c02", "http://c:tok2@127.0.0.1:18888", nil)
+	t1 := mgr.DeferredToolsInDir(nil, nil, "c01", "", "http://c:tok1@127.0.0.1:18888", nil)
+	t2 := mgr.DeferredToolsInDir(nil, nil, "c02", "", "http://c:tok2@127.0.0.1:18888", nil)
 	if _, err := t1[1].Execute(context.Background(), `{"server":"browser-mcp","tool":"ping","arguments":{}}`); err != nil {
 		t.Fatalf("browser-mcp call: %v", err)
 	}
@@ -157,7 +157,7 @@ for line in sys.stdin:
 	})
 	defer mgr.Close()
 
-	tools := mgr.DeferredToolsWithProxy(nil, nil, "c01", "http://c:scopedtok@127.0.0.1:18888", nil)
+	tools := mgr.DeferredToolsInDir(nil, nil, "c01", "", "http://c:scopedtok@127.0.0.1:18888", nil)
 	bOut, err := tools[1].Execute(context.Background(), `{"server":"browser-mcp","tool":"env","arguments":{}}`)
 	if err != nil || !strings.Contains(bOut, "http://c:scopedtok@127.0.0.1:18888") {
 		t.Fatalf("browser-mcp must receive challenge-scoped proxy URL, got out=%q err=%v", bOut, err)

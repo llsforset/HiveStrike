@@ -14,7 +14,6 @@ import shutil
 import struct
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 CACHE_DIR = Path(os.environ.get("BLACKLANCE_DATA_DIR", "/tmp/blacklance")) / "re_cache"

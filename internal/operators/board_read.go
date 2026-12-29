@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/commander"
 	"github.com/llsforset/blacklance/internal/llm"
 )
 
@@ -96,7 +97,7 @@ func (t *boardReadTool) Execute(ctx context.Context, argsJSON string) (string, e
 	}
 	if t.endpointsFn != nil {
 		if eps := t.endpointsFn(ctx); len(eps) > 0 {
-			text = rewriteStaleTargets(text, eps)
+			text = commander.RewriteStaleTargets(text, eps)
 		}
 	}
 	if !wantSection {

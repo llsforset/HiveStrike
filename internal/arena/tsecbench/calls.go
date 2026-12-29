@@ -115,9 +115,6 @@ func (c *Client) StopChallenge(ctx context.Context, id string) error {
 	return nil
 }
 
-// maxFlagLen is the longest flag the platform takes; a longer one is a 422.
-const maxFlagLen = 4096
-
 // submitBody is the body of a submission.
 type submitBody struct {
 	Code string `json:"unique_code"`

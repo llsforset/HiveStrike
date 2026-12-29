@@ -146,13 +146,6 @@ func (WorkbenchPolicy) EvaluateSlice(_ context.Context, st TaskSnapshot) (SliceA
 	return SliceContinue, ""
 }
 
-func (WorkbenchPolicy) StragglerTimeout(st TaskSnapshot, _ float64) time.Duration {
-	if st.Concurrency.SliceMode == mission.SliceLongSession {
-		return 30 * time.Minute
-	}
-	return 15 * time.Minute
-}
-
-func (WorkbenchPolicy) RequireVerification(_ TaskSnapshot) bool {
-	return true
+func (WorkbenchPolicy) RequireVerification(st TaskSnapshot) bool {
+	return st.Pack.RequireVerification
 }

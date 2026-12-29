@@ -67,9 +67,9 @@ func TestRoleSelectionAndProtocolWriteback(t *testing.T) {
 		"dead_ends": [{"fingerprint":"web:sqli:/health","reason":"static 200 ok"}],
 		"flags": [{"flag":"flag{squad_emerged_999}","artifact_id":"` + artID + `"}]
 	}`
-	solved, err := ApplyOperatorOutput(ctx, b, val, ch, "blitz-1", payload, time.Now())
-	if err != nil || !solved || da.accepted != "flag{squad_emerged_999}" {
-		t.Fatalf("ApplyOperatorOutput failed: solved=%v accepted=%q err=%v", solved, da.accepted, err)
+	solved, _, _, _ := applyOperatorOutput(ctx, b, val, ch, "blitz-1", payload, time.Now(), true, true, nil)
+	if !solved || da.accepted != "flag{squad_emerged_999}" {
+		t.Fatalf("applyOperatorOutput failed: solved=%v accepted=%q", solved, da.accepted)
 	}
 	deads, _ := b.ListDeadEnds(ctx, "c01")
 	if len(deads) != 1 {

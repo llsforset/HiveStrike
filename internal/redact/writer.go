@@ -45,10 +45,6 @@ func NewWriter(w http.ResponseWriter) *Writer { return &Writer{w: w} }
 
 func (rw *Writer) Header() http.Header { return rw.w.Header() }
 
-// Put is how many places of each placeholder the answer had put back,
-// so far: for the record of what masking did.
-func (rw *Writer) Put() map[string]int { return rw.put }
-
 func (rw *Writer) count() map[string]int {
 	if rw.put == nil {
 		rw.put = map[string]int{}

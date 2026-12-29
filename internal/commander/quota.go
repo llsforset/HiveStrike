@@ -209,19 +209,6 @@ func DetectWideBoardTopology(facts []board.Fact, signals []board.RankedSignal) b
 	return false
 }
 
-// ComputeQuotas distributes the global dynamic operator pool across active
-// challenges (default pool 15, per-challenge cap 8). Returns nil when dynamic
-// pool sizing is not configured so legacy MaxOperatorsPerChallenge behavior remains
-// untouched.
-func ComputeQuotas(
-	candidates []board.Challenge,
-	cfg CommanderConfig,
-	noProgress map[string]int,
-	flagProgress func(string) (taken, total int),
-) map[string]int {
-	return ComputeQuotasWithTopology(candidates, cfg, noProgress, flagProgress, nil)
-}
-
 // ComputeQuotasWithTopology scales concurrency by actual problem topology width:
 // narrow single-target tasks stay lean (1-3 operators, never greedily stuffed by
 // idle pool surplus, and converging down to 1 when stalled), whereas multi-flag,

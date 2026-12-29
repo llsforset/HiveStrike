@@ -282,13 +282,7 @@ func (m *appChatTaskManager) taskProgress(ctx context.Context, taskID string, dr
 	if round <= 0 && ch.ParkCount >= 0 {
 		round = ch.ParkCount + 1
 	}
-	phaseLabel := phase
-	for _, ps := range pack.Phases {
-		if ps.ID == phase {
-			phaseLabel = ps.Label
-			break
-		}
-	}
+	phaseLabel := pack.PhaseLabel(phase)
 	var chkStatsPtr *board.ChecklistStats
 	if pack.EnableChecklist {
 		if st, cerr := m.app.board.ChecklistSummary(ctx, taskID); cerr == nil {
@@ -561,15 +555,11 @@ func heuristicChatIntent(prev *console.ChatTaskDraft, text string) (string, *con
 		d.Role = text
 	}
 	if len(d.Goals) == 0 {
-		switch d.Kind {
-		case "workbench":
-			d.Goals = []console.ChatGoalDraft{{ID: "deliverable", Text: "完成本地资料整理与版本化交付物校验验收"}}
-		case "audit":
-			d.Goals = []console.ChatGoalDraft{{ID: "code-audit", Text: "排查源码高危安全漏洞并给出精确文件行号与证据"}}
-		case "workflow":
-			d.Goals = []console.ChatGoalDraft{{ID: "deliverable", Text: "完成目录分析并输出经核验的交付物"}}
-		default:
-			d.Goals = []console.ChatGoalDraft{{ID: "vuln-assessment", Text: "排查目标攻击面与可利用漏洞并留存可复现证据"}}
+		pack := mission.DefaultRegistry().Resolve(board.TaskKind(d.Kind))
+		if pack.DefaultGoalID != "" && pack.DefaultGoalText != "" {
+			d.Goals = []console.ChatGoalDraft{{ID: pack.DefaultGoalID, Text: pack.DefaultGoalText}}
+		} else {
+			d.Goals = []console.ChatGoalDraft{{ID: "task-goal", Text: "完成任务目标并留存核验证据"}}
 		}
 	}
 	normalizeDraft(&d)

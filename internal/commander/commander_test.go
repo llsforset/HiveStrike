@@ -140,18 +140,18 @@ func TestHintChestROI(t *testing.T) {
 	// The stages that cost nothing come first: on the default budget the
 	// code tier works alone until thirty-six minutes, and no hint is read
 	// before that.
-	if ShouldUnlockHint(ch, 35*time.Minute, true, 0.4, 15) {
+	if ShouldUnlockHintOn(ch, 35*time.Minute, true, 0.4, 15, 0) {
 		t.Fatalf("must not unlock hint before the code tier has had its stages")
 	}
-	if ShouldUnlockHint(ch, 44*time.Minute, false, 0.4, 15) {
+	if ShouldUnlockHintOn(ch, 44*time.Minute, false, 0.4, 15, 0) {
 		t.Fatalf("must not unlock hint while easy queue non-empty")
 	}
-	if !ShouldUnlockHint(ch, 44*time.Minute, true, 0.35, 10) {
+	if !ShouldUnlockHintOn(ch, 44*time.Minute, true, 0.35, 10, 0) {
 		t.Fatalf("expected positive ROI to unlock hint")
 	}
 	chExp := ch
 	chExp.HintCost = 250
-	if ShouldUnlockHint(chExp, 44*time.Minute, true, 0.35, 10) {
+	if ShouldUnlockHintOn(chExp, 44*time.Minute, true, 0.35, 10, 0) {
 		t.Fatalf("expected negative ROI to reject hint")
 	}
 	// On the budget the ladder had at first, the line is where it was.
@@ -785,18 +785,18 @@ func TestOutputDrivenMilestoneLeaseAndZeroOutputEarlyStop(t *testing.T) {
 		t.Fatalf("zero-output noisy challenge must park at 18m with 0 bonus, got status=%s bonus=%ds", stalledCh.Status, stalledCh.BudgetBonusSec)
 	}
 	progCh, _ := b.GetChallenge(ctx, "progressing")
-	if progCh.Status != board.StatusSquad || progCh.BudgetBonusSec != int64((15*time.Minute).Seconds()) {
-		t.Fatalf("L2 breakthrough challenge must receive +15m milestone extension (18m -> 33m), got status=%s bonus=%ds", progCh.Status, progCh.BudgetBonusSec)
+	if progCh.Status != board.StatusSquad || progCh.BudgetBonusSec != int64((8*time.Minute).Seconds()) {
+		t.Fatalf("L2 breakthrough challenge must receive +8m milestone extension (18m -> 26m), got status=%s bonus=%ds", progCh.Status, progCh.BudgetBonusSec)
 	}
 
-	// Without a SECOND new breakthrough, "progressing" must park cleanly at 33m (no infinite double-dipping on the first cred).
-	_ = b.SetActiveElapsed(ctx, "progressing", int64((33 * time.Minute).Seconds()))
+	// Without a SECOND new breakthrough, "progressing" must park cleanly at 26m (no infinite double-dipping on the first cred).
+	_ = b.SetActiveElapsed(ctx, "progressing", int64((26 * time.Minute).Seconds()))
 	if err := q.Tick(ctx, time.Unix(1_700_000_200, 0), 0); err != nil {
-		t.Fatalf("33m checkpoint tick: %v", err)
+		t.Fatalf("26m checkpoint tick: %v", err)
 	}
 	progAfter, _ := b.GetChallenge(ctx, "progressing")
 	if progAfter.Status != board.StatusParked {
-		t.Fatalf("without a 2nd L2/L3 breakthrough, challenge must park at 33m, got status=%s bonus=%ds", progAfter.Status, progAfter.BudgetBonusSec)
+		t.Fatalf("without a 2nd L2/L3 breakthrough, challenge must park at 26m, got status=%s bonus=%ds", progAfter.Status, progAfter.BudgetBonusSec)
 	}
 }
 

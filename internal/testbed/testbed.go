@@ -308,14 +308,6 @@ func (t *Testbed) Close() {
 	}
 }
 
-// Logs returns the last bytes a target printed.
-func (t *Testbed) Logs(id string) string {
-	if tail := t.tails[id]; tail != nil {
-		return tail.String()
-	}
-	return ""
-}
-
 // Submissions reports how many flags the platform stand-in accepted and refused.
 func (t *Testbed) Submissions() (accepted, wrong int) {
 	t.mu.Lock()

@@ -29,7 +29,6 @@ type chatSendTool struct {
 	challenge  string
 	operatorID string
 	role       string
-	artifactID func() string // the artifact of the last tool call, for evidence
 	logf       func(format string, args ...any)
 	// said is how many notes the operator has posted in this run. The room is for
 	// what changes the others' work, not for a running account of one operator's:
@@ -248,7 +247,7 @@ func (t *chatSendTool) Execute(ctx context.Context, argsJSON string) (string, er
 		}
 	}
 	if t.logf != nil {
-		t.logf("[chat] %s posted in %s: %s", t.operatorID, msg.Ref(), clip(firstLine(in.Body), 160))
+		t.logf("[chat] %s posted in %s: %s", t.operatorID, msg.Ref(), clip(board.FirstLine(in.Body), 160))
 	}
 	out := "posted as " + msg.Ref()
 	if truncatedFrom > 0 {
@@ -456,21 +455,8 @@ func missedRefs(dropped []board.RecordRef, unknown []string) string {
 	return strings.Join(append(names, unknown...), ", ")
 }
 
-func firstLine(s string) string {
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i]
-	}
-	return s
-}
-
-// sharedTools are the tools a operator has for what it shares with the others on
-// its challenge: the discussion room (speak when there is something to say,
-// read it when the inbox is not enough) and the board as it is now, for a
-// operator that has been working while the others wrote to it.
-func (sr *SquadRunner) sharedTools(ch board.Challenge, operatorID string, role OperatorRole) []runtime.Tool {
-	return sr.sharedToolsWithFocus(ch, operatorID, role, nil)
-}
-
+// sharedToolsWithFocus returns the shared room/board/coordination tools for an
+// operator, optionally scoped to its claimed signal/mission cone.
 func (sr *SquadRunner) sharedToolsWithFocus(ch board.Challenge, operatorID string, role OperatorRole, focusFn func() (string, string)) []runtime.Tool {
 	notes, replies, helps, globals := new(int), new(int), new(int), new(int)
 	var tools []runtime.Tool
@@ -633,21 +619,6 @@ func (sr *SquadRunner) broadcastSolveDigest(ctx context.Context, ch board.Challe
 		Body:           body,
 		RelayOf:        ch.ID,
 	})
-}
-
-func (sr *SquadRunner) inboxFor(operatorID, challengeID string) func() string {
-	return sr.inboxForWith(operatorID, challengeID, "", "")
-}
-
-func (sr *SquadRunner) inboxForWith(operatorID, challengeID, role, lane string) func() string {
-	withAck := sr.inboxForWithAck(operatorID, challengeID, role, lane)
-	return func() string {
-		text, ack := withAck()
-		if ack != nil {
-			ack()
-		}
-		return text
-	}
 }
 
 // inboxForWithAck returns unread peer/coordinator messages without marking them

@@ -44,18 +44,7 @@ func noIDs(s string, found []span) []span {
 		}
 		switch f.by {
 		case ByKnown:
-			// masked before as what it is in full: a credential. Not an
-			// element token: one the model labelled in prose a turn before
-			// ("click s00000001") would be a click on nothing in every
-			// element_token after it
 			return elementToken(s, l, r)
-		case ByModel:
-			// a key the model found in prose: 32 hex digits it calls a
-			// secret ("the api key is 9f8e…"); never a UUID or an element
-			// token, nor a field's value whose name is not a credential's
-			// ("key", cacheKey)
-			return f.kind != "SECRET" || uuidRe.MatchString(s[l:r]) || elementToken(s, l, r) ||
-				len(fieldWords(s, l)) > 0 && !credentialField(s, l) || nameOfField(s, l, r)
 		case ByRule:
 			switch f.kind {
 			case "PASSWORD", "API_KEY", "TOKEN", "PRIVATE_KEY":

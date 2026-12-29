@@ -7,6 +7,27 @@ import (
 	"github.com/llsforset/blacklance/internal/board"
 )
 
+func BuildSystemPrompt(role OperatorRole) string {
+	return BuildPromptFor(role, true)
+}
+
+func BuildPromptFor(role OperatorRole, takesFlags bool) string {
+	kind := board.TaskCTF
+	if !takesFlags {
+		kind = board.TaskPentest
+	}
+	return BuildPromptWithOptions(role, PromptOptions{
+		TakesFlags:      takesFlags,
+		TaskKind:        kind,
+		HasChat:         true,
+		HasRebuttals:    true,
+		HasVotes:        true,
+		HasBounties:     true,
+		HasRequestOp:    true,
+		HasVerification: true,
+	})
+}
+
 // The prompt of every operator says how it works with the others: what it may say
 // in the rooms, how it takes a lead of its own choosing, and how it asks the
 // commander for another operator.

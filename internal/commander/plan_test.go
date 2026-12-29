@@ -1084,12 +1084,12 @@ func TestComputeQuotasSchemeBCapsAndMultiFlagPriority(t *testing.T) {
 		{ID: "f2-05", Track: board.TrackBinary, Difficulty: board.DiffHard, BasePoints: 500, TargetEndpoints: []string{"10.0.1.6:8080"}},
 		{ID: "b-02", Track: board.TrackIntranet, Difficulty: board.DiffHard, BasePoints: 1800, TargetEndpoints: []string{"10.0.1.7:80"}},
 	}
-	quotas := ComputeQuotas(candidates, cfg, nil, func(id string) (int, int) {
+	quotas := ComputeQuotasWithTopology(candidates, cfg, nil, func(id string) (int, int) {
 		if id == "b-02" {
 			return 1, 6
 		}
 		return 0, 1
-	})
+	}, nil)
 	if quotas["b-02"] != 8 {
 		t.Fatalf("multi-flag intranet challenge should scale to cap 8, got %d (%v)", quotas["b-02"], quotas)
 	}

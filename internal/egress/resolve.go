@@ -6,31 +6,25 @@
 // LLM client, and forwarded tool wrappers.
 package egress
 
-import (
-	"context"
-	"strconv"
-)
+import "strconv"
 
 // Kind is one class of BlackLance outbound traffic.
 type Kind string
 
 const (
-	KindLLM     Kind = "llm"
-	KindHTTP    Kind = "http"
-	KindShell   Kind = "shell"
-	KindBrowser Kind = "browser"
-	KindDNS     Kind = "dns"
+	KindLLM   Kind = "llm"
+	KindHTTP  Kind = "http"
+	KindShell Kind = "shell"
 )
 
 // Kinds is the canonical display order for UI and tests.
-var Kinds = []Kind{KindLLM, KindHTTP, KindShell, KindBrowser, KindDNS}
+var Kinds = []Kind{KindLLM, KindHTTP, KindShell}
 
 // Tool is an optional per-traffic-kind override. When On is false, that kind
 // follows the session override or global egress switch.
 type Tool struct {
 	On       bool   `json:"on"`
 	ServerID string `json:"server_id"`
-	Port     int    `json:"port,omitempty"`
 }
 
 // Session is an optional per-task/session override.
@@ -40,7 +34,6 @@ type Session struct {
 	ForwardSet bool   `json:"forward_set"`
 	Forward    bool   `json:"forward"`
 	ServerID   string `json:"server_id,omitempty"`
-	Port       int    `json:"port,omitempty"`
 }
 
 // Config is one egress profile's routing and command-forwarding settings.
@@ -152,23 +145,4 @@ func Loopback(port int) string {
 // ValidPort reports whether port is a valid TCP/UDP port (or 0 for ephemeral).
 func ValidPort(port int) bool {
 	return port >= 0 && port <= 65535
-}
-
-type sessionKey struct{}
-
-// WithSession attaches a session/task key to ctx.
-func WithSession(ctx context.Context, session string) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, sessionKey{}, session)
-}
-
-// SessionFrom extracts the session key stored by WithSession.
-func SessionFrom(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	s, _ := ctx.Value(sessionKey{}).(string)
-	return s
 }

@@ -53,22 +53,10 @@ type Options struct {
 	// id, where the user chose; one not in it is as its Category.On says.
 	// None of them is masked while Personal is off.
 	Kinds map[string]bool
-	// Model, where set, finds more in the texts to mask (model.go)
-	Model Model
-	// Route names where a request masked for a vendor may go (the gateway
-	// sets it: the providers a model, its fallbacks or a routing group's
-	// members are served by). A text sent on it before goes on it again
-	// as it went (sentSpans); on another route it is masked afresh.
+	// Route names where a request masked for a vendor may go. A text sent on
+	// it before goes on it again as it went (sentSpans); on another route it
+	// is masked afresh.
 	Route string
-	// MinScore is the score the user has Model's finds need (Settings →
-	// Privacy's slider), which Model's own finds are held to already. A
-	// value only the model found, masked before at a lower score, isn't
-	// masked again as known under it (knownSpans).
-	MinScore float64
-	// NamesByModel says Model finds Chinese names itself (AstrLink
-	// Guard): beside it only a nickname (小王, 老李) is found by the
-	// words around it (zhNameSpans)
-	NamesByModel bool
 	// Shape sends a key as a made-up key of its form, not a placeholder
 	// (shape.go)
 	Shape bool
@@ -85,11 +73,8 @@ type Options struct {
 	// Seen, where set, is told of each value masked, warned of or blocked
 	Seen func(Hit)
 
-	// found are the spans Model found, by text, for one request's texts
-	found map[string][]Found
 	// sent is masking for a vendor (Mask, MaskJSON): a text masked
-	// before on Route has the model's finds and the known values it had
-	// then (sentSpans)
+	// before on Route has the known values it had then (sentSpans)
 	sent bool
 }
 
@@ -297,16 +282,18 @@ const (
 	secretCh = `[A-Za-z0-9_\-./+=~!@#%^&*]`
 )
 
-// placeholderRe is a placeholder as Mask writes it.
-var placeholderRe = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}`)
+// notAVariable turns away what stands in for a value: ${PASS}, <password>, ****.
+func isSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
 
-// HasPlaceholder says whether s holds text written as Mask writes a
-// placeholder, in JSON or not.
-func HasPlaceholder(s string) bool {
-	return strings.Contains(s, "{{") && placeholderRe.MatchString(s)
+func wordByte(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
-// notAVariable turns away what stands in for a value: ${PASS}, <password>, ****.
+var (
+	placeholderRe = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}`)
+	uuidRe        = regexp.MustCompile(`^(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+)
+
 func notAVariable(v string) bool {
 	if strings.ContainsAny(v[:1], "$%{<[*") {
 		return false
@@ -849,7 +836,6 @@ const (
 	ByRule  = "rule"
 	ByYours = "yours"
 	ByWord  = "word"
-	ByModel = "model"
 	ByKnown = "known"
 )
 
@@ -970,38 +956,7 @@ func wholeWord(s string, a, b int) bool {
 // Mask swaps what o covers in s for placeholders, and says how many.
 func Mask(s string, o Options) (string, int) {
 	o.sent = true
-	return mask(s, withModel(o, []string{s}), o.put(), false)
-}
-
-// Preview is Mask with nothing remembered: each value goes as the
-// placeholder, or with Options.Shape the made-up key, it would have (a
-// user name its made-up name, an IP address its public-ip- name), which
-// isn't kept for Restore or as a value seen before (known.go).
-func Preview(s string, o Options) string {
-	put := tag
-	if o.Shape {
-		put = func(kind, v string) string {
-			name, k := splitName(v)
-			if f, ok := shapeOf(kind, k); ok {
-				return name + f
-			}
-			return tag(kind, v)
-		}
-	}
-	tagOrShape := put
-	put = func(kind, v string) string {
-		if kind == "USERNAME" {
-			return standInOf(v) // a user name's made-up name (shape.go)
-		}
-		if kind == "IP" {
-			if at, _, ok := ipStandIns(v); ok {
-				return at(0) // an address's public-ip- name (shape.go)
-			}
-		}
-		return tagOrShape(kind, v)
-	}
-	out, _ := mask(s, withModel(o, []string{s}), put, false)
-	return out
+	return mask(s, o, o.put(), false)
 }
 
 // mask swaps what o covers in s for what put makes of each value.
@@ -1070,23 +1025,14 @@ func mask(raw string, o Options, put func(kind, v string) string, escaped bool) 
 	// after the rules', so where a rule finds the same value it keeps the
 	// kind it has always had
 	if o.sent {
-		// the model was asked about raw
-		now := modelSpans(raw, o)
-		kept := sentSpans(sentModel, raw, o, func() []span { return now })
-		learnLate(raw, now, kept, o, escaped)
-		found = append(found, kept...)
 		found = append(found, sentSpans(sentKnown, s, o, func() []span { return knownSpans(s, o) })...)
 	} else {
-		found = append(found, modelSpans(raw, o)...) // the model was asked about raw
 		found = append(found, knownSpans(s, o)...)
 	}
 	if escaped {
 		found = inStrings(raw, outsideEscapes(raw, found))
 	}
 	found = noNumbers(s, noIDs(s, found))
-	if o.sent {
-		noteScores(raw, found) // what is masked for a vendor, not a preview
-	}
 	return apply(raw, found, put, o)
 }
 
@@ -1168,33 +1114,6 @@ func ruleSpans(s string, o Options) []span {
 		}
 		return found
 	})
-}
-
-// learnLate makes known what the model finds in raw now that it didn't
-// the first time raw was sent on o.Route (now, beside kept): raw goes as
-// it went, but a value in it the model has read since is masked in new
-// text, as it would be had raw been masked with it (known.go). Nothing
-// is told (o.Seen): it isn't masked here.
-func learnLate(raw string, now, kept []span, o Options, escaped bool) {
-	var late []span
-	for _, f := range now {
-		if !slices.ContainsFunc(kept, func(k span) bool { return k.start == f.start && k.end == f.end && k.kind == f.kind }) {
-			late = append(late, f)
-		}
-	}
-	if len(late) == 0 {
-		return
-	}
-	if escaped {
-		late = outsideEscapes(raw, late)
-	}
-	noteScores(raw, late)
-	o.Seen = nil
-	put := o.put()
-	if escaped {
-		put = unescapedPut(put)
-	}
-	apply(raw, late, put, o)
 }
 
 // unescapedView is s, JSON text, as long as s and read as the vendor reads

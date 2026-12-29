@@ -5,11 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -63,11 +60,6 @@ type OperatorOutput struct {
 		Flag       string `json:"flag"`
 		ArtifactID string `json:"artifact_id"`
 	} `json:"flags"`
-}
-
-func ApplyOperatorOutput(ctx context.Context, b *board.Board, val *validator.Validator, ch board.Challenge, operatorID, rawText string, now time.Time) (bool, error) {
-	solved, _, _, _ := applyOperatorOutput(ctx, b, val, ch, operatorID, rawText, now, true, true, nil)
-	return solved, nil
 }
 
 // applyOperatorOutput is the one writer of operator results: classification, facts,
@@ -321,7 +313,7 @@ type SquadRunner struct {
 
 	// solveMu serializes the finish of a challenge; finalized remembers which
 	// ones already had their closing steps, since the board row itself may be
-	// marked solved by ApplyOperatorOutput first. acceptedFlags tracks distinct
+	// marked solved by applyOperatorOutput first. acceptedFlags tracks distinct
 	// flags accepted per challenge so multi-flag budget bonuses are awarded
 	// once per unique flag rather than on duplicate submissions.
 	solveMu       sync.Mutex
@@ -1284,16 +1276,9 @@ func (sr *SquadRunner) launchPlan(ctx context.Context, ch board.Challenge, dec c
 	}
 }
 
-// orderPlanWaves partitions a multi-operator plan into sequential dependency
+// orderPlanWavesFor partitions a multi-operator plan into sequential dependency
 // waves ONLY when the plan explicitly mixes upstream read-only/discovery roles
-// (e.g. "do not mutate", "do not post", or partitioned counterparty fact
-// release) with downstream synthesis / shared-DB mutation / deliverable
-// reconciliation roles. Purely orthogonal parallel plans (e.g. 4 separate
-// Python modules or 3 microservice ports) stay in a single parallel wave.
-func orderPlanWaves(roles []board.PlanRole) ([]board.PlanRole, []int) {
-	return orderPlanWavesFor(roles, true)
-}
-
+// with downstream synthesis / shared-DB mutation / deliverable reconciliation roles.
 func orderPlanWavesFor(roles []board.PlanRole, localWorkspace bool) ([]board.PlanRole, []int) {
 	return splitPlanWaves(roles, localWorkspace, !localWorkspace)
 }
@@ -1749,7 +1734,7 @@ func (sr *SquadRunner) closeAttempt(challengeID, attemptID string, leftAt time.T
 // planGoalApproach is what a operator meant to do with its lead, for the record of
 // the attempt: the goal its mission named, else what the lead says.
 func planGoalApproach(mission string, role OperatorRole) string {
-	return string(role) + ": " + clip(firstLine(mission), 200)
+	return string(role) + ": " + clip(board.FirstLine(mission), 200)
 }
 
 func stepsOf(sess *runtime.Session, n int) string {
@@ -2103,7 +2088,7 @@ func (sr *SquadRunner) runAssignment(ctx context.Context, ch board.Challenge, ro
 		}
 		tools = append(tools, sr.bgRegistry(ctx, ch.ID, workDir, filter, onFlags).Tools()...)
 		for _, tool := range sr.extraTools {
-			if !sr.features.Arsenal && tool.Def().Name == "arsenal_lookup" {
+			if tool.Def().Name == "arsenal_lookup" && (!sr.features.Arsenal || (taskKind != "" && !taskKind.IsSecurityMode())) {
 				continue
 			}
 			tools = append(tools, tool)
@@ -2489,8 +2474,8 @@ func (sr *SquadRunner) runAssignment(ctx context.Context, ch board.Challenge, ro
 	} else {
 		boardView, _ = sr.board.RenderFocusedBoard(ctx, ch.ID, claimed, mission, time.Now())
 	}
-	boardView = rewriteStaleTargets(boardView, ch.TargetEndpoints)
-	mission = rewriteStaleTargets(mission, ch.TargetEndpoints)
+	boardView = commander.RewriteStaleTargets(boardView, ch.TargetEndpoints)
+	mission = commander.RewriteStaleTargets(mission, ch.TargetEndpoints)
 	readAtStart := board.RecordsInBoardText(boardView)
 	angleLabel := angle
 	if angleLabel == "" {
@@ -2737,36 +2722,6 @@ func (t submitFlagTool) Execute(ctx context.Context, args string) (string, error
 		t.onRejected(in.Flag, proven, reason)
 	}
 	return reason, nil
-}
-
-var reRangeSlotIP = regexp.MustCompile(`\b10\.0\.\d{1,3}\.\d{1,3}\b`)
-
-// rewriteStaleTargets rewrites outdated 10.0.x.x slot IPs from prior runs to
-// the challenge's current 10.0.x.x target IP so operators never target a stale slot.
-func rewriteStaleTargets(text string, currentEndpoints []string) string {
-	curIP := ""
-	for _, ep := range currentEndpoints {
-		ep = strings.TrimSpace(ep)
-		host := ep
-		if u, err := url.Parse(ep); err == nil && u.Hostname() != "" {
-			host = u.Hostname()
-		} else if h, _, err := net.SplitHostPort(ep); err == nil {
-			host = h
-		}
-		if reRangeSlotIP.MatchString(host) {
-			curIP = host
-			break
-		}
-	}
-	if curIP == "" || text == "" {
-		return text
-	}
-	return reRangeSlotIP.ReplaceAllStringFunc(text, func(ip string) string {
-		if ip == curIP {
-			return ip
-		}
-		return curIP
-	})
 }
 
 // workspaceInventory summarizes existing files in the challenge workspace so

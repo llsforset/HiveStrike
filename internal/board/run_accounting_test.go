@@ -48,10 +48,6 @@ func TestRunAccountingIsSeparatedByRowID(t *testing.T) {
 	if err != nil || ch.Tokens != 150 {
 		t.Fatalf("challenge tokens of this run: %+v %v", ch, err)
 	}
-	guard, err := b.GuardEventCounts(ctx, floor.GuardEvent)
-	if err != nil || guard["scope_dial"] != 1 || len(guard) != 1 {
-		t.Fatalf("only this run's refusals: %v %v", guard, err)
-	}
 	counts, err := b.Counts(ctx)
 	if err != nil || counts["token_ledger"] != 2 || counts["guard_events"] != 2 {
 		t.Fatalf("the board itself keeps both days: %v %v", counts, err)

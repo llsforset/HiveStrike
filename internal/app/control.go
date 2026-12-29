@@ -72,7 +72,7 @@ func (o *operator) Hint(challengeID, text string) error {
 	payload, _ := json.Marshal(map[string]string{"operator_hint": text})
 	if _, err := o.app.board.EmitSignal(ctx, board.Signal{
 		ChallengeID: challengeID, Kind: board.SigHumanHint,
-		Title:       "OPERATOR_HINT: " + clipRunes(text, 160),
+		Title:       "OPERATOR_HINT: " + board.ClipRunes(text, 160),
 		PayloadJSON: string(payload), PriorityBase: 10.0, HalfLifeSec: 14400, CreatorOperator: "operator",
 	}); err != nil {
 		return fmt.Errorf("put the hint on the board for %s: %w", challengeID, err)
@@ -188,13 +188,4 @@ func (o *operator) SetAllowlist(ids []string) error {
 		o.app.logf("[operator] allowlist updated: %s", strings.Join(norm, ", "))
 	}
 	return nil
-}
-
-// clipRunes cuts a text to n characters.
-func clipRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n]) + "…"
 }

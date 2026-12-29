@@ -6,10 +6,8 @@ window.makeEgressPage = function (k) {
 
   const KIND_INFO = [
     ["llm", "模型网关 (LLM)", "将调用上游大模型 API 的流量经跳板机出口转发"],
-    ["http", "HTTP/HTTPS 代理", "干员通过 ScopeProxy 发起的 Web 请求（仍严格受防火墙 Scope 限制）"],
-    ["shell", "SOCKS5 代理", "干员经 SOCKS5 发起的 TCP 探测与工具流量"],
-    ["browser", "浏览器流量", "MCP 浏览器流量策略标签"],
-    ["dns", "DNS 中继", "将 DNS 查询经跳板机 TCP 隧道中继"],
+    ["http", "HTTP/HTTPS 代理", "干员与浏览器工具通过本机 HTTP 中继发出的 Web 请求"],
+    ["shell", "SOCKS5 代理", "干员经本机 SOCKS5 中继发起的 TCP 探测与工具流量"],
   ];
 
   let draftCfg = null;
@@ -272,7 +270,7 @@ window.makeEgressPage = function (k) {
     const hl = el("div");
     hl.append(
       el("h1", null, "出口代理与命令转发"),
-      el("p", "muted", "配置 SSH 跳板机隧道（127.0.0.1 SOCKS5 / DNS 中继）与指定扫描命令透明远程转发。出站连接始终先经 BlackLance Scope 防火墙白名单校验。")
+      el("p", "muted", "配置 SSH 跳板机隧道（经本机 127.0.0.1 HTTP / SOCKS5 中继转发）与指定扫描命令透明远程执行。")
     );
     const hr = el("div", "btn-row");
     hr.appendChild(el("span", "chip " + (cfg.enabled ? "solved" : ""), cfg.enabled ? "代理出口已开启" : "当前直连本机"));

@@ -84,7 +84,7 @@ func TestTheCommanderHoldsAMeetingBeforeTheFirstPlanOfAChallenge(t *testing.T) {
 	q := New(b, nil, sp, CommanderConfig{MaxOperatorsPerChallenge: 3})
 	model := &councilModel{division: `{"rationale":"two ways in","roles":[{"role":"exploit","count":1,"goal":"prove the injection in the login form"},{"role":"neuro_sym","count":1,"goal":"read the approval endpoint for a missing check"}]}`}
 	q.SetPlanner(NewModelPlanner(model))
-	q.SetCouncil(true)
+	q.SetCouncilPolicy(CouncilFirst, nil)
 	if err := q.Tick(ctx, time.Now(), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,11 @@ func councilCommander(t *testing.T, model *councilModel, council bool) (*Command
 	sp := &capturingSpawner{}
 	q := New(b, nil, sp, CommanderConfig{MaxOperatorsPerChallenge: 3})
 	q.SetPlanner(NewModelPlanner(model))
-	q.SetCouncil(council)
+	mode := CouncilOff
+	if council {
+		mode = CouncilFirst
+	}
+	q.SetCouncilPolicy(mode, nil)
 	return q, b, sp
 }
 
@@ -282,14 +286,14 @@ func TestAMeetingGoesOnWithTheProposalsThatCameBack(t *testing.T) {
 // answer one with the other's shape.
 func TestTheProposalAndThePlanQuestionDoNotOpenAlike(t *testing.T) {
 	if strings.Contains(proposalSystemPrompt, planOpening) || strings.Contains(planSystemPrompt, proposalOpening) {
-		t.Fatalf("the proposal question opens with its own line and not with the commander's:\n%q", firstLine(proposalSystemPrompt))
+		t.Fatalf("the proposal question opens with its own line and not with the commander's:\n%q", board.FirstLine(proposalSystemPrompt))
 	}
 	// On a range that takes no flag the proposal question says so and speaks
 	// of goals where the other speaks of flags.
 	asked := proposalAsked(RoleExploit, true)
 	for _, unsaid := range []string{"capture-the-flag", "never write a flag"} {
 		if strings.Contains(asked, unsaid) {
-			t.Fatalf("on a range that takes no flag the proposal question says nothing of %q: %q", unsaid, firstLine(asked))
+			t.Fatalf("on a range that takes no flag the proposal question says nothing of %q: %q", unsaid, board.FirstLine(asked))
 		}
 	}
 	if !strings.Contains(asked, "penetration test") || !strings.Contains(asked, planGoalRule) {

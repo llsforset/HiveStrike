@@ -138,22 +138,6 @@ func (s *appModelStore) applyAndPersist(profiles []config.ModelProfile, keyUpdat
 	return filepath.Base(savedPath), nil
 }
 
-func (s *appModelStore) SaveModels(inputs []console.ModelProfileInput) (string, error) {
-	profiles := make([]config.ModelProfile, 0, len(inputs))
-	updates := map[string]string{}
-	clears := map[string]bool{}
-	for _, in := range inputs {
-		p := profileFromInput(in, "")
-		profiles = append(profiles, p)
-		if in.ClearAPIKey {
-			clears[p.ID] = true
-		} else if strings.TrimSpace(in.APIKey) != "" {
-			updates[p.ID] = strings.TrimSpace(in.APIKey)
-		}
-	}
-	return s.applyAndPersist(profiles, updates, clears)
-}
-
 func (s *appModelStore) UpsertModel(id string, in console.ModelProfileInput) (string, error) {
 	cur := s.app.router.Profiles()
 	p := profileFromInput(in, id)

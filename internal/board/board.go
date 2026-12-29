@@ -675,6 +675,14 @@ func (b *Board) RenderCompactBoardUntrimmed(ctx context.Context, challengeID str
 		sb.WriteString("\n")
 	}
 
+	sigs, err := b.ActiveSignals(ctx, challengeID, now, 0.05)
+	if err != nil {
+		return "", err
+	}
+	if cp := renderStageCheckpoint(facts, states, sigs); cp != "" {
+		sb.WriteString(cp)
+	}
+
 	selectedFacts, omittedFacts := selectCompactFacts(facts, states, maxCompactFacts)
 	sb.WriteString("### FACTS (Title / Summary / EvidenceID / how it stands: unchecked means no other operator checked it)\n")
 	if omittedFacts > 0 {
@@ -697,10 +705,6 @@ func (b *Board) RenderCompactBoardUntrimmed(ctx context.Context, challengeID str
 	}
 
 	sb.WriteString("\n### HOT SIGNALS (Priority Ranked)\n")
-	sigs, err := b.ActiveSignals(ctx, challengeID, now, 0.05)
-	if err != nil {
-		return "", err
-	}
 	// The leads that grew out of a conclusion another operator refuted are marked:
 	// they are no direction for a operator.
 	leadIDs := make([]string, len(sigs))
@@ -984,16 +988,12 @@ type TierTokens struct {
 // blackboard. Those tables carry over between days and their timestamps have
 // one second of resolution, so a run is measured by row id and not by clock.
 type LedgerFloor struct {
-	Token      int64
-	GuardEvent int64
+	Token int64
 }
 
 func (b *Board) LedgerFloor(ctx context.Context) (LedgerFloor, error) {
 	var f LedgerFloor
-	if err := b.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM token_ledger`).Scan(&f.Token); err != nil {
-		return f, err
-	}
-	err := b.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM guard_events`).Scan(&f.GuardEvent)
+	err := b.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM token_ledger`).Scan(&f.Token)
 	return f, err
 }
 
@@ -1219,26 +1219,6 @@ func (b *Board) RecordGuardEvent(ctx context.Context, kind, challengeID, detail 
 	return err
 }
 
-// GuardEventCounts counts refusals past a row id. Pass the LedgerFloor of the
-// run to get this run's refusals rather than all time.
-func (b *Board) GuardEventCounts(ctx context.Context, afterID int64) (map[string]int64, error) {
-	rows, err := b.db.QueryContext(ctx, `SELECT kind, COUNT(*) FROM guard_events WHERE id > ? GROUP BY kind`, afterID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]int64{}
-	for rows.Next() {
-		var kind string
-		var n int64
-		if err := rows.Scan(&kind, &n); err != nil {
-			return nil, err
-		}
-		out[kind] = n
-	}
-	return out, rows.Err()
-}
-
 func (b *Board) CountFlagLedger(ctx context.Context, status string) (int64, error) {
 	var n int64
 	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM flag_ledger WHERE status = ?`, status).Scan(&n)
@@ -1400,13 +1380,24 @@ func selectCompactFacts(facts []Fact, states map[string]CheckState, limit int) (
 	return out, len(facts) - len(out)
 }
 
-func clipRunes(s string, n int) string {
+// ClipRunes truncates s to at most n runes, appending an ellipsis when clipped.
+func ClipRunes(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {
 		return s
 	}
 	return string(r[:n]) + "…"
 }
+
+// FirstLine returns s up to its first newline.
+func FirstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+func clipRunes(s string, n int) string { return ClipRunes(s, n) }
 
 func boolToInt(v bool) int {
 	if v {

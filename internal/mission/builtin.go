@@ -34,8 +34,6 @@ func BuiltinWorkbenchPack() Pack {
 		EnableChecklist:     true,
 		EnableDeliverables:  true,
 		RequireVerification: true,
-		AllowSubmitFlag:     false,
-		SkipBlitz:           true,
 		RoleBasedTier:       true,
 		PreserveOriginals:   true,
 		DefaultConcurrency: ConcurrencyPolicy{
@@ -92,8 +90,6 @@ func BuiltinPentestPack() Pack {
 		EnableChecklist:     true,
 		EnableDeliverables:  false,
 		RequireVerification: true,
-		AllowSubmitFlag:     false,
-		SkipBlitz:           true,
 		RoleBasedTier:       true,
 		PreserveOriginals:   true,
 		DefaultConcurrency: ConcurrencyPolicy{
@@ -133,8 +129,6 @@ func BuiltinAuditPack() Pack {
 		EnableChecklist:     true,
 		EnableDeliverables:  false,
 		RequireVerification: true,
-		AllowSubmitFlag:     false,
-		SkipBlitz:           true,
 		RoleBasedTier:       true,
 		PreserveOriginals:   true,
 		DefaultConcurrency: ConcurrencyPolicy{
@@ -174,8 +168,6 @@ func BuiltinCTFPack() Pack {
 		EnableChecklist:     false,
 		EnableDeliverables:  false,
 		RequireVerification: false,
-		AllowSubmitFlag:     true,
-		SkipBlitz:           false,
 		RoleBasedTier:       false,
 		PreserveOriginals:   false,
 		DefaultConcurrency: ConcurrencyPolicy{

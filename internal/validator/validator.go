@@ -34,17 +34,9 @@ func (v *Validator) SetFlagRegex(re *regexp.Regexp) {
 	v.flagRe = re
 }
 
-// VerifyAndSubmit is the verbatim flag gate. The flag has to appear byte for
-// byte in a raw artifact of this challenge before it is sent to the platform.
-func (v *Validator) VerifyAndSubmitFlag(ctx context.Context, challengeID, candidateFlag, artifactID string) (bool, string, error) {
-	ok, _, reason, err := v.VerifyAndSubmitArtifact(ctx, challengeID, candidateFlag, artifactID)
-	return ok, reason, err
-}
-
-// VerifyAndSubmitArtifact is VerifyAndSubmitFlag and also reports which
-// artifact proved the flag. When the named artifact does not hold it, the
-// challenge's other recent artifacts are searched before the gate refuses:
-// the proof is what matters, not the pointer the model typed.
+// VerifyAndSubmitArtifact is the verbatim flag gate. The flag has to appear
+// byte for byte in a raw artifact of this challenge before it is sent to the
+// platform, reporting which artifact proved the flag.
 func (v *Validator) VerifyAndSubmitArtifact(ctx context.Context, challengeID, candidateFlag, artifactID string) (accepted bool, provenArtifact, reason string, err error) {
 	flag := strings.TrimSpace(candidateFlag)
 	if flag == "" {

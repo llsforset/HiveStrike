@@ -176,11 +176,6 @@ func TypeCatalog() Catalog {
 		{ID: "ID_CARD", Label: "身份证号 (Chinese ID)", Group: "personal"},
 		{ID: "BANK_CARD", Label: "银行卡号 (Bank card)", Group: "personal"},
 	}
-	modelKinds := []KindInfo{
-		{ID: "PERSON", Label: "人名 (Person name)", Group: "personal"},
-		{ID: "ADDRESS", Label: "地址 (Address)", Group: "personal"},
-		{ID: "ACCOUNT", Label: "账号 (Account number)", Group: "personal"},
-	}
 	extra := []KindInfo{
 		{ID: "TERM", Label: "自定义敏感词", Group: "word"},
 		{ID: "CUSTOM", Label: "自定义正则规则", Group: "custom"},
@@ -204,7 +199,6 @@ func TypeCatalog() Catalog {
 	kinds := append([]KindInfo{}, secrets...)
 	kinds = append(kinds, personal...)
 	kinds = append(kinds, fromCats...)
-	kinds = append(kinds, modelKinds...)
 	kinds = append(kinds, extra...)
 	return Catalog{Secrets: secrets, Personal: personal, Categories: cats, Kinds: dedupeKinds(kinds)}
 }

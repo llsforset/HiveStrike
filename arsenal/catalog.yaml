@@ -2766,3 +2766,84 @@ entries:
     verify_template: "curl -sS http://{target}/rest/ping?f=json | head -c 300"
     success_oracle: "serverVersion"
     pitfall: "CVE-2026-149162 (CWE-862: authorization check) tracks Navidrome >=0.58.0,<0.65.0; fixed in 0.65.0."
+  - id: "J2STORE-CVE-2019-9184"
+    product: "j2store"
+    aliases: ["j2commerce"]
+    versions: ["<3.3.7"]
+    fingerprint: "J2Store or com_j2store"
+    verify_template: "curl -sS http://{target}/ | head -c 400"
+    success_oracle: "j2store"
+    pitfall: "CVE-2019-9184 (CWE-89: query parameter validation) affects J2Store <3.3.7 on Joomla 3; fixed in 3.3.7."
+  - id: "J2STORE-CVE-2015-6513"
+    product: "j2store"
+    aliases: ["j2commerce"]
+    versions: ["<=3.1.6"]
+    fingerprint: "J2Store or com_j2store"
+    verify_template: "curl -sS http://{target}/ | head -c 400"
+    success_oracle: "j2store"
+    pitfall: "CVE-2015-6513 (CWE-89: filter/sort input validation) affects J2Store <=3.1.6 on Joomla; fixed in 3.1.7."
+  - id: "WAVELOG-CVE-2026-55505"
+    product: "wavelog"
+    aliases: ["wavelog-app"]
+    versions: ["<3.2.4"]
+    fingerprint: "Wavelog or /index.php/user/login"
+    verify_template: "curl -sS http://{target}/index.php/user/login | head -c 400"
+    success_oracle: "Wavelog"
+    pitfall: "CVE-2026-55505 (CWE-918/CWE-22: import URL scheme validation) affects Wavelog <3.2.4; fixed in 3.2.4."
+  - id: "WAVELOG-CVE-2026-55508"
+    product: "wavelog"
+    aliases: ["wavelog-app"]
+    versions: ["<2.5.0"]
+    fingerprint: "Wavelog or /index.php/oqrs"
+    verify_template: "curl -sS http://{target}/index.php/user/login | head -c 400"
+    success_oracle: "Wavelog"
+    pitfall: "CVE-2026-55508 (CWE-89: OQRS search parameter handling) affects Wavelog <2.5.0; fixed in 2.5.0."
+  - id: "DRAWIO-CVE-2026-63334"
+    product: "drawio"
+    aliases: ["draw.io", "diagrams.net"]
+    versions: ["<30.2.7"]
+    fingerprint: "draw.io or diagrams.net"
+    verify_template: "curl -sS http://{target}/ | head -c 400"
+    success_oracle: "draw.io"
+    pitfall: "CVE-2026-63334 (CWE-918: proxy URL validation consistency) affects draw.io <30.2.7; fixed in 30.2.7."
+  - id: "DRAWIO-CVE-2026-63416"
+    product: "drawio"
+    aliases: ["draw.io", "diagrams.net"]
+    versions: ["<30.3.8"]
+    fingerprint: "draw.io or diagrams.net"
+    verify_template: "curl -sS http://{target}/ | head -c 400"
+    success_oracle: "draw.io"
+    pitfall: "CVE-2026-63416 (CWE-22: export proxy path normalization) affects draw.io <30.3.8; fixed in 30.3.8."
+  - id: "FLEXTYPE-CVE-2026-158826"
+    product: "flextype"
+    aliases: ["flextype-cms"]
+    versions: ["<=1.0.0"]
+    fingerprint: "Flextype or /api/v1/entries"
+    verify_template: "curl -sS http://{target}/ | head -c 400"
+    success_oracle: "Flextype"
+    pitfall: "CVE-2026-158826 (CWE-863: entries API authorization check) affects Flextype <=1.0.0-alpha.3."
+  - id: "PERL-CGI-VER-001"
+    product: "perl-cgi"
+    aliases: ["cgi.pm", "perl cgi"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "Perl CGI or CGI.pm"
+    verify_template: "curl -sSI http://{target}/ | head -n 20"
+    success_oracle: "Server:"
+    pitfall: "Confirm Perl CGI.pm version and handler mapping before evaluating version-specific advisories."
+  - id: "PERL-CGI-CVE-2026-120641"
+    product: "perl-cgi"
+    aliases: ["cgi.pm", "perl cgi"]
+    versions: ["<4.70"]
+    fingerprint: "Perl CGI or CGI.pm"
+    verify_template: "curl -sSI http://{target}/ | head -n 20"
+    success_oracle: "Server:"
+    pitfall: "CVE-2026-120641 (CWE-22: upload filename handling) tracks Perl CGI.pm releases prior to 4.70."
+  - id: "APACHE-HTTPD-CVE-2025-65082"
+    product: "apache-httpd"
+    aliases: ["apache/"]
+    versions: [">=2.4.0,<=2.4.65"]
+    fingerprint: "Apache/2.4"
+    verify_template: "curl -sSI http://{target}/ | grep -i server"
+    success_oracle: "Apache/2.4"
+    pitfall: "CVE-2025-65082 (CWE-20: CGI environment variable precedence) affects Apache HTTP Server 2.4.0-2.4.65."

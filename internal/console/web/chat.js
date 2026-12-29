@@ -1,42 +1,18 @@
-/* 任务对话启动器（非 CTF 多模式：授权渗透、源码审计、本地工作流）。
-   所有文本均经 textContent 写入，绝不使用 innerHTML。 */
+/* BlackLance · 任务工作台。所有任务文本通过 textContent 显示。 */
 window.makeChatPage = function (k) {
   "use strict";
-  const { state, el, compact, money, clock, dateTime, postJSON, deleteJSON, getJSON, getText, go, schedule, paint, toast } = k;
+  const { state, el, compact, money, dateTime, postJSON, deleteJSON, getText, getBlob, go, schedule, paint, toast } = k;
 
-  const KIND_LABEL = { workbench: "日常办公工作台", workflow: "本地工作流", pentest: "授权安全评估", audit: "源码安全审计" };
-  const SESS_STATUS = { draft: "草案沟通中", running: "小队执行中", awaiting_review: "等待验收", stopped: "已停止", completed: "已完成" };
-  const DELIV_STATUS = { pending: "待产出", checking: "核验中", needs_revision: "需修订", awaiting_review: "等待验收", accepted: "已验收交付", superseded: "历史版本" };
+  const SESS_STATUS = { draft: "草案", running: "执行中", awaiting_review: "待验收", stopped: "已停止", completed: "已完成" };
+  const DELIV_STATUS = { pending: "待产出", checking: "核验中", needs_revision: "需修订", awaiting_review: "待验收", accepted: "已验收交付", superseded: "历史版本" };
   const CHK_STATUS = { pending: "待查", testing: "排查中", finding: "发现问题", clean: "已核清", skipped: "跳过" };
 
-  let composerText = "";
-  let sending = false;
-  let launching = false;
-  let reviewing = false;
-  let draftForm = null;        // editable local copy of draft
-  let draftForSession = "";    // session ID draftForm belongs to
-  let draftDirty = false;
-  let showManualDraft = false;
-  let reviewFeedback = "";
-  let reviewFeedbackTask = "";
+  let launching = false, reviewing = false;
+  let draftForm = null, draftDirty = false;
   let selectedDelivVersion = 0;
-  let previewFileKey = "";
-  let previewFileText = "";
-  let previewLoading = false;
-  let showChecklistTable = false;
-
-  // Persistent DOM refs so polling never steals focus from the composer, draft, or review inputs.
-  let mountedRoot = null;
-  let railListEl = null;
-  let headEl = null;
-  let bannerEl = null;
-  let progressEl = null;
-  let reviewWrapEl = null;
-  let threadEl = null;
-  let draftWrapEl = null;
-  let composerInput = null;
-  let sendBtn = null;
-  let quickRowEl = null;
+  let previewFileKey = "", previewFileText = "";
+  let previewLoading = false, showChecklistTable = false;
+  let headEl, progressEl, reviewWrapEl, threadEl, draftWrapEl;
 
   function missionPacks() {
     return (state.missions && Array.isArray(state.missions.packs)) ? state.missions.packs : [];
@@ -45,11 +21,6 @@ window.makeChatPage = function (k) {
     const k0 = String(kind || "").toLowerCase();
     return missionPacks().find((p) => String(p.kind || "").toLowerCase() === k0) || null;
   }
-  function kindDisplayName(kind) {
-    const p = packByKind(kind);
-    return (p && p.name) || KIND_LABEL[kind] || kind || "";
-  }
-
   function blankDraft(kind) {
     return {
       title: "",
@@ -107,54 +78,449 @@ window.makeChatPage = function (k) {
     return out;
   }
 
-  async function selectSession(id) {
-    state.chatSessionID = id;
-    draftDirty = false;
-    draftForm = null;
-    draftForSession = "";
-    showManualDraft = false;
-    selectedDelivVersion = 0;
-    previewFileKey = "";
-    previewFileText = "";
-    reviewFeedback = "";
-    reviewFeedbackTask = "";
-    if (!id) {
-      state.chatDetail = null;
-      state.taskDeliverables = null;
-      state.taskChecklist = null;
-      paint();
-      return;
-    }
+  // Small, self-contained SVGs keep the console usable on an offline host.
+  const symbols = {
+    tiles: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
+    close: "m6 6 12 12M6 18 18 6",
+    mark: "M4 19 10 5M10 19l4-9M16 19l4-9M16 6l.5-1",
+    next: "m9 6 6 6-6 6",
+    send: "M12 20V4m-7 7 7-7 7 7",
+    edit: "M13 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M10 14l.6-3L19 2.6 21.4 5 13 13.4z",
+    file: "M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4",
+    folder: "M3 19V5h7l2 3h9v11zM3 11h18",
+    data: "M4 6c0-4 16-4 16 0s-16 4-16 0v12c0 4 16 4 16 0V6M4 12c0 4 16 4 16 0",
+    trash: "M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7",
+  };
+  function icon(key) {
+    const node = k.svgEl("svg", { viewBox: "0 0 24 24", class: "nav-icon", "aria-hidden": true });
+    node.appendChild(k.svgEl("path", { d: symbols[key] }));
+    return node;
+  }
+  function link(label, href, cls, symbol) {
+    const a = el("a", cls, label);
+    a.href = href;
+    if (symbol) a.appendChild(icon(symbol));
+    return a;
+  }
+  function action(label, cls, handler) {
+    const b = el("button", cls, label);
+    b.type = "button";
+    b.addEventListener("click", handler);
+    return b;
+  }
+  function status(item) {
+    const key = item.status || "draft";
+    return el("span", "task-state state-" + key, SESS_STATUS[key] || key);
+  }
+  function byUpdate() {
+    return (state.chatSessions || []).slice().sort((a, b) => b.updated_at - a.updated_at);
+  }
+  const buffers = new Map();
+  const busy = new Set();
+  const drafts = new Map();
+  const reviews = new Map();
+  const paths = new Map();
+  let current = null;
+  let manualSession = "";
+  function routeKey() {
+    return state.view + "/" + (state.section || "") + "/" + (state.chatSessionID || "");
+  }
+  function canSend() {
+    return state.chatAvailable && !state.connectionError;
+  }
+  function notice() {
+    if (state.connectionError) return "连接中断，正在重试。页面保留了上一次同步的内容。";
+    if (!state.chatReady) return "正在连接…";
+    if (state.sessionError) return state.sessionError;
+    if (!state.chatAvailable) return "";
+    if (!state.chatCanLaunch) return "当前可以整理需求，暂时无法启动任务。";
+    return "";
+  }
+  function refreshNotice() {
+    const msg = notice();
+    current.banner.hidden = !msg;
+    current.banner.textContent = msg;
+    current.banner.title = state.chatReason || "";
+  }
+  async function removeSession(item) {
+    if (!window.confirm("确定删除「" + (item.title || "未命名任务") + "」的对话记录？删除后无法恢复。")) return;
     try {
-      state.chatDetail = await getJSON("/api/chat/sessions/" + encodeURIComponent(id));
-      const tid = state.chatDetail && state.chatDetail.session && state.chatDetail.session.task_id;
-      if (tid) {
-        const [dRes, cRes] = await Promise.all([
-          getJSON("/api/tasks/" + encodeURIComponent(tid) + "/deliverables").catch(() => null),
-          getJSON("/api/tasks/" + encodeURIComponent(tid) + "/checklist").catch(() => null),
-        ]);
-        state.taskDeliverables = dRes;
-        state.taskChecklist = cRes;
-      } else {
-        state.taskDeliverables = null;
-        state.taskChecklist = null;
+      await deleteJSON("/api/chat/sessions/" + encodeURIComponent(item.id));
+      buffers.delete(item.id);
+      paths.delete(item.id);
+      if (item.id === state.chatSessionID) go("#workspace");
+      drafts.delete(item.id);
+      reviews.delete(item.task_id);
+      toast("已删除任务对话");
+      schedule();
+    } catch (e) { toast("删除失败：" + e.message, true); }
+  }
+  async function sendMessage(id, text) {
+    if (!text || busy.has(id) || !canSend()) return;
+    if (!id && state.section === "new" && !window.confirm("发送消息会另开一段对话，手动草案只保留在本页。继续吗？")) return;
+    if (id && drafts.has(id) && !window.confirm("重新生成草案会替换本页尚未提交的修改。确认发送吗？")) return;
+    busy.add(id);
+    paint();
+    const origin = routeKey();
+    let sid = id;
+    try {
+      if (!sid) {
+        const created = await postJSON("/api/chat/sessions", { title: Array.from(text).slice(0, 28).join("") });
+        sid = created.session.id;
+        buffers.delete("");
+        paths.delete("");
+        buffers.set(sid, text);
+        busy.add(sid);
+        if (origin === routeKey()) go("#chat/" + encodeURIComponent(sid));
+      }
+      const result = await postJSON("/api/chat/sessions/" + encodeURIComponent(sid) + "/send", { message: text });
+      buffers.delete(sid);
+      paths.delete(sid);
+      if (result.draft) drafts.delete(sid);
+      if (sid === state.chatSessionID) {
+        state.chatDetail = result;
+        if (result.draft) {
+          draftForm = cloneDraft(result.draft);
+          draftDirty = false;
+          current.fold();
+        }
       }
     } catch (e) {
-      if (toast) toast("加载对话失败：" + (e.message || e), true);
+      toast("发送失败，输入已保留。" + e.message, true);
+    } finally {
+      busy.delete(id);
+      busy.delete(sid);
+      schedule();
+      paint();
     }
-    paint();
+  }
+  // A continuous ribbon drawn in the client's own palette, with no remote assets.
+  function emblem() {
+    const svg = k.svgEl("svg", { class: "emblem", viewBox: "-65 -65 130 130", "aria-hidden": "true" });
+    const defs = k.svgEl("defs", {});
+    const gradient = k.svgEl("linearGradient", { id: "silk", x1: "12%", y1: "14%", x2: "82%", y2: "94%" });
+    for (const [offset, color] of [[0, "#ffb35f"], [.4, "#ff673d"], [.8, "#ea4731"], [1, "#a12931"]]) {
+      gradient.appendChild(k.svgEl("stop", { offset, "stop-color": color }));
+    }
+    defs.appendChild(gradient);
+    svg.appendChild(defs);
+    for (let i = 0; i < 24; i++) {
+      const u = i / 23;
+      let path = "";
+      for (let j = 0; j <= 120; j++) {
+        const t = j * Math.PI / 60;
+        const r = 25 + 22 * u + 9 * Math.sin(3 * t - 3.5 * u) + 3 * Math.cos(2 * t + 2 * u);
+        const x = r * Math.cos(t);
+        const y = r * Math.sin(t);
+        path += (j ? "L" : "M") + x.toFixed(2) + " " + y.toFixed(2);
+      }
+      svg.appendChild(k.svgEl("path", { d: path + "Z", fill: "none", stroke: "url(#silk)", "stroke-width": 1.35, opacity: .94 }));
+    }
+    return svg;
   }
 
-  async function refreshTaskPanels(taskID) {
-    if (!taskID) return;
-    const [dRes, cRes] = await Promise.all([
-      getJSON("/api/tasks/" + encodeURIComponent(taskID) + "/deliverables").catch(() => null),
-      getJSON("/api/tasks/" + encodeURIComponent(taskID) + "/checklist").catch(() => null),
-    ]);
-    state.taskDeliverables = dRes;
-    state.taskChecklist = cRes;
+  // Keep the recent list independent of the currently displayed page.
+  let recentSnapshot;
+  function recentChats() {
+    const list = document.querySelector?.("#recent-chats");
+    if (!list || !list.replaceChildren) return;
+    const items = state.chatSessions || [];
+    const key = JSON.stringify([items, state.chatSessionID, state.view, state.chatReady]);
+    if (key === recentSnapshot) return;
+    recentSnapshot = key;
+    const count = items.filter((s) => s.task_id && s.status === "awaiting_review").length;
+    const badge = document.querySelector("#nav-reviews");
+    badge.hidden = !count;
+    badge.textContent = String(count);
+    badge.setAttribute("aria-label", count + " 个任务待验收");
+    const recent = byUpdate().slice(0, 15);
+    const children = [];
+    if (!recent.length) {
+      const msg = state.chatReady ? "暂无对话" : "正在读取…";
+      children.push(el("p", "empty-recent", msg));
+    }
+    for (const item of recent) {
+      const title = item.title || "新对话";
+      const row = link("", "#chat/" + encodeURIComponent(item.id), "recent-link");
+      if (state.view === "workspace" && item.id === state.chatSessionID) row.setAttribute("aria-current", "page");
+      row.appendChild(el("span", "recent-title", title));
+      row.title = title + " · " + (SESS_STATUS[item.status] || "草案");
+      if (["running", "awaiting_review"].includes(item.status)) {
+        const dot = status(item);
+        dot.replaceChildren(el("span", "sr-only", dot.textContent));
+        row.appendChild(dot);
+      }
+      children.push(row);
+    }
+    list.replaceChildren(...children);
   }
 
+  let historySnapshot;
+  function history() {
+    const mode = state.view;
+    if (!["tasks", "reviews", "search"].includes(mode)) return;
+    const query = document.querySelector("#history-query").value.toLowerCase().trim();
+    const list = document.querySelector("#history-list");
+    const review = mode === "reviews";
+    const filter = document.querySelector("#history-filter").value;
+    const all = byUpdate().filter((item) => {
+      if (review && !(item.task_id && ["awaiting_review", "completed"].includes(item.status))) return false;
+      if (filter && item.status !== filter) return false;
+      return (item.title || "新对话").toLowerCase().includes(query);
+    });
+    if (review) all.sort((a, b) => Number(b.status === "awaiting_review") - Number(a.status === "awaiting_review"));
+    const key = JSON.stringify([all, state.chatSessionID, query, filter, mode, state.chatReady, state.chatAvailable]);
+    if (key === historySnapshot) return;
+    historySnapshot = key;
+    document.querySelector("#history-count").textContent = state.chatReady ? all.length + (mode === "search" ? " 个对话" : " 项任务") : "";
+    list.replaceChildren();
+    if (!all.length) {
+      const empty = !state.chatReady ? "正在读取…" : query || filter ? "没有匹配的结果"
+        : review ? "暂无待验收或已完成的任务" : mode === "tasks" ? "暂无任务" : "暂无对话";
+      const placeholder = el("div", "index-empty");
+      placeholder.append(icon(review ? "file" : "folder"), el("b", null, empty));
+      if (!query && !filter && state.chatReady) {
+        const hint = review ? "待验收和已完成的任务会显示在这里。" : "从首页开始一段新对话。";
+        placeholder.append(el("p", "muted", hint), link(review ? "查看任务列表" : "返回首页", review ? "#tasks" : "#workspace", "btn"));
+      }
+      list.appendChild(placeholder);
+      return;
+    }
+    let group = "";
+    const midnight = new Date().setHours(0, 0, 0, 0);
+    for (const item of all) {
+      const age = midnight - item.updated_at * 1000;
+      const label = review ? SESS_STATUS[item.status] : age <= 0 ? "今天" : age <= 604800000 ? "过去 7 天" : "更早";
+      if (label !== group) {
+        group = label;
+        list.appendChild(el("h3", null, label));
+      }
+      const row = el("div", "history-item");
+      const a = link("", (review ? "#reviews/" : "#chat/") + encodeURIComponent(item.id), "history-link");
+      if (item.id === state.chatSessionID) a.setAttribute("aria-current", "page");
+      const title = el("span", null, item.title || "新对话");
+      title.title = title.textContent;
+      const words = el("span", "history-words");
+      words.append(title, el("small", "muted", "更新于 " + dateTime(item.updated_at)));
+      a.append(icon(review ? "file" : "edit"), words, status(item), icon("next"));
+      row.appendChild(a);
+      if (!review && state.chatAvailable) {
+        const del = action("", "top-btn", () => removeSession(item));
+        del.appendChild(icon("trash"));
+        del.setAttribute("aria-label", "删除对话 " + title.textContent);
+        del.title = "删除对话";
+        row.appendChild(del);
+      }
+      list.appendChild(row);
+    }
+  }
+  function composer(id, deliveryOnly = false) {
+    const box = el("div", "composer");
+    const input = el("textarea", "prompt");
+    input.rows = 1;
+    input.id = deliveryOnly ? "review-feedback" : "task-prompt";
+    input.setAttribute("aria-label", "消息");
+    input.placeholder = "给 BlackLance 发消息…";
+    const bar = el("div", "composer-tools");
+    const directory = action("", "tool-btn", () => showTools("directory"));
+    const template = action("", "tool-btn", () => showTools("template"));
+    directory.append(icon("folder"), el("span", null, "工作目录"));
+    template.append(icon("tiles"), el("span", null, "模板"));
+    const tools = el("div", "composer-pop");
+    tools.hidden = true;
+    const attachment = el("div", "attached-path");
+    const pathLabel = el("span");
+    const remove = action("", "mini-btn", () => {
+      paths.delete(id);
+      sync();
+      input.focus();
+    });
+    remove.setAttribute("aria-label", "移除工作目录");
+    remove.appendChild(icon("close"));
+    attachment.append(icon("folder"), pathLabel, remove);
+
+    function hideTools() {
+      tools.hidden = true;
+      directory.setAttribute("aria-expanded", "false");
+      template.setAttribute("aria-expanded", "false");
+    }
+    function showTools(which) {
+      const toggling = !tools.hidden && tools.dataset.which === which;
+      hideTools();
+      if (toggling) return;
+      tools.dataset.which = which;
+      tools.replaceChildren();
+      tools.hidden = false;
+      const button = which === "directory" ? directory : template;
+      button.setAttribute("aria-expanded", "true");
+      if (which === "directory") {
+        const field = el("input");
+        field.type = "text";
+        field.placeholder = "/path/to/workspace";
+        field.value = paths.get(id) || "";
+        field.setAttribute("aria-label", "工作目录的绝对路径");
+        const apply = () => {
+          const path = field.value.trim();
+          if (path) paths.set(id, path);
+          else paths.delete(id);
+          hideTools();
+          sync();
+          input.focus();
+        };
+        const line = el("div", "path-line");
+        line.append(field, action("确定", "btn btn-solid", apply));
+        tools.append(el("b", null, "工作目录"), el("small", "muted", "输入运行引擎所在机器上的目录路径。发送时会附在消息里。"), line);
+        field.addEventListener("keydown", (e) => {
+          if (!e.isComposing && e.key === "Enter") { e.preventDefault(); apply(); }
+        });
+        field.focus();
+      } else {
+        for (const item of presets()) {
+          const pick = action(item.label, "menu-option", () => {
+            if (input.value.trim() && !window.confirm("用模板替换当前输入？")) return;
+            const sample = paths.has(id) ? item.prompt.replace(/\/path\/to\/[\w-]+/, () => paths.get(id)) : item.prompt;
+            buffers.set(id, sample);
+            hideTools();
+            sync();
+            input.focus();
+            const path = /\/path\/to\/[\w-]+/.exec(sample);
+            if (path) input.setSelectionRange(path.index, path.index + path[0].length);
+          });
+          pick.prepend(icon(item.kind === "workflow" ? "data" : "file"));
+          tools.appendChild(pick);
+        }
+        const manual = action("手动填写草案", "menu-option manual-option", () => {
+          hideTools();
+          if (id) current.edit();
+          else go("#new");
+        });
+        manual.prepend(icon("edit"));
+        tools.appendChild(manual);
+        tools.querySelector("button")?.focus();
+      }
+    }
+    box.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !tools.hidden) { hideTools(); input.focus(); }
+    });
+    box.addEventListener("focusout", (e) => {
+      if (e.relatedTarget && !box.contains(e.relatedTarget)) hideTools();
+    });
+    input.addEventListener("focus", hideTools);
+    const hint = el("small", "send-hint");
+    hint.setAttribute("role", "status");
+    const send = action("", "send", submit);
+    send.setAttribute("aria-label", "发送");
+    send.title = "发送 (Enter) · 换行 (Shift + Enter)";
+    send.appendChild(icon("send"));
+    bar.append(directory, template, hint, send);
+    // Review uses the same editor, with its own version-bound buffer and explicit actions.
+    let review = null;
+    const reviewBar = el("div", "review-bar");
+    const reviewLabel = el("b");
+    const cancel = action("取消", "btn btn-ghost", () => setReview(null));
+    const reject = action("退回修订", "btn btn-bad", () => decide("reject"));
+    const accept = action("确认交付", "btn btn-solid", () => decide("accept"));
+    reviewBar.append(reviewLabel, cancel, reject, accept);
+    function setReview(target, focus = true) {
+      if (!review && !target) return;
+      review = target;
+      sync();
+      if (focus) input.focus();
+    }
+    function decide(decision) {
+      if (!review || reviewing || !canSend()) return;
+      const { task, version, sha } = review;
+      submitDeliverableReview(task, version, sha, decision, input.value.trim());
+    }
+    box.append(attachment, input, bar, reviewBar, tools);
+    function fit() {
+      input.style.height = "auto";
+      input.style.height = Math.min(190, input.scrollHeight) + "px";
+    }
+    function sync() {
+      const pending = busy.has(id);
+      const dlv = state.taskDeliverables;
+      const verdict = dlv?.verdict;
+      if (review && (review.task !== dlv?.task_id || review.version !== verdict?.latest_version ||
+          verdict?.status === "accepted" || (selectedDelivVersion && selectedDelivVersion !== review.version))) {
+        review = null;
+      }
+      box.hidden = deliveryOnly && !review;
+      const saved = review && reviews.get(review.task);
+      const val = review ? (saved?.version === review.version ? saved.value : "") : (buffers.get(id) || "");
+      if (input.value !== val) { input.value = val; fit(); }
+      const path = paths.get(id);
+      pathLabel.textContent = path || "";
+      pathLabel.title = path || "";
+      attachment.hidden = !path || !!review;
+      bar.hidden = !!review;
+      reviewBar.hidden = !review;
+      input.setAttribute("aria-label", review ? "验收意见" : "消息");
+      if (review) {
+        hideTools();
+        input.placeholder = "填写验收备注或修订要求…";
+        input.readOnly = reviewing;
+        reviewLabel.textContent = "验收 v" + review.version;
+        cancel.disabled = reviewing;
+        reject.disabled = reviewing || !canSend();
+        accept.disabled = reject.disabled || verdict.failed_auto > 0 || verdict.stale_checks > 0;
+        return;
+      }
+      const running = !!state.chatDetail?.session?.task_id;
+      template.hidden = directory.hidden = running;
+      if (running || pending) hideTools();
+      template.disabled = directory.disabled = pending;
+      input.readOnly = pending;
+      send.disabled = pending || !canSend() || !val.trim() || !!(id && !state.chatDetail);
+      hint.textContent = pending ? "正在发送…" : state.chatReady && !state.chatAvailable ? "只读" : "";
+      hint.title = state.chatReason || "";
+      input.placeholder = running ? "补充说明或提出修改意见…" : "给 BlackLance 发消息…";
+    }
+    function submit() {
+      if (deliveryOnly || review || send.disabled) return;
+      hideTools();
+      const val = input.value.trim(), path = paths.get(id);
+      sendMessage(id, path && !val.includes(path) ? val + "\n\n工作目录：" + path : val);
+    }
+    input.addEventListener("input", () => {
+      if (review) reviews.set(review.task, { version: review.version, value: input.value });
+      else buffers.set(id, input.value);
+      fit();
+      sync();
+    });
+    input.addEventListener("reset-composer", () => {
+      if (busy.has(id)) return;
+      paths.delete(id);
+      buffers.delete(id);
+      hideTools();
+      sync();
+      input.focus();
+    });
+    input.addEventListener("keydown", (e) => {
+      if (review) {
+        if (e.key === "Escape" && !reviewing && !e.isComposing) setReview(null);
+        return;
+      }
+      if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+      if (window.matchMedia("(pointer: coarse)").matches && !e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      submit();
+    });
+    sync();
+    return { box, input, sync, hideTools, setReview };
+  }
+
+
+  function presets() {
+    const packs = missionPacks().filter((p) => !p.launcher_hidden && (["workbench", "workflow"].includes(p.kind) || p.policy_name === "workbench"));
+    const items = packs.flatMap((p) => (p.chat_presets || []).filter((it) => it.label && it.prompt).map((it) => ({ ...it, kind: p.kind })));
+    if (missionPacks().length) return items;
+    return [
+      { label: "月度经营报表", prompt: "请汇总 /path/to/reports 目录下的销售与退货数据，输出 monthly.csv 和 summary.md，列出异常项并保留原始文件。" },
+      { label: "会议纪要整理", prompt: "请整理 /path/to/notes 下的会议记录，生成 minutes.md，列出结论、责任人、行动项和截止日期。" },
+      { label: "本地日志与数据分析", kind: "workflow", prompt: "请分析 /path/to/workspace 下的日志与数据表，整理时间线并输出 report.md。" },
+    ];
+  }
   async function togglePreviewFile(taskID, ver, name) {
     const key = taskID + ":v" + ver + ":" + name;
     if (previewFileKey === key && !previewLoading) {
@@ -168,20 +534,29 @@ window.makeChatPage = function (k) {
     previewLoading = true;
     renderReviewPanel();
     try {
-      const txt = await getText("/api/tasks/" + encodeURIComponent(taskID) + "/deliverables/" + encodeURIComponent(String(ver)) + "/file?name=" + encodeURIComponent(name));
+      const blob = await getBlob("/api/tasks/" + encodeURIComponent(taskID) + "/deliverables/" + encodeURIComponent(String(ver)) + "/file?name=" + encodeURIComponent(name));
+      if (previewFileKey !== key) return;
+      if (!/\.(txt|csv|md|json|log|yaml|yml|tsv|xml|html)$/i.test(name) && !/^text\//i.test(blob.type)) {
+        previewFileText = "此文件请下载后查看。";
+        return;
+      }
+      const txt = await blob.slice(0, 240000).text();
+      if (previewFileKey !== key) return;
       previewFileText = txt.length > 60000 ? txt.slice(0, 60000) + "\n\n…（内容过长，请点击下载查看完整文件）" : txt;
     } catch (e) {
+      if (previewFileKey !== key) return;
       previewFileText = "预览失败：" + (e.message || e);
     } finally {
-      previewLoading = false;
-      renderReviewPanel();
+      if (previewFileKey === key) {
+        previewLoading = false;
+        renderReviewPanel();
+      }
     }
   }
 
   async function downloadDeliverableFile(taskID, ver, name) {
     try {
-      const txt = await getText("/api/tasks/" + encodeURIComponent(taskID) + "/deliverables/" + encodeURIComponent(String(ver)) + "/file?download=1&name=" + encodeURIComponent(name));
-      const blob = new Blob([txt], { type: "application/octet-stream" });
+      const blob = await getBlob("/api/tasks/" + encodeURIComponent(taskID) + "/deliverables/" + encodeURIComponent(String(ver)) + "/file?download=1&name=" + encodeURIComponent(name));
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -195,29 +570,31 @@ window.makeChatPage = function (k) {
     }
   }
 
-  async function submitDeliverableReview(taskID, ver, expectedSHA, action) {
+  async function submitDeliverableReview(taskID, ver, expectedSHA, action, feedback) {
     if (!taskID || !ver || reviewing) return;
     reviewing = true;
-    renderReviewPanel();
+    paint();
     try {
       await postJSON("/api/tasks/" + encodeURIComponent(taskID) + "/deliverables/" + encodeURIComponent(String(ver)) + "/review", {
         action,
         expected_sha256: expectedSHA || "",
-        feedback: reviewFeedback.trim(),
+        feedback,
       });
-      reviewFeedback = "";
-      selectedDelivVersion = 0;
-      if (toast) toast(action === "accept" ? ("已确认交付 v" + ver) : ("已退回 v" + ver + "，正在启动新一轮修订"));
-      await refreshTaskPanels(taskID);
-      if (state.chatSessionID) {
-        state.chatDetail = await getJSON("/api/chat/sessions/" + encodeURIComponent(state.chatSessionID)).catch(() => state.chatDetail);
+      reviews.delete(taskID);
+      if (state.chatDetail?.session?.task_id === taskID) {
+        current.writer.setReview(null, false);
+        selectedDelivVersion = 0;
       }
+      toast(action === "accept" ? ("已确认交付 v" + ver) : ("已退回 v" + ver + "，等待修订"));
       schedule();
     } catch (e) {
       if (e && e.status === 409) {
         if (toast) toast("检测到已有更新的交付版本，已自动刷新为最新版本，请重新确认", true);
-        selectedDelivVersion = 0;
-        await refreshTaskPanels(taskID);
+        if (state.chatDetail?.session?.task_id === taskID) {
+          selectedDelivVersion = 0;
+          current.writer.setReview(null, false);
+        }
+        schedule();
       } else if (toast) {
         toast("验收操作失败：" + (e.message || e), true);
       }
@@ -227,281 +604,13 @@ window.makeChatPage = function (k) {
     }
   }
 
-  async function createNewSession() {
-    try {
-      const det = await postJSON("/api/chat/sessions", { title: "新建任务对话" });
-      if (det && det.session) {
-        state.chatSessionID = det.session.id;
-        state.chatDetail = det;
-        draftDirty = false;
-        draftForm = cloneDraft(det.draft);
-        draftForSession = det.session.id;
-        showManualDraft = false;
-      }
-      schedule();
-    } catch (e) {
-      if (toast) toast("新建对话失败：" + (e.message || e), true);
-    }
-  }
-
-  async function sendCurrent() {
-    const text = (composerInput ? composerInput.value : composerText).trim();
-    if (!text || sending) return;
-    sending = true;
-    updateComposerState();
-    try {
-      if (!state.chatSessionID) {
-        const created = await postJSON("/api/chat/sessions", { title: text.slice(0, 28) });
-        if (created && created.session) {
-          state.chatSessionID = created.session.id;
-          state.chatDetail = created;
-        }
-      }
-      const det = await postJSON("/api/chat/sessions/" + encodeURIComponent(state.chatSessionID) + "/send", { message: text });
-      composerText = "";
-      if (composerInput) composerInput.value = "";
-      state.chatDetail = det;
-      if (det && det.draft) {
-        draftForm = cloneDraft(det.draft);
-        draftForSession = det.session ? det.session.id : state.chatSessionID;
-        draftDirty = false;
-      }
-      schedule();
-    } catch (e) {
-      if (toast) toast("发送失败：" + (e.message || e), true);
-    } finally {
-      sending = false;
-      updateComposerState();
-      paint();
-    }
-  }
-
-  async function launchDraft() {
-    if (!state.chatSessionID || !draftForm || launching) return;
-    launching = true;
-    paint();
-    try {
-      const det = await postJSON("/api/chat/sessions/" + encodeURIComponent(state.chatSessionID) + "/launch", { draft: draftForm });
-      state.chatDetail = det;
-      draftDirty = false;
-      showManualDraft = false;
-      if (toast) toast("任务已启动，多干员小队正在投入执行");
-      schedule();
-    } catch (e) {
-      if (toast) toast("启动失败：" + (e.message || e), true);
-    } finally {
-      launching = false;
-      paint();
-    }
-  }
-
-  async function stopOrResume(stop) {
-    if (!state.chatSessionID) return;
-    try {
-      const url = "/api/chat/sessions/" + encodeURIComponent(state.chatSessionID) + (stop ? "/stop" : "/resume");
-      state.chatDetail = await postJSON(url, {});
-      if (toast) toast(stop ? "已发送收尾停止信号" : "已恢复任务执行");
-      schedule();
-    } catch (e) {
-      if (toast) toast(e.message || "操作失败", true);
-    }
-  }
-
-  async function removeSession(id) {
-    try {
-      await deleteJSON("/api/chat/sessions/" + encodeURIComponent(id));
-      if (state.chatSessionID === id) {
-        state.chatSessionID = "";
-        state.chatDetail = null;
-        draftForm = null;
-        draftDirty = false;
-      }
-      if (toast) toast("已删除任务对话");
-      schedule();
-    } catch (e) {
-      if (toast) toast("删除失败：" + (e.message || e), true);
-    }
-  }
-
-  function updateComposerState() {
-    const det = state.chatDetail;
-    const running = !!(det && det.session && det.session.task_id);
-    if (composerInput) {
-      composerInput.placeholder = running
-        ? "任务执行中：输入补充线索、优先排查方向或测试账号，将实时推送给在途干员…（Ctrl/Cmd+Enter 发送）"
-        : "用自然语言描述任务，例如：「对 https://10.0.0.15:8443 做授权 Web 渗透，排查越权和文件上传，禁止 DoS」…（Ctrl/Cmd+Enter 发送）";
-      composerInput.disabled = sending;
-    }
-    if (sendBtn) {
-      sendBtn.disabled = sending;
-      sendBtn.textContent = sending ? "解析中…" : (running ? "发送指令" : "发送");
-    }
-  }
-
-  function mountShell(root) {
-    root.replaceChildren();
-    const head = el("div", "page-head");
-    const left = el("div");
-    left.append(
-      el("h1", null, "任务对话"),
-      el("p", "muted", "通用多智能体协作工作台：默认支持日常办公文档与报表交付验收，也可按需切换本地工作流、授权安全评估与源码审计场景包。")
-    );
-    const actions = el("div", "btn-row");
-    const newBtn = el("button", "btn btn-solid", "+ 新建任务对话");
-    newBtn.type = "button";
-    newBtn.addEventListener("click", createNewSession);
-    actions.appendChild(newBtn);
-    head.append(left, actions);
-    root.appendChild(head);
-
-    bannerEl = el("div", "card card-pad chat-banner");
-    bannerEl.hidden = true;
-    root.appendChild(bannerEl);
-
-    const layout = el("div", "chat-layout");
-
-    // Left rail
-    const rail = el("div", "card chat-rail");
-    const railHead = el("div", "card-title");
-    railHead.appendChild(el("span", null, "历史任务对话"));
-    rail.appendChild(railHead);
-    railListEl = el("div", "chat-rail-list");
-    rail.appendChild(railListEl);
-
-    // Right pane
-    const pane = el("div", "card chat-pane");
-    headEl = el("div", "card-title chat-pane-head");
-    progressEl = el("div", "chat-progress");
-    progressEl.hidden = true;
-    reviewWrapEl = el("div", "chat-review-wrap");
-    reviewWrapEl.hidden = true;
-    threadEl = el("div", "chat-thread");
-    draftWrapEl = el("div", "chat-draft-wrap");
-    draftWrapEl.hidden = true;
-
-    const foot = el("div", "chat-composer");
-    quickRowEl = el("div", "chat-quick-row");
-    rebuildQuickPresets();
-
-    const row = el("div", "chat-composer-row");
-    composerInput = el("textarea", "chat-input");
-    composerInput.rows = 3;
-    composerInput.value = composerText;
-    composerInput.addEventListener("input", () => { composerText = composerInput.value; });
-    composerInput.addEventListener("keydown", (ev) => {
-      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
-        ev.preventDefault();
-        sendCurrent();
-      }
-    });
-    sendBtn = el("button", "btn btn-solid chat-send-btn", "发送");
-    sendBtn.type = "button";
-    sendBtn.addEventListener("click", sendCurrent);
-    row.append(composerInput, sendBtn);
-    foot.append(quickRowEl, row);
-
-    pane.append(headEl, progressEl, reviewWrapEl, threadEl, draftWrapEl, foot);
-    layout.append(rail, pane);
-    root.appendChild(layout);
-    mountedRoot = root;
-  }
-
-  let presetsKey = "";
-  function rebuildQuickPresets() {
-    if (!quickRowEl) return;
-    const packs = missionPacks().filter((p) => !p.launcher_hidden);
-    const items = [];
-    for (const p of packs) {
-      for (const pre of (p.chat_presets || [])) {
-        if (pre && pre.label && pre.prompt) items.push([pre.label, pre.prompt]);
-      }
-    }
-    if (!items.length) {
-      items.push(
-        ["月度经营报表", "请把 /path/to/reports 目录下的销售与退货 CSV 汇总为月度经营报表 monthly.csv 和 summary.md，金额统一保留两位小数，不要覆写原始文件。"],
-        ["会议纪要整理", "请整理 /path/to/notes 目录下的会议文档，输出 minutes.md，包含决议、行动项和责任人，业务口径由我最终确认。"],
-        ["Web 授权评估示例", "帮我对 https://10.0.0.15:8443 做一次授权安全评估，重点排查越权读取和输入校验问题，禁止拒绝服务(DoS)。"],
-        ["源码审计示例", "帮我审计 /path/to/repo 目录下的后端源码，重点排查鉴权绕过、数据库查询构造和文件读取，给出精确文件行号。"]
-      );
-    }
-    const nextKey = items.map((x) => x[0]).join("|");
-    if (nextKey === presetsKey && quickRowEl.children && quickRowEl.children.length > 0) return;
-    presetsKey = nextKey;
-    quickRowEl.replaceChildren();
-    for (const [label, sample] of items.slice(0, 6)) {
-      const b = el("button", "btn btn-small btn-ghost", label);
-      b.type = "button";
-      b.addEventListener("click", () => {
-        composerText = sample;
-        if (composerInput) { composerInput.value = sample; composerInput.focus(); }
-      });
-      quickRowEl.appendChild(b);
-    }
-    const manualBtn = el("button", "btn btn-small", "手动填写任务表");
-    manualBtn.type = "button";
-    manualBtn.addEventListener("click", async () => {
-      if (!state.chatSessionID) await createNewSession();
-      showManualDraft = true;
-      if (!draftForm) draftForm = blankDraft("workbench");
-      draftForSession = state.chatSessionID;
-      draftDirty = true;
-      renderDraftCard();
-    });
-    quickRowEl.appendChild(manualBtn);
-  }
-
-  function renderRail() {
-    if (!railListEl) return;
-    railListEl.replaceChildren();
-    const list = state.chatSessions || [];
-    if (!list.length) {
-      railListEl.appendChild(el("div", "empty", "暂无任务对话", "点击右上角「新建任务对话」或在右侧直接输入需求即可开始。"));
-      return;
-    }
-    for (const s of list) {
-      const item = el("div", "chat-rail-item" + (s.id === state.chatSessionID ? " active" : ""));
-      const main = el("div", "chat-rail-main");
-      main.addEventListener("click", () => selectSession(s.id));
-      main.appendChild(el("div", "chat-rail-title", s.title || "未命名对话"));
-      const meta = el("div", "chat-rail-meta");
-      if (s.task_kind) meta.appendChild(el("span", "chip violet", kindDisplayName(s.task_kind)));
-      const stCls = s.status === "running" ? "ok" : s.status === "completed" ? "solved" : (s.status === "stopped" || s.status === "awaiting_review") ? "warn" : "";
-      meta.appendChild(el("span", "chip " + stCls, SESS_STATUS[s.status] || s.status || "草案"));
-      meta.appendChild(el("span", "muted", s.updated_at ? clock(s.updated_at) : ""));
-      main.appendChild(meta);
-
-      const delBtn = el("button", "btn btn-ghost btn-small", "×");
-      delBtn.type = "button";
-      delBtn.title = "删除对话";
-      delBtn.addEventListener("click", (ev) => { ev.stopPropagation(); removeSession(s.id); });
-      item.append(main, delBtn);
-      railListEl.appendChild(item);
-    }
-  }
-
   function renderPaneHeader(det) {
     if (!headEl) return;
     headEl.replaceChildren();
-    if (!det || !det.session) {
-      headEl.appendChild(el("span", null, "直接输入任务需求开始新对话"));
-      return;
-    }
-    const s = det.session;
-    const left = el("div", "btn-row");
-    left.appendChild(el("span", null, s.title || "任务对话"));
-    if (s.task_kind) left.appendChild(el("span", "chip violet", kindDisplayName(s.task_kind)));
-    left.appendChild(el("span", "chip " + (s.status === "running" ? "ok" : s.status === "completed" ? "solved" : s.status === "awaiting_review" ? "warn" : ""), SESS_STATUS[s.status] || s.status));
-    headEl.appendChild(left);
-
-    if (s.task_id) {
+    const s = det?.session;
+    if (s?.task_id) {
       const right = el("div", "btn-row");
-      const graphBtn = el("button", "btn btn-small", "攻击图谱");
-      graphBtn.type = "button";
-      graphBtn.addEventListener("click", () => go("#graph/" + encodeURIComponent(s.task_id)));
-      const detailBtn = el("button", "btn btn-small", "任务详情");
-      detailBtn.type = "button";
-      detailBtn.addEventListener("click", () => go("#challenge/" + encodeURIComponent(s.task_id)));
-      const repBtn = el("button", "btn btn-small", "下载报告 (.md)");
+      const repBtn = el("button", "btn btn-small", "下载报告");
       repBtn.type = "button";
       repBtn.addEventListener("click", async () => {
         try {
@@ -519,13 +628,13 @@ window.makeChatPage = function (k) {
           toast("下载报告失败：" + e.message, true);
         }
       });
-      right.append(graphBtn, detailBtn, repBtn);
-      if (s.status === "running") {
+      right.appendChild(repBtn);
+      if (state.chatAvailable && s.status === "running") {
         const stopBtn = el("button", "btn btn-small btn-bad", "停止任务");
         stopBtn.type = "button";
         stopBtn.addEventListener("click", () => stopOrResume(true));
         right.appendChild(stopBtn);
-      } else if (s.status === "stopped") {
+      } else if (state.chatAvailable && s.status === "stopped") {
         const resBtn = el("button", "btn btn-small btn-solid", "恢复执行");
         resBtn.type = "button";
         resBtn.addEventListener("click", () => stopOrResume(false));
@@ -568,6 +677,12 @@ window.makeChatPage = function (k) {
         pStrip.appendChild(el("span", "phase-pill active", prog.phase_label || prog.phase));
       }
       progressEl.appendChild(pStrip);
+      const phase = phases.find((item) => item.id === prog.phase);
+      if (phase?.description && pack.policy_name === "workbench") {
+        const guide = el("div", "phase-guide");
+        guide.append(el("b", null, phase.label), el("span", null, phase.description));
+        progressEl.appendChild(guide);
+      }
     }
 
     const strip = el("div", "chat-prog-grid");
@@ -576,10 +691,14 @@ window.makeChatPage = function (k) {
       box.append(el("span", "muted", lbl), el("b", null, String(val)));
       strip.appendChild(box);
     };
-    metric("当前阶段", prog.phase_label || prog.phase || prog.status || "—");
+    if (pack?.policy_name === "workbench" && phases.length) {
+      metric("任务目标", prog.goals_total ? (prog.goals_reached || 0) + " / " + prog.goals_total : "按交付验收");
+    } else metric("当前阶段", prog.phase_label || prog.phase || prog.status || "—");
     const capTxt = prog.max_operators_cap > 0 ? (" / 上限 " + prog.max_operators_cap) : "";
-    metric("并发干员", (prog.active_operators || 0) + capTxt + "（累计 " + (prog.total_operators || 0) + "）");
-    metric("确认事实", prog.facts_count || 0);
+    metric("活跃 Agent", (prog.active_operators || 0) + capTxt + "（累计 " + (prog.total_operators || 0) + "）");
+    if (pack?.policy_name === "workbench") {
+      metric("自动校验", (prog.passed_auto || 0) + " 通过 · " + (prog.failed_auto || 0) + " 失败");
+    } else metric("确认事实", prog.facts_count || 0);
     if (prog.checklist_stats && prog.checklist_stats.total > 0) {
       const cs = prog.checklist_stats;
       const done = (cs.clean || 0) + (cs.finding || 0) + (cs.skipped || 0);
@@ -591,7 +710,7 @@ window.makeChatPage = function (k) {
       const costStr = prog.cost_usd > 0 ? (" · " + money(prog.cost_usd)) : "";
       metric("Token 用量", compact(prog.tokens_total) + costStr);
     } else {
-      metric("目标进度", (prog.goals_total || 0) > 0 ? (prog.goals_reached || 0) + " / " + prog.goals_total : "交付驱动");
+      if (pack?.policy_name !== "workbench" || !phases.length) metric("目标进度", (prog.goals_total || 0) > 0 ? (prog.goals_reached || 0) + " / " + prog.goals_total : "交付驱动");
     }
     const delivP = (prog.deliverables_present || []).length;
     const delivM = (prog.deliverables_missing || []).length;
@@ -600,15 +719,28 @@ window.makeChatPage = function (k) {
     }
     progressEl.appendChild(strip);
 
+    const files = [...(prog.deliverables_present || []), ...(prog.deliverables_missing || [])];
+    if (prog.workspace_dir || files.length) {
+      const area = el("div", "chat-highlights");
+      area.appendChild(el("h3", null, "工作目录与交付文件"));
+      if (prog.workspace_dir) area.appendChild(el("div", "mono muted", prog.workspace_dir));
+      for (const file of files) {
+        const row = el("div", "file-line");
+        const present = prog.deliverables_present?.includes(file);
+        row.append(icon("file"), el("span", null, file), el("span", "chip " + (present ? "solved" : ""), present ? "已生成" : "待生成"));
+        area.appendChild(row);
+      }
+      progressEl.appendChild(area);
+    }
     if (prog.highlights && prog.highlights.length) {
       const hl = el("div", "chat-highlights");
-      hl.appendChild(el("div", "section-title", "最新进展与发现"));
+      hl.appendChild(el("h3", null, "最新进展"));
       for (const f of prog.highlights.slice(0, 5)) {
         const row = el("div", "chat-hl-row");
         row.append(
-          el("span", "chip " + (f.kind === "vuln" || f.kind === "goal_met" ? "solved" : ""), f.kind || "fact"),
+          el("span", "chip " + (f.kind === "vuln" || f.kind === "goal_met" ? "solved" : ""), f.kind === "note" ? "记录" : f.kind || "进展"),
           el("b", null, f.title || ""),
-          el("span", "muted", f.summary ? " — " + f.summary.slice(0, 140) : "")
+          el("span", "muted", f.summary ? " — " + f.summary : "")
         );
         hl.appendChild(row);
       }
@@ -630,14 +762,6 @@ window.makeChatPage = function (k) {
       reviewWrapEl.replaceChildren();
       return;
     }
-    if (typeof document !== "undefined" && document.activeElement && typeof reviewWrapEl.contains === "function" && reviewWrapEl.contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA") {
-      return;
-    }
-    if (reviewFeedbackTask !== taskID) {
-      reviewFeedbackTask = taskID;
-      reviewFeedback = "";
-    }
-
     reviewWrapEl.hidden = false;
     reviewWrapEl.replaceChildren();
 
@@ -646,26 +770,28 @@ window.makeChatPage = function (k) {
       const verdict = dlv.verdict;
       const latestVer = verdict.latest_version;
       const history = Array.isArray(dlv.history) ? dlv.history : [];
-      const versions = [];
+      const versions = [latestVer];
       for (const h of history) {
         if (versions.indexOf(h.version) < 0) versions.push(h.version);
       }
       versions.sort((a, b) => b - a);
       const viewVer = (selectedDelivVersion > 0 && versions.indexOf(selectedDelivVersion) >= 0) ? selectedDelivVersion : latestVer;
-      const filesOfVer = history.filter((h) => h.version === viewVer);
+      const filesOfVer = viewVer === latestVer && verdict.files?.length
+        ? verdict.files : history.filter((h) => h.version === viewVer);
       const checksOfVer = (Array.isArray(dlv.all_checks) ? dlv.all_checks : verdict.checks || []).filter((c) => c.deliverable_version === viewVer);
 
       const box = el("div", "dlv-card");
       const top = el("div", "dlv-card-head");
       const titleRow = el("div", "btn-row");
-      titleRow.appendChild(el("b", null, "交付物与验收结果"));
+      titleRow.appendChild(el("b", null, viewVer === latestVer ? "交付文件" : "历史版本 · 只读"));
       const stCls = verdict.status === "accepted" ? "solved" : verdict.status === "awaiting_review" ? "warn" : verdict.status === "needs_revision" ? "bad" : "";
-      titleRow.appendChild(el("span", "chip " + stCls, DELIV_STATUS[verdict.status] || verdict.status));
-      if (verdict.reason) titleRow.appendChild(el("span", "muted", verdict.reason));
+      if (viewVer === latestVer) titleRow.appendChild(el("span", "chip " + stCls, DELIV_STATUS[verdict.status] || verdict.status));
+      if (viewVer === latestVer && verdict.reason) titleRow.appendChild(el("span", "muted", verdict.reason));
       top.appendChild(titleRow);
 
       if (versions.length > 1) {
         const verSel = el("select", "dlv-ver-sel");
+        verSel.setAttribute("aria-label", "交付版本");
         for (const v of versions) {
           const opt = el("option", null, "版本 v" + v + (v === latestVer ? "（最新）" : ""));
           opt.value = String(v);
@@ -674,6 +800,7 @@ window.makeChatPage = function (k) {
         verSel.value = String(viewVer);
         verSel.addEventListener("change", () => {
           selectedDelivVersion = Number(verSel.value) || latestVer;
+          current.writer.sync();
           previewFileKey = "";
           previewFileText = "";
           renderReviewPanel();
@@ -692,9 +819,10 @@ window.makeChatPage = function (k) {
           const left = el("div", "dlv-file-info");
           left.append(
             el("b", null, f.logical_name),
-            el("span", "muted", "  " + (f.size_bytes || 0) + " B · sha256:" + String(f.sha256 || "").slice(0, 10)),
+            el("span", "muted", "  ·  " + k.num(f.size_bytes || 0) + " B"),
             f.change_summary ? el("div", "muted", f.change_summary) : el("span", null, "")
           );
+          if (f.sha256) left.title = "SHA-256 " + f.sha256;
           const acts = el("div", "btn-row");
           const pKey = taskID + ":v" + f.version + ":" + f.logical_name;
           const prevBtn = el("button", "btn btn-small btn-ghost", previewFileKey === pKey ? "收起预览" : "查看文件");
@@ -734,29 +862,16 @@ window.makeChatPage = function (k) {
       }
 
       // Human Review Actions (latest version only, while not yet accepted)
-      if (viewVer === latestVer && verdict.status !== "accepted") {
+      if (viewVer === latestVer && verdict.status !== "accepted" && state.chatAvailable) {
         const actWrap = el("div", "dlv-actions");
-        const fb = el("textarea", "dlv-feedback");
-        fb.rows = 2;
-        fb.placeholder = "可选：填写人工复核意见（退回修订时会直接传给多干员小队进行新一轮修正；确认交付时记为验收备注）…";
-        fb.value = reviewFeedback;
-        fb.addEventListener("input", () => { reviewFeedback = fb.value; });
-        const btns = el("div", "btn-row");
-        const expectedSHA = (filesOfVer[0] && filesOfVer[0].sha256) || "";
-        const rejectBtn = el("button", "btn btn-small btn-bad", reviewing ? "处理中…" : "退回修订");
-        rejectBtn.type = "button";
-        rejectBtn.disabled = reviewing;
-        rejectBtn.addEventListener("click", () => submitDeliverableReview(taskID, latestVer, expectedSHA, "reject"));
-
-        const acceptDisabled = reviewing || (verdict.failed_auto > 0) || (verdict.stale_checks > 0);
-        const acceptBtn = el("button", "btn btn-small btn-solid", reviewing ? "处理中…" : "确认交付 v" + latestVer);
-        acceptBtn.type = "button";
-        acceptBtn.disabled = acceptDisabled;
-        if (verdict.failed_auto > 0) acceptBtn.title = "存在未通过的自动校验项，需退回修订后才能确认交付";
-        acceptBtn.addEventListener("click", () => submitDeliverableReview(taskID, latestVer, expectedSHA, "accept"));
-
-        btns.append(rejectBtn, acceptBtn);
-        actWrap.append(fb, btns);
+        const start = action("验收与修订", "btn btn-solid", () => {
+          current.writer.setReview({ task: taskID, version: latestVer, sha: filesOfVer[0]?.sha256 || "" });
+        });
+        start.disabled = reviewing || !canSend() || busy.has(state.chatSessionID);
+        if (verdict.failed_auto > 0 || verdict.stale_checks > 0) {
+          actWrap.appendChild(el("div", "workspace-note", verdict.failed_auto > 0 ? "自动校验未通过，请先退回修订。" : "校验结果已过期，等待新结果后才能确认。"));
+        }
+        actWrap.appendChild(start);
         box.appendChild(actWrap);
       }
       reviewWrapEl.appendChild(box);
@@ -809,55 +924,26 @@ window.makeChatPage = function (k) {
     }
   }
 
-  function renderThread(det) {
-    if (!threadEl) return;
-    threadEl.replaceChildren();
-    const msgs = (det && det.messages) || [];
-    if (!msgs.length) {
-      threadEl.appendChild(el("div", "empty", "开始对话以创建任务", "直接描述你的授权渗透目标 URL/IP、本地源码目录，或点击下方示例快速体验。"));
-      return;
-    }
-    for (const m of msgs) {
-      const bubble = el("div", "chat-msg chat-msg-" + (m.role || "assistant"));
-      const who = m.role === "user" ? "我" : m.role === "system" ? "系统" : "BlackLance 助手";
-      const meta = el("div", "chat-msg-meta");
-      meta.append(el("b", null, who), el("span", "muted", m.created_at ? dateTime(m.created_at) : ""));
-      const body = el("div", "chat-msg-body", m.body || "");
-      bubble.append(meta, body);
-      threadEl.appendChild(bubble);
-    }
-  }
-
   function renderDraftCard() {
     if (!draftWrapEl) return;
-    const det = state.chatDetail;
-    const launched = !!(det && det.session && det.session.task_id);
-    if (launched || (!draftForm && !showManualDraft)) {
-      draftWrapEl.hidden = true;
-      draftWrapEl.replaceChildren();
-      return;
-    }
-    if (typeof document !== "undefined" && document.activeElement && typeof draftWrapEl.contains === "function" && draftWrapEl.contains(document.activeElement)) {
-      // Do not clobber user's cursor while editing the draft card.
-      return;
-    }
-    const f = draftForm || blankDraft("pentest");
-    draftForm = f;
+    const f = draftForm;
     draftWrapEl.hidden = false;
     draftWrapEl.replaceChildren();
 
     const card = el("div", "chat-draft-card");
     const head = el("div", "chat-draft-head");
-    head.appendChild(el("b", null, "待确认任务草案（可编辑后一键启动多干员小队）"));
-    const hideBtn = el("button", "btn btn-ghost btn-small", "收起");
-    hideBtn.type = "button";
-    hideBtn.addEventListener("click", () => { showManualDraft = false; draftForm = null; draftDirty = false; renderDraftCard(); });
-    head.appendChild(hideBtn);
+    head.appendChild(el("b", null, "任务草案"));
+    head.appendChild(el("span", "muted", "确认后才会启动 · 未提交的编辑仅保留在本页"));
     card.appendChild(head);
 
-    const grid = el("div", "form-grid");
-    const addField = (label, nodeEl) => {
-      const box = el("label", "field");
+    const grid = el("fieldset", "form-grid");
+    grid.disabled = launching || busy.has(state.chatSessionID);
+    function edited() {
+      draftDirty = true;
+      drafts.set(state.chatSessionID, f);
+    }
+    const addField = (label, nodeEl, wide = false) => {
+      const box = el("label", wide ? "field wide" : "field");
       box.append(el("span", null, label), nodeEl);
       grid.appendChild(box);
     };
@@ -866,7 +952,7 @@ window.makeChatPage = function (k) {
       inp.type = "text";
       inp.value = val || "";
       inp.placeholder = ph || "";
-      inp.addEventListener("input", () => { draftDirty = true; onChange(inp.value); });
+      inp.addEventListener("input", () => { edited(); onChange(inp.value); });
       return inp;
     };
     const mkArea = (val, ph, rows, onChange) => {
@@ -874,20 +960,18 @@ window.makeChatPage = function (k) {
       ta.rows = rows || 2;
       ta.value = val || "";
       ta.placeholder = ph || "";
-      ta.addEventListener("input", () => { draftDirty = true; onChange(ta.value); });
+      ta.addEventListener("input", () => { edited(); onChange(ta.value); });
       return ta;
     };
     const kindSel = el("select");
     const kindOpts = [];
-    const visPacks = missionPacks().filter((p) => !p.launcher_hidden);
+    const visPacks = missionPacks().filter((p) => !p.launcher_hidden && (p.policy_name === "workbench" || ["workbench", "workflow", f.kind].includes(p.kind)));
     if (visPacks.length) {
       for (const p of visPacks) kindOpts.push([p.kind, p.name + " (" + p.kind + ")"]);
     } else {
       kindOpts.push(
         ["workbench", "日常办公工作台 (workbench)"],
         ["workflow", "本地工作流分析 (workflow)"],
-        ["pentest", "授权安全评估 (pentest)"],
-        ["audit", "源码安全审计 (audit)"]
       );
     }
     const curKind = (f.kind || "workbench").trim();
@@ -898,68 +982,332 @@ window.makeChatPage = function (k) {
       const o = el("option", null, lbl); o.value = v; kindSel.appendChild(o);
     }
     kindSel.value = curKind;
-    kindSel.addEventListener("change", () => { draftDirty = true; f.kind = kindSel.value; });
+    kindSel.addEventListener("change", () => {
+      const next = kindSel.value;
+      if (next === f.kind) return;
+      if ((f.credentials.length || f.addresses.length) && !window.confirm("切换场景将清除原场景的地址和凭据，确定继续？")) {
+        kindSel.value = f.kind;
+        return;
+      }
+      edited();
+      f.kind = next;
+      f.addresses = [];
+      f.credentials = [];
+      f.write_policy = "";
+      renderDraftCard();
+    });
+    const local = ["workbench", "workflow"].includes(curKind) || packByKind(curKind)?.policy_name === "workbench";
 
-    addField("任务标题", mkText(f.title, "例如 月度经营报表汇总 / Staging 渗透评估", (v) => { f.title = v; }));
+    addField("任务标题", mkText(f.title, "例如 12 月经营报表汇总", (v) => { f.title = v; }));
     addField("任务模式", kindSel);
-    addField("授权目标地址（每行一个 URL / IP:Port，纯本地任务可留空）", mkArea((f.addresses || []).join("\n"), "https://10.0.0.15:8443", 2, (v) => { f.addresses = linesToList(v); }));
-    addField("本地源码 / 工作目录（绝对路径，办公/审计必填）", mkText(f.workspace_dir, "/path/to/workspace", (v) => { f.workspace_dir = v.trim(); }));
-    addField("预期交付文件（每行一个路径，文件缺失前不会标完成）", mkArea((f.deliverables || []).join("\n"), "monthly.xlsx\nsummary.md", 2, (v) => { f.deliverables = linesToList(v); }));
-    addField("任务专属规则（每行一条，仅对当前任务生效、绝不串味）", mkArea((f.rules || []).join("\n"), "金额统一保留两位小数\n不覆写原始 CSV 文件", 2, (v) => { f.rules = linesToList(v); }));
-    addField("目标说明与背景", mkArea(f.role, "输入数据结构、口径要求或测试重点", 2, (v) => { f.role = v; }));
-    addField("任务目标（每行一条，可选 id: 描述）", mkArea(goalsToText(f.goals), "monthly-report: 生成汇总报表并核对总额一致", 2, (v) => { f.goals = textToGoals(v); }));
-    addField("任务禁止项（每行一条，仅对当前任务生效）", mkArea((f.forbidden || []).join("\n"), "denial of service", 2, (v) => { f.forbidden = linesToList(v); }));
-    addField("已授权凭据 / 补充说明（可选，每行一条）", mkArea((f.credentials || []).join("\n"), "demo_user / DemoPass2026!", 2, (v) => { f.credentials = linesToList(v); }));
+    if (!local || f.addresses.length) addField("授权目标地址（每行一个 URL / IP:Port，纯本地任务可留空）", mkArea((f.addresses || []).join("\n"), "https://10.0.0.15:8443", 2, (v) => { f.addresses = linesToList(v); }));
+    addField("工作目录（引擎所在机器的绝对路径）", mkText(f.workspace_dir, "/path/to/workspace", (v) => { f.workspace_dir = v.trim(); }), true);
+    addField("背景与要求", mkArea(f.role, "输入资料、数据结构和业务口径", 2, (v) => { f.role = v; }), true);
+    addField("任务目标（每行一项）", mkArea(goalsToText(f.goals), "汇总报表并核对总额一致", 2, (v) => { f.goals = textToGoals(v); }));
+    addField("交付文件（每行一个相对路径）", mkArea((f.deliverables || []).join("\n"), "monthly.csv\nsummary.md", 2, (v) => { f.deliverables = linesToList(v); }));
+    addField("处理规则（每行一条）", mkArea((f.rules || []).join("\n"), "金额统一保留两位小数", 2, (v) => { f.rules = linesToList(v); }));
+    addField("限制条件（每行一条）", mkArea((f.forbidden || []).join("\n"), "不得覆盖原始文件", 2, (v) => { f.forbidden = linesToList(v); }));
+    if (!local || f.credentials.length) addField("已授权凭据 / 补充说明（可选，每行一条）", mkArea((f.credentials || []).join("\n"), "demo_user / DemoPass2026!", 2, (v) => { f.credentials = linesToList(v); }));
 
     card.appendChild(grid);
     const foot = el("div", "btn-row");
-    foot.style.marginTop = "12px";
-    foot.style.justifyContent = "flex-end";
-    const launchBtn = el("button", "btn btn-solid", launching ? "正在启动小队…" : "确认并启动小队");
+    foot.classList.add("launch-row");
+    const launchBtn = el("button", "btn btn-solid", launching ? "正在启动…" : "确认并启动任务");
     launchBtn.type = "button";
-    launchBtn.disabled = launching || state.chatCanLaunch === false;
+    launchBtn.disabled = launching || busy.has(state.chatSessionID) || !state.chatCanLaunch || !canSend();
     launchBtn.addEventListener("click", launchDraft);
-    foot.appendChild(launchBtn);
+    const fold = state.section === "new"
+      ? action("返回对话", "btn btn-ghost", () => go("#workspace"))
+      : action("收起", "btn btn-ghost", () => current.fold());
+    foot.append(fold, launchBtn);
     card.appendChild(foot);
     draftWrapEl.appendChild(card);
   }
 
-  function page(root) {
-    if (!root) return;
-    if (mountedRoot !== root) mountShell(root);
-
-    if (state.chatAvailable === false || state.chatCanLaunch === false) {
-      bannerEl.hidden = false;
-      bannerEl.replaceChildren(
-        el("b", null, "提示："),
-        el("span", "muted", state.chatReason || "当前以只读/平台靶场模式运行；如需通过对话启动非 CTF 任务，请使用 `-mode ui -target manual` 启动引擎。")
-      );
-    } else {
-      bannerEl.hidden = true;
+  async function launchDraft() {
+    if (!draftForm || launching || !state.chatCanLaunch || !canSend()) return;
+    const origin = routeKey();
+    const manual = state.section === "new";
+    const draft = cloneDraft(draftForm);
+    if (["workbench", "workflow"].includes(draft.kind) && !draft.workspace_dir) {
+      toast("请填写引擎可访问的工作目录", true);
+      return;
     }
-
-    const det = state.chatDetail;
-    const sid = det && det.session ? det.session.id : "";
-    if (!draftDirty && sid && sid !== draftForSession) {
-      draftForm = cloneDraft(det.draft);
-      draftForSession = sid;
-    } else if (!draftDirty && det && det.draft && !draftForm) {
-      draftForm = cloneDraft(det.draft);
-      draftForSession = sid;
+    let sid = state.chatSessionID || manualSession;
+    launching = true;
+    paint();
+    try {
+      if (!sid) {
+        const created = await postJSON("/api/chat/sessions", { title: draft.title || "新任务" });
+        sid = manualSession = created.session.id;
+      }
+      const result = await postJSON("/api/chat/sessions/" + encodeURIComponent(sid) + "/launch", { draft });
+      drafts.delete(manual ? "" : sid);
+      if (manual) {
+        manualSession = "";
+        buffers.delete("");
+        paths.delete("");
+      }
+      if (origin === routeKey()) {
+        draftDirty = false;
+        if (manual) go("#chat/" + encodeURIComponent(sid));
+        else {
+          state.chatDetail = result;
+          current.fold();
+        }
+      }
+      toast("任务已启动");
+      schedule();
+    } catch (e) {
+      toast("启动失败：" + e.message, true);
+    } finally {
+      launching = false;
+      paint();
     }
-
-    if (quickRowEl) {
-      rebuildQuickPresets();
-      quickRowEl.hidden = !!(det && det.session && det.session.task_id);
-    }
-    renderRail();
-    renderPaneHeader(det);
-    renderProgress(det && det.progress);
-    renderReviewPanel();
-    renderThread(det);
-    renderDraftCard();
-    updateComposerState();
+  }
+  async function stopOrResume(stop) {
+    const sid = state.chatSessionID;
+    if (!sid || busy.has(sid)) return;
+    if (stop && !window.confirm("确定要停止当前任务吗？")) return;
+    busy.add(sid);
+    try {
+      const url = "/api/chat/sessions/" + encodeURIComponent(sid) + (stop ? "/stop" : "/resume");
+      const result = await postJSON(url, {});
+      if (sid === state.chatSessionID) state.chatDetail = result;
+      toast(stop ? "已请求停止任务" : "已恢复任务执行");
+      schedule();
+    } catch (e) { toast(e.message || "操作失败", true); }
+    finally { busy.delete(sid); paint(); }
   }
 
-  return { page };
+  function message(role, text, time) {
+    const item = el("article", "message message-" + role);
+    if (role === "assistant") {
+      const author = el("div", "message-author");
+      author.append(icon("mark"), el("b", null, "BlackLance"));
+      item.appendChild(author);
+    }
+    const body = el("div", "message-body");
+    if (role !== "assistant") body.textContent = text;
+    else {
+      // Display common formatting with text nodes only. Never interpret model HTML.
+      for (const token of text.split(/(\x60\x60\x60[\s\S]*?\x60\x60\x60|\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*)/g)) {
+        if (token.startsWith("\x60\x60\x60") && token.endsWith("\x60\x60\x60")) {
+          body.appendChild(el("pre", null, token.slice(3, -3).replace(/^\w*\n/, "")));
+        } else if (token.startsWith("\x60") && token.endsWith("\x60")) {
+          body.appendChild(el("code", null, token.slice(1, -1)));
+        } else if (token.startsWith("**") && token.endsWith("**")) {
+          body.appendChild(el("b", null, token.slice(2, -2)));
+        } else if (token) body.appendChild(document.createTextNode(token));
+      }
+    }
+    if (time) item.title = dateTime(time);
+    item.appendChild(body);
+    return item;
+  }
+  function renderThread(det, pending) {
+    threadEl.replaceChildren();
+    const msgs = det?.messages || [];
+    for (const m of msgs) {
+      if (m === msgs[0] && m.role === "assistant" && m.body?.startsWith("你好！告诉我你想开展的任务")) continue;
+      threadEl.appendChild(message(m.role || "assistant", m.body || "", m.created_at));
+    }
+    if (pending) {
+      const last = msgs[msgs.length - 1];
+      if (!last || last.role !== "user" || last.body !== pending) threadEl.appendChild(message("user", pending));
+      const reply = message("assistant", "正在整理…");
+      reply.classList.add("pending-reply");
+      threadEl.appendChild(reply);
+    }
+  }
+
+  function conversation(root) {
+    const id = state.chatSessionID;
+    const view = current;
+    const manual = state.section === "new";
+    const welcome = !id && !manual;
+    const scroll = el("div", "conversation-scroll");
+    const column = el("div", "message-column");
+    const intro = el("div", "salute");
+    if (welcome) intro.append(emblem(), el("h1", null, "有什么可以帮你？"));
+    const writer = composer(id);
+    view.writer = writer;
+    threadEl = el("div", "messages");
+    threadEl.setAttribute("role", "log");
+    const brief = el("article", "brief");
+    const summary = el("div", "brief-summary");
+    draftWrapEl = el("div", "chat-draft-wrap");
+    brief.append(summary, draftWrapEl);
+    const live = el("div", "task-live");
+    const progress = el("details", "progress-details");
+    const progressTitle = el("summary");
+    progressEl = el("div", "chat-progress");
+    progress.append(progressTitle, progressEl);
+    headEl = el("div", "run-actions");
+    live.append(progress, headEl);
+    reviewWrapEl = el("div", "chat-review-wrap");
+    const jump = action("↓", "jump", () => { scroll.scrollTop = scroll.scrollHeight; });
+    jump.hidden = true;
+    jump.setAttribute("aria-label", "回到最新消息");
+    scroll.addEventListener("scroll", () => {
+      jump.hidden = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 100;
+    });
+    const footer = el("div", "compose-area");
+    footer.append(jump, writer.box, view.banner);
+    column.append(threadEl, brief, live, reviewWrapEl);
+    scroll.appendChild(column);
+    root.classList.toggle("fresh", welcome);
+    root.append(intro, scroll, footer);
+    scroll.hidden = welcome;
+    intro.hidden = !welcome;
+    if (!manual && !document.querySelector?.("dialog[open]") && window.matchMedia?.("(pointer: fine)").matches) {
+      writer.input.focus();
+    }
+    draftForm = drafts.get(id) || null;
+    draftDirty = !!draftForm;
+    if (manual && !draftForm) {
+      draftForm = blankDraft("workbench");
+      draftForm.workspace_dir = paths.get("") || "";
+      draftForm.role = buffers.get("") || "";
+    }
+    selectedDelivVersion = 0;
+    previewFileKey = previewFileText = "";
+    showChecklistTable = previewLoading = false;
+    let editing = manual, lastMessages, lastHead, lastProgress, lastReview, lastBrief;
+    view.edit = () => {
+      editing = true;
+      if (!draftForm) draftForm = blankDraft("workbench");
+      lastBrief = "";
+      view.update();
+      draftWrapEl.querySelector("input")?.focus();
+    };
+    function updateBrief(det) {
+      const saved = det?.draft;
+      const launched = !!det?.session?.task_id;
+      if (!draftDirty && saved) draftForm = cloneDraft(saved);
+      brief.hidden = launched || !draftForm || busy.has(id) || (!manual && !id);
+      if (brief.hidden) return;
+      const key = JSON.stringify([editing, draftDirty ? null : draftForm, state.chatCanLaunch, canSend(), launching, missionPacks().map((p) => p.kind)]);
+      if (lastBrief === key) return;
+      const focused = draftWrapEl.contains?.(document.activeElement) && document.activeElement?.matches?.("input,select,textarea");
+      if (focused && draftDirty && !launching && editing) return;
+      lastBrief = key;
+      summary.hidden = editing;
+      draftWrapEl.hidden = !editing;
+      if (editing) { renderDraftCard(); return; }
+      const top = el("div", "brief-heading");
+      top.append(icon("file"), el("b", null, draftForm.title || "任务草案"));
+      const buttons = el("div", "btn-row");
+      const run = action(launching ? "正在启动…" : "确认并启动", "btn btn-solid", launchDraft);
+      run.disabled = launching || !state.chatCanLaunch || !canSend();
+      buttons.append(action("编辑草案", "btn btn-ghost", view.edit), run);
+      summary.replaceChildren(top);
+      for (const [label, value] of [
+        ["目标", draftForm.goals.map((g) => g.text).join("、") || draftForm.role],
+        ["目录", draftForm.workspace_dir], ["交付", draftForm.deliverables.join("、")],
+        ["规则", [...draftForm.rules, ...draftForm.forbidden].join("、")],
+      ]) {
+        if (!value) continue;
+        const line = el("div", "brief-line");
+        line.append(el("span", "muted", label), el("span", null, value));
+        summary.appendChild(line);
+      }
+      summary.appendChild(buttons);
+    }
+    view.fold = () => {
+      editing = false;
+      lastBrief = "";
+      view.update();
+    };
+    return () => {
+      writer.sync();
+      const det = state.chatDetail, s = det?.session;
+      const title = s?.title || (manual ? "新草案" : "");
+      const crumb = document.querySelector?.("#crumb");
+      if (crumb && crumb.textContent !== title) crumb.textContent = title;
+      document.title = title ? title + " · BlackLance" : "BlackLance";
+      if (welcome) return;
+      const atBottom = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 90;
+      const pending = busy.has(id) ? buffers.get(id) : "";
+      const msgsKey = JSON.stringify([det?.messages, pending, state.sessionError]);
+      const initial = lastMessages === undefined || (!view.received && !!s);
+      if (s) view.received = true;
+      if (msgsKey !== lastMessages) {
+        lastMessages = msgsKey;
+        renderThread(det, pending);
+        if (id && !s && !pending && !state.sessionError) threadEl.appendChild(el("p", "muted", "正在加载对话…"));
+      }
+      updateBrief(det);
+      live.hidden = !s?.task_id;
+      if (!live.hidden) {
+        const key = JSON.stringify([s.task_id, s.status, det.progress?.phase_label, state.chatAvailable]);
+        if (key !== lastHead) {
+          lastHead = key;
+          const phase = s.status === "running" ? det.progress?.phase_label : "";
+          progressTitle.replaceChildren(status(s), el("span", null, phase || "查看进度"), icon("next"));
+          renderPaneHeader(det);
+        }
+        const progressKey = JSON.stringify(det.progress || null);
+        if (lastProgress !== progressKey) {
+          if (det.progress) renderProgress(det.progress);
+          else progressEl.replaceChildren(el("p", "muted", "等待进度更新…"));
+          lastProgress = progressKey;
+        }
+        const revKey = JSON.stringify([state.taskDeliverables, state.taskChecklist, reviewing, canSend(), busy.has(id)]);
+        if (revKey !== lastReview) {
+          renderReviewPanel();
+          lastReview = revKey;
+        }
+      } else reviewWrapEl.hidden = true;
+      if ((initial && !manual) || (atBottom && !editing && !column.contains?.(document.activeElement))) {
+        scroll.scrollTop = scroll.scrollHeight;
+      }
+    };
+  }
+
+  function delivery(root) {
+    const id = state.chatSessionID;
+    const head = el("div", "page-head");
+    const heading = el("h1", null, "交付验收");
+    const back = link("返回验收列表", "#reviews", "btn");
+    head.append(heading, back);
+    const notice = el("p", "muted");
+    reviewWrapEl = el("div", "chat-review-wrap");
+    const writer = composer(id, true);
+    current.writer = writer;
+    selectedDelivVersion = 0;
+    previewFileKey = previewFileText = "";
+    showChecklistTable = previewLoading = false;
+    root.append(head, current.banner, notice, reviewWrapEl, writer.box);
+    let last;
+    return () => {
+      writer.sync();
+      const session = state.chatDetail?.session;
+      heading.textContent = session?.title || "交付验收";
+      const key = JSON.stringify([session?.task_id, state.taskDeliverables, state.taskChecklist, reviewing, canSend(), state.sessionError]);
+      if (last === key) return;
+      last = key;
+      renderReviewPanel();
+      notice.hidden = !!state.sessionError || !reviewWrapEl.hidden;
+      notice.textContent = session ? "这项任务暂无交付文件。" : "正在读取交付记录…";
+    };
+  }
+
+  function page(root) {
+    if (!root) return;
+    const key = routeKey();
+    if (!current || current.key !== key || current.root !== root) {
+      root.replaceChildren();
+      current = { key, root, banner: el("div", "chat-note") };
+      current.banner.setAttribute("role", "status");
+      current.update = state.view === "delivery" ? delivery(root) : conversation(root);
+    }
+    refreshNotice();
+    current.update();
+  }
+  document.addEventListener?.("pointerdown", (event) => {
+    const writer = current?.writer;
+    if (writer && !writer.box.contains(event.target)) writer.hideTools();
+  });
+  return { page, recentChats, history };
 };

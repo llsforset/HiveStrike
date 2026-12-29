@@ -15,12 +15,11 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// Hub manages egress routing decisions, lazy SSH jump-host tunnels (with
-// loopback SOCKS5 + DNS relays), and remote command execution.
+// Hub manages egress routing decisions, lazy SSH jump-host tunnels, and
+// remote command execution.
 type Hub struct {
 	mu       sync.Mutex
 	cfg      Config
-	sessions map[string]Session
 	lookup   func(id string) (Target, error)
 	live     map[string]*tunnel
 	stateDir string
@@ -28,19 +27,15 @@ type Hub struct {
 }
 
 type tunnel struct {
-	socksLn net.Listener
-	dnsConn net.PacketConn
-	client  *ssh.Client
-	socks   string
-	dns     string
-	dead    atomic.Bool
-	once    sync.Once
+	client *ssh.Client
+	host   string
+	dead   atomic.Bool
+	once   sync.Once
 }
 
 // NewHub builds a Hub. lookup loads a jump host by ID with decrypted credentials.
 func NewHub(stateDir string, lookup func(id string) (Target, error)) *Hub {
 	return &Hub{
-		sessions: map[string]Session{},
 		lookup:   lookup,
 		live:     map[string]*tunnel{},
 		cfg:      normalize(Config{}),
@@ -55,40 +50,6 @@ func (h *Hub) SetConfig(cfg Config) {
 	h.mu.Unlock()
 }
 
-// Config returns a copy of the active egress configuration.
-func (h *Hub) Config() Config {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	cp := h.cfg
-	if h.cfg.Tools != nil {
-		cp.Tools = make(map[Kind]Tool, len(h.cfg.Tools))
-		for k, v := range h.cfg.Tools {
-			cp.Tools[k] = v
-		}
-	}
-	cp.RemoteCommands = append([]string(nil), h.cfg.RemoteCommands...)
-	cp.ExplicitCommands = append([]string(nil), h.cfg.ExplicitCommands...)
-	return cp
-}
-
-// SetSession records per-session proxy and command-forwarding choices.
-func (h *Hub) SetSession(key string, s Session) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if !s.Present && !s.ForwardSet {
-		delete(h.sessions, key)
-		return
-	}
-	h.sessions[key] = s
-}
-
-// Session returns the stored session override.
-func (h *Hub) Session(key string) Session {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.sessions[key]
-}
-
 // SetRuntime records the blacklance binary path used by forwarded wrappers.
 func (h *Hub) SetRuntime(bin string) {
 	h.mu.Lock()
@@ -101,70 +62,31 @@ func (h *Hub) CommandDir() string {
 	return filepath.Join(h.stateDir, "egress-bin", "cmds")
 }
 
-// Decide evaluates the routing policy for kind and sessionKey without dialing.
-func (h *Hub) Decide(kind Kind, sessionKey string) Decision {
+// Decide evaluates the routing policy for kind without dialing.
+func (h *Hub) Decide(kind Kind, _ string) Decision {
 	h.mu.Lock()
 	cfg := h.cfg
-	var session Session
-	if sessionKey != "" {
-		session = h.sessions[sessionKey]
-	}
 	h.mu.Unlock()
-	return Resolve(cfg, kind, session)
+	return Resolve(cfg, kind, Session{})
 }
 
-// WantsProxy reports whether this call should leave through a jump host.
-func (h *Hub) WantsProxy(kind Kind, sessionKey string) bool {
-	return h.Decide(kind, sessionKey).UseProxy
-}
-
-// ForwardPlan decides whether listed shell commands for sessionKey forward to
-// the jump host.
-func (h *Hub) ForwardPlan(sessionKey string) ForwardPlan {
+// ForwardPlan decides whether listed shell commands forward to the jump host.
+func (h *Hub) ForwardPlan(_ string) ForwardPlan {
 	h.mu.Lock()
 	cfg := h.cfg
-	var sess Session
-	if sessionKey != "" {
-		sess = h.sessions[sessionKey]
-	}
 	plan := ForwardPlan{
 		Bin:  h.bin,
 		Data: h.stateDir,
 		Cmds: filepath.Join(h.stateDir, "egress-bin", "cmds"),
 	}
 	h.mu.Unlock()
-	forwardOn := cfg.RemoteExec
-	if sess.ForwardSet {
-		forwardOn = sess.Forward
-	}
-	serverID := cfg.ServerID
-	if sess.Present && sess.Enabled && sess.ServerID != "" {
-		serverID = sess.ServerID
-	}
-	if !forwardOn || serverID == "" || len(cfg.RemoteCommands) == 0 {
+	if !cfg.RemoteExec || cfg.ServerID == "" || len(cfg.RemoteCommands) == 0 {
 		return plan
 	}
 	plan.On = true
-	plan.ServerID = serverID
+	plan.ServerID = cfg.ServerID
 	plan.Commands = append([]string(nil), cfg.RemoteCommands...)
 	return plan
-}
-
-// Address returns the loopback proxy address (socks5://127.0.0.1:port or DNS
-// host:port) when kind should use a jump host, or "" when traffic stays direct.
-func (h *Hub) Address(kind Kind, sessionKey string) (string, error) {
-	d := h.Decide(kind, sessionKey)
-	if !d.UseProxy {
-		return "", nil
-	}
-	t, err := h.ensure(d)
-	if err != nil {
-		return "", err
-	}
-	if kind == KindDNS {
-		return t.dns, nil
-	}
-	return "socks5://" + t.socks, nil
 }
 
 // DialContext dials (network, addr) directly over the jump host's SSH tunnel
@@ -242,14 +164,14 @@ func (h *Hub) DropServer(serverID string) {
 	}
 }
 
-// ActiveTunnels reports live loopback SOCKS addresses by server ID for status UI.
+// ActiveTunnels reports live SSH jump-host endpoints by server ID for status UI.
 func (h *Hub) ActiveTunnels() map[string]string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	out := make(map[string]string, len(h.live))
 	for id, t := range h.live {
 		if t != nil && !t.dead.Load() {
-			out[id] = "socks5://" + t.socks
+			out[id] = "ssh://" + t.host
 		}
 	}
 	return out
@@ -301,12 +223,6 @@ func (h *Hub) ensure(d Decision) (*tunnel, error) {
 		t.close()
 		h.mu.Lock()
 	}
-	localPort := d.LocalPort
-	dnsPort := d.DNSPort
-	if d.ServerID != h.cfg.ServerID {
-		localPort = 0
-		dnsPort = 0
-	}
 	lookup := h.lookup
 	h.mu.Unlock()
 
@@ -321,46 +237,14 @@ func (h *Hub) ensure(d Decision) (*tunnel, error) {
 	if err != nil {
 		return nil, err
 	}
-	socksLn, err := net.Listen("tcp", Loopback(localPort))
-	if err != nil {
-		// Fall back to ephemeral loopback port if configured local port is busy.
-		socksLn, err = net.Listen("tcp", Loopback(0))
-		if err != nil {
-			_ = client.Close()
-			return nil, fmt.Errorf("socks listen: %w", err)
-		}
-	}
-	dnsConn, err := net.ListenPacket("udp", Loopback(dnsPort))
-	if err != nil {
-		dnsConn, err = net.ListenPacket("udp", Loopback(0))
-		if err != nil {
-			_ = socksLn.Close()
-			_ = client.Close()
-			return nil, fmt.Errorf("dns listen: %w", err)
-		}
-	}
-	if !isLoopback(socksLn.Addr().String()) || !isLoopback(dnsConn.LocalAddr().String()) {
-		_ = socksLn.Close()
-		_ = dnsConn.Close()
-		_ = client.Close()
-		return nil, fmt.Errorf("refusing to listen outside 127.0.0.1")
+	port := target.Port
+	if port <= 0 {
+		port = 22
 	}
 	t := &tunnel{
-		socksLn: socksLn,
-		dnsConn: dnsConn,
-		client:  client,
-		socks:   socksLn.Addr().String(),
-		dns:     dnsConn.LocalAddr().String(),
+		client: client,
+		host:   fmt.Sprintf("%s:%d", target.Host, port),
 	}
-	dial := func(network, address string) (net.Conn, error) {
-		c, err := client.Dial(network, address)
-		if sshTransportDead(err) {
-			h.drop(d.ServerID, t)
-		}
-		return c, err
-	}
-	go ServeSOCKS(socksLn, dial)
-	go ServeDNS(dnsConn, dial, "127.0.0.1:53")
 
 	h.mu.Lock()
 	if old, ok := h.live[d.ServerID]; ok && !old.dead.Load() {
@@ -423,23 +307,8 @@ func (t *tunnel) close() {
 	}
 	t.once.Do(func() {
 		t.dead.Store(true)
-		if t.socksLn != nil {
-			_ = t.socksLn.Close()
-		}
-		if t.dnsConn != nil {
-			_ = t.dnsConn.Close()
-		}
 		if t.client != nil {
 			_ = t.client.Close()
 		}
 	})
-}
-
-func isLoopback(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }

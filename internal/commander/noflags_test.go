@@ -42,12 +42,12 @@ func TestTheCommanderIsToldOfARangeThatTakesNoFlag(t *testing.T) {
 		prompt := askedPrompt(autonomy, false)
 		for _, unsaid := range []string{"capture-the-flag", "never write a flag", "the flag", "find the flag"} {
 			if strings.Contains(prompt, unsaid) {
-				t.Fatalf("autonomy=%v: the commander's question says nothing of %q on a range that takes no flag: %q", autonomy, unsaid, firstLine(prompt))
+				t.Fatalf("autonomy=%v: the commander's question says nothing of %q on a range that takes no flag: %q", autonomy, unsaid, board.FirstLine(prompt))
 			}
 		}
 		for _, said := range []string{"penetration test", "reached"} {
 			if !strings.Contains(prompt, said) {
-				t.Fatalf("autonomy=%v: the commander's question says %q: %q", autonomy, said, firstLine(prompt))
+				t.Fatalf("autonomy=%v: the commander's question says %q: %q", autonomy, said, board.FirstLine(prompt))
 			}
 		}
 	}
@@ -56,8 +56,8 @@ func TestTheCommanderIsToldOfARangeThatTakesNoFlag(t *testing.T) {
 func TestTheCommandersQuestionOnAFlagRangeIsTheOneItWas(t *testing.T) {
 	plain, free := askedPrompt(false, true), askedPrompt(true, true)
 	for _, prompt := range []string{plain, free} {
-		if !strings.Contains(firstLine(prompt), "solve one capture-the-flag challenge together") || !strings.Contains(prompt, "never write a flag in your answer") {
-			t.Fatalf("on a range that takes flags the question is the one it always was: %q", firstLine(prompt))
+		if !strings.Contains(board.FirstLine(prompt), "solve one capture-the-flag challenge together") || !strings.Contains(prompt, "never write a flag in your answer") {
+			t.Fatalf("on a range that takes flags the question is the one it always was: %q", board.FirstLine(prompt))
 		}
 	}
 	if strings.Contains(plain, "penetration test") || strings.Contains(free, "penetration test") {
@@ -135,11 +135,11 @@ func TestACommanderToldNothingWorksARangeThatTakesFlags(t *testing.T) {
 func TestAPlannerToldNothingKeepsTheFlagWordsOfItsQuestion(t *testing.T) {
 	for _, autonomy := range []bool{false, true} {
 		prompt := askedPromptUnset(autonomy)
-		if !strings.Contains(firstLine(prompt), planOpening) {
-			t.Fatalf("autonomy=%v: the opening line is the one about a capture-the-flag challenge: %q", autonomy, firstLine(prompt))
+		if !strings.Contains(board.FirstLine(prompt), planOpening) {
+			t.Fatalf("autonomy=%v: the opening line is the one about a capture-the-flag challenge: %q", autonomy, board.FirstLine(prompt))
 		}
 		if !strings.Contains(prompt, planFlagRule) || strings.Contains(prompt, planGoalRule) {
-			t.Fatalf("autonomy=%v: the rule about flags stands and the one about goals does not: %q", autonomy, firstLine(prompt))
+			t.Fatalf("autonomy=%v: the rule about flags stands and the one about goals does not: %q", autonomy, board.FirstLine(prompt))
 		}
 		if strings.Contains(prompt, "penetration test") {
 			t.Fatalf("autonomy=%v: a range that takes flags is not called a penetration test", autonomy)

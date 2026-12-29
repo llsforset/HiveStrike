@@ -402,28 +402,7 @@ func MaskJSON(body []byte, o Options) ([]byte, int) {
 	masked := func(path, key, s string) bool {
 		return !keepIn(path, key, s, args, defs) && (signed == nil || !under(path, signed))
 	}
-	// What the agent defines (its tools' and schemas' descriptions) is
-	// masked by the rules alone, as with the model off: it is the agent's
-	// or a tool server's text, the same in every request, and no one's
-	// conversation. Read by the model it was most of a request's text,
-	// 52,577 of Claude Code 2.1.296's 67,532 bytes, and on a 4-core
-	// server the first request waited out the gateway's 2 minutes while
-	// the model read it (niuniu_8964 on X); on three real Claude Code
-	// requests the model masked nothing there the rules didn't.
 	defsO := o
-	defsO.Model = nil
-	if o.Model != nil {
-		// the model is asked once, for all of the request's texts
-		var texts []string
-		if _, ok := walk(body, func(path, key, s string) string {
-			if masked(path, key, s) && !under(path, defs) {
-				texts = append(texts, s)
-			}
-			return s
-		}); ok {
-			o = withModel(o, texts)
-		}
-	}
 	total := 0
 	var seen []string // value, placeholder, value, placeholder…
 	put := func(kind, v string) string {
@@ -538,10 +517,7 @@ func typeOf(data []byte) string {
 	return typ
 }
 
-// RestoreJSON puts the values back in a response body.
-func RestoreJSON(body []byte) []byte { return restoreJSON(body, nil) }
-
-// restoreJSON is RestoreJSON, counting in put as restore does.
+// restoreJSON puts the values back in a response body, counting in put as restore does.
 func restoreJSON(body []byte, put map[string]int) []byte {
 	if !heldIn(body) && !hasShapes(body) {
 		return body

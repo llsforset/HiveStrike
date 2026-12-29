@@ -30,10 +30,8 @@ func TestBuiltinRegistryAndPolicyValidation(t *testing.T) {
 	}
 
 	// CTF pack stays hidden from interactive non-CTF launcher.
-	for _, p := range reg.ListLauncher() {
-		if p.Kind == board.TaskCTF {
-			t.Fatalf("ctf pack must remain LauncherHidden=true")
-		}
+	if ctfPack, ok := reg.Get(board.TaskCTF); !ok || !ctfPack.LauncherHidden {
+		t.Fatalf("ctf pack must remain LauncherHidden=true")
 	}
 }
 

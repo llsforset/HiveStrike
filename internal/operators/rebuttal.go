@@ -77,5 +77,5 @@ func (sr *SquadRunner) postRebuttal(ctx context.Context, challengeID, operatorID
 	if err := sr.board.MarkRebuttal(ctx, msg.ID); err != nil {
 		sr.logf("[chat] the rebuttal of %s to %s was posted but not marked: %v", operatorID, to, err)
 	}
-	sr.logf("[chat] %s rebutted %s: %s", operatorID, to, clip(firstLine(body), 160))
+	sr.logf("[chat] %s rebutted %s: %s", operatorID, to, clip(board.FirstLine(body), 160))
 }

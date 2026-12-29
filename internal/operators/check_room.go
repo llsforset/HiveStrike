@@ -55,7 +55,7 @@ func (sr *SquadRunner) sayCheckInTheRoom(ctx context.Context, challengeID, opera
 			}
 			continue
 		}
-		sr.logf("[chat] %s said of %s: %s", operatorID, c.Claim, clip(firstLine(body), 160))
+		sr.logf("[chat] %s said of %s: %s", operatorID, c.Claim, clip(board.FirstLine(body), 160))
 	}
 }
 

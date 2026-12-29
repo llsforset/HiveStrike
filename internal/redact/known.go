@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 // A value masked once is masked again wherever it is in a request, as it
@@ -37,9 +36,6 @@ var (
 	// knownBits has a bit for the first four bytes of each known value, so
 	// most places in a text are passed over without a map lookup
 	knownBits [1 << 14]uint64
-	// knownGen changes whenever known does, with mu held; what Scrub
-	// remembers is good only at the knownGen it was made at
-	knownGen atomic.Uint64
 )
 
 func gram(s string, i int) uint32 {
@@ -62,7 +58,6 @@ func addKnown(p, v string) {
 			// first, so it is the same after reindexKnown
 			if p < k.p {
 				known[head][i] = knownValue{v, p, kind}
-				knownGen.Add(1)
 			}
 			return
 		}
@@ -70,7 +65,6 @@ func addKnown(p, v string) {
 	known[head] = append(known[head], knownValue{v, p, kind})
 	g := gram(v, 0)
 	knownBits[g/64] |= 1 << (g % 64)
-	knownGen.Add(1)
 }
 
 // reindexKnown makes known again from values, after some were let go;
@@ -78,7 +72,6 @@ func addKnown(p, v string) {
 func reindexKnown() {
 	known = map[string][]knownValue{}
 	knownBits = [1 << 14]uint64{}
-	knownGen.Add(1)
 	for p, v := range values {
 		addKnown(p, v)
 	}
@@ -112,12 +105,6 @@ var kindCats = func() map[string][]string {
 			}
 		}
 	}
-	// and the model's: a name it found is personal data, not a secret
-	for _, k := range modelKinds {
-		if c := modelCat(k); c != "" && !slices.Contains(m[k], c) {
-			m[k] = append(m[k], c)
-		}
-	}
 	return m
 }()
 
@@ -145,39 +132,6 @@ func (o Options) coversKind(kind string) bool {
 // (a rule, the user's words or rules) is known whatever the slider says,
 // as it was.
 
-// ruleFound is a value's score where no model found it.
-const ruleFound = 2
-
-// scores are the values found, with the model's best score for each
-// (ruleFound where anything else found it); guarded by mu.
-var scores = map[string]float64{}
-
-// noteScores keeps what found's values in s were found at.
-func noteScores(s string, found []span) {
-	if len(found) == 0 {
-		return
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(scores) >= maxValues {
-		// forgotten, a value is known whatever the slider says, as all
-		// were before
-		scores = map[string]float64{}
-	}
-	for _, f := range found {
-		if f.by == ByKnown || f.end-f.start < minKnown {
-			continue
-		}
-		v, sc := s[f.start:f.end], float64(ruleFound)
-		if f.by == ByModel && f.score > 0 {
-			sc = f.score
-		}
-		if old, ok := scores[v]; !ok || sc > old {
-			scores[v] = sc
-		}
-	}
-}
-
 // knownSpans are where s has a known value o masks (coversKind). Where two
 // start at the same place, the longer.
 func knownSpans(s string, o Options) []span {
@@ -199,23 +153,7 @@ func knownSpans(s string, o Options) []span {
 			if !o.coversKind(k.kind) {
 				continue
 			}
-			sc, scored := scores[k.v]
-			if scored && sc < o.MinScore {
-				continue // the model's alone, under the slider
-			}
-			if scored && sc < ruleFound && k.kind == "SECRET" && wordsOnly(k.v) && !assignedSecret(s, i) {
-				// words the model alone took for a secret, as modelFits
-				// lets go now: what a magpie before it had remembered
-				// (drizzle-orm, dniray on Discord, v0.1.1976)
-				continue
-			}
 			if best != nil && len(k.v) <= len(best.v) || !strings.HasPrefix(s[i:], k.v) || !standsAlone(k.kind, s, i, i+len(k.v)) {
-				continue
-			}
-			if packageAt(s, i, i+len(k.v)) {
-				// the module an import loads, a manifest's dependency:
-				// what masked it before had taken a package's name for a
-				// secret (dniray, v0.1.1965)
 				continue
 			}
 			best = &known[s[i:i+minKnown]][j]
@@ -303,39 +241,22 @@ func standsAlone(kind, s string, a, b int) bool {
 // on, the model's threshold, the model itself) is another text.
 const sentEntries = 1 << 17 // a text's model finds and its known values are two
 
-// What sentSpans remembers of a text: the model's finds in it, or the
-// known values in it.
-const (
-	sentModel byte = iota + 1
-	sentKnown
-)
+// What sentSpans remembers of a text: the known values in it.
+const sentKnown byte = 1
 
 var sentMemo struct {
 	sync.Mutex
 	cur, old map[[32]byte][]span
 }
 
-// sentSpans is find()'s spans (modelSpans or knownSpans, as what says) for
-// text going to a vendor: the same as the first time s was masked on
-// o.Route under what o covers.
+// sentSpans is find()'s spans (knownSpans) for text going to a vendor: the
+// same as the first time s was masked on o.Route under what o covers.
 func sentSpans(what byte, s string, o Options, find func() []span) []span {
-	if !o.Secrets && !o.Personal || what == sentKnown && len(s) < minKnown {
-		if what == sentKnown {
-			return nil
-		}
-		return find()
-	}
-	if what == sentModel && (o.Model == nil || o.Route == "") {
-		// no model: nothing to remember. No route (a search's query, an
-		// embedding's input, nothing a vendor caches): what the model
-		// finds now, wherever it goes
-		return find()
+	if !o.Secrets && !o.Personal || len(s) < minKnown {
+		return nil
 	}
 	h := sha256.New()
 	fmt.Fprintf(h, "%d\x00%q\x00%t\x00%t\x00", what, o.Route, o.Secrets, o.Personal)
-	if what == sentModel {
-		fmt.Fprintf(h, "%t\x00%t\x00%g\x00", o.Model != nil, o.NamesByModel, o.MinScore)
-	}
 	kinds := make([]string, 0, len(o.Kinds))
 	for k, on := range o.Kinds {
 		kinds = append(kinds, fmt.Sprintf("%s=%t", k, on))
@@ -363,18 +284,11 @@ func sentSpans(what byte, s string, o Options, find func() []span) []span {
 	return sp
 }
 
-// sentAdd is called with sentMemo held. Two generations, as scrubMemo
-// keeps: when the newer is full it becomes the older.
+// sentAdd is called with sentMemo held. Two generations: when the newer is full
+// it becomes the older.
 func sentAdd(k [32]byte, sp []span) {
 	if sentMemo.cur == nil || len(sentMemo.cur) >= sentEntries {
 		sentMemo.old, sentMemo.cur = sentMemo.cur, make(map[[32]byte][]span)
 	}
 	sentMemo.cur[k] = sp
-}
-
-// resetSent forgets the texts sent (a test starts from nothing).
-func resetSent() {
-	sentMemo.Lock()
-	defer sentMemo.Unlock()
-	sentMemo.cur, sentMemo.old = nil, nil
 }

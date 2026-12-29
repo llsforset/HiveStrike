@@ -216,4 +216,25 @@ func TestTarget14OSSCatalogAndIPv4Guard(t *testing.T) {
 	if seenProds["cacti"] == 0 || seenProds["ghost"] == 0 {
 		t.Fatalf("expected both cacti and ghost advisories in top-4 MatchText hits, got %+v", seenProds)
 	}
+
+	// Unambiguous product mention WITHOUT any nearby version number should emit
+	// explicitly flagged UnverifiedVersion candidate(s) so operators verify version first.
+	noVerHits := cat.MatchText("Target runs self-hosted draw.io web application on port 8080", 6)
+	hasUnverifiedDrawio := false
+	for _, h := range noVerHits {
+		if strings.EqualFold(h.Product, "drawio") && h.UnverifiedVersion {
+			hasUnverifiedDrawio = true
+			break
+		}
+	}
+	if !hasUnverifiedDrawio {
+		t.Fatalf("expected UnverifiedVersion candidate for version-less draw.io mention, got %+v", noVerHits)
+	}
+
+	// Generic role aliases or words (e.g. "ghost operator") must NOT emit unverified CVE hits.
+	for _, h := range cat.MatchText("Assigned ghost operator to check internal relay host", 6) {
+		if h.UnverifiedVersion {
+			t.Errorf("generic role prose unexpectedly triggered UnverifiedVersion entry %s", h.ID)
+		}
+	}
 }

@@ -72,7 +72,7 @@ func everyRoute() [][2]string {
 		{"GET", "/api/help"}, {"GET", "/api/logs"},
 		{"POST", "/api/control/hold"}, {"POST", "/api/control/release"}, {"POST", "/api/control/hint"}, {"POST", "/api/control/allowlist"},
 		{"POST", "/api/rooms/translate"},
-		{"PUT", "/api/models"}, {"POST", "/api/models"}, {"PUT", "/api/models/m1"}, {"DELETE", "/api/models/m1"}, {"POST", "/api/models/m1/test"},
+		{"POST", "/api/models"}, {"PUT", "/api/models/m1"}, {"DELETE", "/api/models/m1"}, {"POST", "/api/models/m1/test"},
 	}...)
 }
 

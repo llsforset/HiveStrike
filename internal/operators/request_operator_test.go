@@ -81,7 +81,7 @@ func TestWithTheRequestSwitchOffTheOperatorHasNoToolToAskWith(t *testing.T) {
 	sr, _, ch := roomRunner(t, "")
 	names := func() []string {
 		var out []string
-		for _, tool := range sr.sharedTools(ch, "op_a", RoleExploit) {
+		for _, tool := range sr.sharedToolsWithFocus(ch, "op_a", RoleExploit, nil) {
 			out = append(out, tool.Def().Name)
 		}
 		return out

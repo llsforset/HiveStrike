@@ -152,13 +152,6 @@ func (EngagementPolicy) EvaluateSlice(_ context.Context, st TaskSnapshot) (Slice
 	return SliceContinue, ""
 }
 
-func (EngagementPolicy) StragglerTimeout(st TaskSnapshot, _ float64) time.Duration {
-	if st.Concurrency.SliceMode == mission.SliceLongSession {
-		return 30 * time.Minute
-	}
-	return 15 * time.Minute
-}
-
-func (EngagementPolicy) RequireVerification(_ TaskSnapshot) bool {
-	return true
+func (EngagementPolicy) RequireVerification(st TaskSnapshot) bool {
+	return st.Pack.RequireVerification
 }

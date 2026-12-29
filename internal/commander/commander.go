@@ -222,13 +222,6 @@ func (q *Commander) SetMissions(r *mission.Registry) {
 	q.mu.Unlock()
 }
 
-// SetPolicies installs a custom SchedulePolicy registry on this Commander.
-func (q *Commander) SetPolicies(r *PolicyRegistry) {
-	q.mu.Lock()
-	q.policies = r
-	q.mu.Unlock()
-}
-
 // Missions returns the active mission pack registry (defaulting to mission.DefaultRegistry()).
 func (q *Commander) Missions() *mission.Registry {
 	q.mu.Lock()
@@ -240,7 +233,7 @@ func (q *Commander) Missions() *mission.Registry {
 	return mission.DefaultRegistry()
 }
 
-// Policies returns the active SchedulePolicy registry (defaulting to DefaultPolicyRegistry()).
+// Policies returns the active SchedulePolicy registry.
 func (q *Commander) Policies() *PolicyRegistry {
 	q.mu.Lock()
 	r := q.policies
@@ -270,12 +263,11 @@ func (q *Commander) nonCTFPolicy(c board.Challenge) (mission.Pack, SchedulePolic
 	return pack, pol, true
 }
 
-func (q *Commander) buildTaskSnapshot(ctx context.Context, c board.Challenge, pack mission.Pack, elapsed time.Duration, now time.Time, waitingPeers, easyQueueEmpty bool, reasonShare float64) TaskSnapshot {
+func (q *Commander) buildTaskSnapshot(ctx context.Context, c board.Challenge, pack mission.Pack, elapsed time.Duration, waitingPeers, easyQueueEmpty bool, reasonShare float64) TaskSnapshot {
 	conc := q.Missions().EffectiveConcurrency(pack.Kind)
 	q.mu.Lock()
 	np := q.noProgress[c.ID]
 	noOut := q.visitNoOutputWaves[c.ID]
-	baseSub := q.visitBaseSubstantive[c.ID]
 	q.mu.Unlock()
 
 	runs, _ := q.board.OperatorRunsOf(ctx, c.ID)
@@ -306,30 +298,21 @@ func (q *Commander) buildTaskSnapshot(ctx context.Context, c board.Challenge, pa
 	if round <= 0 {
 		round = 1
 	}
-	flagTaken, flagTotal := 0, 0
-	if q.flagProgressFn != nil {
-		flagTaken, flagTotal = q.flagProgressFn(c.ID)
-	}
 	return TaskSnapshot{
 		Challenge:       c,
 		Pack:            pack,
 		Concurrency:     conc,
 		Elapsed:         elapsed,
-		Now:             now,
 		RunningOps:      q.spawner.RunningOperators(c.ID),
 		CompletedOps:    completedOps,
 		NoProgress:      np,
 		NoOutputWaves:   noOut,
 		Round:           round,
-		Substantive:     q.substantiveScore(ctx, c.ID),
-		BaseSubst:       baseSub,
 		WaitingPeers:    waitingPeers,
 		EasyQueueEmpty:  easyQueueEmpty,
 		ReasonShare:     reasonShare,
 		ReasonCap:       q.cfg.ReasonBudgetRatio,
 		ChallengeBudget: q.cfg.ChallengeBudget,
-		FlagTaken:       flagTaken,
-		FlagTotal:       flagTotal,
 		Checklist:       chkStats,
 		Deliverable:     dlvVerdict,
 		UnverifiedCnt:   len(unver),
@@ -355,20 +338,6 @@ const (
 	CouncilFirst CouncilMode = "first"
 	CouncilAuto  CouncilMode = "auto"
 )
-
-// SetCouncil says whether the commander holds a short meeting before the first
-// plan of a challenge: operators of different roles are asked how they would go
-// on, and the commander divides the work with their proposals in hand.
-func (q *Commander) SetCouncil(on bool) {
-	q.mu.Lock()
-	q.council = on
-	if !on {
-		q.councilMode = CouncilOff
-	} else if q.councilMode == "" || q.councilMode == CouncilOff {
-		q.councilMode = CouncilFirst
-	}
-	q.mu.Unlock()
-}
 
 // SetCouncilPolicy configures adaptive or explicit council deliberation along
 // with an optional dynamic provider of healthy distinct planning profile IDs.
@@ -450,6 +419,7 @@ func New(b *board.Board, arenaClient arena.Client, spawner OperatorSpawner, cfg 
 		arena:     arenaClient,
 		spawner:   spawner,
 		cfg:       cfg,
+		policies:  DefaultPolicyRegistry(),
 		seenOps:   make(map[string]struct{}),
 		plannedAt: make(map[string]time.Time),
 		met:       make(map[string]bool),
@@ -714,7 +684,7 @@ func (q *Commander) noteParkOutcome(ctx context.Context, c board.Challenge) {
 func (q *Commander) milestoneExtensionParams(visitLease time.Duration) (step time.Duration, maxVisit time.Duration) {
 	base := ChallengeBudget(q.cfg.ChallengeBudget)
 	if base >= 15*time.Minute {
-		step = 15 * time.Minute
+		step = 8 * time.Minute
 		maxVisit = 60 * time.Minute
 		if visitLease >= maxVisit {
 			maxVisit = visitLease + step
@@ -1252,10 +1222,14 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 	_, batchModelPlans := q.planner.(*ModelPlanner)
 	workspaceBatch := len(challenges) > 0
 	freeWorkers := q.cfg.MaxTotalOperators
-	globalFreeWorkers := q.cfg.MaxTotalOperators
+	totalRunningAll := 0
+	activeTasksByKind := map[board.TaskKind]int{}
 	for _, c := range challenges {
 		runningC := q.spawner.RunningOperators(c.ID)
-		globalFreeWorkers -= runningC
+		totalRunningAll += runningC
+		if c.TaskKind != "" && (runningC > 0 || q.hasActivePlan(c.ID)) {
+			activeTasksByKind[c.TaskKind]++
+		}
 		if !c.LocalWorkflow(!q.takesFlags, q.startsTargets) {
 			workspaceBatch = false
 		}
@@ -1263,6 +1237,7 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 			freeWorkers -= runningC
 		}
 	}
+	globalFreeWorkers := q.cfg.MaxTotalOperators - totalRunningAll
 	if globalFreeWorkers < 0 {
 		globalFreeWorkers = 0
 	}
@@ -1450,9 +1425,13 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 		var pastPostHintSprint bool
 		var noOutWaves int
 		managedNonCTF := false
+		var managedConc mission.ConcurrencyPolicy
+		var managedKind board.TaskKind
 		if pack, pol, ok := q.nonCTFPolicy(c); ok {
 			managedNonCTF = true
-			snap := q.buildTaskSnapshot(ctx, c, pack, elapsed, now, waitingPeers, easyQueueEmpty, reasonShare)
+			managedKind = pack.Kind
+			snap := q.buildTaskSnapshot(ctx, c, pack, elapsed, waitingPeers, easyQueueEmpty, reasonShare)
+			managedConc = snap.Concurrency
 			dec = pol.DecideStage(ctx, snap)
 			if dec.Phase != "" {
 				_ = q.board.SetTaskPhase(ctx, c.ID, dec.Phase, dec.Round)
@@ -1527,7 +1506,7 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 
 			// Output-Driven Milestone Lease Extension (dynamic pool mode): when a
 			// challenge achieves NEW substantive L2/L3 breakthroughs during the current
-			// visit, automatically grant +15m step extensions (up to a 60m continuous
+			// visit, automatically grant +8m step extensions (up to a 60m continuous
 			// visit ceiling) as the slice nears completion so productive chains finish
 			// without cold restarts.
 			if q.stickyNoContender && !pastPostHintSprint && c.Status != board.StatusPending && c.Status != board.StatusScouting && dec.Action != ActionScout {
@@ -1895,32 +1874,60 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 			}
 			dec.StageRemaining = stageRem
 		}
-		if workspaceBatch && q.cfg.MaxTotalOperators > 0 {
+		if managedNonCTF {
+			running := q.spawner.RunningOperators(c.ID)
+			// Enforce per-pack MaxConcurrentTasks before activating an idle task.
+			if managedConc.MaxConcurrentTasks > 0 && running == 0 && !q.hasActivePlan(c.ID) &&
+				activeTasksByKind[managedKind] >= managedConc.MaxConcurrentTasks {
+				continue
+			}
+			// Enforce effective global operator cap (min of CommanderConfig & pack override).
+			effGlobalCap := q.cfg.MaxTotalOperators
+			if managedConc.GlobalOperatorCap > 0 && (effGlobalCap <= 0 || managedConc.GlobalOperatorCap < effGlobalCap) {
+				effGlobalCap = managedConc.GlobalOperatorCap
+			}
+			if effGlobalCap > 0 {
+				avail := effGlobalCap - totalRunningAll
+				if avail < 0 {
+					avail = 0
+				}
+				if workspaceBatch && q.cfg.MaxTotalOperators > 0 && freeWorkers < avail {
+					avail = freeWorkers
+				}
+				if dec.Action == ActionScout || dec.Action == ActionBlitz {
+					dec.MaxOperators = 1
+				}
+				if dec.MaxOperators <= 0 {
+					dec.MaxOperators = 1
+				}
+				if running == 0 && avail <= 0 {
+					continue
+				}
+				dec.MaxOperators = min(dec.MaxOperators, running+avail)
+				if dec.MaxOperators < 1 {
+					dec.MaxOperators = 1
+				}
+				added := max(0, dec.MaxOperators-running)
+				totalRunningAll += added
+				if workspaceBatch {
+					freeWorkers -= added
+				}
+				if globalFreeWorkers > added {
+					globalFreeWorkers -= added
+				} else {
+					globalFreeWorkers = 0
+				}
+			}
+			if running == 0 && !q.hasActivePlan(c.ID) {
+				activeTasksByKind[managedKind]++
+			}
+		} else if workspaceBatch && q.cfg.MaxTotalOperators > 0 {
 			running := q.spawner.RunningOperators(c.ID)
 			dec.MaxOperators = min(dec.MaxOperators, running+freeWorkers)
 			if dec.Action == ActionScout || dec.Action == ActionBlitz {
 				dec.MaxOperators = 1
 			}
 			freeWorkers -= max(0, dec.MaxOperators-running)
-		} else if managedNonCTF && q.cfg.MaxTotalOperators > 0 {
-			running := q.spawner.RunningOperators(c.ID)
-			if dec.Action == ActionScout || dec.Action == ActionBlitz {
-				dec.MaxOperators = 1
-			}
-			if dec.MaxOperators <= 0 {
-				dec.MaxOperators = 1
-			}
-			if running == 0 && globalFreeWorkers <= 0 {
-				continue
-			}
-			dec.MaxOperators = min(dec.MaxOperators, running+globalFreeWorkers)
-			if dec.MaxOperators < 1 {
-				dec.MaxOperators = 1
-			}
-			globalFreeWorkers -= max(0, dec.MaxOperators-running)
-			if globalFreeWorkers < 0 {
-				globalFreeWorkers = 0
-			}
 		}
 		it := pendingDispatchItem{c: c, dec: dec, elapsed: elapsed, room: room}
 		if !batchModelPlans {
@@ -2672,7 +2679,7 @@ func (q *Commander) planRequestWith(ctx context.Context, c board.Challenge, dec 
 	}
 	requireVerify := false
 	if pack, pol, ok := q.nonCTFPolicy(c); ok {
-		snap := q.buildTaskSnapshot(ctx, c, pack, elapsed, time.Now(), false, true, 0)
+		snap := q.buildTaskSnapshot(ctx, c, pack, elapsed, false, true, 0)
 		req.Phase = dec.Phase
 		req.Round = dec.Round
 		req.PlannerTier = pol.SelectTier("planner", snap, dec)

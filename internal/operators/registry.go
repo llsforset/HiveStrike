@@ -212,11 +212,13 @@ func SelectMCPServers(role OperatorRole, base []string, ch board.Challenge, task
 	if len(base) == 0 {
 		return nil
 	}
+	// Non-security everyday workbench / local workflow tasks never mount
+	// security MCP toolsets (ast-audit, browser, gdb, re, redteam).
+	if taskKind != "" && !taskKind.IsSecurityMode() {
+		return nil
+	}
 	if role == RoleScout || role == RolePsychRedTeam {
 		return base
-	}
-	if taskKind == board.TaskWorkflow {
-		return nil
 	}
 	allowed := make(map[string]bool, len(base))
 	for _, s := range base {

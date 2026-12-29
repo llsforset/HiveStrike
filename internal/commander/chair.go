@@ -117,7 +117,7 @@ func (q *Commander) chairTheRoom(ctx context.Context, c board.Challenge) chaired
 // is left to that answer. The line is the commander's own: no model is asked.
 func (q *Commander) answerRequest(ctx context.Context, challengeID string, ask board.ChatMessage) bool {
 	body := fmt.Sprintf("%s %s, I read your request (%s). It goes into the next division of work on this challenge: an operator that can answer it is sent, or the next plan names what to try. Keep working on something else until then; do not wait for it.",
-		chairWord, ask.AuthorOperator, clipRunes(firstLine(ask.Body), 200))
+		chairWord, ask.AuthorOperator, board.ClipRunes(board.FirstLine(ask.Body), 200))
 	_, _, err := q.board.PostMessage(ctx, board.ChatMessage{
 		Channel: challengeID, AuthorOperator: "commander", AuthorRole: "commander", Kind: board.MsgReply, Body: body, ReplyTo: ask.ID,
 	})
@@ -183,7 +183,7 @@ func (q *Commander) ruleDispute(ctx context.Context, challengeID string, d board
 // raised, the claim is held DISPUTED until a single blind/independent check
 // settles it and records a closing DECISION fact — preventing endless debate.
 func (q *Commander) rulingBody(ctx context.Context, challengeID string, d board.Dispute, disputed *board.ChatMessage) string {
-	why := clipRunes(firstLine(d.Rebuttal.Body), 300)
+	why := board.ClipRunes(board.FirstLine(d.Rebuttal.Body), 300)
 	switch q.sideOf(ctx, challengeID, disputed) {
 	case sideRebuts:
 		return fmt.Sprintf("%s %s disputes this (%s). The board says %s is right: the fact it rests on was checked and does not stand. I side with %s: do not build on this claim. [DECISION: REFUTED]",
@@ -236,14 +236,6 @@ func (q *Commander) sideOf(ctx context.Context, challengeID string, disputed *bo
 		}
 	}
 	return taken
-}
-
-// firstLine is a text up to its first line break.
-func firstLine(s string) string {
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i]
-	}
-	return s
 }
 
 // announceUndermined says in the room, once for one set of leads, that the

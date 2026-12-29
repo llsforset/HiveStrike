@@ -28,10 +28,9 @@ type Gateway struct {
 	// served, so they are read and written under the lock, like calls and ln.
 	// A delay changed while a operator was at work was a data race under the race
 	// detector.
-	mu     sync.Mutex
-	delay  time.Duration
-	logf   func(format string, args ...any)
-	debugf func(format string, args ...any)
+	mu    sync.Mutex
+	delay time.Duration
+	logf  func(format string, args ...any)
 
 	calls int
 	ln    net.Listener
@@ -42,7 +41,7 @@ func New(tracks map[string]string) *Gateway {
 	for k, v := range tracks {
 		own[k] = v
 	}
-	return &Gateway{tracks: own, logf: func(string, ...any) {}, debugf: func(string, ...any) {}}
+	return &Gateway{tracks: own, logf: func(string, ...any) {}}
 }
 
 // SetDelay makes every reply take a while, the way a real model does. It may
@@ -57,15 +56,6 @@ func (g *Gateway) SetLogf(fn func(format string, args ...any)) {
 	if fn != nil {
 		g.mu.Lock()
 		g.logf = fn
-		g.mu.Unlock()
-	}
-}
-
-// SetDebugf traces every reply with the tool result it was based on.
-func (g *Gateway) SetDebugf(fn func(format string, args ...any)) {
-	if fn != nil {
-		g.mu.Lock()
-		g.debugf = fn
 		g.mu.Unlock()
 	}
 }
@@ -136,7 +126,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// What a reply rests on is read under the lock: the test may change the
 	// delay, the log or the trace while this request is being served.
 	g.mu.Lock()
-	delay, logf, debugf := g.delay, g.logf, g.debugf
+	delay, logf := g.delay, g.logf
 	g.mu.Unlock()
 	if delay > 0 {
 		time.Sleep(delay)
@@ -145,11 +135,6 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.calls++
 	g.mu.Unlock()
 	resp := respond(g.tracks, logf, req)
-	if len(req.Messages) > 0 {
-		last := req.Messages[len(req.Messages)-1]
-		debugf("[scripted] chal=%s scout=%v reply id=%s finish=%s last_role=%s last=%.500q",
-			readConversation(req).challenge, readConversation(req).scout, resp.ID, resp.Choices[0].FinishReason, last.Role, last.Content)
-	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }

@@ -132,7 +132,7 @@ func TestEveryOperatorHasTheToolUnlessItIsSwitchedOff(t *testing.T) {
 	sr, _, ch := roomRunner(t, "")
 	names := func() map[string]bool {
 		out := map[string]bool{}
-		for _, tool := range sr.sharedTools(ch, "op_b", RoleExploit) {
+		for _, tool := range sr.sharedToolsWithFocus(ch, "op_b", RoleExploit, nil) {
 			out[tool.Def().Name] = true
 		}
 		return out
@@ -200,7 +200,7 @@ func TestOrderPlanWavesStagesDependentIntegrators(t *testing.T) {
 		{Role: "neuro_sym", Count: 1, Lane: "static-audit", ScopeKey: "eventmesh/routing.py", Goal: "Implement routing.py"},
 		{Role: "neuro_sym", Count: 1, Lane: "static-audit", ScopeKey: "eventmesh/rate_quota.py", Goal: "Implement rate_quota.py"},
 	}
-	_, ends := orderPlanWaves(ortho)
+	_, ends := orderPlanWavesFor(ortho, true)
 	if len(ends) != 1 || ends[0] != 3 {
 		t.Fatalf("expected single parallel wave [3] for orthogonal modules, got %v", ends)
 	}
@@ -211,7 +211,7 @@ func TestOrderPlanWavesStagesDependentIntegrators(t *testing.T) {
 		{Role: "neuro_sym", Count: 1, Goal: "Return a complete policy matrix; do not mutate state.db"},
 		{Role: "neuro_sym", Count: 1, Goal: "Return a command-level recipe; do not mutate state.db"},
 	}
-	ordered, ends2 := orderPlanWaves(staged)
+	ordered, ends2 := orderPlanWavesFor(staged, true)
 	if len(ends2) != 2 || ends2[0] != 2 || ends2[1] != 3 {
 		t.Fatalf("expected two waves [2, 3], got %v", ends2)
 	}

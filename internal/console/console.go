@@ -188,7 +188,6 @@ func (c *Console) reads() []readRoute {
 		{"GET /api/logs", c.apiLogs},
 		{"GET /api/data-mask", c.apiDataMaskGet},
 		{"GET /api/data-mask/hits", c.apiDataMaskHitsGet},
-		{"GET /api/data-mask/sessions", c.apiDataMaskSessionsGet},
 		{"GET /api/servers", c.apiServersList},
 		{"GET /api/egress", c.apiEgressGet},
 		{"GET /api/egress/profiles", c.apiEgressProfilesList},
@@ -230,7 +229,6 @@ func (c *Console) Handler() http.Handler {
 	// fromTheConsole and (when configured) the console password.
 	mux.HandleFunc("POST /api/control/{action}", c.apiControl)
 	mux.HandleFunc("POST /api/rooms/translate", c.apiTranslate)
-	mux.HandleFunc("PUT /api/models", c.apiModelsPut)
 	mux.HandleFunc("POST /api/models", c.apiModelsPost)
 	mux.HandleFunc("PUT /api/models/{id}", c.apiModelPut)
 	mux.HandleFunc("DELETE /api/models/{id}", c.apiModelDelete)
@@ -241,7 +239,6 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("POST /api/servers", c.apiServerCreate)
 	mux.HandleFunc("PUT /api/servers/{id}", c.apiServerUpdate)
 	mux.HandleFunc("DELETE /api/servers/{id}", c.apiServerDelete)
-	mux.HandleFunc("POST /api/servers/test", c.apiServerTest)
 	mux.HandleFunc("POST /api/servers/{id}/test", c.apiServerTest)
 	mux.HandleFunc("PUT /api/egress", c.apiEgressPut)
 	mux.HandleFunc("POST /api/egress/profiles", c.apiEgressProfileCreate)

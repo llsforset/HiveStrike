@@ -117,7 +117,7 @@ func SaveModels(configPath, dataDir string, profiles []ModelProfile) (string, er
 	if err != nil {
 		return "", err
 	}
-	if err := writeFileAtomic(overlayPath, raw, 0o600); err != nil {
+	if err := WriteFileAtomic(overlayPath, raw, 0o600); err != nil {
 		return "", err
 	}
 	return overlayPath, nil
@@ -160,7 +160,7 @@ func updateModelsInYAML(configPath string, profiles []ModelProfile) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(configPath, out, 0o600)
+	return WriteFileAtomic(configPath, out, 0o600)
 }
 
 // LoadModelsOverlay returns profiles stored in `<dataDir>/models.yaml` if it exists.
@@ -220,11 +220,16 @@ func SaveModelSecrets(dataDir string, secrets map[string]string) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(dataDir, "models.secrets"), raw, 0o600)
+	return WriteFileAtomic(filepath.Join(dataDir, "models.secrets"), raw, 0o600)
 }
 
-func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+// WriteFileAtomic writes data to a temporary file in path's parent directory,
+// sets mode, and atomically renames it into place.
+func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return err

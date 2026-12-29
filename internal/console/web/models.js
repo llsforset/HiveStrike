@@ -79,16 +79,37 @@ window.makeModelsPage = function (k) {
     const backdrop = el("div", "modal-backdrop");
     backdrop.addEventListener("click", (ev) => { if (ev.target === backdrop) { editing = null; paint(); } });
     const modal = el("div", "card modal-card");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.setAttribute("aria-label", editing.isNew ? "新增模型配置" : "编辑模型");
     const head = el("div", "card-title");
     head.appendChild(el("span", null, editing.isNew ? "新增模型配置" : "编辑模型：" + editing.origID));
     const closeBtn = el("button", "btn btn-ghost btn-small", "×");
     closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "关闭");
+    modal.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeBtn.click(); }
+      if (event.key !== "Tab") return;
+      const fields = modal.querySelectorAll("button:enabled, input:enabled, select:enabled");
+      const first = fields[0], last = fields[fields.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
     closeBtn.addEventListener("click", () => { editing = null; paint(); });
     head.appendChild(closeBtn);
     modal.appendChild(head);
 
     const body = el("div", "card-pad");
-    const grid = el("div", "form-grid");
+    let grid;
+    const group = (name) => {
+      grid = el("div", "form-grid");
+      body.append(el("h3", "form-section", name), grid);
+    };
     const field = (label, inputEl) => {
       const box = el("label", "field");
       box.append(el("span", null, label), inputEl);
@@ -113,23 +134,27 @@ window.makeModelsPage = function (k) {
       return sel;
     };
 
-    field("Profile ID *", mkInput("text", "id", "例如 ds-code-1"));
+    group("基础信息");
+    field("配置 ID *", mkInput("text", "id", "例如 ds-code-1"));
     field("档位 (Tier) *", mkSelect("tier", [["fast", "快速档 (fast)"], ["code", "代码档 (code)"], ["reason", "推理档 (reason)"]]));
     field("模型名 (Model) *", mkInput("text", "model", "deepseek-v4.1-flash-1017-a"));
     field("家族 (Family)", mkSelect("family", [["deepseek", "deepseek"], ["qwen", "qwen"], ["glm", "glm"], ["kimi", "kimi"], ["openai", "openai"], ["anthropic", "anthropic"], ["other", "other"]]));
+    group("连接与凭据");
     field("Base URL", mkInput("url", "base_url", "https://api.example.com/v1"));
     field("API Key 环境变量名", mkInput("text", "api_key_env", "DEEPSEEK_API_KEY"));
     field("内联 API Key（仅写入，留空保留原值）", mkInput("password", "api_key", "留空保留现有密钥"));
+    group("用量与限制");
     field("最大并发", mkInput("number", "max_concurrency", "16"));
     field("上下文窗口", mkInput("number", "context_window", "1048576"));
     field("最大输出 Tokens（自动按剩余上下文适配）", mkInput("number", "max_tokens", "1048576"));
+    group("模型参数");
     field("thinking_type", mkSelect("thinking_type", [["", "默认（不发送）"], ["enabled", "enabled"], ["disabled", "disabled"]]));
     field("enable_thinking", mkSelect("enable_thinking", [["", "默认（不发送）"], ["true", "true"], ["false", "false"]]));
     field("reasoning_effort", mkSelect("reasoning_effort", [["", "默认（不发送）"], ["low", "low"], ["medium", "medium"], ["high", "high"]]));
     field("输入单价 (/1M)", mkInput("number", "input_cost_per_1m", "0", "0.01"));
     field("输出单价 (/1M)", mkInput("number", "output_cost_per_1m", "0", "0.01"));
 
-    body.appendChild(grid);
+
 
     const checks = el("div", "btn-row");
     checks.style.marginTop = "12px";
@@ -150,9 +175,7 @@ window.makeModelsPage = function (k) {
     errBox.hidden = true;
     body.appendChild(errBox);
 
-    const foot = el("div", "btn-row");
-    foot.style.marginTop = "16px";
-    foot.style.justifyContent = "flex-end";
+    const foot = el("div", "btn-row modal-footer");
     const testBtn = el("button", "btn", "保存前测试");
     testBtn.type = "button";
     const cancelBtn = el("button", "btn", "取消");
@@ -204,8 +227,7 @@ window.makeModelsPage = function (k) {
       }
     });
     foot.append(testBtn, cancelBtn, saveBtn);
-    body.appendChild(foot);
-    modal.appendChild(body);
+    modal.append(body, foot);
     backdrop.appendChild(modal);
     return backdrop;
   }
@@ -233,7 +255,7 @@ window.makeModelsPage = function (k) {
     kv("并发", String(p.max_concurrency || 16));
     kv("输出上限", num(p.max_tokens || 0));
     kv("上下文", num(p.context_window || 0));
-    kv("密钥变量", p.api_key_env || "（仅内联）");
+    kv("密钥变量", p.api_key_env || (p.has_api_key ? "仅内联" : "—"));
     const think = p.thinking_type || (p.enable_thinking === true ? "enabled" : p.enable_thinking === false ? "disabled" : "默认");
     kv("思考模式", think + (p.reasoning_effort ? " / " + p.reasoning_effort : ""));
     kv("单价 /1M", (p.input_cost_per_1m || 0) + " / " + (p.output_cost_per_1m || 0));
@@ -287,8 +309,8 @@ window.makeModelsPage = function (k) {
     const canControl = !!state.modelsCanControl;
     const head = el("div", "page-head");
     const words = el("div");
-    words.appendChild(el("h1", null, "模型配置"));
-    words.appendChild(el("p", "muted", "按档位查看、测试与热更新模型配置。默认模型保持不变，仅在你主动保存时生效；内联密钥单独以 0600 权限保存在 models.secrets 中，页面永不回显明文。"));
+    words.appendChild(el("h1", null, "模型接口"));
+    words.appendChild(el("p", "muted", "按档位管理模型连接。保存后生效，已保存的密钥不会显示在页面上。"));
     head.appendChild(words);
     if (canControl) {
       const addBtn = el("button", "btn btn-solid", "+ 新增模型");
@@ -308,7 +330,7 @@ window.makeModelsPage = function (k) {
     } else {
       for (const tier of TIERS) {
         const items = list.filter((p) => p.tier === tier);
-        root.appendChild(el("h2", "section", (TIER[tier] || tier) + " (" + tier + ")", items.length + " 个 profile"));
+        root.appendChild(el("h2", "section", (TIER[tier] || tier) + " (" + tier + ")", items.length + " 个配置"));
         if (!items.length) {
           root.appendChild(el("p", "muted", "该档位暂无配置。"));
           continue;
@@ -319,7 +341,10 @@ window.makeModelsPage = function (k) {
       }
     }
     const modal = renderModal(root);
-    if (modal) root.appendChild(modal);
+    if (modal) {
+      root.appendChild(modal);
+      modal.querySelector("input")?.focus();
+    }
   }
 
   return { page };

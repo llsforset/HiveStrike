@@ -209,25 +209,20 @@ func TestDynamicRangeSupportsWorkspaceAuditTargets(t *testing.T) {
 	if list, err := r.List(context.Background()); err != nil || len(list) != 0 {
 		t.Fatalf("empty dynamic range should start with 0 targets: %v %v", list, err)
 	}
-	notified := 0
-	r.OnChange(func(_ Target) { notified++ })
-
-	r.AddRules([]string{"Do not modify source files."}, []string{"denial of service"})
-	err := r.AddTarget(Target{
+	err := r.UpsertTarget(Target{
 		ID:           "audit-01",
 		Name:         "Core API Source Audit",
 		Kind:         "audit",
 		WorkspaceDir: "/tmp/example-repo",
 		Role:         "Go HTTP backend",
+		Rules:        []string{"Do not modify source files."},
+		Forbidden:    []string{"denial of service"},
 		Credentials:  []string{"test-user:pass"},
 		Deliverables: []string{"audit_findings.md"},
 		Goals:        []Goal{{ID: "auth-bypass", Text: "Identify authentication bypasses."}},
 	})
 	if err != nil {
 		t.Fatalf("add workspace-only audit target: %v", err)
-	}
-	if notified < 1 {
-		t.Fatalf("expected OnChange notification on AddTarget, got %d", notified)
 	}
 	list, err := r.List(context.Background())
 	if err != nil || len(list) != 1 {
@@ -256,10 +251,12 @@ func TestDeliverablesRequiredBeforeCompletionAndTaskRulesStayIsolated(t *testing
 
 	// P0-1: Even when every goal reports reached=true, a missing deliverable
 	// file MUST prevent Completed from becoming true.
-	r := NewEmpty("Workbench", func(_, _ string) (bool, error) { return true, nil })
-	r.AddRules([]string{"Workspace global rule: never upload external data."}, nil)
+	r := New(&Scope{
+		Title: "Workbench",
+		Rules: []string{"Workspace global rule: never upload external data."},
+	}, func(_, _ string) (bool, error) { return true, nil })
 
-	if err := r.AddTarget(Target{
+	if err := r.UpsertTarget(Target{
 		ID:           "report-a",
 		Name:         "Monthly Report A",
 		Kind:         "spreadsheet", // custom pack slug preserved!
@@ -271,7 +268,7 @@ func TestDeliverablesRequiredBeforeCompletionAndTaskRulesStayIsolated(t *testing
 	}); err != nil {
 		t.Fatalf("add report-a: %v", err)
 	}
-	if err := r.AddTarget(Target{
+	if err := r.UpsertTarget(Target{
 		ID:           "report-b",
 		Name:         "Monthly Report B",
 		Kind:         "workbench",

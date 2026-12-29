@@ -1,6 +1,5 @@
 import importlib.util
 import pathlib
-import time
 
 
 def _load_server():

@@ -37,7 +37,7 @@ max_scout_concurrency: 3
 peer_grace: 150s
 
 # 4-tier escalating rotation + output-driven milestone lease & deep uncompacted KV-cached waves:
-#   - Round 1: 15m fast sweep (zero-hint; +15m milestone extension on real L2/L3 breakthrough up to 60m)
+#   - Round 1: 15m fast sweep (zero-hint; +8m milestone extension on real L2/L3 breakthrough up to 60m)
 #   - Round 2: 30m second pass (crosses 24m Easy/Med & 40m Hard smart-hint floors cleanly)
 #   - Round 3: 60m deep crack (paired with Dialectical Council + official hint if unlocked)
 #   - Round 4+: 20m repeating review slices (no lifetime cap; 2 consecutive zero-progress reviews deprioritize)

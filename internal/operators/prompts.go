@@ -78,39 +78,6 @@ const (
 	goalsNoteLine     = `   goal_met: a goal you reached. Its title is "goal <id>" and it rests on the artifact that proves it; the goal ids are in the Description. Another operator checks it before it counts.`
 )
 
-// BuildSystemPrompt is the prompt of a operator of a role on a range that takes
-// flags.
-func BuildSystemPrompt(role OperatorRole) string {
-	return BuildPromptForTask(role, true, board.TaskCTF)
-}
-
-// BuildPromptFor is the prompt of a operator of a role. takesFlags says whether
-// the range takes flags: when it does not, the operator is told that there are
-// none and how a goal is reported instead.
-func BuildPromptFor(role OperatorRole, takesFlags bool) string {
-	kind := board.TaskCTF
-	if !takesFlags {
-		kind = board.TaskPentest
-	}
-	return BuildPromptForTask(role, takesFlags, kind)
-}
-
-// BuildPromptForTask builds the operator system prompt tailored to the task
-// mode (ctf, pentest, audit, workflow) and flag/goal contract with all
-// coordination features enabled.
-func BuildPromptForTask(role OperatorRole, takesFlags bool, taskKind board.TaskKind) string {
-	return BuildPromptWithOptions(role, PromptOptions{
-		TakesFlags:      takesFlags,
-		TaskKind:        taskKind,
-		HasChat:         true,
-		HasRebuttals:    true,
-		HasVotes:        true,
-		HasBounties:     true,
-		HasRequestOp:    true,
-		HasVerification: true,
-	})
-}
-
 // BuildPromptWithOptions builds the operator system prompt tailored to the
 // exact task mode, mounted tools, and active feature flags.
 func BuildPromptWithOptions(role OperatorRole, opts PromptOptions) string {

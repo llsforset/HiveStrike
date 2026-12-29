@@ -45,16 +45,9 @@ func (a *App) initMissionRegistry(ctx context.Context) {
 		a.logf("[missions] ignore malformed concurrency overrides in SQLite: %v", err)
 		return
 	}
-	loaded := 0
-	for k, cfg := range saved {
-		if _, err := a.missions.SetConcurrency(board.TaskKind(k), cfg); err != nil {
-			a.logf("[missions] skip invalid saved concurrency for %s: %v", k, err)
-			continue
-		}
-		loaded++
-	}
-	if loaded > 0 {
-		a.logf("[missions] restored %d scenario concurrency override(s) from SQLite", loaded)
+	a.missions.LoadOverrides(saved)
+	if len(saved) > 0 {
+		a.logf("[missions] restored %d scenario concurrency override(s) from SQLite", len(saved))
 	}
 }
 

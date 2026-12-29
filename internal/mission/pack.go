@@ -22,7 +22,6 @@ type TargetInputMode string
 const (
 	InputPlatform  TargetInputMode = "platform"  // Managed competition range (CTF)
 	InputWorkspace TargetInputMode = "workspace" // Local directory / documents / repo
-	InputNetwork   TargetInputMode = "network"   // Network endpoints (URL/IP)
 	InputHybrid    TargetInputMode = "hybrid"    // Network endpoints and/or local workspace
 )
 
@@ -83,8 +82,6 @@ type Pack struct {
 	EnableChecklist     bool `json:"enable_checklist"`     // Enables task_checklists + checklist_update tool
 	EnableDeliverables  bool `json:"enable_deliverables"`  // Enables task_deliverables + deliverable_commit tool
 	RequireVerification bool `json:"require_verification"` // Requires independent verifier before completion
-	AllowSubmitFlag     bool `json:"allow_submit_flag"`    // True only for CTF
-	SkipBlitz           bool `json:"skip_blitz"`           // True for non-CTF packs that plan immediately
 	RoleBasedTier       bool `json:"role_based_tier"`      // Route fast/code/reason by role instead of elapsed share
 	PreserveOriginals   bool `json:"preserve_originals"`   // Write versioned copies under deliverables/vN/
 
@@ -100,11 +97,6 @@ type Pack struct {
 
 var rePackSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
-// ValidSlug reports whether kind is a valid lowercase mission pack identifier.
-func ValidSlug(kind string) bool {
-	return rePackSlug.MatchString(strings.ToLower(strings.TrimSpace(kind)))
-}
-
 // Validate checks internal consistency of a Pack and its concurrency defaults.
 func (p Pack) Validate() error {
 	k := strings.ToLower(strings.TrimSpace(string(p.Kind)))
@@ -116,9 +108,6 @@ func (p Pack) Validate() error {
 	}
 	if strings.TrimSpace(p.PolicyName) == "" {
 		return fmt.Errorf("mission pack %q has empty policy_name", k)
-	}
-	if p.AllowSubmitFlag && p.AcceptanceMode != AcceptPlatformFlag {
-		return fmt.Errorf("mission pack %q: allow_submit_flag requires acceptance_mode=platform_flag", k)
 	}
 	if p.AcceptanceMode == AcceptDeliverableReview {
 		if !p.EnableDeliverables {

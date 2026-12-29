@@ -894,8 +894,12 @@ func Wire(opts Options) (*App, error) {
 			}
 			var sb strings.Builder
 			for _, h := range hits {
-				fmt.Fprintf(&sb, "- [%s] %s (%s): %s | verify: %s | oracle: %s\n",
-					h.ID, h.Product, strings.Join(h.Versions, ", "), h.Pitfall, h.VerifyTemplate, h.SuccessOracle)
+				tag := ""
+				if h.UnverifiedVersion {
+					tag = " [version unverified — confirm exact version first]"
+				}
+				fmt.Fprintf(&sb, "- [%s] %s (%s)%s: %s | verify: %s | oracle: %s\n",
+					h.ID, h.Product, strings.Join(h.Versions, ", "), tag, h.Pitfall, h.VerifyTemplate, h.SuccessOracle)
 			}
 			return sb.String()
 		}
@@ -1360,10 +1364,6 @@ func hasFastModel(cfg *config.Config) bool {
 	}
 	return false
 }
-
-// defaultConsoleAddr is where the management page listens unless another port
-// is named.
-const defaultConsoleAddr = "127.0.0.1:8080"
 
 // ConsoleAddr is the address the management page is served on, or "" when the
 // engine runs without one. Without a password only the port of the configured

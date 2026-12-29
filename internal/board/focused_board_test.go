@@ -193,3 +193,56 @@ func TestClipDescriptionRunesPreservesHeadAndDeliverableTail(t *testing.T) {
 		t.Fatalf("expected head+tail preservation on oversized description, got len=%d", len([]rune(got)))
 	}
 }
+
+func TestStageCheckpointPinsCredsFootholdsAndInternalNet(t *testing.T) {
+	ctx := context.Background()
+	b, err := Open(filepath.Join(t.TempDir(), "stage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	now := time.Unix(1_700_040_000, 0)
+	ch := Challenge{ID: "c-stage", Title: "Multi-Stage Chain", Track: TrackFullChain, TargetEndpoints: []string{"http://10.0.1.9:80"}}
+	_ = b.UpsertChallenge(ctx, ch)
+	artID, _ := b.AddArtifact(ctx, Artifact{ID: "art_stage1", ChallengeID: ch.ID, Kind: "command_output", FilePath: "/tmp/a", SHA256: "33", SizeBytes: 8})
+
+	// Simple board with no stage anchors omits STAGE CHECKPOINT completely.
+	plain, err := b.RenderCompactBoard(ctx, ch.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(plain, "STAGE CHECKPOINT") {
+		t.Fatalf("board with no creds/footholds should omit STAGE CHECKPOINT:\n%s", plain)
+	}
+
+	credID, _ := b.AddFact(ctx, Fact{
+		ChallengeID: ch.ID, Kind: "cred", Title: "Internal vault API key",
+		Summary: "key=abc123", EvidenceArtifactID: artID, CreatorOperator: "op1", CreatedAt: now,
+	})
+	footholdID, _ := b.AddFact(ctx, Fact{
+		ChallengeID: ch.ID, Kind: "foothold", Title: "Persistent helper on host-a",
+		Summary: "WORKSPACE/foothold.py verified", EvidenceArtifactID: artID, CreatorOperator: "op1", CreatedAt: now,
+	})
+	sigID, _ := b.EmitSignal(ctx, Signal{
+		ChallengeID: ch.ID, Kind: SigInternalNet, Title: "Internal subnet 172.20.0.0/24 reachable",
+		PriorityBase: 8, HalfLifeSec: 3600, CreatorOperator: "op1", CreatedAt: now,
+	})
+	// Flood with 20 newer ordinary facts so old facts age out of compact FACTS window.
+	for i := 0; i < 20; i++ {
+		_, _ = b.AddFact(ctx, Fact{
+			ChallengeID: ch.ID, Kind: "endpoint", Title: fmt.Sprintf("Checked path /p%d", i),
+			Summary: "404", EvidenceArtifactID: artID, CreatorOperator: "op2", CreatedAt: now.Add(time.Duration(i+1) * time.Second),
+		})
+	}
+
+	compact, err := b.RenderCompactBoard(ctx, ch.ID, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"STAGE CHECKPOINT", credID, footholdID, sigID} {
+		if !strings.Contains(compact, want) {
+			t.Fatalf("expected compact board STAGE CHECKPOINT to retain %q:\n%s", want, compact)
+		}
+	}
+}

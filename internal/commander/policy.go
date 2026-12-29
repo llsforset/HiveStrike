@@ -26,28 +26,19 @@ type TaskSnapshot struct {
 	Pack            mission.Pack
 	Concurrency     mission.ConcurrencyPolicy
 	Elapsed         time.Duration
-	Now             time.Time
 	RunningOps      int
 	CompletedOps    int
-	ScoutsRun       int
-	BlitzRun        int
 	NoProgress      int
 	NoOutputWaves   int
 	Round           int
-	Substantive     int
-	BaseSubst       int
 	WaitingPeers    bool
 	EasyQueueEmpty  bool
 	ReasonShare     float64
 	ReasonCap       float64
 	ChallengeBudget time.Duration
-	FlagTaken       int
-	FlagTotal       int
-	WideBoard       bool
 	Checklist       board.ChecklistStats
 	Deliverable     board.DeliverableVerdict
 	UnverifiedCnt   int
-	ActiveFindings  int
 }
 
 // SchedulePolicy is the pluggable orchestration brain for a family of mission packs.
@@ -57,7 +48,6 @@ type SchedulePolicy interface {
 	ComputeQuota(ctx context.Context, st TaskSnapshot, cfg CommanderConfig) int
 	SelectTier(role string, st TaskSnapshot, dec StageDecision) string
 	EvaluateSlice(ctx context.Context, st TaskSnapshot) (SliceAction, string)
-	StragglerTimeout(st TaskSnapshot, budgetScale float64) time.Duration
 	RequireVerification(st TaskSnapshot) bool
 }
 

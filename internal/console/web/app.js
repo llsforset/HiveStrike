@@ -1,4 +1,4 @@
-/* BLACKLANCE · BlackLance 战术控制台。
+/* BLACKLANCE · 智能体工作台。
    无构建步骤、零外部依赖、严格同源 CSP：所有来自题目、模型或 agent 的文字
    一律经 textContent 写入，绝不使用 innerHTML。 */
 (function () {
@@ -118,7 +118,10 @@
     allowlistCanControl: false,
     models: [],
     modelsCanControl: false,
-    chatAvailable: true,
+    chatReady: false,
+    chatAvailable: false,
+    sessionError: "",
+    section: "",
     chatCanLaunch: true,
     chatReason: "",
     chatSessions: [],
@@ -149,6 +152,8 @@
     if (!value) return;
     gate.take(value);
     gate.hide();
+    const shell = $(".shell");
+    if (shell) shell.inert = false;
     schedule();
   }
 
@@ -162,14 +167,20 @@
     }
     return res.json();
   }
-  async function getText(path) {
+  async function readFile(path) {
     const res = await fetch(path, { cache: "no-store", credentials: "same-origin", headers: gate.headers() });
     if (!res.ok) {
       const err = new Error(gate.asks(res.status) ? "引擎要这一页的口令" : "引擎回答 " + res.status);
       err.status = res.status;
       throw err;
     }
-    return res.text();
+    return res;
+  }
+  async function getText(path) {
+    return (await readFile(path)).text();
+  }
+  async function getBlob(path) {
+    return (await readFile(path)).blob();
   }
   async function sendJSON(method, path, body, extraOpts) {
     const opts = {
@@ -360,8 +371,8 @@
   function openRunTelemetry(runID) {
     state.runID = runID || "all";
     state.telemetry = null;
-    go("#telemetry");
-    schedule();
+    if (state.view !== "telemetry") go("#telemetry");
+    else schedule();
   }
   function openRunRooms(runID, channel) {
     state.roomRunID = runID || "";
@@ -389,13 +400,75 @@
       state.runID = live ? live.id : state.runs[0].id;
     }
   }
+  const isWorkspace = (view) => view === "workspace";
+  async function loadSessions(seq) {
+    const res = await getJSON("/api/chat/sessions");
+    if (seq !== pollSeq) return;
+    state.chatAvailable = !!res.available;
+    state.chatCanLaunch = !!res.can_launch;
+    state.chatReason = res.reason || "";
+    state.chatSessions = res.sessions || [];
+    state.chatReady = true;
+  }
+  // Never attach a delayed response to another conversation.
+  async function loadWorkspace(seq) {
+    const id = state.chatSessionID;
+    const optional = (err) => {
+      if (gate.asks(err.status)) throw err;
+      return null;
+    };
+    const [, missions] = await Promise.all([
+      loadSessions(seq),
+      getJSON("/api/missions").catch(optional),
+    ]);
+    if (seq !== pollSeq) return;
+    if (missions) state.missions = missions;
+    if (!id) return;
+    let detail;
+    try {
+      detail = await getJSON("/api/chat/sessions/" + encodeURIComponent(id));
+    } catch (err) {
+      if (seq !== pollSeq) return;
+      if (gate.asks(err.status)) throw err;
+      state.sessionError = err.status === 404 ? "任务不存在或已删除" : "无法读取任务，正在重试";
+      if (err.status === 404) state.chatDetail = null;
+      return;
+    }
+    if (seq !== pollSeq) return;
+    const tid = detail.session.task_id;
+    const url = "/api/tasks/" + encodeURIComponent(tid);
+    const [files, checks] = tid ? await Promise.all([
+      getJSON(url + "/deliverables").catch(optional),
+      getJSON(url + "/checklist").catch(optional),
+    ]) : [null, null];
+    if (seq !== pollSeq || state.chatSessionID !== id) return;
+    state.sessionError = "";
+    state.chatDetail = detail;
+    state.taskDeliverables = files;
+    state.taskChecklist = checks;
+  }
   async function pollOnce(seq) {
     try {
       const v = state.view;
       // 始终先请求 /api/overview（若触发 401 口令校验，确保只发 1 次请求即停止）
-      state.overview = await getJSON("/api/overview");
+      const overview = await getJSON("/api/overview");
       if (seq !== pollSeq) return false;
-      if (v === "overview" || v === "challenges") {
+      state.overview = overview;
+      if (indexes.includes(v)) {
+        await loadSessions(seq);
+      } else if (v === "operations" || v === "range") {
+        const [r, history] = await Promise.all([
+          v === "range" ? getJSON("/api/range") : null,
+          getJSON("/api/runs").catch((err) => {
+            if (gate.asks(err.status)) throw err;
+            return null;
+          }),
+        ]);
+        if (seq !== pollSeq) return false;
+        state.historyUnavailable = !history;
+        state.runs = history?.runs || [];
+        if (r) state.range = r;
+      } else if (v === "overview" || v === "challenges") {
         const [chals, rng] = await Promise.all([getJSON("/api/challenges"), getJSON("/api/range")]);
         state.challenges = chals;
         state.range = rng;
@@ -439,41 +512,8 @@
         const data = await getJSON("/api/models");
         state.models = (data && data.models) || [];
         state.modelsCanControl = !!(data && data.can_control);
-      } else if (v === "chat") {
-        const [res, mRes] = await Promise.all([
-          getJSON("/api/chat/sessions"),
-          getJSON("/api/missions").catch(() => null),
-        ]);
-        if (mRes) state.missions = mRes;
-        state.chatAvailable = !!(res && res.available);
-        state.chatCanLaunch = !!(res && res.can_launch);
-        state.chatReason = (res && res.reason) || "";
-        state.chatSessions = (res && res.sessions) || [];
-        if (!state.chatSessionID && state.chatSessions.length) {
-          state.chatSessionID = state.chatSessions[0].id;
-        }
-        if (state.chatSessionID) {
-          try {
-            state.chatDetail = await getJSON("/api/chat/sessions/" + encodeURIComponent(state.chatSessionID));
-          } catch (e) {
-            state.chatDetail = null;
-          }
-          const tid = state.chatDetail && state.chatDetail.session && state.chatDetail.session.task_id;
-          if (tid) {
-            const [dRes, cRes] = await Promise.all([
-              getJSON("/api/tasks/" + encodeURIComponent(tid) + "/deliverables").catch(() => null),
-              getJSON("/api/tasks/" + encodeURIComponent(tid) + "/checklist").catch(() => null),
-            ]);
-            state.taskDeliverables = dRes;
-            state.taskChecklist = cRes;
-          } else {
-            state.taskDeliverables = null;
-            state.taskChecklist = null;
-          }
-        } else {
-          state.taskDeliverables = null;
-          state.taskChecklist = null;
-        }
+      } else if (isWorkspace(v) || v === "delivery") {
+        await loadWorkspace(seq);
       } else if (v === "mask") {
         const [cfgRes, hitsRes] = await Promise.all([
           getJSON("/api/data-mask"),
@@ -516,6 +556,10 @@
         state.range = rng;
       }
       if (seq !== pollSeq) return false;
+      if (!state.chatReady && Object.hasOwn(titles, v) && !isWorkspace(v) && !indexes.includes(v)) {
+        await loadSessions(seq).catch((e) => { if (gate.asks(e.status)) throw e; });
+        if (seq !== pollSeq) return false;
+      }
       waitingForPassword = false;
       setOnline(true);
     } catch (e) {
@@ -537,7 +581,8 @@
       const online = await pollOnce(seq);
       if (!online || seq !== pollSeq) return;
       paint();
-      const delay = state.view === "logs" ? 1500 : (state.view === "telemetry" || state.view === "models" || state.view === "mask" || state.view === "egress") ? 5000 : 2500;
+      const fastRefresh = isWorkspace(state.view) || indexes.includes(state.view) || state.view === "delivery";
+      const delay = state.view === "logs" ? 1500 : fastRefresh ? 2500 : 5000;
       pollTimer = setTimeout(tick, delay);
     };
     tick();
@@ -545,136 +590,292 @@
 
   let waitingForPassword = false;
   function setOnline(ok, err) {
+    state.pageError = ok ? null : err || true;
+    state.connectionError = !ok;
+    if (waitingForPassword) {
+      closeMobileNav();
+      const shell = $(".shell");
+      if (shell) shell.inert = true;
+      $("#gate-password")?.focus();
+    }
     const note = $("#poll-note");
-    const dot = $("#engine-dot");
-    const engine = $("#engine-chip");
-    const word = $("#engine-word");
-    if (ok) {
-      if (note) { note.textContent = "已同步 " + clock(Date.now() / 1000); note.classList.remove("bad"); }
-      if (dot) dot.classList.remove("warn");
-    } else {
-      if (note) {
-        note.textContent = waitingForPassword ? "等待输入口令" : "连接中断（" + (err && err.message ? err.message : "未知原因") + "），重试中…";
-        note.classList.add("bad");
-      }
-      if (dot) dot.classList.add("warn");
-      if (engine) engine.classList.remove("live");
-      if (word) word.textContent = waitingForPassword ? "等待口令" : "引擎离线";
-    }
+    if (note) note.textContent = ok ? "已同步" : waitingForPassword ? "等待输入口令" : "连接中断，正在重试";
   }
 
-  // ------------------------------------------------------------ 侧栏与顶栏
-  const VIEWS = {
-    chat: { crumb: "任务对话" },
-    overview: { crumb: "总览" },
-    challenges: { crumb: "题目 / 任务" },
-    graph: { crumb: "攻击图谱" },
-    rooms: { crumb: "讨论室" },
-    telemetry: { crumb: "遥测与历史" },
-    logs: { crumb: "实时日志" },
-    models: { crumb: "模型配置" },
-    egress: { crumb: "出口与转发" },
-    mask: { crumb: "数据脱敏" },
-    settings: { crumb: "运行设置" },
-    challenge: { crumb: "任务详情" },
+  const settingsViews = ["settings", "models", "egress", "mask"];
+  const indexes = ["tasks", "reviews", "search"];
+  const titles = {
+    workspace: "首页", tasks: "任务列表", reviews: "交付验收", delivery: "交付验收", search: "搜索对话",
+    operations: "作战室", range: "靶场", telemetry: "用量与历史", logs: "运行日志",
+    settings: "设置", models: "模型接口", egress: "出口与转发", mask: "数据脱敏",
   };
-
-  function paintBadges(o) {
-    const set = (id, text, show) => {
-      const b = $(id);
-      if (!b) return;
-      b.textContent = text || "";
-      b.hidden = !show;
-    };
-    const unsolved = Math.max(0, (o.challenges || 0) - (o.challenges_solved || 0));
-    set("#nav-active", String(o.operators_active || 0), (o.operators_active || 0) > 0);
-    set("#nav-unsolved", String(unsolved), unsolved > 0);
-    set("#nav-help", String(o.help_open || 0), (o.help_open || 0) > 0);
-  }
-
-  function paintChrome(o) {
-    const dot = $("#engine-dot");
-    const engine = $("#engine-chip");
-    const word = $("#engine-word");
-    const pause = $("#pause-btn");
-    if (!o) return;
-    if (o.commander === "paused") {
-      if (dot) dot.className = "engine-dot idle";
-      if (engine) engine.classList.remove("live");
-      if (word) word.textContent = "指挥已暂停";
-    } else if (o.operators_active > 0) {
-      if (dot) dot.className = "engine-dot ok";
-      if (engine) engine.classList.add("live");
-      if (word) word.textContent = "作战中 · " + o.operators_active + " 在途";
-    } else {
-      if (dot) dot.className = "engine-dot";
-      if (engine) engine.classList.remove("live");
-      if (word) word.textContent = "待命";
-    }
-    if (!pause) return;
-    if (o.can_control === false) { pause.hidden = true; return; }
-    pause.hidden = false;
-    pause.textContent = o.commander === "paused" ? "恢复指挥" : "暂停指挥";
-  }
-
-  // ------------------------------------------------------------ 路由
-  function parseHash() {
-    const h = String(location.hash || "").replace(/^#/, "");
-    const parts = h.split("/");
-    const path = parts[0];
-    const arg = parts[1];
-    switch (path) {
-      case "chat": return { view: "chat" };
-      case "challenges": return { view: "challenges" };
-      case "challenge": return { view: "challenge", challenge: arg ? decodeURIComponent(arg) : null };
-      case "graph": return { view: "graph", graphChallenge: arg ? decodeURIComponent(arg) : undefined };
-      case "rooms": return { view: "rooms", room: arg ? decodeURIComponent(arg) : "global" };
-      case "telemetry": return { view: "telemetry" };
-      case "logs": return { view: "logs" };
-      case "models": return { view: "models" };
-      case "egress": return { view: "egress" };
-      case "mask": return { view: "mask" };
-      case "settings": return { view: "settings" };
-      default: return { view: "overview" };
-    }
-  }
   function go(hash) { location.hash = hash; }
-  let initialized = false;
+  function parseHash() {
+    const [path, arg] = location.hash.slice(1).split("/");
+    const fallback = { view: document.documentElement.dataset.start || "overview" };
+    let id;
+    try { id = decodeURIComponent(arg || ""); } catch { return fallback; }
+    if (path === "settings") return { view: settingsViews.includes(arg) ? arg : "settings" };
+    if (path === "overview") return { view: "operations" };
+    if (path === "new") return { view: "workspace", section: "new" };
+    if (path === "chat" || path === "reviews") {
+      if (!id) return { view: path === "reviews" ? "reviews" : "tasks" };
+      return { view: path === "reviews" ? "delivery" : "workspace", id };
+    }
+    if (path !== "delivery" && Object.hasOwn(titles, path)) return { view: path };
+    if (path === "challenge" && id) return { view: path, challenge: id };
+    if (path === "graph") return { view: path, graphChallenge: id };
+    if (path === "rooms") return { view: path, room: id || "global" };
+    if (path === "challenges") return { view: path };
+    return fallback;
+  }
+  function prepareIndex(view) {
+    const query = $("#history-query"), filter = $("#history-filter");
+    $("#history-title").textContent = titles[view];
+    query.value = "";
+    query.placeholder = view === "search" ? "搜索对话标题" : "搜索任务名称";
+    query.setAttribute("aria-label", query.placeholder);
+    filter.hidden = view === "search";
+    filter.value = "";
+    for (const option of filter.options) {
+      option.hidden = view === "reviews" && !["", "awaiting_review", "completed"].includes(option.value);
+    }
+    if (view === "search") query.focus();
+  }
   function navigate() {
     const target = parseHash();
-    const changed = !initialized || target.view !== state.view || target.challenge !== state.challenge || target.room !== state.room || (target.graphChallenge && target.graphChallenge !== state.graphChallenge);
-    if (!changed) return;
-    initialized = true;
-    const prevView = state.view;
-    state.view = target.view;
-    if (target.challenge !== undefined) {
-      if (target.challenge !== state.challenge) {
-        state.detail = null;
-        state.tab = "graph";
-      }
-      state.challenge = target.challenge;
-    } else if (target.view !== "challenge") {
-      state.challenge = null;
+    closeMobileNav();
+    if ($("#toast")) $("#toast").hidden = true;
+    const reset = state.chatSessionID !== (target.id || "") || state.view !== target.view;
+    const v = state.view = target.view;
+    state.section = target.section || "";
+    state.chatSessionID = target.id || "";
+    state.pageError = null;
+    state.connectionError = false;
+    if (reset) {
+      state.chatDetail = state.taskDeliverables = state.taskChecklist = null;
+      state.sessionError = "";
     }
-    if (target.room !== undefined) state.room = target.room;
+    if (state.challenge !== (target.challenge || null)) {
+      state.detail = null;
+      state.tab = "graph";
+    }
+    state.challenge = target.challenge || null;
+    if (target.room) state.room = target.room;
     if (target.graphChallenge) state.graphChallenge = target.graphChallenge;
-    if (prevView !== state.view && state.view === "challenge") state.tab = "graph";
     resetTranslateQueue(currentTranslateScope());
-    paintNav();
-    const activeSection = "view-" + (state.view === "challenge" ? "challenges" : state.view);
-    for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== activeSection;
-    const crumb = $("#crumb");
-    if (crumb) {
-      crumb.textContent = state.view === "challenge" && state.challenge ? "题目 / " + state.challenge : ((VIEWS[state.view] || {}).crumb || "");
+
+    const settings = settingsViews.includes(v);
+    const index = indexes.includes(v);
+    const section = v === "challenge" ? "challenges" : index ? "index" : v;
+    const active = settings ? "preferences" : "view-" + section;
+    for (const node of document.querySelectorAll(".view")) node.hidden = node.id !== active;
+    const selected = settings ? "settings" : v === "delivery" ? "reviews" : v;
+    for (const node of document.querySelectorAll("[data-route]")) {
+      const on = node.dataset.route === selected && !(selected === "workspace" && state.chatSessionID);
+      if (on) node.setAttribute("aria-current", "page");
+      else node.removeAttribute("aria-current");
     }
+    if (settings) {
+      for (const key of settingsViews) $("#view-" + key).hidden = key !== v;
+      for (const node of document.querySelectorAll("[data-panel]")) {
+        if (node.dataset.panel === v) node.setAttribute("aria-current", "page");
+        else node.removeAttribute("aria-current");
+      }
+    }
+    if ($("#content")) $("#content").scrollTop = 0;
+    if ($(".chat-bar")) $(".chat-bar").hidden = v !== "workspace";
+    if ($("#crumb")) $("#crumb").textContent = "";
+    document.title = titles[v] ? titles[v] + " · BlackLance" : "BlackLance";
+    if (index) prepareIndex(v);
+    const note = $("#page-status");
+    if (note) {
+      note.hidden = isWorkspace(v) || v === "delivery" || index || !!$("#view-" + v)?.childElementCount;
+      note.textContent = "正在加载…";
+    }
+    if (isWorkspace(v) || index || v === "delivery") paint();
+    else chatPage.recentChats?.();
     schedule();
   }
-  function paintNav() {
-    const active = state.view === "challenge" ? "challenges" : state.view;
-    for (const a of document.querySelectorAll(".nav-item")) {
-      a.classList.toggle("active", a.dataset.view === active);
+
+  const narrow = window.matchMedia("(max-width: 559px)");
+  let collapsed = false, mobileNavOpen = false;
+  function syncSidebar() {
+    const shell = $(".shell"), toggle = $("#menu-btn");
+    const expanded = narrow.matches && mobileNavOpen;
+    const compact = narrow.matches ? !expanded : collapsed;
+    shell.classList.toggle("compact", compact);
+    shell.classList.toggle("expanded", expanded);
+    $(".chat-main").inert = expanded;
+    $("#side-shade").hidden = !expanded;
+    toggle.setAttribute("aria-expanded", String(!compact));
+    toggle.title = compact ? "展开侧栏" : "收起侧栏";
+    toggle.setAttribute("aria-label", toggle.title);
+  }
+  function closeMobileNav() {
+    if (!mobileNavOpen) return;
+    mobileNavOpen = false;
+    syncSidebar();
+  }
+  function initSidebar() {
+    const sidebar = $("#sidebar");
+    if (!sidebar) return;
+    try { collapsed = localStorage.getItem("lance-nav-compact") === "1"; } catch {}
+    syncSidebar();
+    narrow.addEventListener("change", () => {
+      mobileNavOpen = false;
+      syncSidebar();
+    });
+    $("#menu-btn").addEventListener("click", () => {
+      if (narrow.matches) mobileNavOpen = !mobileNavOpen;
+      else {
+        collapsed = !collapsed;
+        try { localStorage.setItem("lance-nav-compact", collapsed ? "1" : "0"); } catch {}
+      }
+      syncSidebar();
+    });
+    $("#side-shade").addEventListener("click", closeMobileNav);
+    sidebar.addEventListener("click", (event) => {
+      if (event.target.closest("a")) closeMobileNav();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && mobileNavOpen) {
+        closeMobileNav();
+        $("#menu-btn").focus();
+      }
+    });
+  }
+
+  function initLayout() {
+    if (!$("#sidebar") || !$("#history-query")) return;
+    initSidebar();
+    $("#history-filter").addEventListener("change", paint);
+    $("#history-query").addEventListener("input", paint);
+    $("#history-query").addEventListener("keydown", (event) => {
+      if (event.isComposing) return;
+      const first = $("#history-list a");
+      if (event.key === "Enter") first?.click();
+      if (event.key === "ArrowDown") first?.focus();
+    });
+    $("#new-task").addEventListener("click", () => {
+      closeMobileNav();
+      if (state.view === "workspace" && !state.chatSessionID && !state.section) {
+        const input = $("#task-prompt");
+        if (input?.value && !window.confirm("清空当前未发送的内容并开始新对话？")) return;
+        input?.dispatchEvent(new Event("reset-composer"));
+      } else go("#workspace");
+    });
+    document.addEventListener("keydown", (event) => {
+      if (waitingForPassword || event.isComposing) return;
+      const modal = $("#preferences:not([hidden]) section:not([hidden]) .modal-backdrop");
+      if (modal) {
+        if (event.key === "Escape") modal.click();
+        return;
+      }
+      if (!event.metaKey && !event.ctrlKey) return;
+      if (event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        closeMobileNav();
+        if (state.view === "search") $("#history-query").focus();
+        else go("#search");
+      } else if (event.key === ",") {
+        event.preventDefault();
+        go("#settings");
+      }
+    });
+  }
+
+  // Display local aggregate records only. No remote calls or task controls.
+  function metricRow(entries) {
+    const row = el("dl", "report-metrics");
+    for (const [label, value] of entries) {
+      const metric = el("div");
+      metric.append(el("dt", null, label), el("dd", null, value));
+      row.appendChild(metric);
+    }
+    return row;
+  }
+  function reportBlock(title) {
+    const block = el("section", "report-block");
+    block.appendChild(el("h2", null, title));
+    return block;
+  }
+  function runHistory(arena) {
+    const block = reportBlock(arena ? "历次评测" : "最近运行");
+    const runs = state.runs.filter((run) => run.mode !== "aggregate" && run.id !== "all" &&
+      (!arena || ["tsecbench", "alictf", "local"].includes(run.mode)))
+      .sort((a, b) => b.started_at - a.started_at);
+    if (!runs.length) {
+      block.appendChild(el("p", "report-empty", state.historyUnavailable ? "暂时无法读取本地运行记录。" :
+        arena ? "本地运行记录中暂无靶场评测。" : "暂无运行记录。"));
+      return block;
+    }
+    const statuses = { running: "运行中", completed: "已完成", interrupted: "已中断", capped: "到达上限", archived: "已归档" };
+    for (const run of runs.slice(0, 12)) {
+      const row = el("div", "report-line");
+      let summary;
+      try { summary = JSON.parse(run.summary_json || "{}"); } catch {}
+      const title = el("div");
+      const duration = summary?.duration_sec ?? (run.started_at && run.ended_at ? run.ended_at - run.started_at : null);
+      const label = run.label?.replace(/ · \d{4}\/\d{1,2}\/\d{1,2} \d{1,2}:\d{2}:\d{2}$/, "");
+      title.append(el("b", null, label || run.id || "运行记录"),
+        el("small", null, dateTime(run.started_at) + (duration == null ? "" : " · " + howLong(duration))));
+      const info = arena && summary?.total != null && summary?.solved != null
+        ? "完成 " + num(summary.solved) + " / " + num(summary.total)
+        : summary?.tokens != null ? compact(summary.tokens) + " Token" : "";
+      row.append(title, el("span", "muted", info), el("span", "run-state", statuses[run.status] || run.status || "—"));
+      block.appendChild(row);
+    }
+    return block;
+  }
+  function paintSummary(root, arena) {
+    const o = state.overview || {};
+    const r = state.range || {};
+    const key = JSON.stringify([o.mode, o.operators_active, o.operators_done, o.rooms, o.tokens, o.commander,
+      r.name, r.challenges, r.completed, r.flags, r.flags_taken, r.over, state.historyUnavailable,
+      state.runs.map(({ id, label, status, mode, started_at, ended_at, summary_json }) =>
+        [id, label, status, mode, started_at, ended_at, summary_json])]);
+    if (root.reportKey === key) return;
+    root.reportKey = key;
+    const head = el("div", "page-head");
+    head.append(el("h1", null, arena ? "靶场" : "作战室"), el("span", "muted", "只读概览"));
+    root.replaceChildren(head);
+    if (arena) {
+      const manual = r.name === "manual" || (!r.name && o.mode === "manual");
+      const name = manual ? "手动模式" : rangePage.name() || "暂无靶场信息";
+      const current = reportBlock("当前环境");
+      const caption = el("div", "report-caption");
+      caption.append(el("b", null, name), el("span", "muted", manual ? "未连接评测靶场" : r.over ? "已结束" : "本地记录"));
+      current.appendChild(caption);
+      if (manual || !r.challenges) {
+        current.appendChild(el("p", "report-empty", manual ? "当前实例运行在手动模式，未载入靶场题目。" : "尚未同步到题目。"));
+      } else {
+        current.appendChild(metricRow([["题目总数", num(r.challenges)], ["已完成", num(r.completed)],
+          ["已接受 Flag", num(r.flags_taken) + " / " + num(r.flags)]]));
+        const progress = el("progress", "report-progress");
+        progress.max = r.challenges;
+        progress.value = r.completed || 0;
+        progress.setAttribute("aria-label", "题目完成进度");
+        current.appendChild(progress);
+      }
+      root.append(current, runHistory(true));
+    } else {
+      const rooms = Object.entries(o.rooms || {}).sort((a, b) => b[1] - a[1]);
+      const messages = rooms.reduce((total, entry) => total + Number(entry[1] || 0), 0);
+      const activity = reportBlock("协作概况");
+      activity.appendChild(metricRow([["在线 Agent", num(o.operators_active)], ["已结束 Agent", num(o.operators_done)],
+        ["讨论消息", num(messages)], ["Token 用量", compact(o.tokens)]]));
+      const channels = reportBlock("讨论室");
+      if (!rooms.length) channels.appendChild(el("p", "report-empty", "还没有协作消息。"));
+      for (const [name, count] of rooms) {
+        const row = el("div", "report-line");
+        row.append(el("b", null, name === "global" ? "全局讨论" : name), el("span", "muted", num(count) + " 条消息"));
+        channels.appendChild(row);
+      }
+      root.append(activity, channels, runHistory(false));
     }
   }
+
 
   // ------------------------------------------------------------ Toast
   let toastTimer = null;
@@ -692,7 +893,20 @@
   let paintChat, paintOverview, paintChallenges, paintChallenge, paintGraphPage, paintRooms, paintTelemetry, paintLogs, paintModels, paintEgress, paintMask, paintSettings;
   function paint() {
     const v = state.view;
-    if (v === "chat" && paintChat) paintChat($("#view-chat"));
+    const wait = $("#page-status");
+    if (wait) {
+      wait.hidden = !state.pageError || isWorkspace(v) || v === "delivery";
+      if (!wait.hidden) {
+        wait.textContent = state.pageError.status === 403
+          ? (titles[v] || "当前页面") + " · 当前权限下无法读取数据。"
+          : "数据加载失败，正在重试。";
+        return;
+      }
+    }
+    chatPage.recentChats?.();
+    if (indexes.includes(v)) chatPage.history();
+    else if (v === "operations" || v === "range") paintSummary($("#view-" + v), v === "range");
+    else if ((isWorkspace(v) || v === "delivery") && paintChat) paintChat($("#view-" + v));
     else if (v === "overview" && paintOverview) paintOverview($("#view-overview"));
     else if (v === "challenges" && paintChallenges) paintChallenges($("#view-challenges"));
     else if (v === "challenge" && paintChallenge) paintChallenge($("#view-challenges"));
@@ -704,12 +918,12 @@
     else if (v === "egress" && paintEgress) paintEgress($("#view-egress"));
     else if (v === "mask" && paintMask) paintMask($("#view-mask"));
     else if (v === "settings" && paintSettings) paintSettings($("#view-settings"));
-    if (state.overview) { paintChrome(state.overview); paintBadges(state.overview); }
+
   }
 
   const shared = {
     state, $, el, svgEl, num, compact, money, clock, dateTime, howLong, flat, command, roleFromOperator,
-    getJSON, getText, postJSON, putJSON, deleteJSON, loadGraphFor, loadOperatorCalls, translateMessages, resetTranslateQueue, setChatLang,
+    getJSON, getText, getBlob, postJSON, putJSON, deleteJSON, loadGraphFor, loadOperatorCalls, translateMessages, resetTranslateQueue, setChatLang,
     isReadOnlyRun, openRunRooms, openRunTelemetry, go, schedule, paint, toast,
     ROLE, ROLE_TAG, TIER, STATUS, DIFF, TRACK, FACT_KIND, SIG_KIND, NODE, EDGE, MSG_KIND, OUTCOME, HELP, LOOK,
   };
@@ -760,61 +974,19 @@
     });
   }
 
-  // ------------------------------------------------------------ 主题与侧栏（默认深色）
+  // ------------------------------------------------------------ 主题与侧栏
   const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
   function savedTheme() {
-    try { return localStorage.getItem("lance-theme") || "dark"; } catch (e) { return "dark"; }
+    try { return localStorage.getItem("lance-theme") || "light"; } catch (e) { return "light"; }
   }
   function applyTheme() {
     const saved = savedTheme();
     const theme = saved === "light" || saved === "dark" ? saved : (darkQuery.matches ? "dark" : "light");
     document.documentElement.dataset.theme = theme;
     document.documentElement.dataset.lanceTheme = saved;
-    const tw = $("#theme-word");
-    if (tw) tw.textContent = theme === "dark" ? "浅色" : "深色";
   }
   window.applyTheme = applyTheme;
   darkQuery.addEventListener("change", () => { if (savedTheme() === "auto") { applyTheme(); paint(); } });
-  const themeBtn = $("#theme-btn");
-  if (themeBtn) {
-    themeBtn.addEventListener("click", () => {
-      const dark = document.documentElement.dataset.theme === "dark";
-      try { localStorage.setItem("lance-theme", dark ? "light" : "dark"); } catch (e) { /* 忽略 */ }
-      applyTheme();
-      paint();
-    });
-  }
-
-  function initLayout() {
-    let collapsed = false;
-    try { collapsed = localStorage.getItem("lance-collapsed") === "1"; } catch (e) { /* 忽略 */ }
-    const shell = document.querySelector(".shell");
-    if (!shell) return;
-    const narrow = () => window.matchMedia("(max-width: 900px)").matches;
-    const setCollapsed = (on) => {
-      shell.classList.toggle("collapsed", on);
-      try { localStorage.setItem("lance-collapsed", on ? "1" : "0"); } catch (e) { /* 忽略 */ }
-    };
-    const setExpanded = (on) => shell.classList.toggle("expanded", on);
-    setCollapsed(collapsed);
-    if (narrow()) setExpanded(false);
-    const menuBtn = $("#menu-btn");
-    if (menuBtn) {
-      menuBtn.addEventListener("click", () => {
-        if (narrow()) setExpanded(!(shell.classList.contains && shell.classList.contains("expanded")));
-        else setCollapsed(!(shell.classList.contains && shell.classList.contains("collapsed")));
-      });
-    }
-    document.addEventListener("click", (ev) => {
-      if (!(shell.classList.contains && shell.classList.contains("expanded"))) return;
-      if (ev.target === shell) setExpanded(false);
-    }, true);
-    for (const item of document.querySelectorAll(".nav-item")) item.addEventListener("click", () => setExpanded(false));
-    window.matchMedia("(max-width: 900px)").addEventListener("change", (ev) => {
-      if (!ev.matches) setExpanded(false);
-    });
-  }
-
   window.addEventListener("hashchange", navigate);
   const gateForm = $("#gate-form");
   if (gateForm) {

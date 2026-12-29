@@ -121,12 +121,6 @@ func SmartHintDecision(n SmartHintNeed) (bool, string) {
 	return true, "ready"
 }
 
-// SmartHintReady evaluates all four gates of the HintsSmart policy.
-func SmartHintReady(n SmartHintNeed) bool {
-	ok, _ := SmartHintDecision(n)
-	return ok
-}
-
 // hintGate builds the Commander hint authorization callback for TSecBench.
 func (a *App) hintGate(cfg *config.Config) func(challengeID string) bool {
 	switch cfg.TSecBench.Hints {

@@ -35,12 +35,12 @@ func TestVerbatimFlagProvenanceGate(t *testing.T) {
 
 	v := New(b, arena.NewFlagLedger(b, okArena{}))
 
-	okFake, reason, err := v.VerifyAndSubmitFlag(ctx, "c01", "flag{hallucinated_guess}", artID)
+	okFake, _, reason, err := v.VerifyAndSubmitArtifact(ctx, "c01", "flag{hallucinated_guess}", artID)
 	if err != nil || okFake || reason == "" {
 		t.Fatalf("hallucinated flag must be rejected: ok=%v reason=%q err=%v", okFake, reason, err)
 	}
 
-	okReal, _, err := v.VerifyAndSubmitFlag(ctx, "c01", "flag{proven_on_disk}", artID)
+	okReal, _, _, err := v.VerifyAndSubmitArtifact(ctx, "c01", "flag{proven_on_disk}", artID)
 	if err != nil || !okReal {
 		t.Fatalf("verbatim flag must pass: ok=%v err=%v", okReal, err)
 	}

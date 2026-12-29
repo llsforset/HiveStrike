@@ -176,12 +176,6 @@ func save(h redact.Hit, sessionID string) {
 	_ = s.SaveMaskHit(h.Kind, CategoryOf(h.Kind), h.By, action, h.Head, h.Placeholder, value, sessionID, h.Len)
 }
 
-// Preview masks sample text with the current switches and returns both the
-// masked output and all matched hits. Records hits only when masking is active.
-func Preview(text string) (string, []redact.Hit) {
-	return PreviewWithConfig(text, get(), get().Enabled)
-}
-
 // PreviewWithConfig masks sample text using an explicit Config (useful when
 // testing unsaved edits in the Web Console before saving).
 func PreviewWithConfig(text string, cfg Config, recordHits bool) (string, []redact.Hit) {

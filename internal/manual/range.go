@@ -22,10 +22,9 @@ type Reached func(target, goal string) (bool, error)
 // dynamically at runtime (e.g. from the interactive Web Console chat). There is
 // no platform and no flag; what is known of a target is on the board.
 type Range struct {
-	mu       sync.RWMutex
-	scope    *Scope
-	reached  Reached
-	onChange func(Target)
+	mu      sync.RWMutex
+	scope   *Scope
+	reached Reached
 }
 
 // New answers the range of a scope. reached says whether a goal of a target
@@ -44,14 +43,6 @@ func NewEmpty(title string, reached Reached) *Range {
 		scope:   &Scope{Title: strings.TrimSpace(title)},
 		reached: reached,
 	}
-}
-
-// OnChange installs an optional callback invoked whenever a target is added or
-// updated dynamically so the engine can update firewall Scope and board rows.
-func (r *Range) OnChange(fn func(Target)) {
-	r.mu.Lock()
-	r.onChange = fn
-	r.mu.Unlock()
 }
 
 // Scope returns a safe snapshot copy of the scope the range currently holds.
@@ -95,18 +86,8 @@ func (r *Range) HasTarget(id string) bool {
 	return false
 }
 
-// AddTarget validates and registers a new dynamic target (or replaces an
-// existing target with the same ID if replace is true).
-func (r *Range) AddTarget(t Target) error {
-	return r.upsertTarget(t, false)
-}
-
 // UpsertTarget validates and inserts or updates a target dynamically.
 func (r *Range) UpsertTarget(t Target) error {
-	return r.upsertTarget(t, true)
-}
-
-func (r *Range) upsertTarget(t Target, replace bool) error {
 	t.ID = strings.TrimSpace(t.ID)
 	if t.ID == "" {
 		return errors.New("target has no id")
@@ -163,20 +144,12 @@ func (r *Range) upsertTarget(t Target, replace bool) error {
 			break
 		}
 	}
-	if idx >= 0 && !replace {
-		r.mu.Unlock()
-		return fmt.Errorf("%s is already a target", t.ID)
-	}
 	if idx >= 0 {
 		r.scope.Targets[idx] = t
 	} else {
 		r.scope.Targets = append(r.scope.Targets, t)
 	}
-	cb := r.onChange
 	r.mu.Unlock()
-	if cb != nil {
-		cb(t)
-	}
 	return nil
 }
 
@@ -194,35 +167,6 @@ func (r *Range) RemoveTarget(id string) bool {
 		}
 	}
 	return false
-}
-
-// AddRules appends engagement rules and forbidden patterns to the scope.
-func (r *Range) AddRules(rules, forbidden []string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.scope == nil {
-		r.scope = &Scope{}
-	}
-	seenR := map[string]bool{}
-	for _, x := range r.scope.Rules {
-		seenR[x] = true
-	}
-	for _, x := range trimAll(rules) {
-		if !seenR[x] {
-			r.scope.Rules = append(r.scope.Rules, x)
-			seenR[x] = true
-		}
-	}
-	seenF := map[string]bool{}
-	for _, x := range r.scope.Forbidden {
-		seenF[x] = true
-	}
-	for _, x := range trimAll(forbidden) {
-		if !seenF[x] {
-			r.scope.Forbidden = append(r.scope.Forbidden, x)
-			seenF[x] = true
-		}
-	}
 }
 
 // goalReached reports whether a goal of a target is reached.

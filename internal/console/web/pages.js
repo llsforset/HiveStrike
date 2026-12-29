@@ -298,12 +298,16 @@ window.makeBasePages = function (k) {
     const reuse = logMount && logMount.root === root && root.children && root.children.length > 0 && root.children[0] === logMount.head;
     if (!reuse) {
       root.replaceChildren();
-      const head = pageHead("实时日志", "引擎最近的 " + lines.length + " 行，最新在最底部。");
+      const head = pageHead("实时日志", "最近 " + lines.length + " 行");
       const sub = head.children[0] && head.children[0].children[1];
       const wrap = el("div", "log-box");
       wrap.setAttribute("role", "log");
       wrap.setAttribute("aria-live", "polite");
       wrap.setAttribute("aria-label", "引擎日志");
+      const follow = el("button", "btn btn-small", "回到最新 ↓");
+      follow.type = "button";
+      follow.addEventListener("click", () => { wrap.scrollTop = wrap.scrollHeight; });
+      head.appendChild(follow);
       root.append(head, wrap);
       logMount = { root, head, sub, wrap };
     }
@@ -312,7 +316,10 @@ window.makeBasePages = function (k) {
     const st = Number(wrap.scrollTop || 0);
     const ch = Number(wrap.clientHeight || 0);
     const atBottom = sh === 0 || (sh - st - ch < 48);
-    if (sub) sub.textContent = "引擎最近的 " + lines.length + " 行，最新在最底部。";
+    const snapshot = JSON.stringify(lines);
+    if (logMount.snapshot === snapshot) return;
+    logMount.snapshot = snapshot;
+    if (sub) sub.textContent = "最近 " + lines.length + " 行 · 滚动至底部后自动跟随";
     wrap.replaceChildren();
     for (const line of lines) {
       const row = el("div", "log-line" + (FLAG_LINE.test(line.text) ? " flag" : WARN_LINE.test(line.text) ? " warn" : ""));
@@ -321,10 +328,12 @@ window.makeBasePages = function (k) {
       wrap.appendChild(row);
     }
     if (!lines.length) wrap.appendChild(el("div", "log-line muted", "还没有日志。"));
-    if (atBottom && typeof wrap.scrollHeight === "number") wrap.scrollTop = wrap.scrollHeight;
+    if (typeof wrap.scrollHeight === "number") wrap.scrollTop = atBottom ? wrap.scrollHeight : st;
   }
 
   // ------------------------------------------------------------ 运行设置
+  let settingsTab = "appearance";
+  const pendingFields = new Map();
   function settings(root) {
     if (!root) return;
     if (typeof document !== "undefined" && document.activeElement && typeof root.contains === "function" && root.contains(document.activeElement)) {
@@ -333,25 +342,39 @@ window.makeBasePages = function (k) {
     }
     root.replaceChildren();
     const o = state.overview;
-    const head = pageHead("运行设置", "页面外观与引擎实时读数。模型热更新请前往「模型配置」，白名单请在「遥测与历史」中调整。");
-    const acts = el("div", "btn-row");
-    const mLink = el("a", "btn btn-small", "模型配置 →");
-    mLink.href = "#models";
-    acts.appendChild(mLink);
-    head.appendChild(acts);
-    root.appendChild(head);
-
-    const pageCard = card("页面外观");
+    const tabs = el("div", "tabs");
+    root.appendChild(tabs);
+    const sections = [];
+    const section = (key, label, node) => {
+      const tab = el("button", "tab", label);
+      tab.type = "button";
+      sections.push({ key, node, tab });
+      tabs.appendChild(tab);
+      tab.addEventListener("click", () => select(key));
+      root.appendChild(node);
+    };
+    function select(key) {
+      settingsTab = key;
+      for (const entry of sections) {
+        const on = entry.key === key;
+        entry.tab.setAttribute("aria-pressed", String(on));
+        entry.tab.classList.toggle("active", on);
+        entry.node.hidden = !on;
+      }
+    }
+    const pageCard = card("");
     pageCard.classList.add("settings-card");
-    const themeRow = el("div", "setting-row");
+    const themeRow = el("div", "setting-row theme-options");
     const words = el("div");
-    words.appendChild(el("div", "name", "深浅色主题"));
-    words.appendChild(el("div", "why", "默认暗色战术主题，可随时切换浅色或跟随系统。"));
+    words.appendChild(el("div", "name", "选择外观"));
+    words.appendChild(el("div", "why", "外观偏好仅保存在当前浏览器。"));
     themeRow.appendChild(words);
-    const group = el("div", "btn-row");
-    for (const [name, theme] of [["深色", "dark"], ["浅色", "light"], ["跟随系统", "auto"]]) {
-      const active = (document.documentElement.dataset.lanceTheme || "dark") === theme;
-      const btn = el("button", "btn btn-small" + (active ? " btn-solid" : ""), name);
+    const group = el("div", "theme-list");
+    for (const [name, theme] of [["浅色", "light"], ["深色", "dark"], ["跟随系统", "auto"]]) {
+      const active = (document.documentElement.dataset.lanceTheme || "light") === theme;
+      const btn = el("button", "theme-choice");
+      btn.setAttribute("aria-pressed", String(active));
+      btn.append(el("span", "theme-example theme-" + theme), el("span", null, name));
       btn.type = "button";
       btn.addEventListener("click", () => {
         try { localStorage.setItem("lance-theme", theme); } catch (e) { /* 忽略 */ }
@@ -362,7 +385,7 @@ window.makeBasePages = function (k) {
     }
     themeRow.appendChild(group);
     pageCard.appendChild(themeRow);
-    root.appendChild(pageCard);
+    section("appearance", "外观", pageCard);
 
     // -------------------------------------------------------- 场景包与并发策略
     const missionsData = state.missions;
@@ -423,7 +446,7 @@ window.makeBasePages = function (k) {
           return sel;
         };
 
-        const inMaxOps = mkNum("单任务干员上限", eff.max_operators_per_task || 1, 1, 15);
+        const inMaxOps = mkNum("单任务 Agent 上限", eff.max_operators_per_task || 1, 1, 15);
         const inWriters = mkNum("单任务主写者上限", eff.max_writers_per_task || 1, 1, 15);
         const inTasks = mkNum("同场景并行任务数", eff.max_concurrent_tasks || 1, 1, 16);
         const inDur = mkNum("最长时长（分钟）", eff.max_task_duration_min || 240, 10, 1440);
@@ -438,6 +461,19 @@ window.makeBasePages = function (k) {
         selWrite.addEventListener("change", () => {
           if (selWrite.value === "single_writer_copy_on_write") inWriters.value = "1";
         });
+        // Retain only locally edited fields across polls. Unchanged fields stay live.
+        const inputs = [inMaxOps, inWriters, inTasks, inDur, selWrite, selSlice];
+        const changes = pendingFields.get(p.kind) || new Map();
+        inputs.forEach((input, index) => {
+          if (missionsData.can_edit && changes.has(index)) input.value = changes.get(index);
+          const retain = () => {
+            changes.set(index, input.value);
+            if (input === selWrite) changes.set(1, inWriters.value);
+            pendingFields.set(p.kind, changes);
+          };
+          input.addEventListener("change", retain);
+          input.addEventListener("input", retain);
+        });
         item.appendChild(form);
 
         if (missionsData.can_edit && putJSON) {
@@ -449,6 +485,7 @@ window.makeBasePages = function (k) {
           resetBtn.addEventListener("click", async () => {
             try {
               await putJSON("/api/missions/" + encodeURIComponent(p.kind) + "/concurrency", def);
+              pendingFields.delete(p.kind);
               if (toast) toast("已恢复「" + (p.name || p.kind) + "」默认并发策略");
               if (schedule) schedule();
             } catch (e) {
@@ -469,6 +506,7 @@ window.makeBasePages = function (k) {
             };
             try {
               await putJSON("/api/missions/" + encodeURIComponent(p.kind) + "/concurrency", payload);
+              pendingFields.delete(p.kind);
               if (toast) toast("已更新「" + (p.name || p.kind) + "」并发策略，下一轮派发立即生效");
               if (schedule) schedule();
             } catch (e) {
@@ -482,20 +520,20 @@ window.makeBasePages = function (k) {
       }
       mBody.appendChild(grid);
       mCard.appendChild(mBody);
-      root.appendChild(mCard);
+      section("missions", "场景配置", mCard);
     }
 
     const readCard = card("引擎读数", "实时同步");
     readCard.classList.add("settings-card");
     const dl = el("dl", "kv card-pad");
     const row = (name, value) => { dl.appendChild(el("dt", null, name)); dl.appendChild(el("dd", null, value)); };
-    row("对阵", o ? (o.mode || "—") : "—");
-    row("指挥官", o ? (o.commander === "paused" ? "已暂停，不再派遣" : "在调度") : "—");
+    row("运行模式", o ? (o.mode || "—") : "—");
+    row("调度状态", o ? (o.commander === "paused" ? "已暂停" : "运行中") : "—");
     row("已运行", o ? uptime(o) : "—");
-    row("题目", o ? (o.challenges || 0) + " 道，已解出 " + (o.challenges_solved || 0) + " 道" : "—");
-    row("干员", o ? (o.operators_active || 0) + " 名在线，已结束 " + (o.operators_done || 0) + " 名" : "—");
+    row("任务", o ? (o.challenges_solved || 0) + " / " + (o.challenges || 0) + " 已完成" : "—");
+    row("Agent", o ? (o.operators_active || 0) + " 名在线，已结束 " + (o.operators_done || 0) + " 名" : "—");
     const bt = (o && o.tokens_by_tier) || {};
-    row("token", o ? num(o.tokens) + "（推理档 " + num(bt.reason || 0) + " · 代码档 " + num(bt.code || 0) + " · 快速档 " + num(bt.fast || 0) + "）" : "—");
+    row("Token", o ? num(o.tokens) + "（推理档 " + num(bt.reason || 0) + " · 代码档 " + num(bt.code || 0) + " · 快速档 " + num(bt.fast || 0) + "）" : "—");
     row("控制权限", o && o.can_control ? "可操作：暂停、发提示、回复、白名单、模型热更新" : "只读模式");
     row("在线翻译", o && o.can_translate ? "已启用（讨论室可切换中文译文，结果缓存在 SQLite）" : "未启用（零额外 token 消耗；启动时加 -ui-translate 或配置 BLACKLANCE_TRANSLATE_* 开启）");
     const switches = o && o.switches ? Object.keys(o.switches) : [];
@@ -507,7 +545,8 @@ window.makeBasePages = function (k) {
     }
     rangePage.intoSettings(dl, row);
     readCard.appendChild(dl);
-    root.appendChild(readCard);
+    section("engine", "引擎状态", readCard);
+    select(sections.some((item) => item.key === settingsTab) ? settingsTab : "appearance");
   }
 
   return { overview, challenges, logs, settings };

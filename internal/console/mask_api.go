@@ -167,16 +167,3 @@ func (c *Console) apiDataMaskHitsDelete(w http.ResponseWriter, r *http.Request) 
 	}
 	writeJSON(w, map[string]any{"ok": true})
 }
-
-func (c *Console) apiDataMaskSessionsGet(w http.ResponseWriter, r *http.Request) {
-	if c.board == nil {
-		writeJSON(w, map[string]any{"sessions": []board.DataMaskSession{}})
-		return
-	}
-	sessions, err := c.board.ListMaskSessions(r.Context(), r.URL.Query().Get("placeholder"))
-	if err != nil {
-		writeControlError(w, &ControlError{Status: http.StatusInternalServerError, Reason: err.Error()})
-		return
-	}
-	writeJSON(w, map[string]any{"sessions": sessions})
-}

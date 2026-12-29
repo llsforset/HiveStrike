@@ -195,16 +195,8 @@ func statusFor(a StageAction) board.ChallengeStatus {
 	}
 }
 
-// ShouldUnlockHint says whether a hint is worth its cost for a challenge, on
-// a range where the commander weighs it against the challenge's points. No hint
-// is read before the challenge has had the stages that cost nothing: the
-// code tier works alone until CodeUntil on the default budget.
-func ShouldUnlockHint(ch board.Challenge, elapsed time.Duration, easyQueueEmpty bool, deltaSolveProb float64, tokenPenaltyPts float64) bool {
-	return ShouldUnlockHintOn(ch, elapsed, easyQueueEmpty, deltaSolveProb, tokenPenaltyPts, 0)
-}
-
-// ShouldUnlockHintOn is ShouldUnlockHint with the challenge budget the
-// configuration named. Zero means the default.
+// ShouldUnlockHintOn says whether a hint is worth its cost for a challenge on
+// the configured challenge budget (zero means the default).
 func ShouldUnlockHintOn(ch board.Challenge, elapsed time.Duration, easyQueueEmpty bool, deltaSolveProb float64, tokenPenaltyPts float64, budget time.Duration) bool {
 	if ch.HintUnlocked || ch.HintCost <= 0 || ch.BasePoints <= 0 {
 		return false
