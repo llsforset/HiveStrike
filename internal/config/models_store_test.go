@@ -13,7 +13,7 @@ func TestValidateAndSaveModelsAndSecrets(t *testing.T) {
 	if err := ValidateModelAPIKeyEnv("BENCHMARK_TOKEN"); err == nil {
 		t.Fatal("BENCHMARK_TOKEN must be rejected")
 	}
-	for _, reserved := range []string{"HIVESTRIKE_TRANSLATE_API_KEY", "HIVESTRIKE_TRANSLATE_BASE_URL"} {
+	for _, reserved := range []string{"BLACKLANCE_TRANSLATE_API_KEY", "BLACKLANCE_TRANSLATE_BASE_URL"} {
 		if err := ValidateModelAPIKeyEnv(reserved); err == nil {
 			t.Fatalf("%s must be rejected", reserved)
 		}

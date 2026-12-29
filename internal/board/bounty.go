@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// A bounty is a lead a bee offers to the swarm: something it suspects and
+// A bounty is a lead a operator offers to the squad: something it suspects and
 // could not prove, the role it takes to prove it, and the evidence it rests
 // on.
 
@@ -25,8 +25,8 @@ func bountyRoleName(payloadJSON string) string {
 	return strings.TrimSpace(payload.Role)
 }
 
-// OpenBounties lists the bounties of a challenge that no bee has worked on
-// yet, strongest first. A bee takes a bounty by working its lead; from then
+// OpenBounties lists the bounties of a challenge that no operator has worked on
+// yet, strongest first. A operator takes a bounty by working its lead; from then
 // on the bounty is claimed, whatever came of the try.
 func (b *Board) OpenBounties(ctx context.Context, challengeID string) ([]RankedSignal, error) {
 	sigs, err := b.ActiveSignals(ctx, challengeID, time.Now(), 0.05)
@@ -38,7 +38,7 @@ func (b *Board) OpenBounties(ctx context.Context, challengeID string) ([]RankedS
 		if s.Kind != SigBounty {
 			continue
 		}
-		// A bee that has a try at the lead, open or closed, took the bounty.
+		// A operator that has a try at the lead, open or closed, took the bounty.
 		rows, err := b.db.QueryContext(ctx, `SELECT 1 FROM signal_attempts WHERE signal_id = ? LIMIT 1`, s.ID)
 		if err != nil {
 			return nil, err
@@ -56,8 +56,8 @@ func (b *Board) OpenBounties(ctx context.Context, challengeID string) ([]RankedS
 }
 
 // BountyTakes is the role a bounty says could prove it, as one of the roles
-// of the swarm, and "" for any other record. A bee chooses the role out of
-// the ones the swarm has; one it made up names no bee.
+// of the squad, and "" for any other record. A operator chooses the role out of
+// the ones the squad has; one it made up names no operator.
 func BountyTakes(kind string, payloadJSON string) string {
 	if SignalKind(kind) != SigBounty {
 		return ""

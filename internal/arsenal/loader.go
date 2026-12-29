@@ -9,8 +9,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/llsforset/HiveStrike/internal/llm"
-	"github.com/llsforset/HiveStrike/internal/runtime"
+	"github.com/llsforset/blacklance/internal/llm"
+	"github.com/llsforset/blacklance/internal/runtime"
 	"gopkg.in/yaml.v3"
 )
 
@@ -99,7 +99,13 @@ var productAliases = map[string]string{
 
 // resolveProduct maps an alias onto the product name the entries are written
 // in, so every entry of that product is found whatever the model called it.
+// An exact canonical product name always wins over another product's alias list.
 func (c *Catalog) resolveProduct(prod string) string {
+	for _, e := range c.Entries {
+		if normalizeProduct(e.Product) == prod {
+			return prod
+		}
+	}
 	for _, e := range c.Entries {
 		for _, a := range e.Aliases {
 			if normalizeProduct(a) == prod {
@@ -205,12 +211,12 @@ func semverInRange(obs, expr string) bool {
 			}
 		case strings.HasPrefix(part, ">"):
 			bound := strings.TrimPrefix(part, ">")
-			if obs == versionToken(bound) || semverLess(obs, bound) {
+			if !semverLess(bound, obs) {
 				return false
 			}
 		case strings.HasPrefix(part, "<"):
 			bound := strings.TrimPrefix(part, "<")
-			if obs == versionToken(bound) || semverLess(bound, obs) {
+			if !semverLess(obs, bound) {
 				return false
 			}
 		default:
@@ -223,36 +229,61 @@ func semverInRange(obs, expr string) bool {
 }
 
 // MatchExact returns the entries of a product whose version list covers the
-// observed version. An empty version matches every entry of the product: that
-// is the call for "how do I find out the version of this thing".
+// observed version. An empty version matches version-discovery entries of the
+// product: that is the call for "how do I find out the version of this thing".
+// When a version is supplied, up to 2 version-confirming entries and up to 3
+// matching CVE advisory entries are returned (at most 5 total, staying concise).
 func (c *Catalog) MatchExact(product, version string) []Entry {
 	prod := c.resolveProduct(normalizeProduct(product))
 	if prod == "" {
 		return nil
 	}
-	var out []Entry
+	verTrim := strings.TrimSpace(version)
+	var verHits, cveHits []Entry
 	for _, e := range c.Entries {
 		if normalizeProduct(e.Product) != prod {
 			continue
 		}
-		if strings.TrimSpace(version) == "" {
-			out = append(out, e)
+		isCVE := strings.Contains(strings.ToUpper(e.ID), "CVE-")
+		if verTrim == "" {
+			if isCVE {
+				cveHits = append(cveHits, e)
+			} else {
+				verHits = append(verHits, e)
+			}
 			continue
 		}
 		for _, v := range e.Versions {
-			if versionMatch(v, version) {
-				out = append(out, e)
+			if versionMatch(v, verTrim) {
+				if isCVE {
+					cveHits = append(cveHits, e)
+				} else {
+					verHits = append(verHits, e)
+				}
 				break
 			}
 		}
 	}
-	if len(out) > 3 {
-		out = out[:3]
+	if verTrim == "" {
+		out := append(verHits, cveHits...)
+		if len(out) > 4 {
+			out = out[:4]
+		}
+		return out
 	}
+	if len(verHits) > 2 {
+		verHits = verHits[:2]
+	}
+	if len(cveHits) > 3 {
+		cveHits = cveHits[:3]
+	}
+	out := make([]Entry, 0, len(verHits)+len(cveHits))
+	out = append(out, verHits...)
+	out = append(out, cveHits...)
 	return out
 }
 
-var reNearbyVer = regexp.MustCompile(`(?i)(?:^|[\s/:="'v(])(\d+\.\d+(?:\.\d+)?)`)
+var reNearbyVer = regexp.MustCompile(`(?i)(?:^|[\s/:="'v(])(\d{4}-\d{2}-\d{2}|\d+\.\d+(?:\.\d+)?)`)
 
 // MatchText scans free-form text (challenge description and recent facts) for
 // known catalog products and nearby version numbers, returning up to limit
@@ -301,17 +332,31 @@ func (c *Catalog) MatchText(text string, limit int) []Entry {
 				break
 			}
 			// Inspect a window around the product mention for a version string.
+			// Snap wStart backward to a whitespace boundary so slicing never
+			// cuts an IPv4 address (e.g. 10.0.187.5) into a fake "7.5" version.
 			wStart := idx - 16
 			if wStart < 0 {
 				wStart = 0
+			} else {
+				for wStart > 0 && lower[wStart-1] != ' ' && lower[wStart-1] != '\n' && lower[wStart-1] != '\t' {
+					wStart--
+				}
 			}
 			wEnd := idx + len(needle) + 48
 			if wEnd > len(lower) {
 				wEnd = len(lower)
 			}
 			window := lower[wStart:wEnd]
-			for _, m := range reNearbyVer.FindAllStringSubmatch(window, 4) {
-				obs := m[1]
+			for _, loc := range reNearbyVer.FindAllStringSubmatchIndex(window, 6) {
+				obs := window[loc[2]:loc[3]]
+				// Skip IPv4 addresses (e.g. 10.0.187.5) whose octets resemble
+				// semver triples when preceded by "<digit>." or followed by ".<digit>".
+				if loc[2] >= 2 && window[loc[2]-1] == '.' && window[loc[2]-2] >= '0' && window[loc[2]-2] <= '9' {
+					continue
+				}
+				if loc[3]+1 < len(window) && window[loc[3]] == '.' && window[loc[3]+1] >= '0' && window[loc[3]+1] <= '9' && strings.Count(obs, ".") == 2 {
+					continue
+				}
 				for _, cv := range e.Versions {
 					if versionMatch(cv, obs) {
 						add(e)
@@ -325,13 +370,32 @@ func (c *Catalog) MatchText(text string, limit int) []Entry {
 			add(e)
 		}
 	}
-	// Prioritize CVE entries ahead of general tactical auto-hint entries.
+	// Prioritize CVE entries ahead of general tactical auto-hint entries while
+	// enforcing a fair per-product quota (max 2 per product on first pass,
+	// backfilling remaining slots from overflow) so one noisy product cannot
+	// crowd out advisories for a second observed product on multi-stack targets.
+	all := append(cveHits, otherHits...)
 	out := make([]Entry, 0, limit)
-	for _, e := range append(cveHits, otherHits...) {
+	perProd := make(map[string]int, limit)
+	var overflow []Entry
+	const maxPerProductFirstPass = 2
+	for _, e := range all {
+		prodKey := strings.ToLower(strings.TrimSpace(e.Product))
+		if limit >= 3 && prodKey != "" && perProd[prodKey] >= maxPerProductFirstPass {
+			overflow = append(overflow, e)
+			continue
+		}
+		perProd[prodKey]++
 		out = append(out, e)
 		if len(out) >= limit {
 			break
 		}
+	}
+	for _, e := range overflow {
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, e)
 	}
 	return out
 }
@@ -377,9 +441,9 @@ func findProductWord(haystack, needle string) int {
 				break
 			}
 			pos := off + i
-			beforeOK := pos == 0 || !isWordChar(haystack[pos-1])
+			beforeOK := pos == 0 || !isWordChar(haystack[pos-1]) || !isWordChar(v[0])
 			after := pos + len(v)
-			afterOK := after >= len(haystack) || !isWordChar(haystack[after])
+			afterOK := after >= len(haystack) || !isWordChar(haystack[after]) || !isWordChar(v[len(v)-1])
 			if beforeOK && afterOK {
 				return pos
 			}

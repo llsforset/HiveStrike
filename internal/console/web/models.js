@@ -12,7 +12,7 @@ window.makeModelsPage = function (k) {
   function blankForm(tier) {
     return {
       id: "", tier: tier || "code", model: "", base_url: "", api_key_env: "", api_key: "", clear_api_key: false,
-      family: "deepseek", context_window: 128000, max_tokens: 16384, max_concurrency: 16,
+      family: "deepseek", context_window: 1048576, max_tokens: 1048576, max_concurrency: 16,
       thinking_type: "", reasoning_effort: "", enable_thinking: "", input_cost_per_1m: 0, output_cost_per_1m: 0, stream_usage: true,
     };
   }
@@ -121,8 +121,8 @@ window.makeModelsPage = function (k) {
     field("API Key 环境变量名", mkInput("text", "api_key_env", "DEEPSEEK_API_KEY"));
     field("内联 API Key（仅写入，留空保留原值）", mkInput("password", "api_key", "留空保留现有密钥"));
     field("最大并发", mkInput("number", "max_concurrency", "16"));
-    field("上下文窗口", mkInput("number", "context_window", "128000"));
-    field("最大输出 Tokens", mkInput("number", "max_tokens", "16384"));
+    field("上下文窗口", mkInput("number", "context_window", "1048576"));
+    field("最大输出 Tokens（自动按剩余上下文适配）", mkInput("number", "max_tokens", "1048576"));
     field("thinking_type", mkSelect("thinking_type", [["", "默认（不发送）"], ["enabled", "enabled"], ["disabled", "disabled"]]));
     field("enable_thinking", mkSelect("enable_thinking", [["", "默认（不发送）"], ["true", "true"], ["false", "false"]]));
     field("reasoning_effort", mkSelect("reasoning_effort", [["", "默认（不发送）"], ["low", "low"], ["medium", "medium"], ["high", "high"]]));

@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/queen"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/commander"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
 // rehearseOnRange wires the whole engine on the built-in testbed behind a
@@ -96,8 +96,8 @@ func rehearseOnRange(t *testing.T, rng *rehearsalTSecBench, change func(*config.
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	res := &rehearsal{app: app, chals: map[string]board.Challenge{}, facts: map[string][]board.Fact{}, plans: map[string]*queen.PlanWithRoles{},
-		runs: map[string][]board.BeeRun{}}
+	res := &rehearsal{app: app, chals: map[string]board.Challenge{}, facts: map[string][]board.Fact{}, plans: map[string]*commander.PlanWithRoles{},
+		runs: map[string][]board.OperatorRun{}}
 	chals, _ := app.Board().ListChallenges(context.Background())
 	for _, c := range chals {
 		got, err := app.Board().GetChallenge(context.Background(), c.ID)
@@ -106,9 +106,9 @@ func rehearseOnRange(t *testing.T, rng *rehearsalTSecBench, change func(*config.
 		}
 		res.chals[c.ID] = *got
 		res.facts[c.ID], _ = app.Board().ListFacts(context.Background(), c.ID, 50)
-		res.runs[c.ID], _ = app.Board().BeeRunsOf(context.Background(), c.ID)
+		res.runs[c.ID], _ = app.Board().OperatorRunsOf(context.Background(), c.ID)
 		if p, roles, err := app.Board().LatestPlan(context.Background(), c.ID); err == nil && p != nil {
-			res.plans[c.ID] = &queen.PlanWithRoles{Plan: *p, Roles: roles}
+			res.plans[c.ID] = &commander.PlanWithRoles{Plan: *p, Roles: roles}
 		}
 	}
 	stop()
@@ -136,7 +136,7 @@ func completeOn(rng *rehearsalTSecBench) int {
 	return n
 }
 
-// The whole engine against a range that starts its targets: no bee reaches a
+// The whole engine against a range that starts its targets: no operator reaches a
 // challenge before its target was started, no more targets run at once than
 // the range allows, every challenge is completed on the range, and every
 // target is closed at the end.
@@ -147,8 +147,8 @@ func TestRehearsalOnARangeThatStartsItsTargets(t *testing.T) {
 	if completeOn(rng) != total {
 		t.Fatalf("%d of %d challenges complete on the range", completeOn(rng), total)
 	}
-	// No bee is sent at a challenge before its target is started. On such a
-	// range the challenge has no address until then, and a bee sent earlier
+	// No operator is sent at a challenge before its target is started. On such a
+	// range the challenge has no address until then, and a operator sent earlier
 	// is told no target: in the first real run the two scouts of the only
 	// challenge were sent before its target was started and spent their
 	// turns looking for one on the engine's own machine.
@@ -156,7 +156,7 @@ func TestRehearsalOnARangeThatStartsItsTargets(t *testing.T) {
 	for id, runs := range r.runs {
 		started, ok := startedAt[id]
 		if !ok {
-			t.Fatalf("%d bees were sent at %s, whose target the range never started", len(runs), id)
+			t.Fatalf("%d operators were sent at %s, whose target the range never started", len(runs), id)
 		}
 		for _, run := range runs {
 			if run.StartedNS < started {
@@ -258,7 +258,7 @@ func TestARunThatEndsClosesTheTargetsItLeftStarted(t *testing.T) {
 
 // A task ends at its deadline. The run stops by itself before it, with time
 // to close the targets it holds, whatever the duration the configuration
-// asks for: a run that outlasts its task spends bees on a task that takes
+// asks for: a run that outlasts its task spends operators on a task that takes
 // no more answers. How long a task lasts is the configuration's to set.
 func TestARunStopsBeforeTheTaskEnds(t *testing.T) {
 	rng := newRehearsalTSecBench(nil, 3)
@@ -303,15 +303,15 @@ func TestARunStopsBeforeTheTaskEnds(t *testing.T) {
 }
 
 // The budgets the configuration names are the budgets the run keeps: the
-// whole engine is wired with a bee budget scale that is not the default, and
-// every bee it sends is sent with it. The scale is read when a bee is sent,
+// whole engine is wired with a operator budget scale that is not the default, and
+// every operator it sends is sent with it. The scale is read when a operator is sent,
 // so what proves that the setting reached the engine is the start line of a
-// bee the engine itself sent, on a challenge whose target the range started.
-func TestTheConfiguredBeeBudgetReachesTheBees(t *testing.T) {
+// operator the engine itself sent, on a challenge whose target the range started.
+func TestTheConfiguredOperatorBudgetReachesTheOperators(t *testing.T) {
 	rng := newRehearsalTSecBench(nil, 3)
 	cfg := testConfig(t)
 	// Three times the base budget, where the default is twice.
-	cfg.BeeBudgetScale = 3
+	cfg.OperatorBudgetScale = 3
 	app, err := Wire(Options{
 		Config: cfg, Local: true, Scripted: true, Range: rng,
 		TickInterval: 250 * time.Millisecond, CatalogPath: "../../arsenal/catalog.yaml",
@@ -320,7 +320,7 @@ func TestTheConfiguredBeeBudgetReachesTheBees(t *testing.T) {
 		t.Fatalf("wire: %v", err)
 	}
 	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
-	// The lines of the bees are kept as they are written, from the engine's
+	// The lines of the operators are kept as they are written, from the engine's
 	// own goroutines.
 	var mu sync.Mutex
 	var starts []string
@@ -333,12 +333,12 @@ func TestTheConfiguredBeeBudgetReachesTheBees(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- app.Run(ctx) }()
-	// The engine is left to run until a scout and a blitz bee have been sent.
+	// The engine is left to run until a scout and a blitz operator have been sent.
 	saw := func(role string) string {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, line := range starts {
-			if strings.HasPrefix(line, "[bee] start chal=") && strings.Contains(line, " role="+role+" ") {
+			if strings.HasPrefix(line, "[operator] start chal=") && strings.Contains(line, " role="+role+" ") {
 				return line
 			}
 		}
@@ -348,11 +348,11 @@ func TestTheConfiguredBeeBudgetReachesTheBees(t *testing.T) {
 	for saw("scout") == "" || saw("blitz") == "" {
 		select {
 		case err := <-done:
-			t.Fatalf("the run ended before a scout and a blitz bee were sent: %v", err)
+			t.Fatalf("the run ended before a scout and a blitz operator were sent: %v", err)
 		case <-time.After(100 * time.Millisecond):
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("no scout and blitz bee were sent in 120s; the start lines so far:\n%s", strings.Join(starts, "\n"))
+			t.Fatalf("no scout and blitz operator were sent in 120s; the start lines so far:\n%s", strings.Join(starts, "\n"))
 		}
 	}
 	cancel()
@@ -362,8 +362,8 @@ func TestTheConfiguredBeeBudgetReachesTheBees(t *testing.T) {
 		t.Fatal("the run did not stop within 40s")
 	}
 	// At a scale of three a scout has six minutes, where the default gives
-	// it four; a blitz bee has 27 minutes, where the default gives it
-	// eighteen. A bee is bound by its time alone: its line names no number
+	// it four; a blitz operator has 27 minutes, where the default gives it
+	// eighteen. A operator is bound by its time alone: its line names no number
 	// of turns.
 	for role, want := range map[string]string{
 		"scout": "budget=6m0s",

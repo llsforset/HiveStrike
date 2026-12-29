@@ -3,7 +3,7 @@
 
 Usage, against a built image (`make requirements` does the same):
 
-    docker run --rm --entrypoint pip hivestrike:dev freeze | python3 tools/freeze_requirements.py
+    docker run --rm --entrypoint pip blacklance:dev freeze | python3 tools/freeze_requirements.py
 
 Every line of the freeze becomes an exact pin, followed by the SHA256 of every
 file the package index holds for that release. Listing all files of a release

@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/blacklance/internal/llm"
 )
 
 type Completer interface {
@@ -37,10 +37,8 @@ type TraceEvent struct {
 
 // ToolCallRecord is one tool call of a run as the engine keeps it: what was
 // asked, and what came back, cut to a summary. Result carries the marks the
-// tools write at the start of their answer: a refusal by the command or scope
-// fence ([HIVESTRIKE_CMD_GUARD / [HIVESTRIKE_SCOPE_GUARD), a command that was
-// cancelled before it finished ([command cancelled]), and a tool that failed
-// (tool error:).
+// tools write at the start of their answer: a command that was cancelled before
+// it finished ([command cancelled]), and a tool that failed (tool error:).
 type ToolCallRecord struct {
 	Turn      int       `json:"turn"`
 	Tool      string    `json:"tool"`
@@ -69,7 +67,7 @@ const toolCallKeep = 600
 
 type SessionConfig struct {
 	ChallengeID     string
-	BeeID           string
+	OperatorID      string
 	Tier            string
 	PinnedProfileID string
 	SystemPrompt    string
@@ -80,38 +78,36 @@ type SessionConfig struct {
 	// them, one request carries at most before its older turns are folded
 	// into the summary. Zero is HistoryRoom. It is a setting of its own and
 	// not the model's context window: the window says how much the model
-	// could take, the room how much a bee should carry.
+	// could take, the room how much a operator should carry.
 	HistoryRoom    int
 	Completer      Completer
 	Tools          []Tool
 	TranscriptPath string
 	OnTurnComplete func(turn int, trace []TraceEvent)
-	// Inbox is asked before every model call for what the bee has not been
+	// Inbox is asked before every model call for what the operator has not been
 	// told yet, such as messages from the discussion room. Unlike a steer it
 	// does not skip the tool calls the model asked for: the text is appended
 	// as a user message before the request and the turn goes on as usual. A
 	// nil Inbox asks nothing.
 	Inbox func() string
-	// ConcludeNote is a sentence the one that runs the bee adds to the
+	// InboxWithAck is an optional post-success variant of Inbox: it returns
+	// the message batch to inject plus an ack callback that Session.Run invokes
+	// ONLY after s.complete() succeeds so failed/timed-out model turns never
+	// silently consume unread peer messages.
+	InboxWithAck func() (string, func())
+	// ConcludeNote is a sentence the one that runs the operator adds to the
 	// request for its last report, when its time runs out: what else that
 	// report is to hold. The runtime knows the facts, the leads, the dead
 	// ends and the flags; the runner may ask for more. Empty asks nothing
 	// more.
 	ConcludeNote string
-	// IsFinalText decides whether a reply without tool calls is the bee's final
+	// IsFinalText decides whether a reply without tool calls is the operator's final
 	// answer. A nil value accepts every such reply, which is what a plain agent expects.
 	IsFinalText func(text string) bool
 	// OnToolCall is told about every tool call once it has run, with its
-	// result. It is what lets the engine keep a record of a bee's calls
+	// result. It is what lets the engine keep a record of a operator's calls
 	// without reading its transcript afterwards.
 	OnToolCall func(ev TraceEvent)
-	// Guard is asked of every tool call before it runs. It answers why the
-	// call is refused, or "" to let it run. A refused call is not run: the
-	// model is told why, as the tool's answer. When stop is true the bee is
-	// ended with the turn, and what it was doing is not summarized: it is
-	// for a technique the operator forbade, and the model is not asked for
-	// a last word. A nil Guard lets every call through.
-	Guard func(call llm.ToolCall) (refusal string, stop bool)
 	// MaxTurns bounds total turns in one session (0 = unlimited). Reaching it
 	// exits cleanly into the ConcludeBudget wrap-up so a runaway worker cannot
 	// spin 300+ turns burning tokens.
@@ -119,10 +115,24 @@ type SessionConfig struct {
 	// CheckpointEvery injects a concise hypothesis-review prompt every N turns
 	// (0 = off) to raise reasoning density per tool call.
 	CheckpointEvery int
+	// PreConcludeNote, when non-empty on a bounded MaxTurns session, is injected
+	// 4 turns before MaxTurns so deliverable-producing operators materialize and
+	// verify concrete outputs on disk before concluding into the next wave.
+	PreConcludeNote string
 	// WarmContinue, when non-nil, is asked once before accepting a premature
 	// final JSON exit; returning a non-empty prompt keeps the warm session
 	// running on the next hypothesis instead of cold-restarting a new worker.
 	WarmContinue func(elapsed time.Duration, turns int) string
+	// ThinkingPrefixCache attaches mid-trajectory runtime updates (Inbox,
+	// Checkpoint, PreConcludeNote, Steer, Conclude) onto the trailing unsent
+	// tool result instead of inserting a new role="user" message, keeping
+	// last_user_idx pinned at messages[1] so DeepSeek thinking-mode prefixes
+	// stay 100% append-only across all turns.
+	ThinkingPrefixCache bool
+	// PreserveToolPrefix retains the identical tool schema definitions with
+	// tool_choice="none" during the conclude turn so token #0 of the prompt
+	// prefix stays byte-identical for KV-cache reuse.
+	PreserveToolPrefix bool
 }
 
 type Session struct {
@@ -136,9 +146,10 @@ type Session struct {
 	warmContinues int
 	lostAnswers   int
 	truncations   int
-	initSized     bool
-	softStop      chan struct{}
-	softOnce      sync.Once
+	initSized      bool
+	transcriptFile *os.File
+	softStop       chan struct{}
+	softOnce       sync.Once
 }
 
 const maxNudges = 2
@@ -161,7 +172,7 @@ const summaryHeader = "[COMPACTED earlier turns. You already ran these; do not r
 
 // Messages that must stay complete: the system prompt, the mission, and the
 // most recent turns. Everything in between is folded into one summary. A turn
-// is one assistant message with the tool results that answer it, so a bee that
+// is one assistant message with the tool results that answer it, so a operator that
 // runs tools in parallel spends several messages per turn: the tail counts
 // turns first and only then falls back to a number of messages.
 const (
@@ -184,7 +195,7 @@ func NewSession(cfg SessionConfig) *Session {
 }
 
 // SoftStop ends the active tool-execution loop while keeping the parent context
-// alive so the bee runs its ConcludeBudget summary phase and persists facts,
+// alive so the operator runs its ConcludeBudget summary phase and persists facts,
 // signals, dead_ends, and flags to the blackboard before exiting.
 func (s *Session) SoftStop() {
 	s.softOnce.Do(func() {
@@ -250,23 +261,32 @@ func (s *Session) loadTranscript() {
 	}
 }
 
+func (s *Session) closeTranscript() {
+	if s.transcriptFile != nil {
+		_ = s.transcriptFile.Close()
+		s.transcriptFile = nil
+	}
+}
+
 func (s *Session) appendMsg(m llm.Message) {
 	s.messages = append(s.messages, m)
 	if s.cfg.TranscriptPath == "" {
 		return
 	}
-	// The transcript sits in a directory of the bee's own, which does not exist
-	// yet. Without this the open failed and nothing was ever written down.
-	if err := os.MkdirAll(filepath.Dir(s.cfg.TranscriptPath), 0o750); err != nil {
-		return
+	if s.transcriptFile == nil {
+		// The transcript sits in a directory of the operator's own, which does not exist
+		// yet. Without this the open failed and nothing was ever written down.
+		if err := os.MkdirAll(filepath.Dir(s.cfg.TranscriptPath), 0o750); err != nil {
+			return
+		}
+		f, err := os.OpenFile(s.cfg.TranscriptPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+		if err != nil {
+			return
+		}
+		s.transcriptFile = f
 	}
-	f, err := os.OpenFile(s.cfg.TranscriptPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
-	if err != nil {
-		return
-	}
-	defer f.Close()
 	b, _ := json.Marshal(m)
-	_, _ = f.Write(append(b, '\n'))
+	_, _ = s.transcriptFile.Write(append(b, '\n'))
 }
 
 func (s *Session) toolDefs(excludeBash bool) []llm.ToolDef {
@@ -282,35 +302,39 @@ func (s *Session) toolDefs(excludeBash bool) []llm.ToolDef {
 
 // HistoryRoom is how much history one request carries at most before its
 // older turns are folded into the summary, in tokens as the engine estimates
-// them. It is the default of the setting bee_history_room.
+// them. It is the default of the setting operator_history_room.
 //
 // It used to be 70% of the model's context window, 89,600 tokens when the
 // window was the assumed 128,000. That says how much the model can take and
-// not how much a bee should carry: in the second real run each of three
-// blitz bees asked the model 57 times, carried 25,000 to 47,000 tokens of
+// not how much a operator should carry: in the second real run each of three
+// blitz operators asked the model 57 times, carried 25,000 to 47,000 tokens of
 // history on the later requests, and spent 1.4 to 1.7 million tokens of
 // input to produce 11,000 to 19,000 of output. Input was 99% of the run.
 //
 // The user chose 100,000 on 2026-12-16, wide as the other limits are. With
 // the assumed window the room is 89,600 tokens, for the room is never more
-// than 70% of the window, and a bee that carries less is not folded at all.
-// A bee's first request is its system prompt, the board, the mission and
+// than 70% of the window, and a operator that carries less is not folded at all.
+// A operator's first request is its system prompt, the board, the mission and
 // the definitions of its tools, and nothing of it can be folded: that was
-// 3,200 tokens for the scout, 6,000 to 10,100 for a blitz bee, and 10,500
-// to 10,750 for a bee sent on the queen's plan.
+// 3,200 tokens for the scout, 6,000 to 10,100 for a blitz operator, and 10,500
+// to 10,750 for a operator sent on the commander's plan.
 //
 // What it costs is what the second run showed: every request sends the
 // whole history again, so a history that grows with each turn is paid for
 // on every turn. With this room a run spends more on input than with a
-// smaller one, and a run that should spend less gives bee_history_room a
+// smaller one, and a run that should spend less gives operator_history_room a
 // smaller number.
 const HistoryRoom = 48_000
 
 // compactIfNeeded folds older turns into one summary once the history is
-// larger than the bee's room, or than 70% of the model's context window
+// larger than the operator's room, or than 70% of the model's context window
 // when that is smaller. The mission prompt and the last compactTail messages
 // stay verbatim, and an earlier summary is carried over instead of being cut.
 func (s *Session) compactIfNeeded() {
+	s.compactWithGrace(0)
+}
+
+func (s *Session) compactWithGrace(graceTokens int) {
 	window := s.cfg.ContextWindow
 	if window <= 0 {
 		window = 128000
@@ -320,7 +344,7 @@ func (s *Session) compactIfNeeded() {
 		room = HistoryRoom
 	}
 	// The room is never more than the window allows: a model with a small
-	// window folds at 70% of it, whatever room the bee was given.
+	// window folds at 70% of it, whatever room the operator was given.
 	if limit := window * 7 / 10; room > limit {
 		room = limit
 	}
@@ -330,6 +354,13 @@ func (s *Session) compactIfNeeded() {
 	if !s.initSized && len(s.messages) > 1 && s.messages[1].Role == "user" {
 		s.initSized = true
 		maxInitTokens := room * 35 / 100
+		initCeiling := 12000
+		if room > 100000 {
+			initCeiling = 64000
+		}
+		if maxInitTokens > initCeiling {
+			maxInitTokens = initCeiling
+		}
 		if maxInitTokens < 1000 {
 			maxInitTokens = 1000
 		}
@@ -345,7 +376,11 @@ func (s *Session) compactIfNeeded() {
 			}
 		}
 	}
-	if llm.EstimateTokens(s.messages, s.toolDefs(false)) < room {
+	trigger := room + graceTokens
+	if hardCap := window * 85 / 100; trigger > hardCap {
+		trigger = hardCap
+	}
+	if llm.EstimateTokens(s.messages, s.toolDefs(false)) < trigger {
 		return
 	}
 	keep := 1
@@ -356,10 +391,29 @@ func (s *Session) compactIfNeeded() {
 		return
 	}
 	tailStart := s.roundStart(keep)
-	// Hysteresis low-watermark: keep compactRounds whole turns while bounding
-	// the verbatim tail to <=38% of room so compaction reclaims ~50%+ headroom
-	// for multi-turn append-only KV-Cache reuse.
-	for tailStart < len(s.messages)-2 && llm.EstimateTokens(s.messages[tailStart:], nil) > room*38/100 {
+	// True total-size hysteresis low-watermark: account for head + tool schema +
+	// compacted summary overhead so post-compaction TOTAL request tokens always
+	// drop into <=48% of room (reclaiming >=50% fresh append-only KV-cache runway
+	// instead of re-compacting every 5-6 turns).
+	summaryCap := window / 8
+	if room/5 < summaryCap {
+		summaryCap = room / 5
+	}
+	if summaryCap > 6000 {
+		summaryCap = 6000
+	}
+	if summaryCap < 500 {
+		summaryCap = 500
+	}
+	headOverhead := llm.EstimateTokens(s.messages[:keep], s.toolDefs(false)) + summaryCap/3
+	tailBudget := room*48/100 - headOverhead
+	if maxTail := room * 38 / 100; tailBudget > maxTail {
+		tailBudget = maxTail
+	}
+	if minTail := room * 16 / 100; tailBudget < minTail {
+		tailBudget = minTail
+	}
+	for tailStart < len(s.messages)-2 && llm.EstimateTokens(s.messages[tailStart:], nil) > tailBudget {
 		tailStart++
 	}
 	// The tail must not open on a tool result whose request was folded away.
@@ -383,21 +437,6 @@ func (s *Session) compactIfNeeded() {
 		default:
 			digest.WriteString("- " + m.Role + ": " + clipLine(m.Content, 300) + "\n")
 		}
-	}
-	// The summary is allowed at most an eighth of the window and a quarter
-	// of the room, in runes: for CJK heavy text one rune is about one token.
-	// At an eighth of the room the summary kept three or four results and cut
-	// the rest away, a quarter of them being the words that say where the
-	// whole of each is read back.
-	summaryCap := window / 8
-	if room/5 < summaryCap {
-		summaryCap = room / 5
-	}
-	if summaryCap > 6000 {
-		summaryCap = 6000
-	}
-	if summaryCap < 500 {
-		summaryCap = 500
 	}
 	summary := clipRunes(summaryHeader+clipRunes(carried.String(), summaryCap/2)+digest.String(), summaryCap)
 	head := append([]llm.Message(nil), s.messages[:keep]...)
@@ -457,6 +496,7 @@ func (s *Session) closeTools() {
 
 func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, error) {
 	defer s.closeTools()
+	defer s.closeTranscript()
 	s.loadTranscript()
 	if len(s.messages) == 0 {
 		s.appendMsg(llm.Message{Role: "system", Content: s.cfg.SystemPrompt})
@@ -489,17 +529,35 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 			break
 		}
 		if steer, ok := s.drainSteer(); ok {
-			s.appendUserMsg("[OBSERVER_STEER]\n" + steer)
+			s.appendTurnNote("[OBSERVER_STEER]\n" + steer)
 		}
-		if s.cfg.CheckpointEvery > 0 && turn > 1 && (turn-1)%s.cfg.CheckpointEvery == 0 {
-			s.appendUserMsg("[HYPOTHESIS CHECKPOINT] Pause before your next bash call: review your latest artifact (read_artifact) or board_read, state (1) what is proven vs disproven, (2) your highest-value remaining hypothesis, and (3) one decisive scripted experiment instead of micro-probing.")
+		flushLead := 4
+		if s.cfg.MaxTurns >= 30 {
+			flushLead = 6
+		} else if s.cfg.MaxTurns >= 16 {
+			flushLead = 8
+		}
+		if s.cfg.PreConcludeNote != "" && s.cfg.MaxTurns >= 10 && turn == s.cfg.MaxTurns-flushLead {
+			s.appendTurnNote(s.cfg.PreConcludeNote)
+		} else if s.cfg.CheckpointEvery > 0 && turn > 1 && (turn-1)%s.cfg.CheckpointEvery == 0 {
+			s.appendTurnNote("[HYPOTHESIS CHECKPOINT] Pause before your next bash call: review your latest artifact (read_artifact) or board_read, state (1) what is proven vs disproven, (2) your highest-value remaining hypothesis, and (3) one decisive scripted experiment instead of micro-probing.")
 		}
 		// What the room said since the last call. It arrives before the request
-		// and in place of nothing, so a bee that asked for help reads the answer
-		// without being interrupted in what it was doing.
-		if s.cfg.Inbox != nil {
+		// and in place of nothing, so a operator that asked for help reads the answer
+		// without being interrupted in what it was doing. When InboxWithAck is set,
+		// read receipts are committed ONLY after the model call succeeds.
+		var inboxAck func()
+		if s.cfg.InboxWithAck != nil {
+			if inbox, ack := s.cfg.InboxWithAck(); inbox != "" {
+				s.appendTurnNote(inbox)
+				inboxAck = ack
+			} else if ack != nil {
+				// Acknowledge filtered/skipped system rows that produced no text.
+				ack()
+			}
+		} else if s.cfg.Inbox != nil {
 			if inbox := s.cfg.Inbox(); inbox != "" {
-				s.appendUserMsg(inbox)
+				s.appendTurnNote(inbox)
 			}
 		}
 		s.compactIfNeeded()
@@ -515,6 +573,9 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 				break
 			}
 			return res, err
+		}
+		if inboxAck != nil {
+			inboxAck()
 		}
 		res.Turns = turn
 		if resp.FinishReason == "length" {
@@ -535,7 +596,7 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 		s.appendMsg(llm.Message{Role: "assistant", Content: resp.Content, Reasoning: resp.Reasoning, ToolCalls: resp.ToolCalls})
 		if len(resp.ToolCalls) == 0 {
 			// A reply that is neither a tool call nor the required final answer is
-			// the model thinking out loud. Nudge it back to work instead of ending the bee.
+			// the model thinking out loud. Nudge it back to work instead of ending the operator.
 			if s.cfg.IsFinalText != nil && !s.cfg.IsFinalText(resp.Content) && s.nudges < maxNudges {
 				s.nudges++
 				res.Nudges = s.nudges
@@ -563,22 +624,14 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 			}
 			continue
 		}
-		toRun, ended := s.refuseForbidden(resp.ToolCalls)
-		if ended {
-			// A technique the operator forbade. The calls of this turn were
-			// answered and not run, and the bee is ended with the turn: it is
-			// not asked for a last word.
-			res.TerminatedBy = "forbidden"
-			return res, nil
-		}
-		results := s.executeToolBatch(runCtx, turn, toRun)
-		for i, tc := range toRun {
+		results := s.executeToolBatch(runCtx, turn, resp.ToolCalls)
+		for i, tc := range resp.ToolCalls {
 			s.appendMsg(llm.Message{Role: "tool", ToolCallID: tc.ID, Content: results[i]})
 		}
 		if s.cfg.OnTurnComplete != nil {
 			// The whole trace, oldest first: the observer keeps the last of it
 			// for the model. It used to be given eight calls, which is less
-			// than a rule about repeats needs when a bee pages or reads.
+			// than a rule about repeats needs when a operator pages or reads.
 			s.cfg.OnTurnComplete(turn, s.RecentTrace(0))
 		}
 	}
@@ -588,19 +641,24 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 		res.TerminatedBy = "cancelled"
 		return res, ctx.Err()
 	}
-	// The bee spent its own time. Summarize while the parent is still alive
+	// The operator spent its own time. Summarize while the parent is still alive
 	// so concrete leads reach the blackboard.
 	res.TerminatedBy = "timeout"
 	concludeCtx, cCancel := context.WithTimeout(ctx, s.cfg.ConcludeBudget)
 	defer cCancel()
-	s.compactIfNeeded()
-	s.appendMsg(llm.Message{
-		Role: "user",
-		Content: "[BUDGET EXHAUSTED — CONCLUDE PHASE]\n" +
-			"Execution tools are now disabled. Output strict JSON summarizing confirmed facts, hot signals, dead_ends, and any verbatim flag." +
-			concludeNote(s.cfg.ConcludeNote),
-	})
-	resp, err := s.complete(concludeCtx, false)
+	// Allow a brief grace buffer on the single final conclude request so a turn
+	// that just nudged over HistoryRoom keeps its hot KV-cache and verbatim
+	// findings instead of triggering a destructive compaction right before JSON output.
+	s.compactWithGrace(3500)
+	concludePrompt := "[BUDGET EXHAUSTED — CONCLUDE PHASE]\n" +
+		"Execution tools are now disabled. Output strict JSON summarizing confirmed facts, hot signals, dead_ends, and any verbatim flag." +
+		concludeNote(s.cfg.ConcludeNote)
+	if s.cfg.ThinkingPrefixCache && len(s.messages) > 2 && s.messages[len(s.messages)-1].Role == "tool" {
+		s.appendTurnNote(concludePrompt)
+	} else {
+		s.appendMsg(llm.Message{Role: "user", Content: concludePrompt})
+	}
+	resp, err := s.completeConclude(concludeCtx)
 	res.LostAnswers = s.lostAnswers
 	if err == nil {
 		res.FinalText = resp.Content
@@ -611,7 +669,7 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 	return res, nil
 }
 
-// concludeNote is what the one that runs the bee adds to the request for its
+// concludeNote is what the one that runs the operator adds to the request for its
 // last report: a space and the sentence, or nothing.
 func concludeNote(note string) string {
 	if note == "" {
@@ -624,17 +682,33 @@ func concludeNote(note string) string {
 // same request again after a pause. A stream that breaks after it started and
 // a connection that carries nothing are both common over a long day of real
 // gateways, and neither leaves anything behind: an answer is only acted on
-// once it is complete. The bee gives up after maxLostAnswers in a row.
+// once it is complete. The operator gives up after maxLostAnswers in a row.
 func (s *Session) complete(ctx context.Context, withTools bool) (*llm.CompletionResponse, error) {
+	return s.completeWithChoice(ctx, withTools, "")
+}
+
+func (s *Session) completeConclude(ctx context.Context) (*llm.CompletionResponse, error) {
+	if s.cfg.PreserveToolPrefix && len(s.cfg.Tools) > 0 {
+		resp, err := s.completeWithChoice(ctx, true, "none")
+		if err == nil || ctx.Err() != nil {
+			return resp, err
+		}
+		// Fallback cleanly for any non-OpenAI gateway that rejects tool_choice="none".
+	}
+	return s.completeWithChoice(ctx, false, "")
+}
+
+func (s *Session) completeWithChoice(ctx context.Context, withTools bool, toolChoice string) (*llm.CompletionResponse, error) {
 	req := llm.CompletionRequest{
 		ChallengeID:     s.cfg.ChallengeID,
-		BeeID:           s.cfg.BeeID,
+		OperatorID:      s.cfg.OperatorID,
 		Tier:            s.cfg.Tier,
 		PinnedProfileID: s.cfg.PinnedProfileID,
 		Messages:        s.messages,
 	}
 	if withTools {
 		req.Tools = s.toolDefs(false)
+		req.ToolChoice = toolChoice
 	}
 	for attempt := 0; ; attempt++ {
 		resp, err := s.cfg.Completer.Complete(ctx, req)
@@ -675,42 +749,19 @@ func (s *Session) appendUserMsg(content string) {
 	s.appendMsg(llm.Message{Role: "user", Content: content})
 }
 
-// refuseForbidden asks the guard of every call of one turn before any of
-// them runs, and answers each refused call with why, as its tool result: a
-// call the model made is always answered, and a refused one is never run.
-// It answers the calls to run, without the refused ones.
-//
-// When it says true the bee is to be ended on this turn. Then no call of the
-// turn runs, whatever the guard said of the others: they were asked for by
-// the same turn as a forbidden one, and each is answered as not run.
-func (s *Session) refuseForbidden(calls []llm.ToolCall) (run []llm.ToolCall, ended bool) {
-	if s.cfg.Guard == nil {
-		return calls, false
-	}
-	refused := make([]bool, len(calls))
-	for i, tc := range calls {
-		refusal, end := s.cfg.Guard(tc)
-		ended = ended || end
-		if refusal == "" {
-			continue
-		}
-		refused[i] = true
-		s.appendMsg(llm.Message{Role: "tool", ToolCallID: tc.ID, Content: refusal})
-	}
-	if ended {
-		for i, tc := range calls {
-			if !refused[i] {
-				s.appendMsg(llm.Message{Role: "tool", ToolCallID: tc.ID, Content: "[NOT RUN] the bee was ended in this turn, before this call ran."})
-			}
+// appendTurnNote delivers a mid-trajectory runtime update (inbox, checkpoint,
+// pre-conclude reminder, or steer). When ThinkingPrefixCache is enabled and the
+// latest message is the trailing unsent tool result from the just-finished turn,
+// it attaches the update to that tool result so last_user_idx remains pinned at
+// messages[1] and 100% of prior thinking-mode KV-cache prefixes stay valid.
+func (s *Session) appendTurnNote(content string) {
+	if s.cfg.ThinkingPrefixCache {
+		if n := len(s.messages); n > 2 && s.messages[n-1].Role == "tool" {
+			s.messages[n-1].Content += "\n\n" + content
+			return
 		}
 	}
-	run = make([]llm.ToolCall, 0, len(calls))
-	for i, tc := range calls {
-		if !refused[i] {
-			run = append(run, tc)
-		}
-	}
-	return run, ended
+	s.appendUserMsg(content)
 }
 
 func (s *Session) executeToolBatch(ctx context.Context, turn int, calls []llm.ToolCall) []string {

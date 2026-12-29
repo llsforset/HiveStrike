@@ -9,16 +9,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/firewall"
-	"github.com/llsforset/HiveStrike/internal/llm"
-	"github.com/llsforset/HiveStrike/internal/rtk"
+	"github.com/llsforset/blacklance/internal/llm"
+	"github.com/llsforset/blacklance/internal/rtk"
 )
 
 // FlagsFunc is called with candidate flags found in a tool output, the artifact
@@ -31,6 +29,67 @@ type Tool interface {
 	Execute(ctx context.Context, argsJSON string) (string, error)
 }
 
+// CommandForwardEnvFunc optionally returns extra environment overrides (PATH,
+// BASH_ENV, BLACKLANCE_REMOTE_*) for selective remote command forwarding.
+type CommandForwardEnvFunc func(challengeID, currentPath string) []string
+
+var commandForwardEnv atomic.Pointer[CommandForwardEnvFunc]
+
+// SetCommandForwardEnv installs or clears (nil) the jump-host command-forwarder
+// environment hook used by BashTool.
+func SetCommandForwardEnv(fn CommandForwardEnvFunc) {
+	if fn == nil {
+		commandForwardEnv.Store(nil)
+		return
+	}
+	commandForwardEnv.Store(&fn)
+}
+
+func mergeEnv(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	over := make(map[string]string, len(extra))
+	order := make([]string, 0, len(extra))
+	for _, kv := range extra {
+		if i := strings.IndexByte(kv, '='); i > 0 {
+			k := kv[:i]
+			if _, seen := over[k]; !seen {
+				order = append(order, k)
+			}
+			over[k] = kv
+		}
+	}
+	out := make([]string, 0, len(base)+len(extra))
+	replaced := make(map[string]bool, len(over))
+	for _, kv := range base {
+		if i := strings.IndexByte(kv, '='); i > 0 {
+			if repl, ok := over[kv[:i]]; ok {
+				out = append(out, repl)
+				replaced[kv[:i]] = true
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	for _, k := range order {
+		if !replaced[k] {
+			out = append(out, over[k])
+		}
+	}
+	return out
+}
+
+func envValue(env []string, key string) string {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return kv[len(prefix):]
+		}
+	}
+	return ""
+}
+
 const (
 	defaultBashTimeout = 60 * time.Second
 	maxBashTimeout     = 180 * time.Second
@@ -41,22 +100,18 @@ type BashTool struct {
 	workDir     string
 	proxyURL    string
 	socksURL    string
-	scope       *firewall.Scope
 	filter      *rtk.Filter
 	challengeID string
 	onFlags     FlagsFunc
-	// deadWays is the check of methods recorded as dead on the challenge:
-	// nil when the operator did not turn it on.
-	deadWays DeadWaysFunc
 }
 
-func NewBashTool(workDir, proxyURL, socksURL string, scope *firewall.Scope, filter *rtk.Filter, challengeID string, onFlags FlagsFunc) *BashTool {
+func NewBashTool(workDir, proxyURL, socksURL string, filter *rtk.Filter, challengeID string, onFlags FlagsFunc) *BashTool {
 	_ = os.MkdirAll(workDir, 0o755)
 	_ = os.MkdirAll(filepath.Join(workDir, ".tmp"), 0o755)
 	OwnDir(workDir)
 	OwnDir(filepath.Join(workDir, ".tmp"))
 	return &BashTool{
-		workDir: workDir, proxyURL: proxyURL, socksURL: socksURL, scope: scope,
+		workDir: workDir, proxyURL: proxyURL, socksURL: socksURL,
 		filter: filter, challengeID: challengeID, onFlags: onFlags,
 	}
 }
@@ -89,12 +144,6 @@ func (b *BashTool) Execute(ctx context.Context, argsJSON string) (string, error)
 	if strings.TrimSpace(in.Command) == "" {
 		return "empty command", nil
 	}
-	if err := firewall.CheckCommandForChallenge(in.Command, b.scope, b.challengeID); err != nil {
-		return err.Error(), nil
-	}
-	if why := b.deadWayRefusal(ctx, in.Command); why != "" {
-		return "[HIVESTRIKE_CMD_GUARD: command not run. " + why + "]", nil
-	}
 	timeout := bashTimeout(in.TimeoutSec)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -104,6 +153,11 @@ func (b *BashTool) Execute(ctx context.Context, argsJSON string) (string, error)
 	cmd.Dir = b.workDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = ScopedEnv(b.workDir, b.proxyURL, b.socksURL)
+	if fp := commandForwardEnv.Load(); fp != nil && *fp != nil {
+		if extra := (*fp)(b.challengeID, envValue(cmd.Env, "PATH")); len(extra) > 0 {
+			cmd.Env = mergeEnv(cmd.Env, extra)
+		}
+	}
 	// Do not hang on a grandchild that left the process group and still holds the pipes.
 	cmd.WaitDelay = 3 * time.Second
 	out := &capBuffer{max: maxBashOutput}
@@ -138,11 +192,6 @@ func (b *BashTool) Execute(ctx context.Context, argsJSON string) (string, error)
 		noteResourceExhaustion(b.challengeID)
 		raw += "\n[PLATFORM_WARNING: container process/thread limit exhausted (fork/EAGAIN); this is NOT a target failure — avoid spawning subprocesses or threads, reuse a single process]"
 	}
-	if b.scope != nil && b.challengeID != "" {
-		for _, m := range reObservedURLHost.FindAllStringSubmatch(raw, 32) {
-			b.scope.AddObservedHost(b.challengeID, m[1])
-		}
-	}
 	if b.filter == nil {
 		return raw, nil
 	}
@@ -156,10 +205,7 @@ func (b *BashTool) Execute(ctx context.Context, argsJSON string) (string, error)
 	return res.WrappedForLLM, nil
 }
 
-var (
-	reObservedURLHost  = regexp.MustCompile(`(?i)\bhttps?://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)`)
-	lastExhaustionWarn atomic.Int64
-)
+var lastExhaustionWarn atomic.Int64
 
 func noteResourceExhaustion(challengeID string) {
 	now := time.Now().Unix()
@@ -168,7 +214,7 @@ func noteResourceExhaustion(challengeID string) {
 		return
 	}
 	if lastExhaustionWarn.CompareAndSwap(prev, now) {
-		log.Printf("[runtime] resource exhaustion (fork/EAGAIN) while running bash for chal=%s; check PID 1 zombie reaping (--init) and bee_limits.processes", challengeID)
+		log.Printf("[runtime] resource exhaustion (fork/EAGAIN) while running bash for chal=%s; check PID 1 zombie reaping (--init) and operator_limits.processes", challengeID)
 	}
 }
 
@@ -331,7 +377,7 @@ func (r *ReadFileTool) Execute(_ context.Context, argsJSON string) (string, erro
 			clipped = append(clipped, ln)
 		}
 	}
-	wrapped, _ := firewall.WrapUntrusted("read_file", fmt.Sprintf("[lines %d-%d of %d]\n", start+1, end, len(lines))+strings.Join(clipped, "\n"))
+	wrapped, _ := rtk.WrapUntrusted("read_file", fmt.Sprintf("[lines %d-%d of %d]\n", start+1, end, len(lines))+strings.Join(clipped, "\n"))
 	return wrapped, nil
 }
 
@@ -397,7 +443,7 @@ func pathAllowed(path string, roots []string) bool {
 	}
 	for _, c := range candidates {
 		base := strings.ToLower(filepath.Base(c))
-		if base == "config.yaml" || strings.Contains(base, "hivestrike.db") || strings.HasPrefix(c, "/proc") {
+		if base == "config.yaml" || strings.Contains(base, "blacklance.db") || strings.HasPrefix(c, "/proc") {
 			return false
 		}
 	}

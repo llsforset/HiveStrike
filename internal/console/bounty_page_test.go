@@ -20,7 +20,7 @@ function node(tag) {
     replaceChildren() { this.children = []; }, remove() {}, setAttribute(k, v) { this[k] = v; }, getAttribute(k) { return this[k]; },
     addEventListener() {}, querySelectorAll() { return []; }, querySelector() { return null },
     get firstChild() { return this.children[0] || null; },
-    set innerHTML(v) { throw new Error("innerHTML: text of a bee must go in as text, not as markup"); },
+    set innerHTML(v) { throw new Error("innerHTML: text of a operator must go in as text, not as markup"); },
   };
 }
 for (const tag of ["div", "span", "a", "b", "i", "p", "h1", "h2", "h3", "button", "input", "select", "option", "table", "thead", "tbody", "tr", "th", "td", "label", "svg", "path", "g", "text", "line", "circle"]) {
@@ -57,11 +57,11 @@ const kitFor = (state, extra) => new Proxy(Object.assign({ state, el, svgEl: (t)
 // 1. The records of the challenge: a bounty says what role it takes; a plain
 //    lead says that it is free, as before.
 const state = { view: "challenge", challenge: "web-01", room: "web-01", tab: "records", busy: false,
-  graph: { nodes: [], edges: [], bees: [], challenges: [] }, overview: { switches: {} } };
-state.detail = { challenge: { id: "web-01", title: "BookHub", status: "swarm", endpoints: [], flags: 0, flags_taken: 0 },
-  facts: [], dead_ends: [], bees: [], room: [], links: [], artifacts: [],
+  graph: { nodes: [], edges: [], operators: [], challenges: [] }, overview: { switches: {} } };
+state.detail = { challenge: { id: "web-01", title: "BookHub", status: "squad", endpoints: [], flags: 0, flags_taken: 0 },
+  facts: [], dead_ends: [], operators: [], room: [], links: [], artifacts: [],
   // The detail as the engine sends it: a bounty that names a role of the
-  // swarm carries its name in takes; one that names no role the swarm has
+  // squad carries its name in takes; one that names no role the squad has
   // carries none.
   signals: [
     { id: "sig_b", kind: "bounty", title: "the shipped binary trusts a header length field", payload: { role: "neuro_sym" }, takes: "neuro_sym", at: 100 },
@@ -74,8 +74,8 @@ try { window.makeDetailPages(kitFor(state)).challenge(root); } catch (e) { conso
 const page = textsOf(root).join("\n");
 const roleWord = ROLE.neuro_sym;
 if (page.indexOf("悬赏 · 需要" + roleWord) < 0) { console.log("a bounty does not say what role it takes:\n" + page); process.exit(1); }
-if (page.indexOf("悬赏 · 没有写需要哪种干员") < 0) { console.log("a bounty that names no role of the swarm says so:\n" + page); process.exit(1); }
-// A plain lead says it is free and takes no role, even when its payload holds a role's name: the page reads takes, not what a bee wrote.
+if (page.indexOf("悬赏 · 没有写需要哪种干员") < 0) { console.log("a bounty that names no role of the squad says so:\n" + page); process.exit(1); }
+// A plain lead says it is free and takes no role, even when its payload holds a role's name: the page reads takes, not what a operator wrote.
 const plainAt = page.indexOf("sqli in the login form");
 if (plainAt < 0 || page.slice(plainAt, plainAt + 80).indexOf("空闲") < 0 || page.indexOf("悬赏 · 需要尖兵") >= 0) { console.log("a plain lead is not drawn as a bounty:\n" + page); process.exit(1); }
 if (page.indexOf("无人认领") < 0) { console.log("a bounty that nobody works on says so:\n" + page); process.exit(1); }
@@ -85,7 +85,7 @@ if (page.indexOf("无人认领") < 0) { console.log("a bounty that nobody works 
 const bounty = { id: "signal:sig_b", kind: "signal", chal: "web-01", label: "the shipped binary trusts a header length field", t: 100,
   detail: { kind: "bounty", creator: "web-01_scout_1", takes: "neuro_sym" } };
 const plain = { id: "signal:sig_p", kind: "signal", chal: "web-01", label: "sqli in the login form", t: 101, detail: { kind: "vuln_lead", takes: "" } };
-const gstate = { graph: { nodes: [bounty, plain], edges: [], bees: [], challenges: [] } };
+const gstate = { graph: { nodes: [bounty, plain], edges: [], operators: [], challenges: [] } };
 const panel = node("div");
 const page2 = window.makeGraphPage(kitFor(gstate, { $: () => panel }));
 if (String(page2.describe(bounty).kind) !== "线索 · 悬赏") { console.log("the card of a bounty does not name it as one: " + page2.describe(bounty).kind); process.exit(1); }

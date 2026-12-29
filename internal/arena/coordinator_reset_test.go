@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-// Bees can leave a target worse than they found it: a shell dropped where a
-// page was, a password changed, a table dropped. Every bee after that works
+// Operators can leave a target worse than they found it: a shell dropped where a
+// page was, a password changed, a table dropped. Every operator after that works
 // on what is left. On a range that starts its targets the engine can close
 // the target and start it again, a limited number of times per challenge.
 
@@ -49,7 +49,7 @@ func TestAResetClosesTheTargetSoThatItIsStartedAgain(t *testing.T) {
 	if len(ch.TargetEndpoints) != 0 {
 		t.Fatalf("the board holds no address for a reset target: %v", ch.TargetEndpoints)
 	}
-	// The bees are sent at it again: the target is started afresh.
+	// The operators are sent at it again: the target is started afresh.
 	if addrs, err := f.c.EnsureStarted(context.Background(), "c1"); err != nil || len(addrs) == 0 {
 		t.Fatalf("the target is started again after the reset: addrs=%v err=%v", addrs, err)
 	}

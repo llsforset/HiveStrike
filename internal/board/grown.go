@@ -2,12 +2,12 @@ package board
 
 import "context"
 
-// What grew out of what a bee has read, while it was working. A bee sees the
+// What grew out of what a operator has read, while it was working. A operator sees the
 // board when it leaves, and can read it again; in between the others write to
-// it. What rests on a record the bee read is what may change its own work: a
+// it. What rests on a record the operator read is what may change its own work: a
 // lead it was following was given up on, or something came out of it.
 
-// GrownRecord is one record that rests on one the bee read.
+// GrownRecord is one record that rests on one the operator read.
 type GrownRecord struct {
 	RecordRef
 	// Text is what the record says: a fact's title, a lead's title, a dead
@@ -15,25 +15,25 @@ type GrownRecord struct {
 	Text string
 	// Why is what a dead end says of why the lead was given up on.
 	Why string
-	// RestsOn is the record the bee read that this one rests on.
+	// RestsOn is the record the operator read that this one rests on.
 	RestsOn RecordRef
-	// Link is the id of the link that joins them. What a bee was told of is
+	// Link is the id of the link that joins them. What a operator was told of is
 	// kept as the last link handed over, so that each is handed over once
 	// however close together they were written.
 	Link int64
 }
 
 // GrownFrom is what rests, by a based_on link written after the link after, on
-// a record the bee has read on the challenge. Oldest first. A chat message is
-// not among them: messages reach a bee through its inbox.
-func (b *Board) GrownFrom(ctx context.Context, beeID, challengeID string, afterLink int64) ([]GrownRecord, error) {
+// a record the operator has read on the challenge. Oldest first. A chat message is
+// not among them: messages reach a operator through its inbox.
+func (b *Board) GrownFrom(ctx context.Context, operatorID, challengeID string, afterLink int64) ([]GrownRecord, error) {
 	rows, err := b.db.QueryContext(ctx, `
 		SELECT l.id, l.dst_kind, l.dst_id, l.src_kind, l.src_id
 		FROM links l
-		JOIN bee_reads r ON r.bee_id = ? AND r.rec_kind = l.src_kind AND r.rec_id = l.src_id
+		JOIN operator_reads r ON r.operator_id = ? AND r.rec_kind = l.src_kind AND r.rec_id = l.src_id
 		WHERE l.challenge_id = ? AND l.kind = ? AND l.id > ? AND l.dst_kind != ?
 		ORDER BY l.id`,
-		beeID, challengeID, LinkBasedOn, afterLink, RecChat)
+		operatorID, challengeID, LinkBasedOn, afterLink, RecChat)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +63,7 @@ func (b *Board) GrownFrom(ctx context.Context, beeID, challengeID string, afterL
 }
 
 // LastLinkID is the id of the last link written on the board, 0 when there is
-// none. It is the mark of what a bee saw when it left: what was linked before
+// none. It is the mark of what a operator saw when it left: what was linked before
 // it started working is not news to it.
 func (b *Board) LastLinkID(ctx context.Context) (int64, error) {
 	var id int64

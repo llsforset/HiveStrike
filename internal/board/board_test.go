@@ -9,9 +9,9 @@ import (
 	"time"
 )
 
-func TestBoardPheromoneDecayAndDeadEndsAndCASLease(t *testing.T) {
+func TestBoardPriorityDecayAndDeadEndsAndCASLease(t *testing.T) {
 	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "hive.db")
+	dbPath := filepath.Join(t.TempDir(), "lance.db")
 	b, err := Open(dbPath)
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
@@ -26,14 +26,14 @@ func TestBoardPheromoneDecayAndDeadEndsAndCASLease(t *testing.T) {
 		AllowedCIDRs:    []string{"10.0.1.5/32"},
 		Track:           TrackWeb,
 		Difficulty:      DiffMedium,
-		Status:          StatusSwarm,
+		Status:          StatusSquad,
 		BasePoints:      200,
 	}); err != nil {
 		t.Fatalf("UpsertChallenge: %v", err)
 	}
 
 	if _, err := b.AddFact(ctx, Fact{
-		ChallengeID: "c01", Kind: "vuln", Title: "SQLi", Summary: "unbacked", CreatorBee: "blitz-1",
+		ChallengeID: "c01", Kind: "vuln", Title: "SQLi", Summary: "unbacked", CreatorOperator: "blitz-1",
 	}); err == nil {
 		t.Fatalf("expected AddFact without EvidenceArtifactID to fail")
 	}
@@ -46,7 +46,7 @@ func TestBoardPheromoneDecayAndDeadEndsAndCASLease(t *testing.T) {
 	}
 	if _, err := b.AddFact(ctx, Fact{
 		ChallengeID: "c01", Kind: "vuln", Title: "SQLi in /login", Summary: "Time-based verified",
-		EvidenceArtifactID: artID, CreatorBee: "blitz-1",
+		EvidenceArtifactID: artID, CreatorOperator: "blitz-1",
 	}); err != nil {
 		t.Fatalf("AddFact backed: %v", err)
 	}
@@ -54,14 +54,14 @@ func TestBoardPheromoneDecayAndDeadEndsAndCASLease(t *testing.T) {
 	t0 := time.Unix(1700000000, 0)
 	sigFast, err := b.EmitSignal(ctx, Signal{
 		ChallengeID: "c01", Kind: SigShellSession, Title: "ephemeral shell", PayloadJSON: `{}`,
-		EvidenceArtifactID: artID, PheromoneBase: 4.0, HalfLifeSec: 1800, CreatorBee: "blitz-1", CreatedAt: t0,
+		EvidenceArtifactID: artID, PriorityBase: 4.0, HalfLifeSec: 1800, CreatorOperator: "blitz-1", CreatedAt: t0,
 	})
 	if err != nil {
 		t.Fatalf("EmitSignal fast: %v", err)
 	}
 	sigSlow, err := b.EmitSignal(ctx, Signal{
 		ChallengeID: "c01", Kind: SigCredential, Title: "db root cred", PayloadJSON: `{"user":"root"}`,
-		EvidenceArtifactID: artID, PheromoneBase: 3.0, HalfLifeSec: 5400, CreatorBee: "blitz-1", CreatedAt: t0,
+		EvidenceArtifactID: artID, PriorityBase: 3.0, HalfLifeSec: 5400, CreatorOperator: "blitz-1", CreatedAt: t0,
 	})
 	if err != nil {
 		t.Fatalf("EmitSignal slow: %v", err)
@@ -78,21 +78,21 @@ func TestBoardPheromoneDecayAndDeadEndsAndCASLease(t *testing.T) {
 		t.Fatalf("want effective weight ~1.0, got %f", ranked[1].EffectiveWeight)
 	}
 
-	ok1, err := b.ClaimSignalLease(ctx, sigSlow, "bee-ds", "angle_a", 5*time.Minute, t0)
+	ok1, err := b.ClaimSignalLease(ctx, sigSlow, "operator-ds", "angle_a", 5*time.Minute, t0)
 	if err != nil || !ok1 {
 		t.Fatalf("first claim angle_a failed: ok=%v err=%v", ok1, err)
 	}
-	ok2, err := b.ClaimSignalLease(ctx, sigSlow, "bee-qwen", "angle_a", 5*time.Minute, t0.Add(time.Minute))
+	ok2, err := b.ClaimSignalLease(ctx, sigSlow, "operator-qwen", "angle_a", 5*time.Minute, t0.Add(time.Minute))
 	if err != nil || ok2 {
 		t.Fatalf("duplicate claim angle_a must fail: ok=%v err=%v", ok2, err)
 	}
-	ok3, err := b.ClaimSignalLease(ctx, sigSlow, "bee-qwen", "angle_b", 5*time.Minute, t0.Add(time.Minute))
+	ok3, err := b.ClaimSignalLease(ctx, sigSlow, "operator-qwen", "angle_b", 5*time.Minute, t0.Add(time.Minute))
 	if err != nil || !ok3 {
 		t.Fatalf("orthogonal angle_b claim must succeed: ok=%v err=%v", ok3, err)
 	}
 
 	if _, err := b.RecordDeadEnd(ctx, DeadEnd{
-		ChallengeID: "c01", Fingerprint: "web:xss:/login", Reason: "CSP strict + HttpOnly", CreatorBee: "exploit-1",
+		ChallengeID: "c01", Fingerprint: "web:xss:/login", Reason: "CSP strict + HttpOnly", CreatorOperator: "exploit-1",
 	}); err != nil {
 		t.Fatalf("RecordDeadEnd: %v", err)
 	}
@@ -121,7 +121,7 @@ func TestBoardPheromoneDecayAndDeadEndsAndCASLease(t *testing.T) {
 
 func TestUpsertDoesNotClobberRuntimeState(t *testing.T) {
 	ctx := context.Background()
-	b, err := Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestUpsertDoesNotClobberRuntimeState(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
-	if err := b.SetStatus(ctx, "c02", StatusSwarm); err != nil {
+	if err := b.SetStatus(ctx, "c02", StatusSquad); err != nil {
 		t.Fatalf("status: %v", err)
 	}
 	if err := b.MarkSolved(ctx, "c02", "flag{x}"); err != nil {
@@ -164,7 +164,7 @@ func TestUpsertDoesNotClobberRuntimeState(t *testing.T) {
 func TestSetTargetEndpointsMovesOnlyThatColumn(t *testing.T) {
 	ctx := context.Background()
 	b := openEmptyBoard(t)
-	if err := b.UpsertChallenge(ctx, Challenge{ID: "c01", Title: "t", Status: StatusSwarm}); err != nil {
+	if err := b.UpsertChallenge(ctx, Challenge{ID: "c01", Title: "t", Status: StatusSquad}); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
 	_ = b.SetActiveElapsed(ctx, "c01", 77)
@@ -177,7 +177,7 @@ func TestSetTargetEndpointsMovesOnlyThatColumn(t *testing.T) {
 	if len(got.TargetEndpoints) != 1 || got.TargetEndpoints[0] != "10.0.1.5:8080" {
 		t.Fatalf("endpoints not written: %+v", got.TargetEndpoints)
 	}
-	if got.Status != StatusSwarm || got.ActiveElapsedSec != 77 || got.BoardVersion != before.BoardVersion+1 {
+	if got.Status != StatusSquad || got.ActiveElapsedSec != 77 || got.BoardVersion != before.BoardVersion+1 {
 		t.Fatalf("status=%s active=%d version=%d (was %d): only the endpoints and the version may move",
 			got.Status, got.ActiveElapsedSec, got.BoardVersion, before.BoardVersion)
 	}

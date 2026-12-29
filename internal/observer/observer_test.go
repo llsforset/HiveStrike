@@ -8,18 +8,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/llm"
-	"github.com/llsforset/HiveStrike/internal/runtime"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/llm"
+	"github.com/llsforset/blacklance/internal/runtime"
 )
 
-// view is a bee as the runner shows one to the observer when it is not at a
+// view is a operator as the runner shows one to the observer when it is not at a
 // challenge the observer knows of, for the rules about repeats.
-func view(trace []runtime.TraceEvent) BeeView { return BeeView{Ran: time.Minute, Trace: trace} }
+func view(trace []runtime.TraceEvent) OperatorView {
+	return OperatorView{Ran: time.Minute, Trace: trace}
+}
 
 func openBoard(t *testing.T) *board.Board {
 	t.Helper()
-	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := board.Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -36,11 +38,11 @@ func sameCall(n int) []runtime.TraceEvent {
 	return trace
 }
 
-// A looping bee is dealt with in three steps: told to change course, then
+// A looping operator is dealt with in three steps: told to change course, then
 // asked for in the room, then stopped, with its loop on the board as a dead end.
-// Nothing is on the board until the bee is stopped: a bee that was asked for
+// Nothing is on the board until the operator is stopped: a operator that was asked for
 // may still get an answer.
-func TestALoopingBeeIsSteeredAskedForAndStopped(t *testing.T) {
+func TestALoopingOperatorIsSteeredAskedForAndStopped(t *testing.T) {
 	ctx := context.Background()
 	b := openBoard(t)
 	obs := New(nil, b)
@@ -55,15 +57,15 @@ func TestALoopingBeeIsSteeredAskedForAndStopped(t *testing.T) {
 		t.Fatalf("the second strike must ask the room, got %+v", d)
 	}
 	if dead, _ := b.ListDeadEnds(ctx, "c01"); len(dead) != 0 {
-		t.Fatalf("nothing is on the board before the bee is stopped: %+v", dead)
+		t.Fatalf("nothing is on the board before the operator is stopped: %+v", dead)
 	}
 	d = obs.Inspect(ctx, "c01", "blitz-1", view(trace))
 	if d.Action != "kill" {
-		t.Fatalf("the third strike must stop the bee, got %+v", d)
+		t.Fatalf("the third strike must stop the operator, got %+v", d)
 	}
 	deads, _ := b.ListDeadEnds(ctx, "c01")
 	if len(deads) != 1 {
-		t.Fatalf("a stopped bee leaves its loop on the board as a dead end, got %+v", deads)
+		t.Fatalf("a stopped operator leaves its loop on the board as a dead end, got %+v", deads)
 	}
 	steers, kills := obs.Stats()
 	if steers != 1 || kills != 1 || obs.Asks() != 1 {
@@ -71,17 +73,17 @@ func TestALoopingBeeIsSteeredAskedForAndStopped(t *testing.T) {
 	}
 }
 
-// A bee that changed course after a steer starts again from the first step:
+// A operator that changed course after a steer starts again from the first step:
 // the strike it was given does not count against it later.
-func TestAStoppedStrikeDoesNotCountAgainstTheBee(t *testing.T) {
+func TestAStoppedStrikeDoesNotCountAgainstTheOperator(t *testing.T) {
 	obs := New(nil, openBoard(t))
 	trace := sameCall(4)
 	if d := obs.Inspect(context.Background(), "c01", "b", view(trace)); d.Action != "steer" {
 		t.Fatalf("the first strike must steer, got %+v", d)
 	}
-	// The model said the bee is fine: its strike is forgotten.
+	// The model said the operator is fine: its strike is forgotten.
 	if d := obs.Inspect(context.Background(), "c01", "b", view([]runtime.TraceEvent{})); d.Action != "ok" {
-		t.Fatalf("a bee that is not looping is left alone, got %+v", d)
+		t.Fatalf("a operator that is not looping is left alone, got %+v", d)
 	}
 	if d := obs.Inspect(context.Background(), "c01", "b", view(trace)); d.Action != "steer" {
 		t.Fatalf("a loop seen later is a first strike again, got %+v", d)
@@ -105,6 +107,42 @@ func TestPagingThroughAFileIsNotALoop(t *testing.T) {
 		if d := obs.Inspect(ctx, "c01", "neuro_sym_a", view(trace)); d.Action != "ok" {
 			t.Fatalf("paging read_file must stay ok, got %+v", d)
 		}
+	}
+}
+
+func TestLocalOnlyReadSpinOnNetworkTargetTriggersZeroTokenSteer(t *testing.T) {
+	ctx := context.Background()
+	obs := New(nil, openBoard(t))
+	var trace []runtime.TraceEvent
+	for i := 0; i < 10; i++ {
+		if i%2 == 0 {
+			trace = append(trace, runtime.TraceEvent{
+				Turn: i + 1, ToolName: "read_artifact",
+				Arguments: fmt.Sprintf(`{"artifact_id":"art_%d"}`, i),
+				Summary:   "old log snippet",
+			})
+		} else {
+			trace = append(trace, runtime.TraceEvent{
+				Turn: i + 1, ToolName: "bash",
+				Arguments: fmt.Sprintf(`{"command":"grep -n token old_%d.log | head -20"}`, i),
+				Summary:   "matched line",
+			})
+		}
+	}
+	netView := OperatorView{
+		Role:      "striker",
+		Mission:   "Exploit HTTP API on target",
+		Challenge: ChallengeView{Title: "Web App", Targets: []string{"http://10.0.1.5:8080/"}},
+		Trace:     trace,
+	}
+	if d := obs.Inspect(ctx, "c01", "striker_spin", netView); d.Action != "steer" {
+		t.Fatalf("expected 10 consecutive local-only reads on network target to trigger steer, got %+v", d)
+	}
+	// Offline static-audit / read-only lanes must NOT be flagged as local-spin.
+	auditView := netView
+	auditView.Mission = "[LANE: static-audit | SCOPE: js] Audit downloaded bundle"
+	if d := obs.Inspect(ctx, "c01", "striker_audit", auditView); d.Action != "ok" {
+		t.Fatalf("static-audit lane must remain ok during local inspection, got %+v", d)
 	}
 }
 
@@ -173,23 +211,73 @@ func TestObserverDisablesThinkingSkipsScoutAndRelaxesBlitzCadence(t *testing.T) 
 	obs.SetLookEvery(2 * time.Minute)
 
 	// 1. Scout never invokes LLM observer check (0 supervision model calls), while repeatRule still works.
-	scoutView := BeeView{Ran: 3 * time.Minute, Role: "scout", Trace: variedCalls(8, 0)}
+	scoutView := OperatorView{Ran: 3 * time.Minute, Role: "scout", Trace: variedCalls(8, 0)}
 	if d := obs.Inspect(ctx, "c01", "scout-1", scoutView); d.Action != "ok" || len(seenReqs) != 0 {
 		t.Fatalf("scout must skip model look, action=%s calls=%d", d.Action, len(seenReqs))
 	}
-	if d := obs.Inspect(ctx, "c01", "scout-loop", BeeView{Ran: time.Minute, Role: "scout", Trace: sameCall(4)}); d.Action != "steer" {
+	if d := obs.Inspect(ctx, "c01", "scout-loop", OperatorView{Ran: time.Minute, Role: "scout", Trace: sameCall(4)}); d.Action != "steer" {
 		t.Fatalf("scout deterministic repeatRule must still fire, got %+v", d)
 	}
 
 	// 2. Unsteered Blitz relaxes cadence from 2m to 3m (1.5x), and sets DisableThinking=true.
-	blitzAt2m := BeeView{Ran: 2 * time.Minute, Role: "blitz", Trace: variedCalls(8, 0)}
+	blitzAt2m := OperatorView{Ran: 2 * time.Minute, Role: "blitz", Trace: variedCalls(8, 0)}
 	obs.Inspect(ctx, "c01", "blitz-1", blitzAt2m)
 	if len(seenReqs) != 0 {
 		t.Fatalf("unsteered blitz should not invoke model look at 2m (relaxed to 3m), calls=%d", len(seenReqs))
 	}
-	blitzAt3m := BeeView{Ran: 3 * time.Minute, Role: "blitz", Trace: variedCalls(8, 0)}
+	blitzAt3m := OperatorView{Ran: 3 * time.Minute, Role: "blitz", Trace: variedCalls(8, 0)}
 	obs.Inspect(ctx, "c01", "blitz-1", blitzAt3m)
 	if len(seenReqs) != 1 || !seenReqs[0] {
 		t.Fatalf("blitz at 3m must invoke 1 model look with DisableThinking=true, got %v", seenReqs)
+	}
+}
+
+func TestCheckDeterministicSyncAndLocalInlineScriptSpin(t *testing.T) {
+	ctx := context.Background()
+	obs := New(nil, openBoard(t))
+
+	// 10 consecutive inline python3 -c local file reads on a live network target
+	// must be caught synchronously by CheckDeterministic.
+	var localPy []runtime.TraceEvent
+	for i := 1; i <= 10; i++ {
+		localPy = append(localPy, runtime.TraceEvent{
+			Turn:      i,
+			ToolName:  "bash",
+			Arguments: fmt.Sprintf(`{"command":"python3 -c \"print(open('app_%d.log').read()[:80])\""}`, i),
+			Summary:   "log lines",
+		})
+	}
+	v := OperatorView{
+		Ran:       time.Minute,
+		Role:      "striker",
+		Challenge: ChallengeView{Title: "Web App", Targets: []string{"http://10.0.1.5:8080/"}},
+		Trace:     localPy,
+	}
+	if dec, hit := obs.CheckDeterministic(ctx, "c01", "op-spin", v); !hit || dec.Action != "steer" {
+		t.Fatalf("expected CheckDeterministic to catch local inline python3 -c spin, hit=%v dec=%+v", hit, dec)
+	}
+
+	// Inline python3 -c that actually hits the network must NOT count as local-only spin.
+	localPy[9] = runtime.TraceEvent{
+		Turn:      10,
+		ToolName:  "bash",
+		Arguments: `{"command":"python3 -c \"import requests; print(requests.get('http://10.0.1.5:8080/').status_code)\""}`,
+		Summary:   "200",
+	}
+	v.Trace = localPy
+	if dec, hit := obs.CheckDeterministic(ctx, "c01", "op-net", v); hit || dec.Action != "ok" {
+		t.Fatalf("network python3 -c must not trigger local-spin, hit=%v dec=%+v", hit, dec)
+	}
+
+	// Running a workspace script file (python3 exploit.py) must NOT count as local-only spin.
+	localPy[9] = runtime.TraceEvent{
+		Turn:      10,
+		ToolName:  "bash",
+		Arguments: `{"command":"python3 exploit.py"}`,
+		Summary:   "sent payload",
+	}
+	v.Trace = localPy
+	if dec, hit := obs.CheckDeterministic(ctx, "c01", "op-script", v); hit || dec.Action != "ok" {
+		t.Fatalf("workspace script invocation must not trigger local-spin, hit=%v dec=%+v", hit, dec)
 	}
 }

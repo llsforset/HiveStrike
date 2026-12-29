@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/testbed"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/testbed"
 )
 
 // rehearsalTSecBench puts a TSecBench-shaped range in front of the built-in
@@ -28,7 +28,7 @@ type rehearsalTSecBench struct {
 	maxStarts int
 	// flagsPerChallenge is how many flags each challenge is listed with.
 	// A challenge still has the one flag of the testbed; the rest are
-	// "flag{<track>_part_<n>}" and are never found by the scripted bees.
+	// "flag{<track>_part_<n>}" and are never found by the scripted operators.
 	// It lets a test see a challenge that is not complete after its first
 	// flag.
 	flagsPer map[string]int
@@ -36,7 +36,7 @@ type rehearsalTSecBench struct {
 	accepted map[string]int
 	started  map[string]bool
 	// startedNS is when each challenge's target was started, in nanoseconds
-	// of the same clock the bees' runs are stamped with.
+	// of the same clock the operators' runs are stamped with.
 	startedNS map[string]int64
 	// wrong counts refused submissions, and dupes the repeats.
 	mu      sync.Mutex
@@ -53,7 +53,7 @@ type rehearsalTSecBench struct {
 	// lists is how many times the range was asked for its list.
 	lists int
 	// stubborn holds challenges that refuse every flag, right or wrong: no
-	// bee solves them, and the ladder comes to park them.
+	// operator solves them, and the ladder comes to park them.
 	stubborn map[string]bool
 }
 
@@ -154,7 +154,7 @@ func (r *rehearsalTSecBench) StartChallenge(_ context.Context, id string) ([]str
 }
 
 // startedAt is when the target of each challenge was started, on the clock
-// the bees' runs are stamped with (board.BeeRun.StartedNS).
+// the operators' runs are stamped with (board.OperatorRun.StartedNS).
 func (r *rehearsalTSecBench) startedAt() map[string]int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()

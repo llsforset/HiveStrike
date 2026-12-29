@@ -5,23 +5,23 @@
    - 挂载复用：2.5s 轮询绝不清空正在输入的文本框或回复目标 */
 window.makeDetailPages = function (k) {
   "use strict";
-  const { state, el, svgEl, num, compact, clock, howLong, flat, command, roleFromBee,
+  const { state, el, svgEl, num, compact, clock, howLong, flat, command, roleFromOperator,
     getJSON, postJSON, loadGraphFor, translateMessages, resetTranslateQueue, setChatLang, isReadOnlyRun, openRunTelemetry, go, schedule, paint, toast,
     ROLE, TIER, STATUS, DIFF, TRACK, FACT_KIND, SIG_KIND, NODE, EDGE, MSG_KIND, OUTCOME, LOOK, graphPage } = k;
 
-  const TABS = [["graph", "线索图"], ["bees", "干员"], ["records", "记录"], ["room", "讨论室"], ["plan", "计划"]];
+  const TABS = [["graph", "线索图"], ["operators", "干员"], ["records", "记录"], ["room", "讨论室"], ["plan", "计划"]];
   let showLifecycle = false;
   const showOrig = new Set(); // 已点击「查看原文」的消息 ID
   const draftMap = new Map(); // channel -> 正在输入的草稿
   let replyTarget = null;     // { channel, id, ref, author, preview }
 
   function resolveRole(id) {
-    if (typeof roleFromBee === "function") {
-      const r = roleFromBee(id);
+    if (typeof roleFromOperator === "function") {
+      const r = roleFromOperator(id);
       if (typeof r === "string") return r;
     }
     const s = String(id || "");
-    for (const r of ["neuro_sym", "psych_redteam", "exploit", "pivot", "scout", "blitz"]) {
+    for (const r of ["neuro_sym", "psych_redteam", "striker", "verifier", "exploit", "pivot", "scout", "blitz"]) {
       if (s.includes("_" + r + "_") || s === r) return r;
     }
     return s.split("_")[1] || "";
@@ -75,13 +75,13 @@ window.makeDetailPages = function (k) {
 
   // ------------------------------------------------------------ 题目详情
   let lastChallenge = null;
-  let openBee = null;
+  let openOperator = null;
   let detailGraphHost = null;
   function challenge(root) {
     if (!root) return;
     const id = state.challenge;
     const d = state.detail && state.detail.challenge && state.detail.challenge.id === id ? state.detail : null;
-    if (id !== lastChallenge) { openBee = null; lastChallenge = id; detailGraphHost = null; }
+    if (id !== lastChallenge) { openOperator = null; lastChallenge = id; detailGraphHost = null; }
     if (!id) { root.replaceChildren(head("题目", "点总览或题目列表里的一道题。")); return; }
     if ((!state.graph || state.graphChallenge !== id) && typeof loadGraphFor === "function") {
       const p = loadGraphFor(id, state.graphReads, false);
@@ -123,10 +123,10 @@ window.makeDetailPages = function (k) {
     meta.appendChild(el("span", "chip", "难度 " + (DIFF[c.difficulty] || c.difficulty || "未定级")));
     meta.appendChild(el("span", "chip", (c.points || 0) + " 分"));
     if (c.flags) meta.appendChild(el("span", "chip chip-ink", c.flags_taken + " / " + c.flags + " 面 Flag"));
-    const activeBees = Number(c.bees_active || 0);
-    const totalBees = activeBees + Number(c.bees_done || 0);
-    if (activeBees > 0) meta.appendChild(el("span", "chip going", "工作中 " + activeBees + " 名"));
-    if (totalBees > 0) meta.appendChild(el("span", "chip", activeBees > 0 ? ("累计 " + totalBees + " 名") : ("在岗 0 · 累计 " + totalBees + " 名")));
+    const activeOps = Number(c.operators_active || 0);
+    const totalOps = activeOps + Number(c.operators_done || 0);
+    if (activeOps > 0) meta.appendChild(el("span", "chip going", "工作中 " + activeOps + " 名"));
+    if (totalOps > 0) meta.appendChild(el("span", "chip", activeOps > 0 ? ("累计 " + totalOps + " 名") : ("在岗 0 · 累计 " + totalOps + " 名")));
     if (c.range_state === "waiting" && c.status !== "solved") meta.appendChild(el("span", "chip warn", "目标排队中：靶场槽位满了，一有空槽就开"));
     if (c.range_state === "pending") meta.appendChild(el("span", "chip going", "目标启动中"));
     if (c.active_sec) meta.appendChild(el("span", "chip chip-ink", "已投入 " + howLong(c.active_sec)));
@@ -158,8 +158,8 @@ window.makeDetailPages = function (k) {
       const t = el("button", "tab" + (state.tab === key ? " active" : ""), name);
       t.type = "button";
       const size = (list) => (list || []).length;
-      const n = key === "bees" ? size(d.bees) : key === "room" ? size(d.room) : key === "records" ? size(d.facts) + size(d.signals) + size(d.dead_ends) : 0;
-      if (key === "bees" && activeBees > 0) t.appendChild(el("span", "count", activeBees + " 在岗 / " + n));
+      const n = key === "operators" ? size(d.operators) : key === "room" ? size(d.room) : key === "records" ? size(d.facts) + size(d.signals) + size(d.dead_ends) : 0;
+      if (key === "operators" && activeOps > 0) t.appendChild(el("span", "count", activeOps + " 在岗 / " + n));
       else if (n) t.appendChild(el("span", "count", String(n)));
       t.addEventListener("click", () => {
         state.tab = key;
@@ -171,7 +171,7 @@ window.makeDetailPages = function (k) {
     }
     root.appendChild(tabs);
     if (state.tab === "graph") tabGraph(root, d);
-    else if (state.tab === "bees") tabBees(root, d, () => { root._tab = null; paint(); });
+    else if (state.tab === "operators") tabOperators(root, d, () => { root._tab = null; paint(); });
     else if (state.tab === "records") tabRecords(root, d);
     else if (state.tab === "room") tabRoom(root, d);
     else tabPlan(root, d);
@@ -240,21 +240,21 @@ window.makeDetailPages = function (k) {
   }
 
   // ------------------------------------------------------------ 标签：干员
-  function tabBees(root, d, redraw) {
-    if (!(d.bees || []).length) { root.appendChild(el("div", "empty", "还没有干员前往这道题")); return; }
+  function tabOperators(root, d, redraw) {
+    if (!(d.operators || []).length) { root.appendChild(el("div", "empty", "还没有干员前往这道题")); return; }
     const list = el("div", "card");
-    const headRow = el("div", "bee-head");
+    const headRow = el("div", "op-head");
     for (const h of ["干员", "档位", "怎么结束的", "任务", "token"]) headRow.appendChild(el("span", null, h));
     list.appendChild(headRow);
-    const sortedBees = (d.bees || []).slice().sort((a, b) => {
+    const sortedOps = (d.operators || []).slice().sort((a, b) => {
       const ar = (a.running || !a.ended_at) ? 1 : 0;
       const br = (b.running || !b.ended_at) ? 1 : 0;
       if (ar !== br) return br - ar;
       return (b.started_at || 0) - (a.started_at || 0);
     });
-    for (const b of sortedBees) {
+    for (const b of sortedOps) {
       const isActive = !!(b.running || !b.ended_at);
-      const row = el("div", "bee-row" + (isActive ? " active" : ""));
+      const row = el("div", "op-row" + (isActive ? " active" : ""));
       row.tabIndex = 0;
       row.setAttribute("role", "button");
       row.appendChild(el("span", "role", ROLE[b.role] || b.role || "干员"));
@@ -263,14 +263,14 @@ window.makeDetailPages = function (k) {
       const aim = el("span", "aim");
       aim.appendChild(el("span", "aim-text", b.mission || "—"));
       const seen = lastSeen(b);
-      if (seen) aim.appendChild(el("span", "bee-seen" + (seen.off ? " off" : ""), "观察器最后看到（" + seen.ran + "）：" + seen.working));
+      if (seen) aim.appendChild(el("span", "op-seen" + (seen.off ? " off" : ""), "观察器最后看到（" + seen.ran + "）：" + seen.working));
       row.appendChild(aim);
       row.appendChild(el("span", "tok", num(b.tokens)));
-      row.addEventListener("click", () => { openBee = openBee === b.id ? null : b.id; redraw(); });
-      row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openBee = openBee === b.id ? null : b.id; redraw(); } });
-      if (openBee === b.id) row.classList.add("on");
+      row.addEventListener("click", () => { openOperator = openOperator === b.id ? null : b.id; redraw(); });
+      row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openOperator = openOperator === b.id ? null : b.id; redraw(); } });
+      if (openOperator === b.id) row.classList.add("on");
       list.appendChild(row);
-      if (openBee === b.id) beeBox(row, b, d);
+      if (openOperator === b.id) operatorBox(row, b, d);
     }
     root.appendChild(list);
   }
@@ -300,8 +300,8 @@ window.makeDetailPages = function (k) {
     }
     return wrap;
   }
-  function beeBox(row, b, d) {
-    const box = el("div", "bee-open card-pad");
+  function operatorBox(row, b, d) {
+    const box = el("div", "op-open card-pad");
     const dl = el("dl", "kv");
     const row2 = (name, value) => { dl.appendChild(el("dt", null, name)); dl.appendChild(el("dd", null, value == null || value === "" ? "—" : String(value))); };
     row2("编号", b.id);
@@ -382,7 +382,7 @@ window.makeDetailPages = function (k) {
     const box = el("div", "r-said");
     for (const m of lines.slice(-6)) {
       const line = el("div", "r-said-line");
-      line.appendChild(el("span", "r-said-who", (m.author === "queen" || m.author === "commander") ? "指挥官" : m.author === "operator" ? "运营者" : (ROLE[m.role] || m.author)));
+      line.appendChild(el("span", "r-said-who", (m.author === "commander") ? "指挥官" : m.author === "operator" ? "运营者" : (ROLE[m.role] || m.author)));
       line.appendChild(el("span", "r-said-body", m.body));
       box.appendChild(line);
     }
@@ -401,7 +401,7 @@ window.makeDetailPages = function (k) {
   function triesLine(t) {
     const parts = [];
     let head = "试过 " + t.tries + " 次";
-    if (t.open > 0) head += "，" + t.open + " 只在上面";
+    if (t.open > 0) head += "，" + t.open + " 名在上面";
     parts.push(head + (t.worked ? "，有一条走通了" : ""));
     if (t.failed_ways && t.failed_ways.length) parts.push("失败过的做法：" + t.failed_ways.join("；"));
     if (t.last_said) parts.push("上一名干员说：" + t.last_said);
@@ -429,7 +429,7 @@ window.makeDetailPages = function (k) {
     const roleKey = m.role || resolveRole(m.author);
     let avCls = "msg-av";
     let avText = (m.author || "?").slice(0, 2).toUpperCase();
-    if (m.author === "queen" || m.author === "commander") { avCls += " queen-av"; avText = "后"; }
+    if (m.author === "commander") { avCls += " commander-av"; avText = "指"; }
     else if (m.author === "operator") { avCls += " op-av"; avText = "OP"; }
     else if (m.kind === "system" || m.role === "system") { avCls += " sys-av"; avText = "SYS"; }
     else if (roleKey) avText = roleKey.slice(0, 2).toUpperCase();
@@ -437,12 +437,12 @@ window.makeDetailPages = function (k) {
 
     const col = el("div", "msg-col");
     const line = el("div", "msg-head");
-    const whoText = (m.author === "queen" || m.author === "commander") ? "指挥官" : m.author === "operator" ? "运营者" : m.author;
+    const whoText = (m.author === "commander") ? "指挥官" : m.author === "operator" ? "运营者" : m.author;
     line.appendChild(el("span", "who", whoText));
-    if (m.role && m.author !== "queen" && m.author !== "operator" && m.author !== "commander") {
+    if (m.role && m.author !== "commander" && m.author !== "operator") {
       line.appendChild(el("span", null, ROLE[m.role] || m.role));
     }
-    const asked = m.kind === "help" && /^BEE REQUEST \(([^)]*)\):/.exec(m.body || "");
+    const asked = m.kind === "help" && /^OPERATOR REQUEST \(([^)]*)\):/.exec(m.body || "");
     const kind = el("span", "msg-kind " + m.kind, asked ? "增援 · " + (ROLE[asked[1]] || asked[1] || "?") : (MSG_KIND[m.kind] || m.kind));
     line.appendChild(kind);
     if (m.ref) line.appendChild(el("span", "ref", m.ref));

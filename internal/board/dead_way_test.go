@@ -9,16 +9,16 @@ import (
 
 // A dead end is a method, how much of it was tried, and why it leads nowhere.
 // In the second real run the board of one challenge held ten dead ends, and
-// three of them were one method written three ways by three bees: guessing
+// three of them were one method written three ways by three operators: guessing
 // file names under /api/admin/. Two more were one dead end with and without a
-// trailing space. Each bee named the way itself, so nothing could tell that
+// trailing space. Each operator named the way itself, so nothing could tell that
 // they were the same.
 //
 // A dead end is now told in three parts, and one method is on the board once:
-// the later bee's account of how much was tried replaces the earlier one.
+// the later operator's account of how much was tried replaces the earlier one.
 func TestADeadEndIsAMethodItsScopeAndItsReasonOnce(t *testing.T) {
 	ctx := context.Background()
-	b, err := Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func TestADeadEndIsAMethodItsScopeAndItsReasonOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, err := b.RecordDeadWay(ctx, DeadWay{
-		ChallengeID: "c1", CreatorBee: "scout",
+		ChallengeID: "c1", CreatorOperator: "scout",
 		Method: "Guessing file names under /api/admin/",
 		Scope:  "about 1500 common names",
 		Why:    "every name answers 404 or 403",
@@ -35,10 +35,10 @@ func TestADeadEndIsAMethodItsScopeAndItsReasonOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Another bee, later, writes the same method in its own words and with
+	// Another operator, later, writes the same method in its own words and with
 	// more tried. It is the same dead end, not a second one.
 	second, err := b.RecordDeadWay(ctx, DeadWay{
-		ChallengeID: "c1", CreatorBee: "blitz",
+		ChallengeID: "c1", CreatorOperator: "blitz",
 		Method: "guessing file names under  /api/admin/",
 		Scope:  "about 1500 common names and 395,000 generated ones",
 		Why:    "every name answers 404 or 403",
@@ -61,7 +61,7 @@ func TestADeadEndIsAMethodItsScopeAndItsReasonOnce(t *testing.T) {
 	}
 	// A different method is another dead end.
 	other, err := b.RecordDeadWay(ctx, DeadWay{
-		ChallengeID: "c1", CreatorBee: "scout", Method: "Looking for a flag file at the root", Scope: "/flag, /flag.txt, /flag.php", Why: "all of them answer 404",
+		ChallengeID: "c1", CreatorOperator: "scout", Method: "Looking for a flag file at the root", Scope: "/flag, /flag.txt, /flag.php", Why: "all of them answer 404",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +82,7 @@ func TestADeadEndIsAMethodItsScopeAndItsReasonOnce(t *testing.T) {
 // that tell them, for the fence to know a command by.
 func TestTheDeadWaysOfAChallengeSayWhatTriedAndWhy(t *testing.T) {
 	ctx := context.Background()
-	b, err := Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestTheDeadWaysOfAChallengeSayWhatTriedAndWhy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := b.RecordDeadWay(ctx, DeadWay{
-		ChallengeID: "c1", CreatorBee: "scout", Method: "Guessing file names under /api/admin/",
+		ChallengeID: "c1", CreatorOperator: "scout", Method: "Guessing file names under /api/admin/",
 		Scope: "about 1500 names", Why: "every name answers 404", Matches: []string{"/api/admin/", ".php"},
 	}); err != nil {
 		t.Fatal(err)
@@ -117,7 +117,7 @@ func TestTheDeadWaysOfAChallengeSayWhatTriedAndWhy(t *testing.T) {
 // nothing.
 func TestTheIdOfADeadEndRecordedAgainIsTheOneThatIsThere(t *testing.T) {
 	ctx := context.Background()
-	b, err := Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -9,10 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/firewall"
-	"github.com/llsforset/HiveStrike/internal/llm"
-	"github.com/llsforset/HiveStrike/internal/rtk"
-	"github.com/llsforset/HiveStrike/internal/runtime"
+	"github.com/llsforset/blacklance/internal/llm"
+	"github.com/llsforset/blacklance/internal/rtk"
+	"github.com/llsforset/blacklance/internal/runtime"
 )
 
 const (
@@ -27,11 +26,19 @@ type managedClient struct {
 	inFlight int
 }
 
+type discoverCall struct {
+	done chan struct{}
+	defs []llm.ToolDef
+	err  error
+}
+
 type Manager struct {
 	specs          map[string]ServerSpec
 	mu             sync.Mutex
 	clients        map[string]*managedClient
 	listCache      map[string]string
+	schemaCache    map[string][]llm.ToolDef
+	discovering    map[string]*discoverCall
 	defaultIdleTTL time.Duration
 	browserIdleTTL time.Duration
 	closed         bool
@@ -45,6 +52,8 @@ func NewManager(specs map[string]ServerSpec) *Manager {
 		specs:          specs,
 		clients:        make(map[string]*managedClient),
 		listCache:      make(map[string]string),
+		schemaCache:    make(map[string][]llm.ToolDef),
+		discovering:    make(map[string]*discoverCall),
 		defaultIdleTTL: defaultServerIdleTTL,
 		browserIdleTTL: browserServerIdleTTL,
 		stopReap:       make(chan struct{}),
@@ -169,13 +178,13 @@ func (m *Manager) acquire(challengeID, name, workDir, proxyURL string) (*StdioCl
 		m.mu.Unlock()
 		return nil, key, nil, fmt.Errorf("unknown mcp server %q", name)
 	}
-	// Run per-challenge MCP servers directly inside the bee-owned challenge
+	// Run per-challenge MCP servers directly inside the operator-owned challenge
 	// workspace so relative paths and caches (e.g. .web_surface.json) land in
 	// workDir rather than root-owned /app.
 	if workDir != "" && key != name {
 		spec.WorkDir = workDir
 	}
-	// Only network-capable MCP servers receive the per-challenge ScopeProxy URL.
+	// Only network-capable MCP servers receive the configured egress proxy URL.
 	if name == "browser-mcp" && proxyURL != "" {
 		spec.ProxyURL = proxyURL
 	}
@@ -278,7 +287,7 @@ func (m *Manager) DeferredToolsFor(allow []string, filter *rtk.Filter, challenge
 	return m.DeferredToolsWithProxy(allow, filter, challengeID, "", onFlags)
 }
 
-// DeferredToolsWithProxy is DeferredToolsFor with a challenge-scoped ScopeProxy
+// DeferredToolsWithProxy is DeferredToolsFor with an optional egress proxy
 // URL passed strictly to network-capable MCP servers (browser-mcp).
 func (m *Manager) DeferredToolsWithProxy(allow []string, filter *rtk.Filter, challengeID, proxyURL string, onFlags runtime.FlagsFunc) []runtime.Tool {
 	return m.DeferredToolsInDir(allow, filter, challengeID, "", proxyURL, onFlags)
@@ -309,6 +318,226 @@ func (m *Manager) DeferredToolsInDir(allow []string, filter *rtk.Filter, challen
 		&searchTool{mgr: m, serverNames: names, challengeID: challengeID, workDir: workDir, proxyURL: proxyURL},
 		&callTool{mgr: m, filter: filter, challengeID: challengeID, workDir: workDir, proxyURL: proxyURL, onFlags: onFlags, allow: allowSet},
 	}
+}
+
+// discoverToolDefs performs a one-time short-lived tools/list handshake for a
+// server, caches its ToolDefs, and immediately terminates the discovery process
+// so zero Chromium/angr/gdb processes sit idle in RAM.
+func (m *Manager) discoverToolDefs(ctx context.Context, name string) ([]llm.ToolDef, error) {
+	m.mu.Lock()
+	if cached, ok := m.schemaCache[name]; ok {
+		m.mu.Unlock()
+		return cached, nil
+	}
+	if m.closed {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("mcp manager closed")
+	}
+	spec, ok := m.specs[name]
+	if !ok {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("unknown mcp server %q", name)
+	}
+	if call, inFlight := m.discovering[name]; inFlight {
+		m.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.defs, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if m.discovering == nil {
+		m.discovering = make(map[string]*discoverCall)
+	}
+	call := &discoverCall{done: make(chan struct{})}
+	m.discovering[name] = call
+	m.mu.Unlock()
+
+	defs, err := m.runDiscoverToolDefs(name, spec)
+	call.defs = defs
+	call.err = err
+
+	m.mu.Lock()
+	if err == nil {
+		if m.schemaCache == nil {
+			m.schemaCache = make(map[string][]llm.ToolDef)
+		}
+		m.schemaCache[name] = defs
+	}
+	delete(m.discovering, name)
+	m.mu.Unlock()
+	close(call.done)
+	return defs, err
+}
+
+func (m *Manager) runDiscoverToolDefs(name string, spec ServerSpec) ([]llm.ToolDef, error) {
+	cl, err := StartStdio(spec)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = cl.Close() }()
+	dctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	raw, err := cl.RPC(dctx, "tools/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Tools []struct {
+			Name        string         `json:"name"`
+			Description string         `json:"description"`
+			InputSchema map[string]any `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, err
+	}
+	defs := make([]llm.ToolDef, 0, len(payload.Tools))
+	for _, t := range payload.Tools {
+		if strings.TrimSpace(t.Name) == "" {
+			continue
+		}
+		params := t.InputSchema
+		if params == nil {
+			params = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		defs = append(defs, llm.ToolDef{
+			Name:        strings.TrimSpace(t.Name),
+			Description: strings.TrimSpace(t.Description),
+			Parameters:  params,
+		})
+	}
+	if len(defs) == 0 {
+		return nil, fmt.Errorf("mcp server %q returned 0 tools", name)
+	}
+	return defs, nil
+}
+
+// DirectToolsInDir exposes all tools of the allowed MCP servers directly as
+// first-class native tools (zero two-step discovery friction, deterministic
+// sorted order for KV-cache prefix stability) while keeping actual server
+// processes lazily spawned on first Execute() call. Any server whose schema
+// discovery fails falls back gracefully to DeferredToolsInDir.
+func (m *Manager) DirectToolsInDir(allow []string, filter *rtk.Filter, challengeID, workDir, proxyURL string, onFlags runtime.FlagsFunc) []runtime.Tool {
+	var allowSet map[string]bool
+	if len(allow) > 0 {
+		allowSet = make(map[string]bool, len(allow))
+		for _, a := range allow {
+			allowSet[a] = true
+		}
+	}
+	names := make([]string, 0, len(m.specs))
+	for k := range m.specs {
+		if allowSet != nil && !allowSet[k] {
+			continue
+		}
+		names = append(names, k)
+	}
+	if len(names) == 0 && len(m.specs) > 0 && allowSet != nil {
+		return nil
+	}
+	sort.Strings(names)
+	var direct []runtime.Tool
+	var fallback []string
+	usedNames := map[string]bool{}
+	for _, srv := range names {
+		defs, err := m.discoverToolDefs(context.Background(), srv)
+		if err != nil {
+			fallback = append(fallback, srv)
+			continue
+		}
+		for _, td := range defs {
+			exposed := td.Name
+			if usedNames[exposed] {
+				exposed = strings.ReplaceAll(srv, "-", "_") + "_" + td.Name
+			}
+			usedNames[exposed] = true
+			desc := td.Description
+			prefix := "[MCP:" + srv + "] "
+			if !strings.HasPrefix(desc, prefix) {
+				desc = prefix + desc
+			}
+			direct = append(direct, &directMCPTool{
+				mgr:         m,
+				server:      srv,
+				origName:    td.Name,
+				def:         llm.ToolDef{Name: exposed, Description: desc, Parameters: td.Parameters},
+				filter:      filter,
+				challengeID: challengeID,
+				workDir:     workDir,
+				proxyURL:    proxyURL,
+				onFlags:     onFlags,
+			})
+		}
+	}
+	sort.Slice(direct, func(i, j int) bool {
+		return direct[i].Def().Name < direct[j].Def().Name
+	})
+	if len(fallback) > 0 {
+		direct = append(direct, m.DeferredToolsInDir(fallback, filter, challengeID, workDir, proxyURL, onFlags)...)
+	}
+	return direct
+}
+
+var readOnlyMCPTools = map[string]bool{
+	"find_routes":             true,
+	"scan_sinks":              true,
+	"trace_symbol":            true,
+	"inspect_binary":          true,
+	"disasm_function":         true,
+	"cyclic_find_offset":      true,
+	"re_list_functions":       true,
+	"re_decompile":            true,
+	"re_read_bytes":           true,
+	"re_strings_and_sections": true,
+	"browser_network_log":     true,
+	"list_strategies":         true,
+}
+
+type directMCPTool struct {
+	mgr         *Manager
+	server      string
+	origName    string
+	def         llm.ToolDef
+	filter      *rtk.Filter
+	challengeID string
+	workDir     string
+	proxyURL    string
+	onFlags     runtime.FlagsFunc
+}
+
+func (t *directMCPTool) Def() llm.ToolDef { return t.def }
+func (t *directMCPTool) IsReadOnly() bool { return readOnlyMCPTools[t.origName] }
+
+func (t *directMCPTool) Execute(ctx context.Context, argsJSON string) (string, error) {
+	args := map[string]any{}
+	if strings.TrimSpace(argsJSON) != "" {
+		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+			return fmt.Sprintf("invalid %s arguments: %v", t.def.Name, err), nil
+		}
+	}
+	c, key, release, err := t.mgr.acquire(t.challengeID, t.server, t.workDir, t.proxyURL)
+	if err != nil {
+		return err.Error(), nil
+	}
+	raw, err := c.RPC(ctx, "tools/call", map[string]any{"name": t.origName, "arguments": args})
+	release()
+	if err != nil {
+		t.mgr.drop(key, c)
+		return err.Error(), nil
+	}
+	if t.filter == nil || t.challengeID == "" {
+		return string(raw), nil
+	}
+	fRes, err := t.filter.Process(ctx, t.challengeID, "mcp:"+t.server+":"+t.origName, t.origName, string(raw))
+	if err != nil {
+		return err.Error(), nil
+	}
+	if len(fRes.DetectedFlags) > 0 && t.onFlags != nil {
+		t.onFlags(fRes.DetectedFlags, fRes.ArtifactID, t.origName)
+	}
+	return fRes.WrappedForLLM, nil
 }
 
 type searchTool struct {
@@ -356,7 +585,7 @@ func (s *searchTool) Execute(ctx context.Context, argsJSON string) (string, erro
 		s.mgr.drop(key, c)
 		return err.Error(), nil
 	}
-	wrapped, _ := firewall.WrapUntrusted("mcp:list:"+in.Server, string(res))
+	wrapped, _ := rtk.WrapUntrusted("mcp:list:"+in.Server, string(res))
 	s.mgr.mu.Lock()
 	s.mgr.listCache[in.Server] = wrapped
 	s.mgr.mu.Unlock()

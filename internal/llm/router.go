@@ -11,10 +11,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
-// ErrExhausted means every candidate profile refused or is cooling down. A bee
+// ErrExhausted means every candidate profile refused or is cooling down. A operator
 // that ends with it made no progress for infrastructure reasons.
 var ErrExhausted = errors.New("all llm profiles exhausted")
 
@@ -48,7 +48,7 @@ func NewRouter(profiles []config.ModelProfile, recorder TokenRecorder) *Router {
 
 // SetLogf says where the router writes why a call failed. A failed call is in
 // no other record: the token ledger holds the calls that were served, and the
-// bee's own log says only that its profiles are exhausted.
+// operator's own log says only that its profiles are exhausted.
 func (r *Router) SetLogf(fn func(format string, args ...any)) {
 	if fn != nil {
 		r.logf = fn
@@ -56,7 +56,7 @@ func (r *Router) SetLogf(fn func(format string, args ...any)) {
 }
 
 // noteFailure writes one line about a call the gateway did not serve: which
-// tier and profile, for which bee, and what the gateway answered. The answer
+// tier and profile, for which operator, and what the gateway answered. The answer
 // is cut, for a gateway's error can carry the whole request back.
 func (r *Router) noteFailure(p config.ModelProfile, req CompletionRequest, err error, attempt int) {
 	if r.logf == nil {
@@ -69,7 +69,7 @@ func (r *Router) noteFailure(p config.ModelProfile, req CompletionRequest, err e
 	if len(body) > 300 {
 		body = body[:300] + "…"
 	}
-	r.logf("[llm] a call of tier %s was not served: profile=%s bee=%s attempt=%d: %s", req.Tier, p.ID, req.BeeID, attempt+1, body)
+	r.logf("[llm] a call of tier %s was not served: profile=%s operator=%s attempt=%d: %s", req.Tier, p.ID, req.OperatorID, attempt+1, body)
 }
 
 func (r *Router) Profiles() []config.ModelProfile {
@@ -243,16 +243,32 @@ func (r *Router) WindowForTier(tier, pinnedProfileID string) int {
 	return win
 }
 
-// Available reports whether a bee can be sent right now. It is what the
-// queen asks before it decides, and while it is false the queen holds the
-// ladder: bees sent into an outage only burn every challenge's active budget.
+// TierUsesThinking reports whether the primary candidate profile for (tier,
+// pinnedProfileID) explicitly enables native reasoning/thinking mode.
+func (r *Router) TierUsesThinking(tier, pinnedProfileID string) bool {
+	if r == nil {
+		return false
+	}
+	cands := r.candidates(CompletionRequest{Tier: tier, PinnedProfileID: pinnedProfileID})
+	if len(cands) == 0 {
+		return false
+	}
+	p := cands[0]
+	return strings.EqualFold(strings.TrimSpace(p.ThinkingType), "enabled") ||
+		(p.EnableThinking != nil && *p.EnableThinking) ||
+		strings.TrimSpace(p.ReasoningEffort) != ""
+}
+
+// Available reports whether a operator can be sent right now. It is what the
+// commander asks before it decides, and while it is false the commander holds the
+// ladder: operators sent into an outage only burn every challenge's active budget.
 //
 // The answer is about the fast tier. A request falls to a lower tier (reason
 // to code to fast, code to fast) and never to a higher one, and the scout of
 // every challenge is sent with the fast tier. So a profile of the fast tier
 // that can take a request means every request can be served, and without one
 // the scouts cannot be served at all: while any other profile was well the
-// answer used to be yes, and the queen sent a scout a second, each of which
+// answer used to be yes, and the commander sent a scout a second, each of which
 // ended at once with no profile for its tier.
 func (r *Router) Available() bool {
 	r.mu.Lock()
@@ -319,7 +335,7 @@ func (r *Router) candidates(req CompletionRequest) []config.ModelProfile {
 }
 
 // waitForCandidate blocks while every candidate is cooling down instead of
-// failing the bee. It gives up after maxCooldownWait or when ctx ends.
+// failing the operator. It gives up after maxCooldownWait or when ctx ends.
 func (r *Router) waitForCandidate(ctx context.Context, cands []config.ModelProfile) error {
 	deadline := time.Now().Add(maxCooldownWait)
 	for {
@@ -384,7 +400,7 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (*Completi
 				fillEstimatedUsage(resp, req)
 				if r.recorder != nil && !req.SkipLedger {
 					cost := (float64(resp.PromptTokens)*p.InputCostPer1M + float64(resp.CompletionTokens)*p.OutputCostPer1M) / 1e6
-					r.recorder.RecordTokens(ctx, req.ChallengeID, req.BeeID, p.ID, p.Tier, resp.PromptTokens, resp.CompletionTokens, cost)
+					r.recorder.RecordTokens(ctx, req.ChallengeID, req.OperatorID, p.ID, p.Tier, resp.PromptTokens, resp.CompletionTokens, cost)
 				}
 				return resp, nil
 			}
@@ -519,7 +535,7 @@ func (r *Router) recordFailure(id string) {
 	r.cooldown[id] = time.Now().Add(2 * time.Minute)
 	r.streaks[id] = 0
 	r.mu.Unlock()
-	// A profile in cooldown takes the queen's ladder with it when it is of
+	// A profile in cooldown takes the commander's ladder with it when it is of
 	// the fast tier, so the moment is written to the log.
 	if r.logf != nil {
 		r.logf("[llm] profile %s is cooling down for %s after three failed calls in a row", id, 2*time.Minute)

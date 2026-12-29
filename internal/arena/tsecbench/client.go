@@ -26,7 +26,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
+	"github.com/llsforset/blacklance/internal/arena"
 )
 
 // Client is one scoring task on the TSecBench platform.

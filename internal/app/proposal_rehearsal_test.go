@@ -4,10 +4,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
-// Each switch of the worker-bee proposal comes with a run without it: with the
+// Each switch of the worker-operator proposal comes with a run without it: with the
 // switch on and with it off, the rehearsal solves every challenge of the
 // built-in testbed through a range that starts its targets.
 func TestARehearsalSolvesEveryChallengeWithTheSwitchesOfTheProposalOnAndOff(t *testing.T) {
@@ -21,7 +21,7 @@ func TestARehearsalSolvesEveryChallengeWithTheSwitchesOfTheProposalOnAndOff(t *t
 			c.Features.ClaimOrder = false
 			c.Features.Rebuttals = false
 			c.Features.Autonomy = false
-			c.Features.RequestBees = false
+			c.Features.RequestOperators = false
 			c.Features.Verification = false
 			c.Features.Bounties = false
 			c.Features.Votes = false
@@ -44,7 +44,7 @@ func TestARehearsalSolvesEveryChallengeWithTheSwitchesOfTheProposalOnAndOff(t *t
 				t.Fatalf("nothing wrong or repeated must reach the range: starts=%d stops=%d wrong=%d duplicate=%d", starts, stops, wrong, dupes)
 			}
 			// With autonomy on the rehearsal walks the new path: plans name
-			// directions, and bees take their lead themselves. With it off
+			// directions, and operators take their lead themselves. With it off
 			// none does, and the plans name the leads.
 			choosing, named := 0, 0
 			for _, runs := range r.runs {
@@ -62,10 +62,10 @@ func TestARehearsalSolvesEveryChallengeWithTheSwitchesOfTheProposalOnAndOff(t *t
 				}
 			}
 			if c.name == "on" && (choosing == 0 || named != 0) {
-				t.Fatalf("with autonomy on bees are sent in directions and choose their leads: %d bees chose, %d plan lines name a lead", choosing, named)
+				t.Fatalf("with autonomy on operators are sent in directions and choose their leads: %d operators chose, %d plan lines name a lead", choosing, named)
 			}
 			if c.name == "off" && (choosing != 0 || named == 0) {
-				t.Fatalf("with autonomy off plans name leads and no bee chooses: %d bees chose, %d plan lines name a lead", choosing, named)
+				t.Fatalf("with autonomy off plans name leads and no operator chooses: %d operators chose, %d plan lines name a lead", choosing, named)
 			}
 		})
 	}

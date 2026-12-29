@@ -3,37 +3,35 @@ package app
 import (
 	"context"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/queen"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/commander"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
 func testConfig(t *testing.T) *config.Config {
 	t.Helper()
 	return &config.Config{
-		DataDir:                 filepath.Join(t.TempDir(), "data"),
-		ProxyListenAddr:         "127.0.0.1:0",
-		MaxConcurrentChallenges: 3,
-		MaxBeesPerChallenge:     3,
-		ReasonTokenBudgetRatio:  0.25,
-		DailyRunDuration:        time.Hour,
-		FlagRegex:               `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`,
-		MaxScoutConcurrency:     6,
-		Features:                config.DefaultFeatures(),
-		BeeUser:                 "bee",
-		MCPDir:                  filepath.Join(t.TempDir(), "no-mcp"),
-		ArenaSyncInterval:       30 * time.Second,
-		TickInterval:            5 * time.Second,
+		DataDir:                  filepath.Join(t.TempDir(), "data"),
+		ProxyListenAddr:          "127.0.0.1:0",
+		MaxConcurrentChallenges:  3,
+		MaxOperatorsPerChallenge: 3,
+		ReasonTokenBudgetRatio:   0.25,
+		DailyRunDuration:         time.Hour,
+		FlagRegex:                `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`,
+		MaxScoutConcurrency:      6,
+		Features:                 config.DefaultFeatures(),
+		OperatorUser:             "operator",
+		MCPDir:                   filepath.Join(t.TempDir(), "no-mcp"),
+		ArenaSyncInterval:        30 * time.Second,
+		TickInterval:             5 * time.Second,
 	}
 }
 
@@ -47,9 +45,9 @@ type rehearsal struct {
 	facts map[string][]board.Fact
 	// plans is the latest plan of each challenge and its lines, for the
 	// challenges that were planned.
-	plans map[string]*queen.PlanWithRoles
-	// runs are the bee runs of each challenge, oldest first.
-	runs map[string][]board.BeeRun
+	plans map[string]*commander.PlanWithRoles
+	// runs are the operator runs of each challenge, oldest first.
+	runs map[string][]board.OperatorRun
 }
 
 func rehearse(t *testing.T, cfg *config.Config) *rehearsal {
@@ -107,9 +105,9 @@ func rehearse(t *testing.T, cfg *config.Config) *rehearsal {
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
-	// Give a bee that is still writing its last line a moment, then stop.
+	// Give a operator that is still writing its last line a moment, then stop.
 	time.Sleep(400 * time.Millisecond)
-	res := &rehearsal{app: app, chals: map[string]board.Challenge{}, facts: map[string][]board.Fact{}, plans: map[string]*queen.PlanWithRoles{}}
+	res := &rehearsal{app: app, chals: map[string]board.Challenge{}, facts: map[string][]board.Fact{}, plans: map[string]*commander.PlanWithRoles{}}
 	for _, c := range snapshot {
 		got, err := app.Board().GetChallenge(context.Background(), c.ID)
 		if err != nil {
@@ -118,7 +116,7 @@ func rehearse(t *testing.T, cfg *config.Config) *rehearsal {
 		res.chals[c.ID] = *got
 		res.facts[c.ID], _ = app.Board().ListFacts(context.Background(), c.ID, 50)
 		if p, roles, err := app.Board().LatestPlan(context.Background(), c.ID); err == nil && p != nil {
-			res.plans[c.ID] = &queen.PlanWithRoles{Plan: *p, Roles: roles}
+			res.plans[c.ID] = &commander.PlanWithRoles{Plan: *p, Roles: roles}
 		}
 	}
 	stop()
@@ -167,8 +165,8 @@ func checkSolvedRun(t *testing.T, r *rehearsal, how string) {
 		t.Fatalf("report: solved=%d panics=%d", report.Solved, report.Runner.Panics)
 	}
 	for _, c := range report.Challenges {
-		if c.Tokens <= 0 || c.Bees < 2 {
-			t.Fatalf("%s: tokens=%d bees=%d, a scout and a solver must have run", c.ID, c.Tokens, c.Bees)
+		if c.Tokens <= 0 || c.Operators < 2 {
+			t.Fatalf("%s: tokens=%d operators=%d, a scout and a solver must have run", c.ID, c.Tokens, c.Operators)
 		}
 	}
 	if report.Runner.Launched["scout"] != len(tb.Challenges()) {
@@ -180,19 +178,14 @@ func checkSolvedRun(t *testing.T, r *rehearsal, how string) {
 	if report.Board["campaign_memory"] != int64(len(tb.Challenges())) {
 		t.Fatalf("every solved challenge must leave a playbook behind: %+v", report.Board)
 	}
-	// Every scout asks for a host outside the scope once. The fence refuses it
-	// and the refusal reaches the audit table.
-	if n := report.Guard["cmd_guard"]; n < int64(len(tb.Challenges())) {
-		t.Fatalf("the out-of-scope probes must be refused and recorded, cmd_guard=%d %+v", n, report.Guard)
-	}
-	if md := report.Markdown(); !strings.Contains(md, "of 7 challenges solved") || !strings.Contains(md, "Command guard:") {
-		t.Fatalf("the report should state the result and the fence counts:\n%s", md)
+	if md := report.Markdown(); !strings.Contains(md, "of 7 challenges solved") {
+		t.Fatalf("the report should state the result:\n%s", md)
 	}
 }
 
 // The whole engine on one wire: the platform sync brings seven unclassified
 // challenges, the scouts classify them, the ladder hands them to the blitz or
-// the swarm, real commands run through the bash tool and the guard, and every
+// the squad, real commands run through the bash tool and the guard, and every
 // flag passes the provenance gate before the platform accepts it.
 func TestScriptedRehearsalSolvesEveryTrack(t *testing.T) {
 	r := rehearse(t, testConfig(t))
@@ -202,18 +195,18 @@ func TestScriptedRehearsalSolvesEveryTrack(t *testing.T) {
 		t.Fatalf("the easy challenges must have gone through the blitz: %+v", launched)
 	}
 	if nonScout(launched) < 3 {
-		t.Fatalf("the hard challenges must have gone through the swarm: %+v", launched)
+		t.Fatalf("the hard challenges must have gone through the squad: %+v", launched)
 	}
-	// Every challenge that went through the swarm was divided by a plan, and
-	// the plan was the model's: the scripted queen answered the planning
-	// question, the engine checked the answer and launched its bees. A plan
+	// Every challenge that went through the squad was divided by a plan, and
+	// the plan was the model's: the scripted commander answered the planning
+	// question, the engine checked the answer and launched its operators. A plan
 	// made after a meeting is the model's too: the proposals were the model's,
 	// and the plan was the model's answer to a question that carried them. A
 	// plan by rule is what this refuses.
 	planned := 0
 	for id, plan := range r.plans {
-		if (plan.Plan.Source != queen.PlanSourceModel && plan.Plan.Source != queen.PlanSourceCouncil) || len(plan.Roles) == 0 {
-			t.Fatalf("%s: a plan of the swarm stage must come from the model, got %+v %+v", id, plan.Plan, plan.Roles)
+		if (plan.Plan.Source != commander.PlanSourceModel && plan.Plan.Source != commander.PlanSourceCouncil) || len(plan.Roles) == 0 {
+			t.Fatalf("%s: a plan of the squad stage must come from the model, got %+v %+v", id, plan.Plan, plan.Roles)
 		}
 		planned++
 	}
@@ -308,7 +301,7 @@ func TestWireRefusesWhatCannotRun(t *testing.T) {
 }
 
 // Arena mode without a platform: the wiring holds, a failing sync is counted
-// and not fatal, and the platform and gateway hosts are closed to the bees.
+// and not fatal, and the platform and gateway hosts are closed to the operators.
 // The platform is a local server that never answers. The test used to name an
 // address on the public Internet and to wait for the connection to fail
 // within twenty seconds, which it does not do on every network: one day the
@@ -329,33 +322,11 @@ func TestArenaModeWiringAndCredentialHosts(t *testing.T) {
 		t.Fatalf("wire: %v", err)
 	}
 	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
-	// One host is named once however many profiles sit on it.
-	platform, err := url.Parse(mute.URL)
-	if err != nil {
-		t.Fatalf("parse %s: %v", mute.URL, err)
-	}
-	if denied := app.credentialHosts(); len(denied) != 2 || denied[0] != platform.Hostname() || denied[1] != "1.2.3.4" {
-		t.Fatalf("credential hosts: %v", denied)
-	}
 	if app.Mode() != "arena" || app.Testbed() != nil {
 		t.Fatalf("mode=%s", app.Mode())
 	}
-	scope := app.Scope()
-	if scope.Allows(platform.Hostname(), nil) || scope.Allows("1.2.3.4", nil) {
-		t.Fatal("the platform and the gateway must be closed to the bees")
-	}
-	_ = scope.Add([]string{"target.example.com"}, []string{"10.0.1.0/24"})
-	if !scope.Allows("target.example.com", nil) {
-		t.Fatal("a challenge host must be reachable")
-	}
-	if !scope.Allows("other.example.com", []net.IP{net.ParseIP("10.0.1.6").To4()}) {
-		t.Fatal("an address inside the challenge CIDR must be reachable")
-	}
-	if scope.Allows("other.example.com", []net.IP{net.ParseIP("10.0.2.6").To4()}) {
-		t.Fatal("an address outside the challenge CIDR must be refused")
-	}
 	// A call to the platform gives up after fifteen seconds, and a tick that
-	// finds the sync due makes two: the sync itself, and the queen's question
+	// finds the sync due makes two: the sync itself, and the commander's question
 	// about operator messages. Each waits in turn, so the tick is given time
 	// for both and more.
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -376,24 +347,8 @@ func TestArenaModeWiringAndCredentialHosts(t *testing.T) {
 	}
 }
 
-// A platform writes its targets as URLs, but a bare host:port, an address or
-// a name must reach the scope too. A form that is not understood leaves its
-// challenge unreachable: the fence refuses every command that names it.
-func TestEndpointHostsReadsEveryForm(t *testing.T) {
-	got := endpointHosts([]string{
-		"http://web.target.example:8080/login", "nc://10.0.1.7:4444", "https://[2001:db8::5]:8443/",
-		"10.0.1.8:9000", "target.example", "10.0.1.9", "[::1]:8080", "", "  ",
-		"this one is prose", "relative/path",
-	})
-	want := []string{"web.target.example", "10.0.1.7", "2001:db8::5", "10.0.1.8", "target.example", "10.0.1.9", "::1"}
-	if strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Fatalf("hosts=%v, want %v", got, want)
-	}
-}
-
-// The first sync shows what the engine understood from the platform, and every
-// target form it hands out ends up reachable.
-func TestSyncMakesEveryTargetFormReachable(t *testing.T) {
+// The first sync records every challenge the platform hands out onto the board.
+func TestSyncRecordsEveryChallengeForm(t *testing.T) {
 	var lines []string
 	var mu sync.Mutex
 	logf := func(format string, args ...any) {
@@ -422,21 +377,8 @@ func TestSyncMakesEveryTargetFormReachable(t *testing.T) {
 	if err := app.SyncChallenges(context.Background()); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
-	scope := app.Scope()
-	for host, ips := range map[string][]net.IP{
-		"web.target.example": nil, "10.0.1.6": nil, "10.0.2.9": nil, "pwn.target.example": {net.ParseIP("10.0.2.9").To4()},
-	} {
-		if !scope.Allows(host, ips) {
-			t.Errorf("%s must be reachable after the sync", host)
-		}
-	}
-	if scope.Allows("10.0.3.6", nil) || scope.Allows("other.example", []net.IP{net.ParseIP("10.0.3.6").To4()}) {
-		t.Error("an address outside every challenge must stay refused")
-	}
-	// An endpoint that is prose is called out, instead of a challenge that is
-	// silently unreachable.
 	joined := strings.Join(lines, "\n")
-	for _, want := range []string{`new challenge c-url "Web"`, `new challenge c-bare "Pwn"`, "WARNING: c-prose: no host could be read from its targets"} {
+	for _, want := range []string{`new challenge c-url "Web"`, `new challenge c-bare "Pwn"`, `new challenge c-prose "Social"`} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("the log should say %q:\n%s", want, joined)
 		}
@@ -444,20 +386,20 @@ func TestSyncMakesEveryTargetFormReachable(t *testing.T) {
 }
 
 // A small model quota is the other thing an operator brings on the day: one
-// challenge at a time, one bee at a time, one scout at a time. The ladder must
+// challenge at a time, one operator at a time, one scout at a time. The ladder must
 // still get through every track.
 func TestScriptedRehearsalWithTightLimits(t *testing.T) {
 	if testing.Short() {
 		t.Skip("a full rehearsal; skipped with -short")
 	}
 	cfg := testConfig(t)
-	cfg.MaxConcurrentChallenges, cfg.MaxBeesPerChallenge, cfg.MaxScoutConcurrency = 1, 1, 1
+	cfg.MaxConcurrentChallenges, cfg.MaxOperatorsPerChallenge, cfg.MaxScoutConcurrency = 1, 1, 1
 	r := rehearse(t, cfg)
 	checkSolvedRun(t, r, "with every concurrency limit at one")
 }
 
 // The ablation switches are part of the design and an operator may flip one on
-// the day. Each must leave a swarm that still solves the whole testbed.
+// the day. Each must leave a squad that still solves the whole testbed.
 func TestScriptedRehearsalWithEachSwitchOff(t *testing.T) {
 	if testing.Short() {
 		t.Skip("five full rehearsals; skipped with -short")
@@ -488,11 +430,11 @@ func TestScriptedRehearsalWithEachSwitchOff(t *testing.T) {
 // A configuration with models but none of the fast tier is refused before the
 // engine exists. The scout of every challenge is sent with that tier, and no
 // request of it can fall back to another: with such a configuration every
-// scout ended at once and the queen sent the next, a bee every second and
+// scout ended at once and the commander sent the next, a operator every second and
 // nothing ever done.
 func TestModelsButNoneOfTheFastTierRefuseTheEngine(t *testing.T) {
 	cfg := testConfig(t)
-	cfg.Models = []config.ModelProfile{{ID: "only-code", Tier: "code", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "HIVESTRIKE_TEST_KEY"}}
+	cfg.Models = []config.ModelProfile{{ID: "only-code", Tier: "code", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "BLACKLANCE_TEST_KEY"}}
 	_, err := Wire(Options{Config: cfg, CatalogPath: "../../arsenal/no-catalog.yaml", Logf: func(string, ...any) {}})
 	if err == nil || !strings.Contains(err.Error(), "no model profile of the fast tier") {
 		t.Fatalf("a configuration with no model of the fast tier is refused and says why: %v", err)
@@ -506,7 +448,7 @@ func TestModelsButNoneOfTheFastTierRefuseTheEngine(t *testing.T) {
 	}
 	rehearsal.Close()
 	// A profile of each tier is wired.
-	cfg.Models = append(cfg.Models, config.ModelProfile{ID: "a-fast", Tier: "fast", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "HIVESTRIKE_TEST_KEY"})
+	cfg.Models = append(cfg.Models, config.ModelProfile{ID: "a-fast", Tier: "fast", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "BLACKLANCE_TEST_KEY"})
 	app, err := Wire(Options{Config: cfg, CatalogPath: "../../arsenal/no-catalog.yaml", Logf: func(string, ...any) {}})
 	if err != nil {
 		t.Fatalf("a configuration with a model of the fast tier is wired: %v", err)

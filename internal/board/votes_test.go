@@ -10,47 +10,47 @@ import (
 	"time"
 )
 
-// How the swarm votes on a record. A bee that has seen the evidence a record
+// How the squad votes on a record. A operator that has seen the evidence a record
 // rests on may say it holds (confirm) or that it doubts it (question), and
-// must name the evidence it saw. The votes are read by the bees and by the
-// queen, and a lead that several bees doubt ranks lower.
+// must name the evidence it saw. The votes are read by the operators and by the
+// commander, and a lead that several operators doubt ranks lower.
 
 // A vote is kept with its evidence. A vote without evidence, with a stance
 // that is neither of the two, on a record that is not on the board, or naming
-// evidence that is not on the board, is refused. A bee votes once on a
+// evidence that is not on the board, is refused. A operator votes once on a
 // record: its later vote takes the place of the earlier one.
-func TestAVoteIsKeptWithItsEvidenceAndOnceABee(t *testing.T) {
+func TestAVoteIsKeptWithItsEvidenceAndOnceAOperator(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
 	lead := RecordRef{Kind: RecSignal, ID: ids[2]}
 	factA, factB := RecordRef{Kind: RecFact, ID: ids[0]}, RecordRef{Kind: RecFact, ID: ids[1]}
-	vote := Vote{Challenge: "k1", Record: lead, BeeID: "bee_b", Stance: VoteConfirm, Evidence: []RecordRef{factA}}
+	vote := Vote{Challenge: "k1", Record: lead, OperatorID: "op_b", Stance: VoteConfirm, Evidence: []RecordRef{factA}}
 	// Each refusal, by its reason.
-	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, BeeID: "bee_b", Stance: VoteConfirm}); !errors.Is(err, ErrVoteWithoutEvidence) {
+	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, OperatorID: "op_b", Stance: VoteConfirm}); !errors.Is(err, ErrVoteWithoutEvidence) {
 		t.Fatalf("a vote without evidence is refused for that reason: %v", err)
 	}
-	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, BeeID: "bee_b", Stance: "maybe", Evidence: []RecordRef{factA}}); !errors.Is(err, ErrVoteStance) {
+	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, OperatorID: "op_b", Stance: "maybe", Evidence: []RecordRef{factA}}); !errors.Is(err, ErrVoteStance) {
 		t.Fatalf("a vote of another stance is refused for that reason: %v", err)
 	}
-	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: RecordRef{Kind: RecSignal, ID: "sig_made_up"}, BeeID: "bee_b", Stance: VoteConfirm, Evidence: []RecordRef{factA}}); !errors.Is(err, ErrVoteUnknownRecord) {
+	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: RecordRef{Kind: RecSignal, ID: "sig_made_up"}, OperatorID: "op_b", Stance: VoteConfirm, Evidence: []RecordRef{factA}}); !errors.Is(err, ErrVoteUnknownRecord) {
 		t.Fatalf("a vote on a record that is not on the board is refused for that reason: %v", err)
 	}
-	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, BeeID: "bee_b", Stance: VoteQuestion, Evidence: []RecordRef{{Kind: RecFact, ID: "fact_made_up"}}}); !errors.Is(err, ErrVoteUnknownEvidence) {
+	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, OperatorID: "op_b", Stance: VoteQuestion, Evidence: []RecordRef{{Kind: RecFact, ID: "fact_made_up"}}}); !errors.Is(err, ErrVoteUnknownEvidence) {
 		t.Fatalf("a vote naming evidence that is not on the board is refused for that reason: %v", err)
 	}
 	if err := b.Vote(ctx, vote); err != nil {
 		t.Fatal(err)
 	}
-	// The bee changed its mind.
-	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, BeeID: "bee_b", Stance: VoteQuestion, Evidence: []RecordRef{factB}}); err != nil {
+	// The operator changed its mind.
+	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, OperatorID: "op_b", Stance: VoteQuestion, Evidence: []RecordRef{factB}}); err != nil {
 		t.Fatal(err)
 	}
 	v, err := b.VotesOf(ctx, "k1", lead)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.Confirms != 0 || v.Questions != 1 || len(v.Voters) != 1 || v.Voters[0] != "bee_b:question" {
-		t.Fatalf("the later vote of a bee takes the place of the earlier: %+v", v)
+	if v.Confirms != 0 || v.Questions != 1 || len(v.Voters) != 1 || v.Voters[0] != "op_b:question" {
+		t.Fatalf("the later vote of a operator takes the place of the earlier: %+v", v)
 	}
 	// Nothing was written for a refused vote.
 	if c, err := b.VotesOf(ctx, "k1", RecordRef{Kind: RecSignal, ID: "sig_made_up"}); err != nil || c.Questions+c.Confirms != 0 {
@@ -58,15 +58,15 @@ func TestAVoteIsKeptWithItsEvidenceAndOnceABee(t *testing.T) {
 	}
 }
 
-// A lead that bees doubt ranks lower, by how many doubt it, and never out of
+// A lead that operators doubt ranks lower, by how many doubt it, and never out of
 // the list: it is tried once the others were. Confirming a lead does not rank
-// it higher, so that no bee can talk a lead up.
-func TestALeadThatBeesDoubtRanksLower(t *testing.T) {
+// it higher, so that no operator can talk a lead up.
+func TestALeadThatOperatorsDoubtRanksLower(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
 	lead := RecordRef{Kind: RecSignal, ID: ids[2]}
-	// A second lead, weaker by pheromone than the first.
-	rival, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigVulnLead, Title: "a weaker lead", PheromoneBase: 2, CreatorBee: "bee_a", EvidenceArtifactID: ids[0]})
+	// A second lead, weaker by priority than the first.
+	rival, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigVulnLead, Title: "a weaker lead", PriorityBase: 2, CreatorOperator: "op_a", EvidenceArtifactID: ids[0]})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,36 +107,36 @@ func TestALeadThatBeesDoubtRanksLower(t *testing.T) {
 	if first <= 1 {
 		t.Fatalf("the test needs a lead stronger than its rival: %v", first)
 	}
-	// One bee confirms the lead: nothing moves.
-	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, BeeID: "bee_e", Stance: VoteConfirm, Evidence: []RecordRef{{Kind: RecFact, ID: ids[0]}}}); err != nil {
+	// One operator confirms the lead: nothing moves.
+	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, OperatorID: "op_e", Stance: VoteConfirm, Evidence: []RecordRef{{Kind: RecFact, ID: ids[0]}}}); err != nil {
 		t.Fatal(err)
 	}
 	if s := standing(); s < first*(1-1e-6) || s > first*(1+1e-6) {
 		t.Fatalf("a confirmed lead keeps its standing: %v before, %v after. %s", first, s, said())
 	}
-	// One bee doubts it: it ranks lower than it did.
-	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, BeeID: "bee_c", Stance: VoteQuestion, Evidence: []RecordRef{{Kind: RecFact, ID: ids[0]}}}); err != nil {
+	// One operator doubts it: it ranks lower than it did.
+	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, OperatorID: "op_c", Stance: VoteQuestion, Evidence: []RecordRef{{Kind: RecFact, ID: ids[0]}}}); err != nil {
 		t.Fatal(err)
 	}
 	if s := standing(); s >= first-1e-6 {
-		t.Fatalf("one bee doubting a lead ranks it lower: %v, was %v", s, first)
+		t.Fatalf("one operator doubting a lead ranks it lower: %v, was %v", s, first)
 	}
-	// A second bee doubts it: it falls below the weaker lead, but it is not
+	// A second operator doubts it: it falls below the weaker lead, but it is not
 	// wiped out.
-	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, BeeID: "bee_d", Stance: VoteQuestion, Evidence: []RecordRef{{Kind: RecFact, ID: ids[0]}}}); err != nil {
+	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, OperatorID: "op_d", Stance: VoteQuestion, Evidence: []RecordRef{{Kind: RecFact, ID: ids[0]}}}); err != nil {
 		t.Fatal(err)
 	}
 	after := standing()
 	if after >= 1 {
-		t.Fatalf("a lead two bees doubt ranks below the weaker one: %v of the rival, was %v", after, first)
+		t.Fatalf("a lead two operators doubt ranks below the weaker one: %v of the rival, was %v", after, first)
 	}
 	if after < 0.3 {
 		t.Fatalf("a doubted lead is not wiped out: %v of the rival", after)
 	}
 	// Many more doubts do not wipe it out either: the doubts stop at a
 	// floor, so that a lead is still tried once the others were.
-	for _, bee := range []string{"bee_f", "bee_g", "bee_h"} {
-		if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, BeeID: bee, Stance: VoteQuestion, Evidence: []RecordRef{{Kind: RecFact, ID: ids[0]}}}); err != nil {
+	for _, operator := range []string{"op_f", "op_g", "op_h"} {
+		if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, OperatorID: operator, Stance: VoteQuestion, Evidence: []RecordRef{{Kind: RecFact, ID: ids[0]}}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -145,18 +145,18 @@ func TestALeadThatBeesDoubtRanksLower(t *testing.T) {
 	}
 }
 
-// The votes are told on the board the bees read: under each lead that was
-// voted on stands how many bees confirmed it and how many doubt it.
-func TestTheBoardTellsTheBeesOfTheVotesOnALead(t *testing.T) {
+// The votes are told on the board the operators read: under each lead that was
+// voted on stands how many operators confirmed it and how many doubt it.
+func TestTheBoardTellsTheOperatorsOfTheVotesOnALead(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
 	lead := RecordRef{Kind: RecSignal, ID: ids[2]}
-	for i, bee := range []string{"bee_b", "bee_c", "bee_d"} {
+	for i, operator := range []string{"op_b", "op_c", "op_d"} {
 		stance := VoteQuestion
 		if i == 2 {
 			stance = VoteConfirm
 		}
-		if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, BeeID: bee, Stance: stance, Evidence: []RecordRef{{Kind: RecFact, ID: ids[0]}}}); err != nil {
+		if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, OperatorID: operator, Stance: stance, Evidence: []RecordRef{{Kind: RecFact, ID: ids[0]}}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -170,13 +170,13 @@ func TestTheBoardTellsTheBeesOfTheVotesOnALead(t *testing.T) {
 			line = l
 			continue
 		}
-		if line != "" && strings.Contains(l, "bees") {
+		if line != "" && strings.Contains(l, "operators") {
 			line += "\n" + l
 			break
 		}
 	}
-	if !strings.Contains(line, "2 bees doubt this lead") || !strings.Contains(line, "1 bee confirms it") {
-		t.Fatalf("the board says under the lead how the bees voted on it:\n%s", line)
+	if !strings.Contains(line, "2 operators doubt this lead") || !strings.Contains(line, "1 operator confirms it") {
+		t.Fatalf("the board says under the lead how the operators voted on it:\n%s", line)
 	}
 	// A lead nobody voted on says nothing of votes.
 	if strings.Count(view, "doubt this lead") != 1 {
@@ -185,8 +185,8 @@ func TestTheBoardTellsTheBeesOfTheVotesOnALead(t *testing.T) {
 }
 
 // VoteCounts lists, for the records of a challenge that were voted on, how
-// the votes stand, most doubted first: what the queen is told before a plan.
-func TestVoteCountsListTheRecordsTheBeesVotedOn(t *testing.T) {
+// the votes stand, most doubted first: what the commander is told before a plan.
+func TestVoteCountsListTheRecordsTheOperatorsVotedOn(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
 	if counts, err := b.VoteCounts(ctx, "k1"); err != nil || len(counts) != 0 {
@@ -196,11 +196,11 @@ func TestVoteCountsListTheRecordsTheBeesVotedOn(t *testing.T) {
 	fact := RecordRef{Kind: RecFact, ID: ids[0]}
 	// The fact is voted on first, so that only the order of the counts puts
 	// the doubted lead before it.
-	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: fact, BeeID: "bee_b", Stance: VoteConfirm, Evidence: []RecordRef{lead}}); err != nil {
+	if err := b.Vote(ctx, Vote{Challenge: "k1", Record: fact, OperatorID: "op_b", Stance: VoteConfirm, Evidence: []RecordRef{lead}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, bee := range []string{"bee_b", "bee_c"} {
-		if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, BeeID: bee, Stance: VoteQuestion, Evidence: []RecordRef{fact}}); err != nil {
+	for _, operator := range []string{"op_b", "op_c"} {
+		if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, OperatorID: operator, Stance: VoteQuestion, Evidence: []RecordRef{fact}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -216,15 +216,15 @@ func TestVoteCountsListTheRecordsTheBeesVotedOn(t *testing.T) {
 	}
 }
 
-// On the graph a card says how the bees voted on its record: counts only,
+// On the graph a card says how the operators voted on its record: counts only,
 // as with how a lead was tried. A record nobody voted on says nothing.
-func TestTheGraphSaysHowTheBeesVotedOnARecord(t *testing.T) {
+func TestTheGraphSaysHowTheOperatorsVotedOnARecord(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
 	lead := RecordRef{Kind: RecSignal, ID: ids[2]}
-	for i, bee := range []string{"bee_b", "bee_c", "bee_d"} {
+	for i, operator := range []string{"op_b", "op_c", "op_d"} {
 		stance := []string{VoteQuestion, VoteQuestion, VoteConfirm}[i]
-		if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, BeeID: bee, Stance: stance, Evidence: []RecordRef{{Kind: RecFact, ID: ids[0]}}}); err != nil {
+		if err := b.Vote(ctx, Vote{Challenge: "k1", Record: lead, OperatorID: operator, Stance: stance, Evidence: []RecordRef{{Kind: RecFact, ID: ids[0]}}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -247,7 +247,7 @@ func TestTheGraphSaysHowTheBeesVotedOnARecord(t *testing.T) {
 		}
 		if n.ID == node(NodeSignal, lead.ID) {
 			if d.Voted == nil || d.Voted.Questions != 2 || d.Voted.Confirms != 1 {
-				t.Fatalf("the card of the voted-on lead says how the bees voted: %+v", d.Voted)
+				t.Fatalf("the card of the voted-on lead says how the operators voted: %+v", d.Voted)
 			}
 		} else if d.Voted != nil {
 			t.Fatalf("a lead nobody voted on says nothing of votes: %+v", n.Detail)

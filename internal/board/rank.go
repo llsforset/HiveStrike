@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// The order a bee is sent at the leads of its challenge. The pheromone of a
+// The order a operator is sent at the leads of its challenge. The priority of a
 // signal says how strong a lead was when it was written and how long ago; how
 // it went since is kept in the attempts and the links. Both are read here.
 
@@ -25,27 +25,27 @@ const (
 	claimFailFactor = 0.7
 	// claimWorkedFactor is what a lead that worked once is multiplied by.
 	claimWorkedFactor = 1.5
-	// What the doubts of the bees multiply a lead's weight by. One bee that
-	// doubts it is a doubt; several are a lead the swarm does not trust.
+	// What the doubts of the operators multiply a lead's weight by. One operator that
+	// doubts it is a doubt; several are a lead the squad does not trust.
 	// The floor is the most they may take, so that a doubted lead is still
-	// tried once the others were. A confirming vote adds nothing, so no bee
+	// tried once the others were. A confirming vote adds nothing, so no operator
 	// can talk a lead up.
 	claimDoubtOne  = 0.6
 	claimDoubtMany = 0.4
 )
 
 // ClaimSignal is a lead as the claim order sees it: the signal, its strength
-// by pheromone, and the weight the leads are tried in.
+// by priority, and the weight the leads are tried in.
 type ClaimSignal struct {
 	RankedSignal
 	// ClaimWeight is the effective weight moved by the lead's history: lower
 	// for every attempt that failed, higher when one worked or other records
 	// rest on the lead.
-	// rest on the lead, and lower when bees doubt it.
+	// rest on the lead, and lower when operators doubt it.
 	ClaimWeight float64
 }
 
-// RankedForClaim is the open leads of a challenge in the order a bee should
+// RankedForClaim is the open leads of a challenge in the order a operator should
 // try them: strongest first, with the history of each lead taken into account.
 // A lead that failed before ranks lower, one that worked ranks higher, and one
 // that other records rest on ranks higher by a capped amount.
@@ -88,7 +88,7 @@ func (b *Board) leadStanding(ctx context.Context, s RankedSignal) (float64, erro
 		return standing, err
 	}
 	standing *= 1 + math.Min(claimRefStep*float64(refs), claimRefCap)
-	// What the bees say of the lead: a doubt is worth hearing, several are
+	// What the operators say of the lead: a doubt is worth hearing, several are
 	// worth stepping aside for. Confirming it adds nothing.
 	counts, err := b.VotesOf(ctx, s.ChallengeID, signalRef(s.ID))
 	if err != nil {

@@ -11,7 +11,7 @@ import (
 
 func openPMBoard(t *testing.T) *Board {
 	t.Helper()
-	b, err := Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -47,17 +47,17 @@ func TestRenderCompactBoardIsBoundedAndPinsCapturedFlags(t *testing.T) {
 	ctx := context.Background()
 	b := openPMBoard(t)
 	_ = b.UpsertChallenge(ctx, Challenge{ID: "e3-04", Title: "test", Description: "desc"})
-	_, _ = b.AddFact(ctx, Fact{ChallengeID: "e3-04", Kind: "loot", Title: "flag captured", Summary: "steps: read /challenge/flag1.txt", EvidenceArtifactID: "art_1", CreatorBee: "bee_1"})
+	_, _ = b.AddFact(ctx, Fact{ChallengeID: "e3-04", Kind: "loot", Title: "flag captured", Summary: "steps: read /challenge/flag1.txt", EvidenceArtifactID: "art_1", CreatorOperator: "op_1"})
 	for i := 0; i < 120; i++ {
-		fid, _ := b.AddFact(ctx, Fact{ChallengeID: "e3-04", Kind: "note", Title: fmt.Sprintf("fact-%d", i), Summary: strings.Repeat("x", 300), EvidenceArtifactID: "art_1", CreatorBee: "bee_1"})
+		fid, _ := b.AddFact(ctx, Fact{ChallengeID: "e3-04", Kind: "note", Title: fmt.Sprintf("fact-%d", i), Summary: strings.Repeat("x", 300), EvidenceArtifactID: "art_1", CreatorOperator: "op_1"})
 		if i > 0 {
 			_, _ = b.AddLink(ctx, Link{ChallengeID: "e3-04", SrcKind: RecFact, SrcID: fid, DstKind: RecFact, DstID: fid, Kind: LinkBasedOn})
 		}
 	}
 	for i := 0; i < 60; i++ {
-		_, _ = b.RecordDeadEnd(ctx, DeadEnd{ChallengeID: "e3-04", Fingerprint: fmt.Sprintf("fp-%d", i), Reason: strings.Repeat("r", 200), CreatorBee: "bee_1"})
+		_, _ = b.RecordDeadEnd(ctx, DeadEnd{ChallengeID: "e3-04", Fingerprint: fmt.Sprintf("fp-%d", i), Reason: strings.Repeat("r", 200), CreatorOperator: "op_1"})
 	}
-	_, _ = b.RecordDeadEnd(ctx, DeadEnd{ChallengeID: "e3-04", Fingerprint: "fp-59", Reason: "confirmed again", CreatorBee: "bee_2"})
+	_, _ = b.RecordDeadEnd(ctx, DeadEnd{ChallengeID: "e3-04", Fingerprint: "fp-59", Reason: "confirmed again", CreatorOperator: "op_2"})
 
 	text, err := b.RenderCompactBoard(ctx, "e3-04", time.Now())
 	if err != nil {
@@ -73,10 +73,10 @@ func TestRenderCompactBoardIsBoundedAndPinsCapturedFlags(t *testing.T) {
 		t.Fatalf("expected omitted facts notice")
 	}
 	if !strings.Contains(text, "confirmed dead") {
-		t.Fatalf("expected two-bee dead end to be marked confirmed dead")
+		t.Fatalf("expected two-operator dead end to be marked confirmed dead")
 	}
 	if !strings.Contains(text, "unverified — scoped to exact tried input") {
-		t.Fatalf("expected single-bee dead end to be marked unverified")
+		t.Fatalf("expected single-operator dead end to be marked unverified")
 	}
 }
 
@@ -85,19 +85,19 @@ func TestMarkAllReadForSeedsChatCursor(t *testing.T) {
 	b := openPMBoard(t)
 	_ = b.UpsertChallenge(ctx, Challenge{ID: "c1", Title: "t"})
 	for i := 0; i < 20; i++ {
-		_, _, _ = b.PostMessage(ctx, ChatMessage{Channel: "c1", AuthorBee: "old", Kind: MsgNote, Body: fmt.Sprintf("old msg %d", i)})
+		_, _, _ = b.PostMessage(ctx, ChatMessage{Channel: "c1", AuthorOperator: "old", Kind: MsgNote, Body: fmt.Sprintf("old msg %d", i)})
 	}
-	_, _, _ = b.PostMessage(ctx, ChatMessage{Channel: GlobalChannel, AuthorBee: "old", Kind: MsgNote, Body: "old global"})
-	if err := b.MarkAllReadFor(ctx, "new_bee", "c1"); err != nil {
+	_, _, _ = b.PostMessage(ctx, ChatMessage{Channel: GlobalChannel, AuthorOperator: "old", Kind: MsgNote, Body: "old global"})
+	if err := b.MarkAllReadFor(ctx, "new_op", "c1"); err != nil {
 		t.Fatalf("MarkAllReadFor: %v", err)
 	}
-	unread, err := b.UnreadFor(ctx, "new_bee", "c1")
+	unread, err := b.UnreadFor(ctx, "new_op", "c1")
 	if err != nil || len(unread) != 1 || unread[0].Channel != GlobalChannel {
 		t.Fatalf("expected 1 recent global message unread after seeding (challenge room cleared), got %d (%+v) err=%v", len(unread), unread, err)
 	}
-	_ = b.MarkBeeRead(ctx, "new_bee", unread[0].ID)
-	_, _, _ = b.PostMessage(ctx, ChatMessage{Channel: "c1", AuthorBee: "peer", Kind: MsgNote, Body: "fresh msg"})
-	unread, err = b.UnreadFor(ctx, "new_bee", "c1")
+	_ = b.MarkOperatorRead(ctx, "new_op", unread[0].ID)
+	_, _, _ = b.PostMessage(ctx, ChatMessage{Channel: "c1", AuthorOperator: "peer", Kind: MsgNote, Body: "fresh msg"})
+	unread, err = b.UnreadFor(ctx, "new_op", "c1")
 	if err != nil || len(unread) != 1 || unread[0].Body != "fresh msg" {
 		t.Fatalf("expected 1 fresh unread message, got %+v err=%v", unread, err)
 	}
@@ -106,9 +106,9 @@ func TestMarkAllReadForSeedsChatCursor(t *testing.T) {
 func TestChallengeTierTokenShare(t *testing.T) {
 	ctx := context.Background()
 	b := openPMBoard(t)
-	_ = b.RecordTokenUsage(ctx, TokenUsageEntry{ChallengeID: "a-18", BeeID: "b1", Tier: "code", PromptTokens: 900, CompletionTokens: 100})
-	_ = b.RecordTokenUsage(ctx, TokenUsageEntry{ChallengeID: "a-18", BeeID: "b2", Tier: "reason", PromptTokens: 50, CompletionTokens: 50})
-	_ = b.RecordTokenUsage(ctx, TokenUsageEntry{ChallengeID: "c-03", BeeID: "b3", Tier: "reason", PromptTokens: 9000, CompletionTokens: 0})
+	_ = b.RecordTokenUsage(ctx, TokenUsageEntry{ChallengeID: "a-18", OperatorID: "b1", Tier: "code", PromptTokens: 900, CompletionTokens: 100})
+	_ = b.RecordTokenUsage(ctx, TokenUsageEntry{ChallengeID: "a-18", OperatorID: "b2", Tier: "reason", PromptTokens: 50, CompletionTokens: 50})
+	_ = b.RecordTokenUsage(ctx, TokenUsageEntry{ChallengeID: "c-03", OperatorID: "b3", Tier: "reason", PromptTokens: 9000, CompletionTokens: 0})
 	share, err := b.ChallengeTierTokenShare(ctx, "a-18", "reason")
 	if err != nil || share < 0.08 || share > 0.10 {
 		t.Fatalf("expected ~0.0909 share for a-18, got %f err=%v", share, err)

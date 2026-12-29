@@ -30,7 +30,7 @@ const (
 	StatusPending  ChallengeStatus = "pending"
 	StatusScouting ChallengeStatus = "scouting"
 	StatusBlitz    ChallengeStatus = "blitz"
-	StatusSwarm    ChallengeStatus = "swarm"
+	StatusSquad    ChallengeStatus = "squad"
 	StatusParked   ChallengeStatus = "parked"
 	StatusSolved   ChallengeStatus = "solved"
 )
@@ -64,12 +64,23 @@ func DefaultHalfLifeSec(k SignalKind) float64 {
 	}
 }
 
+type TaskKind string
+
+const (
+	TaskCTF      TaskKind = "ctf"
+	TaskPentest  TaskKind = "pentest"
+	TaskAudit    TaskKind = "audit"
+	TaskWorkflow TaskKind = "workflow"
+)
+
 type Challenge struct {
 	ID               string
 	Title            string
 	Description      string
 	TargetEndpoints  []string
 	AllowedCIDRs     []string
+	TaskKind         TaskKind
+	WorkspaceDir     string
 	Track            Track
 	Difficulty       Difficulty
 	Status           ChallengeStatus
@@ -85,6 +96,35 @@ type Challenge struct {
 	ContainerStarts  int
 	ResetCount       int
 	ParkCount        int
+}
+
+// EffectiveTaskKind returns the explicit TaskKind if set, otherwise infers the
+// mode from range flags and network targets so legacy CTF and manual configs
+// keep working with zero configuration changes.
+func (c Challenge) EffectiveTaskKind(noFlags bool) TaskKind {
+	switch c.TaskKind {
+	case TaskCTF, TaskPentest, TaskAudit, TaskWorkflow:
+		return c.TaskKind
+	}
+	if !noFlags {
+		return TaskCTF
+	}
+	if len(c.TargetEndpoints) > 0 || len(c.AllowedCIDRs) > 0 {
+		return TaskPentest
+	}
+	return TaskWorkflow
+}
+
+// LocalWorkflow identifies file-based tasks. Manual ranges also set NoFlags,
+// but have target addresses. Pending targets can temporarily lack addresses.
+func (c Challenge) LocalWorkflow(noFlags, startsTargets bool) bool {
+	if c.TaskKind == TaskWorkflow {
+		return true
+	}
+	if c.TaskKind == TaskPentest || c.TaskKind == TaskCTF {
+		return false
+	}
+	return noFlags && !startsTargets && len(c.TargetEndpoints) == 0 && len(c.AllowedCIDRs) == 0
 }
 
 type Artifact struct {
@@ -104,7 +144,7 @@ type Fact struct {
 	Title              string
 	Summary            string
 	EvidenceArtifactID string
-	CreatorBee         string
+	CreatorOperator    string
 	CreatedAt          time.Time
 }
 
@@ -115,10 +155,10 @@ type Signal struct {
 	Title              string
 	PayloadJSON        string
 	EvidenceArtifactID string
-	PheromoneBase      float64
+	PriorityBase       float64
 	HalfLifeSec        float64
 	Resolved           bool
-	CreatorBee         string
+	CreatorOperator    string
 	CreatedAt          time.Time
 }
 
@@ -128,12 +168,12 @@ type RankedSignal struct {
 }
 
 type DeadEnd struct {
-	ID          string
-	ChallengeID string
-	Fingerprint string
-	Reason      string
-	CreatorBee  string
-	CreatedAt   time.Time
+	ID              string
+	ChallengeID     string
+	Fingerprint     string
+	Reason          string
+	CreatorOperator string
+	CreatedAt       time.Time
 }
 
 type CampaignMemory struct {
@@ -149,7 +189,7 @@ type CampaignMemory struct {
 
 type TokenUsageEntry struct {
 	ChallengeID      string
-	BeeID            string
+	OperatorID       string
 	ModelID          string
 	Tier             string
 	PromptTokens     int

@@ -17,9 +17,9 @@ func examplePath() string { return filepath.Join("..", "..", "config.example.yam
 // model list empty, so an unconfigured image refuses to start instead of
 // running for eight hours without a model.
 func TestExampleLoadsWithItsOwnDefaults(t *testing.T) {
-	for _, name := range []string{"HIVESTRIKE_CONFIG", "HIVESTRIKE_DATA_DIR", "ARENA_BASE_URL", "ARENA_TOKEN",
-		"LLM_GATEWAY_URL", "HIVESTRIKE_PROXY_ADDR", "HIVESTRIKE_MAX_CONCURRENT_CHALLENGES",
-		"HIVESTRIKE_MAX_SCOUT_CONCURRENCY", "HIVESTRIKE_FLAG_REGEX", "HIVESTRIKE_DISABLE", "HIVESTRIKE_NO_AUTOSUBMIT"} {
+	for _, name := range []string{"BLACKLANCE_CONFIG", "BLACKLANCE_DATA_DIR", "ARENA_BASE_URL", "ARENA_TOKEN",
+		"LLM_GATEWAY_URL", "BLACKLANCE_PROXY_ADDR", "BLACKLANCE_MAX_CONCURRENT_CHALLENGES",
+		"BLACKLANCE_MAX_SCOUT_CONCURRENCY", "BLACKLANCE_FLAG_REGEX", "BLACKLANCE_DISABLE", "BLACKLANCE_NO_AUTOSUBMIT"} {
 		t.Setenv(name, "")
 	}
 	cfg, err := Load(examplePath())
@@ -33,15 +33,15 @@ func TestExampleLoadsWithItsOwnDefaults(t *testing.T) {
 		t.Fatalf("the example must not ship a model, got %+v", cfg.Models)
 	}
 	want := &Config{
-		DataDir: "/data", BeeUser: "bee", MCPDir: "/app/mcp", ProxyListenAddr: "127.0.0.1:18888",
-		MaxConcurrentChallenges: 3, MaxBeesPerChallenge: 3, MaxScoutConcurrency: 6, ReasonTokenBudgetRatio: 0.25,
+		DataDir: "/data", OperatorUser: "operator", MCPDir: "/app/mcp", ProxyListenAddr: "127.0.0.1:18888",
+		MaxConcurrentChallenges: 3, MaxOperatorsPerChallenge: 3, MaxScoutConcurrency: 6, ReasonTokenBudgetRatio: 0.25,
 		DailyRunDuration: 8 * time.Hour, TickInterval: 5 * time.Second, ArenaSyncInterval: 30 * time.Second,
 		FlagRegex: `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`,
 		Features:  DefaultFeatures(),
 	}
-	if cfg.DataDir != want.DataDir || cfg.BeeUser != want.BeeUser || cfg.MCPDir != want.MCPDir ||
+	if cfg.DataDir != want.DataDir || cfg.OperatorUser != want.OperatorUser || cfg.MCPDir != want.MCPDir ||
 		cfg.ProxyListenAddr != want.ProxyListenAddr || cfg.MaxConcurrentChallenges != want.MaxConcurrentChallenges ||
-		cfg.MaxBeesPerChallenge != want.MaxBeesPerChallenge || cfg.MaxScoutConcurrency != want.MaxScoutConcurrency ||
+		cfg.MaxOperatorsPerChallenge != want.MaxOperatorsPerChallenge || cfg.MaxScoutConcurrency != want.MaxScoutConcurrency ||
 		cfg.ReasonTokenBudgetRatio != want.ReasonTokenBudgetRatio || cfg.DailyRunDuration != want.DailyRunDuration ||
 		cfg.TickInterval != want.TickInterval || cfg.ArenaSyncInterval != want.ArenaSyncInterval ||
 		cfg.FlagRegex != want.FlagRegex || cfg.Features != want.Features {

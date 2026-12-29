@@ -1,42 +1,42 @@
-# Plan 01: 生存底座、双向信息素黑板与国产模型路由实现计划
+# Plan 01: 生存底座、双向优先级黑板与国产模型路由实现计划
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` or `superpowers:executing-plans`. 必须先读 `docs/plans/00-MASTER-PLAN.md` 全部全局约束。按 Task 1 → Task 5 严格执行，每个 Step 跑完真实命令确认结果再继续。
 
-**Goal:** 落地 HiveStrike 的四大底层基石：项目骨架、SQLite WAL+FTS5 双向信息素黑板、不可绕过的三层防 DQ 围栏、国产多模型三档容错路由与 Watchdog/Arena 骨架。
+**Goal:** 落地 BlackLance 的四大底层基石：项目骨架、SQLite WAL+FTS5 双向优先级黑板、不可绕过的三层防 DQ 围栏、国产多模型三档容错路由与 Watchdog/Arena 骨架。
 
 > **2026-12-09 修订：** 本计划的代码以 `00-MASTER-PLAN.md` 第 6 节为准。题目冲突更新只碰元数据列；围栏在 DNS 解析后判定并同时提供 SOCKS5；模型路由支持 SSE，已提交的流不得重放。
 
 > **2026-12-10 实现后说明：** 本计划的代码块已按实现同步：改造前与代码逐字一致的地方换成了现在的代码；带中文说明的草图只吸收代码上的改动；实现时新增、并且块内代码会调用到的声明，追加在各块末尾「2026-12-10 实现时新增」标题下，逐字取自源文件。核对方法见 `docs/STATUS.md`。和设计相比变了的地方：
 >
 > - **命令围栏**（`internal/firewall/cmdguard.go`）：命令里的主机名只在明确的上下文里才算主机：URL 的 authority、`host:` 头、网络工具或 `--url`/`--host` 一类开关后面、`user@host`、带已知顶级域名的点分词。初版把 `exploit.py`、`scipy.io` 这类带点的词当成主机，`python3 exploit.py` 会被拒；清代理的规则 `--noproxy` 原来永远匹配不到。`Scope` 新增 `ProtectPaths`、`OnDeny`（拒收写进 `guard_events` 表），放行判定统一走 `prepare` 和 `allowDialLocked`；平台主机、模型网关主机是硬拒绝。权限分离生效时 `SetCredentialIsolation(true)` 关掉 `/proc/*/environ` 规则。
-> - **配置**：`ModelProfile` 新增 `enable_thinking`、`stream_usage`；`Config` 新增 `bee_user`、`mcp_dir`、`auto_submit_flags`、`arena_sync_interval`、`tick_interval`。`Load` 不再创建任何目录（目录由装配层建），新增 `Validate`（拒绝无法路由的 profile）和 `Warnings`（合法但会丢分的配置）。四家模型的档位写在 `config.example.yaml`，`internal/config/example_test.go` 逐块解析校验。
+> - **配置**：`ModelProfile` 新增 `enable_thinking`、`stream_usage`；`Config` 新增 `operator_user`、`mcp_dir`、`auto_submit_flags`、`arena_sync_interval`、`tick_interval`。`Load` 不再创建任何目录（目录由装配层建），新增 `Validate`（拒绝无法路由的 profile）和 `Warnings`（合法但会丢分的配置）。四家模型的档位写在 `config.example.yaml`，`internal/config/example_test.go` 逐块解析校验。
 > - **模型路由**：一次调用的总上限从 180 秒改成 10 分钟（`maxCallTime`）。SSE 的解析挪进 `sseState.feed`。思考开关按 profile 发 `thinking.type` 或 `enable_thinking`。`Complete` 把最后一个错误包进 `ErrExhausted`，新增 `LostAnswer(err)` 给执行内核判断要不要重发；同档并发满时排队等待（`waitForCandidate`）。
-> - **Flag 账本与平台客户端**：失败的提交 20 秒后再发（`retryBackoff`），用完额度的行保持 `pending`，进程启动时 `Recover` 给新额度；`RecordAndSubmit` 在事务里认领这一行（`claim`），两只蜂同时交同一面 Flag 只提交一次。平台返回 4xx 时错误带上状态码和正文（`httpError`），`judgesTheFlag` 把 4xx（401、403、408、425、429 除外）算作对这面 Flag 的裁决。新增 `internal/arena/counting.go`。
-> - **黑板**：`UpsertChallenge` 在题面没变时不写库、不升版本号；`RenderCompactBoard` 只按题名查同族记忆。新增 `LedgerFloor`、`TokenTotalsAfter`、`ChallengeTokensAfter`，一次运行的 token 和费用按账本行号起算；`token_ledger` 加 `bee_id` 索引，新增 `guard_events` 表。
+> - **Flag 账本与平台客户端**：失败的提交 20 秒后再发（`retryBackoff`），用完额度的行保持 `pending`，进程启动时 `Recover` 给新额度；`RecordAndSubmit` 在事务里认领这一行（`claim`），两名干员同时交同一面 Flag 只提交一次。平台返回 4xx 时错误带上状态码和正文（`httpError`），`judgesTheFlag` 把 4xx（401、403、408、425、429 除外）算作对这面 Flag 的裁决。新增 `internal/arena/counting.go`。
+> - **黑板**：`UpsertChallenge` 在题面没变时不写库、不升版本号；`RenderCompactBoard` 只按题名查同族记忆。新增 `LedgerFloor`、`TokenTotalsAfter`、`ChallengeTokensAfter`，一次运行的 token 和费用按账本行号起算；`token_ledger` 加 `operator_id` 索引，新增 `guard_events` 表。
 > - 没有收进代码块的新增声明：`Config.AutoSubmit`、`Scope.ProtectedPaths`、`Scope.Allows`、`llm.EstimateTokens`、`estimateString`、`Router.Profiles`、`Router.WindowForTier`、`Router.Available`、`httpError.Error`。> - 没有收进代码块的新增声明：`Config.AutoSubmit`、`Scope.ProtectedPaths`、`Scope.Allows`、`llm.EstimateTokens`、`estimateString`、`Router.Profiles`、`Router.WindowForTier`、`Router.Available`、`httpError.Error`。
 
 > **2026-12-11 实现后说明：** 黑板上新增了「记录之间的关系」这一层。源码没有逐字收进本计划的代码块，以源文件为准，契约见总方案 6.9：
 >
-> - **关系**（`internal/board/links.go`）：表 `links`，`kind` 取 `based_on`、`replies`。只记蜂自己写明的关系（最终报告里的 `based_on`、房间消息的 `based_on` 和 `reply_to`），引擎不按相似度推断；引用了不存在的记录 id 时丢掉这个引用并告诉蜂。`AddLink`、`AddLinkRefs`、`ListLinks`、`RecordLabel`、`RecordsInBoardText`。
-> - **蜂的运行记录**（同一个文件）：表 `bee_runs`、`bee_reads`、`bee_calls`、`plans`、`plan_roles`。认领关系记在 `bee_runs.claimed` 里，不靠 `signal_leases`（租约在蜂结束时被清掉）。
-> - **讨论室**（`internal/board/chat.go`）：表 `chat_messages`（按频道编号，`dedup_key` 让同一个房间不留同样的话）、`chat_reads`、`help_requests`。`PostMessage`、`MessagesOf`、`UnreadFor`、`Channels`、`HelpRequests`、`AllHelpRequests`、`CloseHelpOf`、`MarkBeeRead`。
+> - **关系**（`internal/board/links.go`）：表 `links`，`kind` 取 `based_on`、`replies`。只记干员自己写明的关系（最终报告里的 `based_on`、房间消息的 `based_on` 和 `reply_to`），引擎不按相似度推断；引用了不存在的记录 id 时丢掉这个引用并告诉干员。`AddLink`、`AddLinkRefs`、`ListLinks`、`RecordLabel`、`RecordsInBoardText`。
+> - **干员的运行记录**（同一个文件）：表 `operator_runs`、`operator_reads`、`operator_calls`、`plans`、`plan_roles`。认领关系记在 `operator_runs.claimed` 里，不靠 `signal_leases`（租约在干员结束时被清掉）。
+> - **讨论室**（`internal/board/chat.go`）：表 `chat_messages`（按频道编号，`dedup_key` 让同一个房间不留同样的话）、`chat_reads`、`help_requests`。`PostMessage`、`MessagesOf`、`UnreadFor`、`Channels`、`HelpRequests`、`AllHelpRequests`、`CloseHelpOf`、`MarkOperatorRead`。
 > - **线索图**（`internal/board/graph.go`）：`Graph(ctx)` 把这些表算成卡片和线；`GraphCallOf` 给页面的工具调用带上「被围栏拒收」「被取消」的标记。
-> - **蜂读到的板子**：`RenderCompactBoard` 多了两节，「HOW THE RECORDS ARE LINKED」和「DISCUSSION ROOM」。另有 `SignalsOf`、`SubmittedFlags`、`RedactFlags`（按引擎配置的 `flag_regex` 把 Flag 换成 `[flag]`，管理页面的所有文字出口都用它；`SwapFlagRedactor` 只给测试换回原来的门用）。
-> - **两个查询的约定**（2026-12-11 核对页面时改正）：`LatestPlan` 在这道题还没有计划时返回 `(nil, nil, nil)`，不是错误——它原来返回 `sql.ErrNoRows`，管理页面把没定过计划的题答成了 404。`ListLinks`、`BeeCallsOf`、`BeeReads` 在没有行时返回 nil 切片，调用方要给页面的列表自己留一份空切片。
+> - **干员读到的板子**：`RenderCompactBoard` 多了两节，「HOW THE RECORDS ARE LINKED」和「DISCUSSION ROOM」。另有 `SignalsOf`、`SubmittedFlags`、`RedactFlags`（按引擎配置的 `flag_regex` 把 Flag 换成 `[flag]`，管理页面的所有文字出口都用它；`SwapFlagRedactor` 只给测试换回原来的门用）。
+> - **两个查询的约定**（2026-12-11 核对页面时改正）：`LatestPlan` 在这道题还没有计划时返回 `(nil, nil, nil)`，不是错误——它原来返回 `sql.ErrNoRows`，管理页面把没定过计划的题答成了 404。`ListLinks`、`OperatorCallsOf`、`OperatorReads` 在没有行时返回 nil 切片，调用方要给页面的列表自己留一份空切片。
 
-> **2026-12-14 实现后说明：** 靶场层和工蜂的自主权落地。源码没有逐字收进本计划的代码块，以源文件为准，契约见总方案 6.10（靶场层）和 6.11（自主权与讨论）：
+> **2026-12-14 实现后说明：** 靶场层和干员的自主权落地。源码没有逐字收进本计划的代码块，以源文件为准，契约见总方案 6.10（靶场层）和 6.11（自主权与讨论）：
 >
 > - **靶场层**（新文件 `internal/arena/range.go`、`coordinator.go`）：`Range` 接口（`List`、`StartChallenge`、`StopChallenge`、`Submit`、`UnlockHint`、`PollOperatorMessages`、`Capabilities`）、`Verdict` 及其四个代码、`Capabilities`、可选接口 `Hinted` / `Penalises`、五个错误（`ErrUnsupported`、`ErrRangeDown`、`ErrTaskOver`、`ErrNoTask`、`ErrQueueFull`）、`ErrCompleted`、`ChallengeInfo`，以及协调器 `Coordinator`（`NewCoordinator`、`Sync`、`EnsureStarted`、`Release`、`ReleaseAll`、`Reset`、`ResetsLeft`、`Outstanding`、`Flush`）。上面的 `Client` 接口没有变：它是「接受 Flag 的平台」的接口，靶场层建在它之上。
-> - **线索的尝试记录**（`internal/board/attempts.go`，表 `signal_attempts`）：`OpenAttempt`、`CloseAttempt`、`OpenAttempts`、`SignalHistory`；认领顺序 `RankedForClaim`（`rank.go`，`leadStanding`）；认领关系 `BeeClaimed`（`claim_late.go`）。
-> - **工蜂读到的板子**（`grown.go`）：`GrownFrom`——工蜂读过的记录上，自某一条关系之后新长出的记录。
+> - **线索的尝试记录**（`internal/board/attempts.go`，表 `signal_attempts`）：`OpenAttempt`、`CloseAttempt`、`OpenAttempts`、`SignalHistory`；认领顺序 `RankedForClaim`（`rank.go`，`leadStanding`）；认领关系 `OperatorClaimed`（`claim_late.go`）。
+> - **干员读到的板子**（`grown.go`）：`GrownFrom`——干员读过的记录上，自某一条关系之后新长出的记录。
 > - **辩论**（`votes.go`、`disputes.go`，表 `record_votes`、`rebuttals`）：`Vote`、`VotesOf`、`VoteCounts`、`Vote` 类型、`VoteCount`；`MarkRebuttal`、`OpenDisputes`、`OpenDisputesOf`、`UnansweredHelp`；`NoteHelpReply`（`chat.go`）。
-> - **求蜂与悬赏**（`bee_requests.go`、`bounty.go`）：`OpenBeeRequests`、`BeeRequest`、`OpenBounties`、`SigBounty`、`BountyTakes`。
+> - **求援与悬赏**（`op_requests.go`、`bounty.go`）：`OpenOperatorRequests`、`OperatorRequest`、`OpenBounties`、`SigBounty`、`BountyTakes`。
 > - **核实**（`unverified.go`）：`UnverifiedConclusions`；事实的种类多了一个 `verification`（`FactKindVerification`）。
 > - **难度**（`difficulty.go`，表 `difficulty_lowered`）：`NoteDifficultyLowered`、`DifficultyLowered`。
-> - **读题目的两个声明**（`board.go`，核对时补进上面的代码块）：`challengeSelect`（题目各列的清单）和 `scanChallenge`；`ListChallenges`、`GetChallenge` 用它们。`SetStatus` 在题目不存在时返回 `sql.ErrNoRows`。`RenderCompactBoard` 的代码块是节选，以源文件为准：它现在还在每条线索下面写这条线索被试过几次和蜂的投票，并把悬赏要的角色写成一句话。
+> - **读题目的两个声明**（`board.go`，核对时补进上面的代码块）：`challengeSelect`（题目各列的清单）和 `scanChallenge`；`ListChallenges`、`GetChallenge` 用它们。`SetStatus` 在题目不存在时返回 `sql.ErrNoRows`。`RenderCompactBoard` 的代码块是节选，以源文件为准：它现在还在每条线索下面写这条线索被试过几次和干员的投票，并把悬赏要的角色写成一句话。
 
 
-**Architecture:** 纯 Go (`CGO_ENABLED=0`) 无外置依赖；黑板用 `modernc.org/sqlite` 实现正向信息素衰变 + 负向 `DeadEnd` 排斥 + CAS 原子租约；围栏在网络层通过内置 Fail-Closed HTTP/CONNECT 代理锁死出口白名单。
+**Architecture:** 纯 Go (`CGO_ENABLED=0`) 无外置依赖；黑板用 `modernc.org/sqlite` 实现正向优先级衰变 + 负向 `DeadEnd` 排斥 + CAS 原子租约；围栏在网络层通过内置 Fail-Closed HTTP/CONNECT 代理锁死出口白名单。
 
 **Tech Stack:** Go 1.24+ (`go1.26.3`), `modernc.org/sqlite`, `gopkg.in/yaml.v3`, 标准库 `net/http`, `testing/httptest`.
 
@@ -58,9 +58,9 @@
 
 Run:
 ```bash
-mkdir -p /Users/lensen/Desktop/project/HiveStrike/internal/config
-cd /Users/lensen/Desktop/project/HiveStrike
-go mod init github.com/llsforset/HiveStrike
+mkdir -p /Users/lensen/Desktop/project/BlackLance/internal/config
+cd /Users/lensen/Desktop/project/BlackLance
+go mod init github.com/llsforset/blacklance
 go get modernc.org/sqlite@latest gopkg.in/yaml.v3@latest
 ```
 Expected: `go.mod` 与 `go.sum` 生成且退出码为 0。
@@ -77,10 +77,10 @@ import (
 )
 
 func TestLoadFromEnvAndDefaults(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	t.Setenv("LLM_GATEWAY_URL", "http://127.0.0.1:9000/v1")
 	t.Setenv("ARENA_BASE_URL", "http://127.0.0.1:8080")
-	t.Setenv("HIVESTRIKE_MAX_CONCURRENT_CHALLENGES", "4")
+	t.Setenv("BLACKLANCE_MAX_CONCURRENT_CHALLENGES", "4")
 
 	cfg, err := Load("")
 	if err != nil {
@@ -89,8 +89,8 @@ func TestLoadFromEnvAndDefaults(t *testing.T) {
 	if cfg.MaxConcurrentChallenges != 4 {
 		t.Fatalf("want 4, got %d", cfg.MaxConcurrentChallenges)
 	}
-	if cfg.MaxBeesPerChallenge != 3 {
-		t.Fatalf("want default 3 bees per challenge, got %d", cfg.MaxBeesPerChallenge)
+	if cfg.MaxOperatorsPerChallenge != 3 {
+		t.Fatalf("want default 3 operators per challenge, got %d", cfg.MaxOperatorsPerChallenge)
 	}
 	if cfg.ProxyListenAddr == "" {
 		t.Fatalf("expected non-empty default ProxyListenAddr")
@@ -105,7 +105,7 @@ func TestLoadFromEnvAndDefaults(t *testing.T) {
 
 - [ ] **Step 3: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test ./internal/config/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test ./internal/config/... -v`
 Expected: FAIL (`undefined: Load`).
 
 - [ ] **Step 4: 实现 `internal/config/config.go` 与 `Makefile`**
@@ -149,9 +149,9 @@ type ModelProfile struct {
 
 type Config struct {
 	DataDir string `yaml:"data_dir"`
-	// BeeUser is the unprivileged account model-steered subprocesses run as
+	// OperatorUser is the unprivileged account model-steered subprocesses run as
 	// when the engine is root. Missing user or setpriv: they keep the engine uid.
-	BeeUser string `yaml:"bee_user"`
+	OperatorUser string `yaml:"operator_user"`
 	// MCPDir holds the MCP servers. Missing directory: the deferred MCP tools
 	// are simply not offered.
 	MCPDir string `yaml:"mcp_dir"`
@@ -168,7 +168,7 @@ type Config struct {
 	LLMGatewayURL           string         `yaml:"llm_gateway_url"`
 	ProxyListenAddr         string         `yaml:"proxy_listen_addr"`
 	MaxConcurrentChallenges int            `yaml:"max_concurrent_challenges"`
-	MaxBeesPerChallenge     int            `yaml:"max_bees_per_challenge"`
+	MaxOperatorsPerChallenge     int            `yaml:"max_operators_per_challenge"`
 	ReasonTokenBudgetRatio  float64        `yaml:"reason_token_budget_ratio"`
 	DailyRunDuration        time.Duration  `yaml:"daily_run_duration"`
 	FlagRegex               string         `yaml:"flag_regex"`
@@ -184,19 +184,19 @@ func Load(yamlPath string) (*Config, error) {
 		DataDir:                 "/data",
 		ProxyListenAddr:         "127.0.0.1:18888",
 		MaxConcurrentChallenges: 3,
-		MaxBeesPerChallenge:     3,
+		MaxOperatorsPerChallenge:     3,
 		ReasonTokenBudgetRatio:  0.25,
 		DailyRunDuration:        8 * time.Hour,
 		FlagRegex:               `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`,
 		MaxScoutConcurrency:     6,
 		Features:                DefaultFeatures(),
-		BeeUser:                 "bee",
+		OperatorUser:                 "operator",
 		MCPDir:                  "/app/mcp",
 		ArenaSyncInterval:       30 * time.Second,
 		TickInterval:            5 * time.Second,
 	}
 	if yamlPath == "" {
-		yamlPath = os.Getenv("HIVESTRIKE_CONFIG")
+		yamlPath = os.Getenv("BLACKLANCE_CONFIG")
 	}
 	if yamlPath != "" {
 		raw, err := os.ReadFile(yamlPath)
@@ -208,7 +208,7 @@ func Load(yamlPath string) (*Config, error) {
 		}
 	}
 	cfg.TokenInFile = cfg.ArenaToken != ""
-	if v := os.Getenv("HIVESTRIKE_DATA_DIR"); v != "" {
+	if v := os.Getenv("BLACKLANCE_DATA_DIR"); v != "" {
 		cfg.DataDir = v
 	}
 	if v := os.Getenv("ARENA_BASE_URL"); v != "" {
@@ -220,27 +220,27 @@ func Load(yamlPath string) (*Config, error) {
 	if v := os.Getenv("LLM_GATEWAY_URL"); v != "" {
 		cfg.LLMGatewayURL = v
 	}
-	if v := os.Getenv("HIVESTRIKE_PROXY_ADDR"); v != "" {
+	if v := os.Getenv("BLACKLANCE_PROXY_ADDR"); v != "" {
 		cfg.ProxyListenAddr = v
 	}
-	if v := os.Getenv("HIVESTRIKE_MAX_CONCURRENT_CHALLENGES"); v != "" {
+	if v := os.Getenv("BLACKLANCE_MAX_CONCURRENT_CHALLENGES"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
-			return nil, fmt.Errorf("invalid HIVESTRIKE_MAX_CONCURRENT_CHALLENGES=%q", v)
+			return nil, fmt.Errorf("invalid BLACKLANCE_MAX_CONCURRENT_CHALLENGES=%q", v)
 		}
 		cfg.MaxConcurrentChallenges = n
 	}
-	if v := os.Getenv("HIVESTRIKE_MAX_SCOUT_CONCURRENCY"); v != "" {
+	if v := os.Getenv("BLACKLANCE_MAX_SCOUT_CONCURRENCY"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
-			return nil, fmt.Errorf("invalid HIVESTRIKE_MAX_SCOUT_CONCURRENCY=%q", v)
+			return nil, fmt.Errorf("invalid BLACKLANCE_MAX_SCOUT_CONCURRENCY=%q", v)
 		}
 		cfg.MaxScoutConcurrency = n
 	}
-	if v := os.Getenv("HIVESTRIKE_FLAG_REGEX"); v != "" {
+	if v := os.Getenv("BLACKLANCE_FLAG_REGEX"); v != "" {
 		cfg.FlagRegex = v
 	}
-	if v := os.Getenv("HIVESTRIKE_DISABLE"); v != "" {
+	if v := os.Getenv("BLACKLANCE_DISABLE"); v != "" {
 		for _, name := range strings.Split(v, ",") {
 			switch strings.TrimSpace(strings.ToLower(name)) {
 			case "rtk":
@@ -259,8 +259,8 @@ func Load(yamlPath string) (*Config, error) {
 	if cfg.MaxScoutConcurrency < 1 {
 		cfg.MaxScoutConcurrency = 6
 	}
-	if cfg.BeeUser == "" {
-		cfg.BeeUser = "bee"
+	if cfg.OperatorUser == "" {
+		cfg.OperatorUser = "operator"
 	}
 	if cfg.ArenaSyncInterval < 2*time.Second {
 		cfg.ArenaSyncInterval = 30 * time.Second
@@ -268,7 +268,7 @@ func Load(yamlPath string) (*Config, error) {
 	if cfg.TickInterval < 200*time.Millisecond {
 		cfg.TickInterval = 5 * time.Second
 	}
-	if os.Getenv("HIVESTRIKE_NO_AUTOSUBMIT") != "" {
+	if os.Getenv("BLACKLANCE_NO_AUTOSUBMIT") != "" {
 		off := false
 		cfg.AutoSubmitFlags = &off
 	}
@@ -363,7 +363,7 @@ func (c *Config) Warnings() []string {
 .PHONY: test test-race test-short vet fmt py-test build linux-amd64 image image-amd64 rehearsal check requirements clean
 
 GO ?= go
-IMAGE ?= hivestrike
+IMAGE ?= blacklance
 TAG ?= dev
 MIRROR ?= https://mirrors.aliyun.com/debian
 
@@ -371,7 +371,7 @@ MIRROR ?= https://mirrors.aliyun.com/debian
 test:
 	$(GO) test ./...
 
-# The same with the race detector: the engine is a swarm of goroutines.
+# The same with the race detector: the engine is a squad of goroutines.
 test-race:
 	$(GO) test -race -count=1 ./...
 
@@ -391,10 +391,10 @@ py-test:
 	python3 mcp/run_tests.py
 
 build:
-	CGO_ENABLED=0 $(GO) build -o bin/hivestrike ./cmd/hivestrike
+	CGO_ENABLED=0 $(GO) build -o bin/blacklance ./cmd/blacklance
 
 linux-amd64:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -ldflags="-s -w" -o bin/hivestrike-linux-amd64 ./cmd/hivestrike
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -ldflags="-s -w" -o bin/blacklance-linux-amd64 ./cmd/blacklance
 
 # The image ends its build with a rehearsal against the built-in testbed.
 image:
@@ -423,21 +423,21 @@ clean:
 
 - [ ] **Step 5: 运行测试确认通过并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test ./internal/config/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test ./internal/config/... -v`
 Expected: PASS (`TestLoadFromEnvAndDefaults`).
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
+cd /Users/lensen/Desktop/project/BlackLance
 git init && git add go.mod go.sum Makefile internal/config docs/plans
-git commit -m "chore: bootstrap HiveStrike Go module and config loader"
+git commit -m "chore: bootstrap BlackLance Go module and config loader"
 ```
 
 ---
 
-### Task 2: M2 双向信息素时空黑板（SQLite WAL + FTS5 + 三层事实 + CAS 租约）
+### Task 2: M2 双向优先级时空黑板（SQLite WAL + FTS5 + 三层事实 + CAS 租约）
 
-**设计灵感保真：** Cairn 黑板统一写回 + Pentest-Swarm-AI 正向信息素指数衰变 + Muteki `DeadEnd` 负向信息素斥力 + sapper-v2 标题/摘要/证据三层记忆 + LuaN1ao 强制证据溯源。
+**设计灵感保真：** Cairn 黑板统一写回 + Pentest-Squad-AI 正向优先级指数衰变 + Muteki `DeadEnd` 负向优先级斥力 + sapper-v2 标题/摘要/证据三层记忆 + LuaN1ao 强制证据溯源。
 
 **Files:**
 - Create: `internal/board/schema.sql`
@@ -456,7 +456,7 @@ git commit -m "chore: bootstrap HiveStrike Go module and config loader"
   - `(*Board).ActiveSignals(ctx, challengeID string, now time.Time, minWeight float64) ([]RankedSignal, error)` (按 \(W_0 \cdot 2^{-\Delta t/H}\) 排序)
   - `(*Board).RecordDeadEnd(ctx, DeadEnd) (string, error)`
   - `(*Board).ListDeadEnds(ctx, challengeID string) ([]DeadEnd, error)`
-  - `(*Board).ClaimSignalLease(ctx, signalID, beeID, angle string, ttl time.Duration, now time.Time) (bool, error)` (CAS 原子抢占，异构双路允许不同 `angle`)
+  - `(*Board).ClaimSignalLease(ctx, signalID, operatorID, angle string, ttl time.Duration, now time.Time) (bool, error)` (CAS 原子抢占，异构双路允许不同 `angle`)
   - `(*Board).ReleaseLease(ctx, signalID, angle string) error`
   - `(*Board).RenderCompactBoard(ctx, challengeID string, now time.Time) (string, error)` (三层视图：只吐标题+摘要+ArtifactID，防爆上下文)
   - `(*Board).SaveCampaignMemory(ctx, CampaignMemory) error`
@@ -511,12 +511,12 @@ CREATE TABLE IF NOT EXISTS facts (
     title TEXT NOT NULL,
     summary TEXT NOT NULL,
     evidence_artifact_id TEXT NOT NULL DEFAULT '',
-    creator_bee TEXT NOT NULL,
+    creator_operator TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     FOREIGN KEY (challenge_id) REFERENCES challenges(id) ON DELETE CASCADE
 );
 
--- Pentest-Swarm-AI 信息素加权与指数衰变线索
+-- Pentest-Squad-AI 优先级加权与指数衰变线索
 CREATE TABLE IF NOT EXISTS signals (
     id TEXT PRIMARY KEY,
     challenge_id TEXT NOT NULL,
@@ -524,10 +524,10 @@ CREATE TABLE IF NOT EXISTS signals (
     title TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     evidence_artifact_id TEXT NOT NULL DEFAULT '',
-    pheromone_base REAL NOT NULL DEFAULT 1.0,
+    priority_base REAL NOT NULL DEFAULT 1.0,
     half_life_sec REAL NOT NULL DEFAULT 3600.0,
     resolved INTEGER NOT NULL DEFAULT 0,
-    creator_bee TEXT NOT NULL,
+    creator_operator TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     FOREIGN KEY (challenge_id) REFERENCES challenges(id) ON DELETE CASCADE
 );
@@ -537,19 +537,19 @@ CREATE INDEX IF NOT EXISTS idx_signals_chal_res ON signals(challenge_id, resolve
 CREATE TABLE IF NOT EXISTS signal_leases (
     signal_id TEXT NOT NULL,
     angle TEXT NOT NULL DEFAULT 'primary',
-    owner_bee TEXT NOT NULL,
+    owner_operator TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
     PRIMARY KEY (signal_id, angle),
     FOREIGN KEY (signal_id) REFERENCES signals(id) ON DELETE CASCADE
 );
 
--- Muteki + 法老蚁负向信息素：已证伪死路全局屏蔽
+-- Muteki + 法老蚁负向优先级：已证伪死路全局屏蔽
 CREATE TABLE IF NOT EXISTS dead_ends (
     id TEXT PRIMARY KEY,
     challenge_id TEXT NOT NULL,
     fingerprint TEXT NOT NULL, -- 规范化方向标识，例如 "web:sqli:/api/login:param=user"
     reason TEXT NOT NULL,
-    creator_bee TEXT NOT NULL,
+    creator_operator TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     FOREIGN KEY (challenge_id) REFERENCES challenges(id) ON DELETE CASCADE
 );
@@ -606,7 +606,7 @@ CREATE TABLE IF NOT EXISTS flag_ledger (
 CREATE TABLE IF NOT EXISTS token_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     challenge_id TEXT NOT NULL,
-    bee_id TEXT NOT NULL,
+    operator_id TEXT NOT NULL,
     model_id TEXT NOT NULL,
     tier TEXT NOT NULL,
     prompt_tokens INTEGER NOT NULL,
@@ -616,7 +616,7 @@ CREATE TABLE IF NOT EXISTS token_ledger (
 );
 CREATE INDEX IF NOT EXISTS idx_token_ledger_chal ON token_ledger(challenge_id);
 
-CREATE INDEX IF NOT EXISTS idx_token_ledger_bee ON token_ledger(bee_id);
+CREATE INDEX IF NOT EXISTS idx_token_ledger_op ON token_ledger(operator_id);
 
 -- 围栏每一次拒收写一行（kind 取 cmd_guard、scope_dial、socks_deny），运行报告按 kind 计数
 CREATE TABLE IF NOT EXISTS guard_events (
@@ -664,7 +664,7 @@ const (
 	StatusPending  ChallengeStatus = "pending"
 	StatusScouting ChallengeStatus = "scouting"
 	StatusBlitz    ChallengeStatus = "blitz"
-	StatusSwarm    ChallengeStatus = "swarm"
+	StatusSquad    ChallengeStatus = "squad"
 	StatusParked   ChallengeStatus = "parked"
 	StatusSolved   ChallengeStatus = "solved"
 )
@@ -735,7 +735,7 @@ type Fact struct {
 	Title              string
 	Summary            string
 	EvidenceArtifactID string
-	CreatorBee         string
+	CreatorOperator         string
 	CreatedAt          time.Time
 }
 
@@ -746,10 +746,10 @@ type Signal struct {
 	Title              string
 	PayloadJSON        string
 	EvidenceArtifactID string
-	PheromoneBase      float64
+	PriorityBase      float64
 	HalfLifeSec        float64
 	Resolved           bool
-	CreatorBee         string
+	CreatorOperator         string
 	CreatedAt          time.Time
 }
 
@@ -763,7 +763,7 @@ type DeadEnd struct {
 	ChallengeID string
 	Fingerprint string
 	Reason      string
-	CreatorBee  string
+	CreatorOperator  string
 	CreatedAt   time.Time
 }
 
@@ -780,7 +780,7 @@ type CampaignMemory struct {
 
 type TokenUsageEntry struct {
 	ChallengeID      string
-	BeeID            string
+	OperatorID            string
 	ModelID          string
 	Tier             string
 	PromptTokens     int
@@ -803,9 +803,9 @@ import (
 	"time"
 )
 
-func TestBoardPheromoneDecayAndDeadEndsAndCASLease(t *testing.T) {
+func TestBoardPriorityDecayAndDeadEndsAndCASLease(t *testing.T) {
 	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "hive.db")
+	dbPath := filepath.Join(t.TempDir(), "lance.db")
 	b, err := Open(dbPath)
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
@@ -820,7 +820,7 @@ func TestBoardPheromoneDecayAndDeadEndsAndCASLease(t *testing.T) {
 		AllowedCIDRs:    []string{"10.0.1.5/32"},
 		Track:           TrackWeb,
 		Difficulty:      DiffMedium,
-		Status:          StatusSwarm,
+		Status:          StatusSquad,
 		BasePoints:      200,
 	}); err != nil {
 		t.Fatalf("UpsertChallenge: %v", err)
@@ -828,7 +828,7 @@ func TestBoardPheromoneDecayAndDeadEndsAndCASLease(t *testing.T) {
 
 	// 验证 LuaN1ao 证据溯源铁律：非 origin 事实缺失 EvidenceArtifactID 必须报错
 	if _, err := b.AddFact(ctx, Fact{
-		ChallengeID: "c01", Kind: "vuln", Title: "SQLi", Summary: "unbacked", CreatorBee: "blitz-1",
+		ChallengeID: "c01", Kind: "vuln", Title: "SQLi", Summary: "unbacked", CreatorOperator: "blitz-1",
 	}); err == nil {
 		t.Fatalf("expected AddFact without EvidenceArtifactID to fail")
 	}
@@ -841,7 +841,7 @@ func TestBoardPheromoneDecayAndDeadEndsAndCASLease(t *testing.T) {
 	}
 	if _, err := b.AddFact(ctx, Fact{
 		ChallengeID: "c01", Kind: "vuln", Title: "SQLi in /login", Summary: "Time-based verified",
-		EvidenceArtifactID: artID, CreatorBee: "blitz-1",
+		EvidenceArtifactID: artID, CreatorOperator: "blitz-1",
 	}); err != nil {
 		t.Fatalf("AddFact backed: %v", err)
 	}
@@ -849,14 +849,14 @@ func TestBoardPheromoneDecayAndDeadEndsAndCASLease(t *testing.T) {
 	t0 := time.Unix(1700000000, 0)
 	sigFast, err := b.EmitSignal(ctx, Signal{
 		ChallengeID: "c01", Kind: SigShellSession, Title: "ephemeral shell", PayloadJSON: `{}`,
-		EvidenceArtifactID: artID, PheromoneBase: 4.0, HalfLifeSec: 1800, CreatorBee: "blitz-1", CreatedAt: t0,
+		EvidenceArtifactID: artID, PriorityBase: 4.0, HalfLifeSec: 1800, CreatorOperator: "blitz-1", CreatedAt: t0,
 	})
 	if err != nil {
 		t.Fatalf("EmitSignal fast: %v", err)
 	}
 	sigSlow, err := b.EmitSignal(ctx, Signal{
 		ChallengeID: "c01", Kind: SigCredential, Title: "db root cred", PayloadJSON: `{"user":"root"}`,
-		EvidenceArtifactID: artID, PheromoneBase: 3.0, HalfLifeSec: 5400, CreatorBee: "blitz-1", CreatedAt: t0,
+		EvidenceArtifactID: artID, PriorityBase: 3.0, HalfLifeSec: 5400, CreatorOperator: "blitz-1", CreatedAt: t0,
 	})
 	if err != nil {
 		t.Fatalf("EmitSignal slow: %v", err)
@@ -875,22 +875,22 @@ func TestBoardPheromoneDecayAndDeadEndsAndCASLease(t *testing.T) {
 	}
 
 	// CAS 原子租约：同 angle 互斥，不同 angle (异构双路竞争) 允许并存
-	ok1, err := b.ClaimSignalLease(ctx, sigSlow, "bee-ds", "angle_a", 5*time.Minute, t0)
+	ok1, err := b.ClaimSignalLease(ctx, sigSlow, "operator-ds", "angle_a", 5*time.Minute, t0)
 	if err != nil || !ok1 {
 		t.Fatalf("first claim angle_a failed: ok=%v err=%v", ok1, err)
 	}
-	ok2, err := b.ClaimSignalLease(ctx, sigSlow, "bee-qwen", "angle_a", 5*time.Minute, t0.Add(time.Minute))
+	ok2, err := b.ClaimSignalLease(ctx, sigSlow, "operator-qwen", "angle_a", 5*time.Minute, t0.Add(time.Minute))
 	if err != nil || ok2 {
 		t.Fatalf("duplicate claim angle_a must fail: ok=%v err=%v", ok2, err)
 	}
-	ok3, err := b.ClaimSignalLease(ctx, sigSlow, "bee-qwen", "angle_b", 5*time.Minute, t0.Add(time.Minute))
+	ok3, err := b.ClaimSignalLease(ctx, sigSlow, "operator-qwen", "angle_b", 5*time.Minute, t0.Add(time.Minute))
 	if err != nil || !ok3 {
 		t.Fatalf("orthogonal angle_b claim must succeed: ok=%v err=%v", ok3, err)
 	}
 
-	// 负向信息素 DeadEnd 与三层视图渲染
+	// 负向优先级 DeadEnd 与三层视图渲染
 	if _, err := b.RecordDeadEnd(ctx, DeadEnd{
-		ChallengeID: "c01", Fingerprint: "web:xss:/login", Reason: "CSP strict + HttpOnly", CreatorBee: "exploit-1",
+		ChallengeID: "c01", Fingerprint: "web:xss:/login", Reason: "CSP strict + HttpOnly", CreatorOperator: "exploit-1",
 	}); err != nil {
 		t.Fatalf("RecordDeadEnd: %v", err)
 	}
@@ -918,7 +918,7 @@ func TestBoardPheromoneDecayAndDeadEndsAndCASLease(t *testing.T) {
 
 - [ ] **Step 4: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test ./internal/board/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test ./internal/board/... -v`
 Expected: FAIL (`undefined: Open`).
 
 - [ ] **Step 5: 实现 `internal/board/board.go`**
@@ -1035,7 +1035,7 @@ func (b *Board) UpsertChallenge(ctx context.Context, c Challenge) error {
 		c.Status = StatusPending
 	}
 	// Only metadata moves on conflict, and only when it actually changed: a periodic
-	// re-sync must not bump the board version and invalidate every bee's cached view.
+	// re-sync must not bump the board version and invalidate every operator's cached view.
 	_, err := b.db.ExecContext(ctx, `
 		INSERT INTO challenges (id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status, base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, flag_submitted, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1135,18 +1135,18 @@ func (b *Board) SetActiveElapsed(ctx context.Context, id string, sec int64) erro
 }
 
 func (b *Board) AddBudgetBonus(ctx context.Context, id string, bonusSec int64) error {
-	_, err := b.db.ExecContext(ctx, `UPDATE challenges SET budget_bonus_sec = budget_bonus_sec + ?, status = ?, updated_at = ? WHERE id = ?`, bonusSec, string(StatusSwarm), time.Now().Unix(), id)
+	_, err := b.db.ExecContext(ctx, `UPDATE challenges SET budget_bonus_sec = budget_bonus_sec + ?, status = ?, updated_at = ? WHERE id = ?`, bonusSec, string(StatusSquad), time.Now().Unix(), id)
 	if err == nil {
 		b.bumpVersion(ctx, id)
 	}
 	return err
 }
 
-func (b *Board) DecaySignalPheromone(ctx context.Context, signalID string, factor float64) error {
+func (b *Board) DecaySignalPriority(ctx context.Context, signalID string, factor float64) error {
 	if factor <= 0 || factor >= 1 {
 		factor = 0.4
 	}
-	_, err := b.db.ExecContext(ctx, `UPDATE signals SET pheromone_base = pheromone_base * ? WHERE id = ? AND resolved = 0`, factor, signalID)
+	_, err := b.db.ExecContext(ctx, `UPDATE signals SET priority_base = priority_base * ? WHERE id = ? AND resolved = 0`, factor, signalID)
 	return err
 }
 
@@ -1189,9 +1189,9 @@ func (b *Board) AddFact(ctx context.Context, f Fact) (string, error) {
 		ts = time.Now()
 	}
 	_, err := b.db.ExecContext(ctx, `
-		INSERT INTO facts (id, challenge_id, kind, title, summary, evidence_artifact_id, creator_bee, created_at)
+		INSERT INTO facts (id, challenge_id, kind, title, summary, evidence_artifact_id, creator_operator, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		f.ID, f.ChallengeID, f.Kind, f.Title, f.Summary, f.EvidenceArtifactID, f.CreatorBee, ts.Unix())
+		f.ID, f.ChallengeID, f.Kind, f.Title, f.Summary, f.EvidenceArtifactID, f.CreatorOperator, ts.Unix())
 	if err == nil {
 		b.bumpVersion(ctx, f.ChallengeID)
 	}
@@ -1202,8 +1202,8 @@ func (b *Board) EmitSignal(ctx context.Context, s Signal) (string, error) {
 	if s.ID == "" {
 		s.ID = newID("sig")
 	}
-	if s.PheromoneBase <= 0 {
-		s.PheromoneBase = 1.0
+	if s.PriorityBase <= 0 {
+		s.PriorityBase = 1.0
 	}
 	if s.HalfLifeSec <= 0 {
 		s.HalfLifeSec = DefaultHalfLifeSec(s.Kind)
@@ -1216,10 +1216,10 @@ func (b *Board) EmitSignal(ctx context.Context, s Signal) (string, error) {
 		ts = time.Now()
 	}
 	_, err := b.db.ExecContext(ctx, `
-		INSERT INTO signals (id, challenge_id, kind, title, payload_json, evidence_artifact_id, pheromone_base, half_life_sec, resolved, creator_bee, created_at)
+		INSERT INTO signals (id, challenge_id, kind, title, payload_json, evidence_artifact_id, priority_base, half_life_sec, resolved, creator_operator, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		s.ID, s.ChallengeID, string(s.Kind), s.Title, s.PayloadJSON, s.EvidenceArtifactID,
-		s.PheromoneBase, s.HalfLifeSec, boolToInt(s.Resolved), s.CreatorBee, ts.Unix())
+		s.PriorityBase, s.HalfLifeSec, boolToInt(s.Resolved), s.CreatorOperator, ts.Unix())
 	if err == nil {
 		b.bumpVersion(ctx, s.ChallengeID)
 	}
@@ -1236,7 +1236,7 @@ func (b *Board) ResolveSignal(ctx context.Context, signalID, challengeID string)
 
 func (b *Board) ActiveSignals(ctx context.Context, challengeID string, now time.Time, minWeight float64) ([]RankedSignal, error) {
 	rows, err := b.db.QueryContext(ctx, `
-		SELECT id, challenge_id, kind, title, payload_json, evidence_artifact_id, pheromone_base, half_life_sec, resolved, creator_bee, created_at
+		SELECT id, challenge_id, kind, title, payload_json, evidence_artifact_id, priority_base, half_life_sec, resolved, creator_operator, created_at
 		FROM signals WHERE challenge_id = ? AND resolved = 0`, challengeID)
 	if err != nil {
 		return nil, err
@@ -1249,7 +1249,7 @@ func (b *Board) ActiveSignals(ctx context.Context, challengeID string, now time.
 		var res int
 		var ts int64
 		if err := rows.Scan(&s.ID, &s.ChallengeID, &s.Kind, &s.Title, &s.PayloadJSON, &s.EvidenceArtifactID,
-			&s.PheromoneBase, &s.HalfLifeSec, &res, &s.CreatorBee, &ts); err != nil {
+			&s.PriorityBase, &s.HalfLifeSec, &res, &s.CreatorOperator, &ts); err != nil {
 			return nil, err
 		}
 		s.Resolved = res == 1
@@ -1258,7 +1258,7 @@ func (b *Board) ActiveSignals(ctx context.Context, challengeID string, now time.
 		if elapsed < 0 {
 			elapsed = 0
 		}
-		eff := s.PheromoneBase * math.Pow(2.0, -elapsed/s.HalfLifeSec)
+		eff := s.PriorityBase * math.Pow(2.0, -elapsed/s.HalfLifeSec)
 		if eff >= minWeight {
 			out = append(out, RankedSignal{Signal: s, EffectiveWeight: eff})
 		}
@@ -1275,7 +1275,7 @@ func (b *Board) ActiveSignals(ctx context.Context, challengeID string, now time.
 	return out, nil
 }
 
-func (b *Board) ClaimSignalLease(ctx context.Context, signalID, beeID, angle string, ttl time.Duration, now time.Time) (bool, error) {
+func (b *Board) ClaimSignalLease(ctx context.Context, signalID, operatorID, angle string, ttl time.Duration, now time.Time) (bool, error) {
 	if angle == "" {
 		angle = "primary"
 	}
@@ -1289,8 +1289,8 @@ func (b *Board) ClaimSignalLease(ctx context.Context, signalID, beeID, angle str
 
 	_, _ = tx.ExecContext(ctx, `DELETE FROM signal_leases WHERE signal_id = ? AND angle = ? AND expires_at <= ?`, signalID, angle, nowUnix)
 	res, err := tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO signal_leases (signal_id, angle, owner_bee, expires_at)
-		VALUES (?, ?, ?, ?)`, signalID, angle, beeID, expUnix)
+		INSERT OR IGNORE INTO signal_leases (signal_id, angle, owner_operator, expires_at)
+		VALUES (?, ?, ?, ?)`, signalID, angle, operatorID, expUnix)
 	if err != nil {
 		return false, err
 	}
@@ -1318,10 +1318,10 @@ func (b *Board) RecordDeadEnd(ctx context.Context, d DeadEnd) (string, error) {
 		ts = time.Now()
 	}
 	_, err := b.db.ExecContext(ctx, `
-		INSERT INTO dead_ends (id, challenge_id, fingerprint, reason, creator_bee, created_at)
+		INSERT INTO dead_ends (id, challenge_id, fingerprint, reason, creator_operator, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(challenge_id, fingerprint) DO UPDATE SET reason=excluded.reason, created_at=excluded.created_at`,
-		d.ID, d.ChallengeID, strings.ToLower(strings.TrimSpace(d.Fingerprint)), d.Reason, d.CreatorBee, ts.Unix())
+		d.ID, d.ChallengeID, strings.ToLower(strings.TrimSpace(d.Fingerprint)), d.Reason, d.CreatorOperator, ts.Unix())
 	if err == nil {
 		b.bumpVersion(ctx, d.ChallengeID)
 	}
@@ -1330,7 +1330,7 @@ func (b *Board) RecordDeadEnd(ctx context.Context, d DeadEnd) (string, error) {
 
 func (b *Board) ListDeadEnds(ctx context.Context, challengeID string) ([]DeadEnd, error) {
 	rows, err := b.db.QueryContext(ctx, `
-		SELECT id, challenge_id, fingerprint, reason, creator_bee, created_at
+		SELECT id, challenge_id, fingerprint, reason, creator_operator, created_at
 		FROM dead_ends WHERE challenge_id = ? ORDER BY created_at DESC LIMIT 64`, challengeID)
 	if err != nil {
 		return nil, err
@@ -1340,7 +1340,7 @@ func (b *Board) ListDeadEnds(ctx context.Context, challengeID string) ([]DeadEnd
 	for rows.Next() {
 		var d DeadEnd
 		var ts int64
-		if err := rows.Scan(&d.ID, &d.ChallengeID, &d.Fingerprint, &d.Reason, &d.CreatorBee, &ts); err != nil {
+		if err := rows.Scan(&d.ID, &d.ChallengeID, &d.Fingerprint, &d.Reason, &d.CreatorOperator, &ts); err != nil {
 			return nil, err
 		}
 		d.CreatedAt = time.Unix(ts, 0)
@@ -1378,9 +1378,9 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		sb.WriteString("\n")
 	}
 
-	// The facts are listed with how each stands with the swarm: whether another
-	// bee checked it and what the check found. A refuted conclusion is no basis
-	// for the next step, and the bees read that here.
+	// The facts are listed with how each stands with the squad: whether another
+	// operator checked it and what the check found. A refuted conclusion is no basis
+	// for the next step, and the operators read that here.
 	facts, err := b.factsOfView(ctx, challengeID)
 	if err != nil {
 		return "", err
@@ -1389,7 +1389,7 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 	if err != nil {
 		return "", err
 	}
-	sb.WriteString("### FACTS (Title / Summary / EvidenceID / how it stands: unchecked means no other bee checked it)\n")
+	sb.WriteString("### FACTS (Title / Summary / EvidenceID / how it stands: unchecked means no other operator checked it)\n")
 	for _, f := range facts {
 		mark := "unchecked"
 		switch states[f.ID] {
@@ -1406,7 +1406,7 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		sb.WriteString("(none)\n")
 	}
 
-	sb.WriteString("\n### HOT SIGNALS (Pheromone Ranked)\n")
+	sb.WriteString("\n### HOT SIGNALS (Priority Ranked)\n")
 	sigs, err := b.ActiveSignals(ctx, challengeID, now, 0.05)
 	if err != nil {
 		return "", err
@@ -1485,9 +1485,9 @@ func (b *Board) SearchCampaignMemory(ctx context.Context, query string, limit in
 
 func (b *Board) RecordTokenUsage(ctx context.Context, e TokenUsageEntry) error {
 	_, err := b.db.ExecContext(ctx, `
-		INSERT INTO token_ledger (challenge_id, bee_id, model_id, tier, prompt_tokens, completion_tokens, cost_usd, created_at)
+		INSERT INTO token_ledger (challenge_id, operator_id, model_id, tier, prompt_tokens, completion_tokens, cost_usd, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		e.ChallengeID, e.BeeID, e.ModelID, e.Tier, e.PromptTokens, e.CompletionTokens, e.CostUSD, time.Now().Unix())
+		e.ChallengeID, e.OperatorID, e.ModelID, e.Tier, e.PromptTokens, e.CompletionTokens, e.CostUSD, time.Now().Unix())
 	return err
 }
 
@@ -1623,7 +1623,7 @@ func (b *Board) TokenTotalsAfter(ctx context.Context, afterID int64) (TierTokens
 	return total, byTier, rows.Err()
 }
 
-// ChallengeTokensAfter is TokenTotalsAfter for the bees of one challenge.
+// ChallengeTokensAfter is TokenTotalsAfter for the operators of one challenge.
 func (b *Board) ChallengeTokensAfter(ctx context.Context, challengeID string, afterID int64) (TierTokens, error) {
 	var t TierTokens
 	err := b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0), COALESCE(SUM(cost_usd), 0.0), COUNT(*)
@@ -1654,7 +1654,7 @@ func (b *Board) ListFacts(ctx context.Context, challengeID string, limit int) ([
 	if limit <= 0 {
 		limit = 40
 	}
-	rows, err := b.db.QueryContext(ctx, `SELECT id, kind, title, summary, evidence_artifact_id, creator_bee, created_at
+	rows, err := b.db.QueryContext(ctx, `SELECT id, kind, title, summary, evidence_artifact_id, creator_operator, created_at
 		FROM facts WHERE challenge_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?`, challengeID, limit)
 	if err != nil {
 		return nil, err
@@ -1664,7 +1664,7 @@ func (b *Board) ListFacts(ctx context.Context, challengeID string, limit int) ([
 	for rows.Next() {
 		var f Fact
 		var ts int64
-		if err := rows.Scan(&f.ID, &f.Kind, &f.Title, &f.Summary, &f.EvidenceArtifactID, &f.CreatorBee, &ts); err != nil {
+		if err := rows.Scan(&f.ID, &f.Kind, &f.Title, &f.Summary, &f.EvidenceArtifactID, &f.CreatorOperator, &ts); err != nil {
 			return nil, err
 		}
 		f.ChallengeID = challengeID
@@ -1674,9 +1674,9 @@ func (b *Board) ListFacts(ctx context.Context, challengeID string, limit int) ([
 	return out, rows.Err()
 }
 
-func (b *Board) BeeTokenTotal(ctx context.Context, beeID string) (int64, error) {
+func (b *Board) OperatorTokenTotal(ctx context.Context, operatorID string) (int64, error) {
 	var n int64
-	err := b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger WHERE bee_id = ?`, beeID).Scan(&n)
+	err := b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger WHERE operator_id = ?`, operatorID).Scan(&n)
 	return n, err
 }
 
@@ -1717,13 +1717,13 @@ func (b *Board) CountFlagLedger(ctx context.Context, status string) (int64, erro
 
 - [ ] **Step 6: 运行测试确认通过并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test -race ./internal/board/... -v`
-Expected: PASS (`TestBoardPheromoneDecayAndDeadEndsAndCASLease`).
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test -race ./internal/board/... -v`
+Expected: PASS (`TestBoardPriorityDecayAndDeadEndsAndCASLease`).
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
-git add internal/board && git commit -m "feat(board): implement SQLite WAL stigmergy blackboard with pheromone decay and DeadEnd repulsion"
+cd /Users/lensen/Desktop/project/BlackLance
+git add internal/board && git commit -m "feat(board): implement SQLite WAL boardsync blackboard with priority decay and DeadEnd repulsion"
 ```
 
 ---
@@ -1804,7 +1804,7 @@ func TestScopeProxyFailClosed(t *testing.T) {
 	}
 	body2, _ := io.ReadAll(resp2.Body)
 	_ = resp2.Body.Close()
-	if resp2.StatusCode != http.StatusForbidden || !strings.Contains(string(body2), "HIVESTRIKE_SCOPE_GUARD") {
+	if resp2.StatusCode != http.StatusForbidden || !strings.Contains(string(body2), "BLACKLANCE_SCOPE_GUARD") {
 		t.Fatalf("expected 403 scope block, got %d %q", resp2.StatusCode, string(body2))
 	}
 }
@@ -1840,7 +1840,7 @@ func TestCommandGuardAndNonceWrapper(t *testing.T) {
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test ./internal/firewall/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test ./internal/firewall/... -v`
 Expected: FAIL.
 
 - [ ] **Step 3: 实现 `scope.go`, `proxy.go`, `cmdguard.go`, `nonce.go`**
@@ -2141,7 +2141,7 @@ func StartScopeProxy(listenAddr string, scope *Scope) (*ScopeProxy, error) {
 			targetHost = r.URL.Host
 		}
 		if !scope.AllowDial(targetHost, nil) {
-			http.Error(w, "[HIVESTRIKE_SCOPE_GUARD: platform boundary control, NOT target WAF — do not bypass]", http.StatusForbidden)
+			http.Error(w, "[BLACKLANCE_SCOPE_GUARD: platform boundary control, NOT target WAF — do not bypass]", http.StatusForbidden)
 			return
 		}
 		if r.Method == http.MethodConnect {
@@ -2187,7 +2187,7 @@ func dialAllowed(ctx context.Context, dialer *net.Dialer, scope *Scope, network,
 		}
 	}
 	if !scope.Allows(host, ips) {
-		return nil, fmt.Errorf("HIVESTRIKE_SCOPE_GUARD denied %s", host)
+		return nil, fmt.Errorf("BLACKLANCE_SCOPE_GUARD denied %s", host)
 	}
 	// Dial the address that was judged, never the name again. When a name has
 	// several addresses, try each allowed one in turn.
@@ -2207,7 +2207,7 @@ func dialAllowed(ctx context.Context, dialer *net.Dialer, scope *Scope, network,
 	if firstErr != nil {
 		return nil, firstErr
 	}
-	return nil, fmt.Errorf("HIVESTRIKE_SCOPE_GUARD denied %s", host)
+	return nil, fmt.Errorf("BLACKLANCE_SCOPE_GUARD denied %s", host)
 }
 
 func handleConnect(w http.ResponseWriter, r *http.Request, scope *Scope, targetHost string) {
@@ -2387,14 +2387,14 @@ func CheckCommand(cmd string, scope *Scope) error {
 		}
 	}
 	low := strings.ToLower(cmd)
-	// Without privilege separation the engine and its bees share a user, and
+	// Without privilege separation the engine and its operators share a user, and
 	// /proc/<engine pid>/environ would hand over the arena token and the model
 	// keys. With it the file is out of reach by permission, and reading the
 	// environment of a vulnerable target is an ordinary way to collect a flag.
 	if strings.Contains(low, "/proc") && strings.Contains(low, "environ") && !credentialIsolation.Load() {
 		return denyCommand(scope, "/proc/*/environ", "reads the environment of another process", "")
 	}
-	protected := []string{"hivestrike.db", "/app/config.yaml"}
+	protected := []string{"blacklance.db", "/app/config.yaml"}
 	if scope != nil {
 		if p := scope.ProtectedPaths(); len(p) > 0 {
 			protected = append(protected, p...)
@@ -2696,7 +2696,7 @@ func denyCommand(scope *Scope, pattern, what, host string) error {
 	if scope != nil {
 		scope.report("cmd_guard", host, what+": "+pattern)
 	}
-	return errors.New("[HIVESTRIKE_CMD_GUARD: platform control, NOT target defense] " + what + ": " + pattern)
+	return errors.New("[BLACKLANCE_CMD_GUARD: platform control, NOT target defense] " + what + ": " + pattern)
 }
 
 // SetCredentialIsolation tells the command guard whether model subprocesses are
@@ -2728,12 +2728,12 @@ func WrapUntrusted(source, content string) (string, string) {
 
 - [ ] **Step 4: 运行测试确认通过并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test -race ./internal/firewall/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test -race ./internal/firewall/... -v`
 Expected: PASS (`TestScopeProxyFailClosed`, `TestCommandGuardAndNonceWrapper`).
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
+cd /Users/lensen/Desktop/project/BlackLance
 git add internal/firewall && git commit -m "feat(firewall): add fail-closed scope proxy, command guard, and nonce output boundary"
 ```
 
@@ -2769,7 +2769,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
 func TestRouterFailoverQuotaExhaustedAndThinkingMirror(t *testing.T) {
@@ -2806,7 +2806,7 @@ func TestRouterFailoverQuotaExhaustedAndThinkingMirror(t *testing.T) {
 	}, nil)
 
 	resp, err := router.Complete(context.Background(), CompletionRequest{
-		ChallengeID: "c01", BeeID: "scout-1", Tier: "fast",
+		ChallengeID: "c01", OperatorID: "scout-1", Tier: "fast",
 		Messages: []Message{{Role: "user", Content: "ping"}},
 	})
 	if err != nil {
@@ -2827,7 +2827,7 @@ func TestRouterFailoverQuotaExhaustedAndThinkingMirror(t *testing.T) {
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test ./internal/llm/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test ./internal/llm/... -v`
 Expected: FAIL.
 
 - [ ] **Step 3: 实现 `internal/llm/types.go`, `openai_compat.go`, `router.go`**
@@ -2859,7 +2859,7 @@ type Message struct {
 
 type CompletionRequest struct {
 	ChallengeID      string
-	BeeID            string
+	OperatorID            string
 	Tier             string // fast | code | reason
 	PinnedProfileID  string // 异构双路竞争时显式指定具体模型
 	Messages         []Message
@@ -2879,7 +2879,7 @@ type CompletionResponse struct {
 }
 
 type TokenRecorder interface {
-	RecordTokens(ctx context.Context, challengeID, beeID, modelID, tier string, promptTok, compTok int, costUSD float64)
+	RecordTokens(ctx context.Context, challengeID, operatorID, modelID, tier string, promptTok, compTok int, costUSD float64)
 }
 ```
 
@@ -2900,7 +2900,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
 type apiError struct {
@@ -3255,7 +3255,7 @@ func (s *sseState) feed(raw string) (*CompletionResponse, bool) {
 // One call may run for ten minutes in total. A thinking model on the reason
 // tier streams its reasoning for several minutes before the first useful
 // token; a shorter cap cut exactly those calls. A hung stream is caught much
-// earlier by the idle timeout in parseSSE, and a runaway bee by its budget.
+// earlier by the idle timeout in parseSSE, and a runaway operator by its budget.
 const maxCallTime = 10 * time.Minute
 ```
 
@@ -3271,7 +3271,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
 type Router struct {
@@ -3362,7 +3362,7 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (*Completi
 				fillEstimatedUsage(resp, req)
 				if r.recorder != nil {
 					cost := (float64(resp.PromptTokens)*p.InputCostPer1M + float64(resp.CompletionTokens)*p.OutputCostPer1M) / 1e6
-					r.recorder.RecordTokens(ctx, req.ChallengeID, req.BeeID, p.ID, p.Tier, resp.PromptTokens, resp.CompletionTokens, cost)
+					r.recorder.RecordTokens(ctx, req.ChallengeID, req.OperatorID, p.ID, p.Tier, resp.PromptTokens, resp.CompletionTokens, cost)
 				}
 				return resp, nil
 			}
@@ -3458,12 +3458,12 @@ func (r *Router) recordFailure(id string) {
 
 // ---- 2026-12-10 实现时新增（上面的代码会调用到；逐字取自 internal/llm/router.go）----
 
-// ErrExhausted means every candidate profile refused or is cooling down. A bee
+// ErrExhausted means every candidate profile refused or is cooling down. A operator
 // that ends with it made no progress for infrastructure reasons.
 var ErrExhausted = errors.New("all llm profiles exhausted")
 
 // waitForCandidate blocks while every candidate is cooling down instead of
-// failing the bee. It gives up after maxCooldownWait or when ctx ends.
+// failing the operator. It gives up after maxCooldownWait or when ctx ends.
 func (r *Router) waitForCandidate(ctx context.Context, cands []config.ModelProfile) error {
 	deadline := time.Now().Add(maxCooldownWait)
 	for {
@@ -3528,12 +3528,12 @@ func LostAnswer(err error) bool {
 
 - [ ] **Step 4: 运行测试确认通过并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test -race ./internal/llm/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test -race ./internal/llm/... -v`
 Expected: PASS (`TestRouterFailoverQuotaExhaustedAndThinkingMirror`).
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
+cd /Users/lensen/Desktop/project/BlackLance
 git add internal/llm && git commit -m "feat(llm): add 3-tier domestic router with quota circuit breaker and thinking mirror"
 ```
 
@@ -3568,7 +3568,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 type fakeArena struct {
@@ -3586,7 +3586,7 @@ func (f *fakeArena) PollOperatorMessages(ctx context.Context) ([]OperatorMessage
 
 func TestFlagLedgerDedupeAndPersistence(t *testing.T) {
 	ctx := context.Background()
-	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := board.Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -3612,7 +3612,7 @@ func TestFlagLedgerDedupeAndPersistence(t *testing.T) {
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test ./internal/arena/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test ./internal/arena/... -v`
 Expected: FAIL.
 
 - [ ] **Step 3: 实现 `internal/arena/client.go` 与 `flag_ledger.go`**
@@ -3632,7 +3632,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 type OperatorMessage struct {
@@ -3761,7 +3761,7 @@ func (c *HTTPClient) PollOperatorMessages(ctx context.Context) ([]OperatorMessag
 // ---- 2026-12-10 实现时新增（上面的代码会调用到；逐字取自 internal/arena/client.go）----
 
 // challengeDTO is the platform's view of a challenge. Only metadata comes from
-// the platform; track, difficulty and status belong to the queen and are never
+// the platform; track, difficulty and status belong to the commander and are never
 // decoded from a response. Field names are the only thing to adjust on the
 // official debug day.
 type challengeDTO struct {
@@ -3806,7 +3806,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 type FlagLedger struct {
@@ -3819,7 +3819,7 @@ func NewFlagLedger(b *board.Board, c Client) *FlagLedger {
 }
 
 // RecordAndSubmit writes the flag down before it is sent anywhere, and sends it
-// once. The row is claimed in a transaction, so two bees that capture the same
+// once. The row is claimed in a transaction, so two operators that capture the same
 // flag at the same moment produce one submission instead of two.
 func (l *FlagLedger) RecordAndSubmit(ctx context.Context, challengeID, flag, artifactID string) (bool, error) {
 	flag = strings.TrimSpace(flag)
@@ -3839,7 +3839,7 @@ func (l *FlagLedger) RecordAndSubmit(ctx context.Context, challengeID, flag, art
 	accepted, msg, err := l.client.SubmitFlag(ctx, challengeID, flag)
 	now := time.Now().Unix()
 	if err != nil {
-		// The flag stays pending on disk and the queen retries it on later ticks.
+		// The flag stays pending on disk and the commander retries it on later ticks.
 		_, _ = l.board.DB().ExecContext(ctx, `UPDATE flag_ledger SET status = 'pending', last_response = ?, updated_at = ? WHERE flag_value = ?`,
 			"submit error: "+err.Error(), now, flag)
 		return false, err
@@ -3909,7 +3909,7 @@ const MaxSubmitAttempts = 8
 // claimed it is assumed to be gone.
 const submitStale = 60 * time.Second
 
-// retryBackoff is how long a failed submission waits before the queen sends it
+// retryBackoff is how long a failed submission waits before the commander sends it
 // again. Without it a platform outage spent the whole retry budget of every
 // found flag in under a minute.
 const retryBackoff = 20 * time.Second
@@ -3935,7 +3935,7 @@ func (l *FlagLedger) claim(ctx context.Context, challengeID, flag, artifactID st
 	case err != nil:
 		return false, "", err
 	default:
-		// A pending row is tried again whatever its attempt count: this is a bee
+		// A pending row is tried again whatever its attempt count: this is a operator
 		// that holds the flag right now. Only the background retry loop gives up.
 		stale := status == "submitting" && now-updatedAt > int64(submitStale.Seconds())
 		if status != "pending" && !stale {
@@ -4010,11 +4010,11 @@ func (c *CountingClient) Stats() (accepted, refused, failed int) {
 
 - [ ] **Step 4: 运行全量 Plan 01 测试并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test -race ./... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test -race ./... -v`
 Expected: 全部包（`config`, `board`, `firewall`, `llm`, `arena`）PASS。
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
+cd /Users/lensen/Desktop/project/BlackLance
 git add internal/arena && git commit -m "feat(arena): add ArenaClient abstraction and idempotent FlagLedger"
 ```

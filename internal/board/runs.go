@@ -59,7 +59,7 @@ func migrateRunsSchema(db *sql.DB, addCol func(table, col, def string) error) er
 			return err
 		}
 	}
-	tables := []string{"chat_messages", "bee_runs", "token_ledger", "flag_ledger", "guard_events", "plans"}
+	tables := []string{"chat_messages", "operator_runs", "token_ledger", "flag_ledger", "guard_events", "plans"}
 	for _, t := range tables {
 		if err := addCol(t, "run_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 			return err
@@ -67,7 +67,7 @@ func migrateRunsSchema(db *sql.DB, addCol func(table, col, def string) error) er
 	}
 	idxs := []string{
 		`CREATE INDEX IF NOT EXISTS idx_chat_messages_run ON chat_messages(run_id, channel, seq)`,
-		`CREATE INDEX IF NOT EXISTS idx_bee_runs_run ON bee_runs(run_id, challenge_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_operator_runs_run ON operator_runs(run_id, challenge_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_token_ledger_run ON token_ledger(run_id, challenge_id, created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_flag_ledger_run ON flag_ledger(run_id, challenge_id, created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_guard_events_run ON guard_events(run_id, challenge_id)`,
@@ -117,11 +117,11 @@ func OpenReadOnly(dbPath string) (*Board, error) {
 	}
 	b := &Board{
 		db:            db,
-		notify:        make(map[string][]chan struct{}),
 		cache:         make(map[string]cachedView),
 		deadWaysCache: make(map[string]cachedDeadWays),
 	}
 	b.legacySchema = !b.hasColumn(context.Background(), "challenges", "container_starts")
+	b.noTaskCols = !b.hasColumn(context.Background(), "challenges", "task_kind")
 	return b, nil
 }
 
@@ -143,7 +143,11 @@ func (b *Board) CurrentRunID() string {
 
 func (b *Board) hasTable(ctx context.Context, table string) bool {
 	var name string
-	err := b.db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&name)
+	err := b.db.QueryRowContext(ctx, `SELECT name FROM (
+		SELECT name, type FROM sqlite_master
+		UNION ALL
+		SELECT name, type FROM sqlite_temp_master
+	) WHERE type IN ('table','view') AND name=? LIMIT 1`, table).Scan(&name)
 	return err == nil && name == table
 }
 
@@ -401,7 +405,7 @@ func DiscoverArchiveDBs(ctx context.Context, dir string) ([]RunRecord, error) {
 		_ = ab.db.QueryRowContext(ctx, `SELECT MIN(ts), MAX(ts) FROM (
 			SELECT created_at AS ts FROM token_ledger WHERE created_at > 0
 			UNION ALL SELECT created_at AS ts FROM chat_messages WHERE created_at > 0
-			UNION ALL SELECT started_at AS ts FROM bee_runs WHERE started_at > 0
+			UNION ALL SELECT started_at AS ts FROM operator_runs WHERE started_at > 0
 		)`).Scan(&started, &ended)
 		_ = ab.Close()
 		label := strings.TrimSuffix(name, filepath.Ext(name))

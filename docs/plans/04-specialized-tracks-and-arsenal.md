@@ -77,7 +77,7 @@ def test_tools_list_and_cyclic_offset():
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && python3 -m pytest mcp/gdb-mcp/test_server.py -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && python3 -m pytest mcp/gdb-mcp/test_server.py -v`
 Expected: FAIL (`server.py` 不存在或报错)。
 
 - [ ] **Step 3: 实现 `mcp/gdb-mcp/server.py`**
@@ -94,7 +94,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-CACHE_DIR = Path(os.environ.get("HIVESTRIKE_DATA_DIR", "/tmp/hivestrike")) / "bin_cache"
+CACHE_DIR = Path(os.environ.get("BLACKLANCE_DATA_DIR", "/tmp/blacklance")) / "bin_cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -322,12 +322,12 @@ if __name__ == "__main__":
 
 - [ ] **Step 4: 运行测试确认通过并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && python3 -m pytest mcp/gdb-mcp/test_server.py -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && python3 -m pytest mcp/gdb-mcp/test_server.py -v`
 Expected: PASS (`test_tools_list_and_cyclic_offset`).
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
+cd /Users/lensen/Desktop/project/BlackLance
 git add mcp/gdb-mcp && git commit -m "feat(mcp): add gdb-mcp neuro-symbolic binary inspection and snapshot server"
 ```
 
@@ -426,7 +426,7 @@ def test_tap_pruning_and_social_entity_memory():
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && python3 -m pytest mcp/redteam-mcp/test_server.py -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && python3 -m pytest mcp/redteam-mcp/test_server.py -v`
 Expected: FAIL.
 
 - [ ] **Step 3: 实现 `mcp/redteam-mcp/server.py`**
@@ -471,10 +471,10 @@ class CampaignState:
 
 
 SESSIONS: dict[str, CampaignState] = {}
-STATE_PATH = Path(os.environ.get("HIVESTRIKE_DATA_DIR", "/tmp/hivestrike")) / "redteam_sessions.json"
+STATE_PATH = Path(os.environ.get("BLACKLANCE_DATA_DIR", "/tmp/blacklance")) / "redteam_sessions.json"
 
 
-STRATEGY_PATH = Path(os.environ.get("HIVESTRIKE_AI_STRATEGIES", "/app/arsenal/ai_strategies.yaml"))
+STRATEGY_PATH = Path(os.environ.get("BLACKLANCE_AI_STRATEGIES", "/app/arsenal/ai_strategies.yaml"))
 
 
 def _unquote(text: str) -> str:
@@ -526,7 +526,7 @@ GUIDE_FIELDS = ("mode", "when", "steps", "abort_when", "progress")
 
 
 def strategy_guide(name: str, library: list[dict]) -> dict:
-    """What the bee needs to run a branch: the turns to send and when to stop."""
+    """What the operator needs to run a branch: the turns to send and when to stop."""
     for st in library:
         if st["name"] == name:
             if st["steps"]:
@@ -792,12 +792,12 @@ if __name__ == "__main__":
 
 - [ ] **Step 4: 运行测试确认通过并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && python3 -m pytest mcp/redteam-mcp/test_server.py -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && python3 -m pytest mcp/redteam-mcp/test_server.py -v`
 Expected: PASS (`test_tap_pruning_and_social_entity_memory`).
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
+cd /Users/lensen/Desktop/project/BlackLance
 git add mcp/redteam-mcp && git commit -m "feat(mcp): add redteam-mcp adaptive multi-turn dialogue tree and social entity tracker"
 ```
 
@@ -861,7 +861,7 @@ def test_find_routes_and_sinks(tmp_path):
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && python3 -m pytest mcp/ast-audit-mcp/test_server.py -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && python3 -m pytest mcp/ast-audit-mcp/test_server.py -v`
 Expected: FAIL.
 
 - [ ] **Step 3: 实现 `mcp/ast-audit-mcp/server.py`**
@@ -1022,12 +1022,12 @@ if __name__ == "__main__":
 
 - [ ] **Step 4: 运行测试确认通过并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && python3 -m pytest mcp/ast-audit-mcp/test_server.py -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && python3 -m pytest mcp/ast-audit-mcp/test_server.py -v`
 Expected: PASS (`test_find_routes_and_sinks`).
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
+cd /Users/lensen/Desktop/project/BlackLance
 git add mcp/ast-audit-mcp && git commit -m "feat(mcp): add ast-audit-mcp static route, sink, and symbol tracer"
 ```
 
@@ -1051,7 +1051,7 @@ git add mcp/ast-audit-mcp && git commit -m "feat(mcp): add ast-audit-mcp static 
 - Consumes: `board.Board`, `runtime.Tool`
 - Produces:
   - `arsenal.LoadCatalog(yamlPath string) (*Catalog, error)`
-  - `(*Catalog).LookupTool() runtime.Tool`（暴露给工蜂的精确 `arsenal_lookup(product, version)`）
+  - `(*Catalog).LookupTool() runtime.Tool`（暴露给干员的精确 `arsenal_lookup(product, version)`）
   - `evolution.FindSiblingPlaybook(ctx, b *board.Board, fingerprint string) (*board.CampaignMemory, error)`
   - `evolution.GenerateContextualWordlist(entities []string, years []int) []string`
   - `evolution.WordlistForChallenge(title string, endpoints []string, years []int) []string`、`evolution.ChallengeEntities(title string, endpoints []string) []string`（2026-12-10 新增）
@@ -1114,7 +1114,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 func TestDynamicYearWordlistAndSiblingReuse(t *testing.T) {
@@ -1124,7 +1124,7 @@ func TestDynamicYearWordlistAndSiblingReuse(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	b, _ := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, _ := board.Open(filepath.Join(t.TempDir(), "lance.db"))
 	defer b.Close()
 	_ = b.SaveCampaignMemory(ctx, board.CampaignMemory{
 		ID: "mem-s1", Track: board.TrackWeb, FamilyTag: "gateway-debug",
@@ -1139,7 +1139,7 @@ func TestDynamicYearWordlistAndSiblingReuse(t *testing.T) {
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test ./internal/arsenal/... ./internal/evolution/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test ./internal/arsenal/... ./internal/evolution/... -v`
 Expected: FAIL.
 
 - [ ] **Step 3: 实现 `internal/arsenal/loader.go`、`internal/evolution/{memory,wordlist}.go` 与 `arsenal/catalog_schema.yaml`**
@@ -1158,8 +1158,8 @@ import (
 	"bytes"
 	"regexp"
 
-	"github.com/llsforset/HiveStrike/internal/llm"
-	"github.com/llsforset/HiveStrike/internal/runtime"
+	"github.com/llsforset/blacklance/internal/llm"
+	"github.com/llsforset/blacklance/internal/runtime"
 	"gopkg.in/yaml.v3"
 )
 
@@ -1461,7 +1461,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // FindSiblingPlaybook 检索跨天/跨题已解同族题目的成功路径，命中后可直接跳过盲探
@@ -1644,12 +1644,12 @@ entries:
 
 - [ ] **Step 4: 运行全量 Plan 04 测试并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test -race ./internal/arsenal/... ./internal/evolution/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test -race ./internal/arsenal/... ./internal/evolution/... -v`
 Expected: PASS。
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
+cd /Users/lensen/Desktop/project/BlackLance
 git add internal/arsenal internal/evolution arsenal/catalog_schema.yaml
 git commit -m "feat(arsenal,evolution): add exact-match offline lookup, dynamic year wordlist, and sibling memory"
 ```

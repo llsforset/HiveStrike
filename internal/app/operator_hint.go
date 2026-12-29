@@ -11,8 +11,8 @@ import (
 // giveOperatorHints puts on the board what the operator wrote for the
 // challenges of this run (config.OperatorHints: a challenge's id and the path
 // of a file holding the words). It is called once the challenges are on the
-// board and before the first tick, so that no bee leaves without the hint:
-// the queen sends the scout about a second after the engine starts, and a
+// board and before the first tick, so that no operator leaves without the hint:
+// the commander sends the scout about a second after the engine starts, and a
 // hint written from the management page after that is one the scout never
 // reads.
 //

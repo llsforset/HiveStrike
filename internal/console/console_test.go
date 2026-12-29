@@ -11,17 +11,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // fakeState stands in for the running engine in the tests.
 type fakeState struct{}
 
-func (fakeState) Counts() (active, done int) { return 2, 5 }
-func (fakeState) Mode() string               { return "local testbed" }
-func (fakeState) QueenState() (bool, string) { return false, "" }
-func (fakeState) Running() []string          { return nil }
-func (fakeState) Switches() map[string]bool  { return map[string]bool{"rtk": true} }
+func (fakeState) Counts() (active, done int)     { return 2, 5 }
+func (fakeState) Mode() string                   { return "local testbed" }
+func (fakeState) CommanderState() (bool, string) { return false, "" }
+func (fakeState) Running() []string              { return nil }
+func (fakeState) Switches() map[string]bool      { return map[string]bool{"rtk": true} }
 
 // startConsole serves the console on a loopback port for the test and
 // returns its base URL.
@@ -72,7 +72,7 @@ func get(t *testing.T, url string) (*http.Response, string) {
 
 func consoleBoard(t *testing.T) *board.Board {
 	t.Helper()
-	b, err := board.Open(t.TempDir() + "/hive.db")
+	b, err := board.Open(t.TempDir() + "/lance.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,14 +88,14 @@ func consoleBoard(t *testing.T) *board.Board {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.AddFact(ctx, board.Fact{ChallengeID: "web-01", Kind: "vuln", Title: "SQL injection in /login", Summary: "the username is concatenated", EvidenceArtifactID: art, CreatorBee: "web-01_exploit_primary_1", CreatedAt: time.Now()}); err != nil {
+	if _, err := b.AddFact(ctx, board.Fact{ChallengeID: "web-01", Kind: "vuln", Title: "SQL injection in /login", Summary: "the username is concatenated", EvidenceArtifactID: art, CreatorOperator: "web-01_exploit_primary_1", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	return b
 }
 
 // The console answers with JSON, never caches, and never hands out a flag:
-// what it shows about a challenge is the same the compact board shows a bee.
+// what it shows about a challenge is the same the compact board shows a operator.
 func TestConsoleServesJSONWithoutFlags(t *testing.T) {
 	base := startConsole(t, consoleBoard(t))
 	for path, wantType := range map[string]string{
@@ -136,7 +136,7 @@ func TestConsoleServesThePageAndNothingElse(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
 		t.Fatalf("the page: status=%d type=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
-	for _, want := range []string{"HiveStrike", "<!doctype html>", `lang="zh-CN"`} {
+	for _, want := range []string{"BlackLance", "<!doctype html>", `lang="zh-CN"`} {
 		if !strings.Contains(strings.ToLower(body), strings.ToLower(want)) {
 			t.Errorf("the page should contain %q", want)
 		}
@@ -153,7 +153,7 @@ func TestConsoleServesThePageAndNothingElse(t *testing.T) {
 	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") {
 		t.Errorf("the console must keep the page to its own origin: %q", csp)
 	}
-	for _, path := range []string{"/../go.mod", "/api/../config.yaml", "/%2e%2e/config.yaml", "/api/nothing", "/data/hivestrike.db"} {
+	for _, path := range []string{"/../go.mod", "/api/../config.yaml", "/%2e%2e/config.yaml", "/api/nothing", "/data/blacklance.db"} {
 		resp, _ := get(t, base+path)
 		if resp.StatusCode != http.StatusNotFound {
 			t.Errorf("%s: status=%d, want 404", path, resp.StatusCode)
@@ -162,12 +162,12 @@ func TestConsoleServesThePageAndNothingElse(t *testing.T) {
 }
 
 // A board with a little of everything on one challenge: a fact that rests on
-// an artifact, an open signal and a resolved one, a dead end, a bee that
+// an artifact, an open signal and a resolved one, a dead end, a operator that
 // wrote them and whose calls were kept, a plan, a room with a finding and a
 // help request that was answered.
 func storyBoard(t *testing.T) *board.Board {
 	t.Helper()
-	b, err := board.Open(t.TempDir() + "/hive.db")
+	b, err := board.Open(t.TempDir() + "/lance.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,23 +179,23 @@ func storyBoard(t *testing.T) *board.Board {
 			t.Fatal(err)
 		}
 	}
-	must(b.UpsertChallenge(ctx, board.Challenge{ID: "web-01", Title: "BookHub", Track: board.TrackWeb, Difficulty: board.DiffMedium, Status: board.StatusSwarm, BasePoints: 200, TargetEndpoints: []string{"http://10.0.0.1/"}}))
+	must(b.UpsertChallenge(ctx, board.Challenge{ID: "web-01", Title: "BookHub", Track: board.TrackWeb, Difficulty: board.DiffMedium, Status: board.StatusSquad, BasePoints: 200, TargetEndpoints: []string{"http://10.0.0.1/"}}))
 	secret := t.TempDir() + "/web-01_1700000000123456700_aa.log"
 	art, err := b.AddArtifact(ctx, board.Artifact{ChallengeID: "web-01", Kind: "command_output", FilePath: secret, SHA256: "ab12", SizeBytes: 12, CreatedAt: time.Unix(1_700_000_000, 0)})
 	must(err)
-	if _, err := b.AddFact(ctx, board.Fact{ChallengeID: "web-01", Kind: "endpoint", Title: "/upload", Summary: "takes a file", EvidenceArtifactID: art, CreatorBee: "web-01_scout_primary_1", CreatedAt: time.Unix(1_700_000_000, 0)}); err != nil {
+	if _, err := b.AddFact(ctx, board.Fact{ChallengeID: "web-01", Kind: "endpoint", Title: "/upload", Summary: "takes a file", EvidenceArtifactID: art, CreatorOperator: "web-01_scout_primary_1", CreatedAt: time.Unix(1_700_000_000, 0)}); err != nil {
 		t.Fatal(err)
 	}
-	open, _ := b.EmitSignal(ctx, board.Signal{ChallengeID: "web-01", Kind: board.SigVulnLead, Title: "sqli in /login", PayloadJSON: `{"param":"username"}`, PheromoneBase: 4, HalfLifeSec: 60, EvidenceArtifactID: art, CreatorBee: "web-01_scout_primary_1", CreatedAt: time.Now()})
-	done, _ := b.EmitSignal(ctx, board.Signal{ChallengeID: "web-01", Kind: board.SigAttackSurface, Title: "/admin", PheromoneBase: 2, HalfLifeSec: 60, CreatorBee: "web-01_scout_primary_1", CreatedAt: time.Now()})
+	open, _ := b.EmitSignal(ctx, board.Signal{ChallengeID: "web-01", Kind: board.SigVulnLead, Title: "sqli in /login", PayloadJSON: `{"param":"username"}`, PriorityBase: 4, HalfLifeSec: 60, EvidenceArtifactID: art, CreatorOperator: "web-01_scout_primary_1", CreatedAt: time.Now()})
+	done, _ := b.EmitSignal(ctx, board.Signal{ChallengeID: "web-01", Kind: board.SigAttackSurface, Title: "/admin", PriorityBase: 2, HalfLifeSec: 60, CreatorOperator: "web-01_scout_primary_1", CreatedAt: time.Now()})
 	must(b.ResolveSignal(ctx, done, "web-01"))
-	_, err = b.RecordDeadEnd(ctx, board.DeadEnd{ChallengeID: "web-01", Fingerprint: "web:xss:/search", Reason: "the page escapes quotes", CreatorBee: "web-01_scout_primary_1", CreatedAt: time.Unix(1_700_000_001, 0)})
+	_, err = b.RecordDeadEnd(ctx, board.DeadEnd{ChallengeID: "web-01", Fingerprint: "web:xss:/search", Reason: "the page escapes quotes", CreatorOperator: "web-01_scout_primary_1", CreatedAt: time.Unix(1_700_000_001, 0)})
 	must(err)
-	must(b.StartBeeRun(ctx, board.BeeRun{ID: "web-01_scout_primary_1", ChallengeID: "web-01", Role: "scout", Tier: "fast", StartedAt: 1_700_000_000, StartedNS: 1_700_000_000_000000000, Mission: "recon", Claimed: open}))
-	must(b.EndBeeRun(ctx, "web-01_scout_primary_1", "completed", 3))
-	must(b.SaveBeeCalls(ctx, "web-01_scout_primary_1", []board.BeeCall{
+	must(b.StartOperatorRun(ctx, board.OperatorRun{ID: "web-01_scout_primary_1", ChallengeID: "web-01", Role: "scout", Tier: "fast", StartedAt: 1_700_000_000, StartedNS: 1_700_000_000_000000000, Mission: "recon", Claimed: open}))
+	must(b.EndOperatorRun(ctx, "web-01_scout_primary_1", "completed", 3))
+	must(b.SaveOperatorCalls(ctx, "web-01_scout_primary_1", []board.OperatorCall{
 		{Turn: 1, Tool: "bash", Arguments: `{"command":"curl -s -i http://10.0.0.1/"}`, Result: "HTTP/1.1 200 OK\nartifact_id=" + art},
-		{Turn: 2, Tool: "bash", Arguments: `{"command":"curl http://example.com/"}`, Result: "[HIVESTRIKE_CMD_GUARD: platform control, NOT target defense] host outside the challenge scope"},
+		{Turn: 2, Tool: "bash", Arguments: `{"command":"curl http://example.com/"}`, Result: "[BLACKLANCE_CMD_GUARD: platform control, NOT target defense] host outside the challenge scope"},
 		{Turn: 3, Tool: "bash", Arguments: `{"command":"sleep 30"}`, Result: "[command cancelled]"},
 	}))
 	ok, err := b.ClaimSignalLease(ctx, open, "web-01_exploit_plan0_2", "primary", time.Minute, time.Now())
@@ -203,17 +203,17 @@ func storyBoard(t *testing.T) *board.Board {
 	if !ok {
 		t.Fatal("the lease must be claimed")
 	}
-	must(b.StartBeeRun(ctx, board.BeeRun{ID: "web-01_exploit_plan0_2", ChallengeID: "web-01", Role: "exploit", Tier: "code", StartedAt: 1_700_000_010, StartedNS: 1_700_000_010_000000000, Mission: "the login", Claimed: open}))
-	must(b.SaveBeeCalls(ctx, "web-01_exploit_plan0_2", []board.BeeCall{{Turn: 1, Tool: "submit_flag", Arguments: `{"flag":"flag{never_shown_in_the_console}"}`, Result: "refused: not this challenge's flag"}}))
-	must(b.SavePlan(ctx, board.Plan{ID: "plan_1", Challenge: "web-01", Action: "swarm", Tier: "code", Source: "model", Rationale: "the login form is the way in", Division: []string{"exploit x1: the login"}, CreatedAt: 1_700_000_009}, []board.PlanRole{{Role: "exploit", Count: 1, Focus: "sqli", Goal: "read the admin table", Signal: open}}))
-	must(b.RecordBeeReads(ctx, "web-01_exploit_plan0_2", []board.RecordRef{{Kind: board.RecSignal, ID: open}}))
-	msg, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "web-01", AuthorBee: "web-01_scout_primary_1", AuthorRole: "scout", Kind: board.MsgFinding, Body: "the login form echoes the query"})
+	must(b.StartOperatorRun(ctx, board.OperatorRun{ID: "web-01_exploit_plan0_2", ChallengeID: "web-01", Role: "exploit", Tier: "code", StartedAt: 1_700_000_010, StartedNS: 1_700_000_010_000000000, Mission: "the login", Claimed: open}))
+	must(b.SaveOperatorCalls(ctx, "web-01_exploit_plan0_2", []board.OperatorCall{{Turn: 1, Tool: "submit_flag", Arguments: `{"flag":"flag{never_shown_in_the_console}"}`, Result: "refused: not this challenge's flag"}}))
+	must(b.SavePlan(ctx, board.Plan{ID: "plan_1", Challenge: "web-01", Action: "squad", Tier: "code", Source: "model", Rationale: "the login form is the way in", Division: []string{"exploit x1: the login"}, CreatedAt: 1_700_000_009}, []board.PlanRole{{Role: "exploit", Count: 1, Focus: "sqli", Goal: "read the admin table", Signal: open}}))
+	must(b.RecordOperatorReads(ctx, "web-01_exploit_plan0_2", []board.RecordRef{{Kind: board.RecSignal, ID: open}}))
+	msg, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "web-01", AuthorOperator: "web-01_scout_primary_1", AuthorRole: "scout", Kind: board.MsgFinding, Body: "the login form echoes the query"})
 	must(err)
-	help, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "web-01", AuthorBee: "web-01_exploit_plan0_2", AuthorRole: "exploit", Kind: board.MsgHelp, Body: "the WAF blocks every union select, is there a way around it?", ReplyTo: msg.ID})
+	help, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "web-01", AuthorOperator: "web-01_exploit_plan0_2", AuthorRole: "exploit", Kind: board.MsgHelp, Body: "the WAF blocks every union select, is there a way around it?", ReplyTo: msg.ID})
 	must(err)
 	must(b.OpenHelp(ctx, help))
 	must(b.NoteHelpReply(ctx, help.ID))
-	if _, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "global", AuthorBee: "queen", AuthorRole: "queen", Kind: board.MsgFinding, Body: "flag{never_shown_in_the_console} is on no page"}); err != nil {
+	if _, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "global", AuthorOperator: "commander", AuthorRole: "commander", Kind: board.MsgFinding, Body: "flag{never_shown_in_the_console} is on no page"}); err != nil {
 		t.Fatal(err)
 	}
 	return b
@@ -233,25 +233,25 @@ func TestConsoleShowsOneChallengeWithoutFlagsOrPaths(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &d); err != nil {
 		t.Fatalf("the detail must be JSON: %v %s", err, body)
 	}
-	if d.Challenge.ID != "web-01" || d.Challenge.Status != "swarm" || len(d.Facts) != 1 || len(d.Signals) != 2 || len(d.DeadEnds) != 1 || len(d.Bees) != 2 || d.Plan == nil || len(d.Plan.Roles) != 1 || len(d.Room) != 2 || len(d.Artifacts) != 1 {
+	if d.Challenge.ID != "web-01" || d.Challenge.Status != "squad" || len(d.Facts) != 1 || len(d.Signals) != 2 || len(d.DeadEnds) != 1 || len(d.Operators) != 2 || d.Plan == nil || len(d.Plan.Roles) != 1 || len(d.Room) != 2 || len(d.Artifacts) != 1 {
 		t.Fatalf("the challenge is not shown whole: %+v", d)
 	}
-	if got := d.Bees[1].Claimed; got == "" {
-		t.Fatalf("the bee's claimed signal must be shown")
+	if got := d.Operators[1].Claimed; got == "" {
+		t.Fatalf("the operator's claimed signal must be shown")
 	}
-	// The open signal is held by the exploit bee; the resolved one is free.
+	// The open signal is held by the exploit operator; the resolved one is free.
 	held := map[string]string{}
 	for _, s := range d.Signals {
 		held[s.ID] = s.HeldBy
 	}
-	if held[d.Bees[1].Claimed] != "web-01_exploit_plan0_2" {
+	if held[d.Operators[1].Claimed] != "web-01_exploit_plan0_2" {
 		t.Fatalf("the holder of a lease must be shown: %+v", held)
 	}
 	// The marks of the fence are on the calls.
-	var scout *beeView
-	for i := range d.Bees {
-		if d.Bees[i].ID == "web-01_scout_primary_1" {
-			scout = &d.Bees[i]
+	var scout *operatorView
+	for i := range d.Operators {
+		if d.Operators[i].ID == "web-01_scout_primary_1" {
+			scout = &d.Operators[i]
 		}
 	}
 	if scout == nil || len(scout.Calls) != 3 || !scout.Calls[1].Refused || !scout.Calls[2].Cancelled || scout.Refused != 1 || !scout.Stopped {
@@ -270,12 +270,12 @@ func TestConsoleShowsOneChallengeWithoutFlagsOrPaths(t *testing.T) {
 	}
 }
 
-// A challenge the queen has not planned yet is still a challenge to read. It
+// A challenge the commander has not planned yet is still a challenge to read. It
 // used to be answered 404: a challenge with no plan was taken for a failed
 // read, so the page could not open any challenge before its first plan.
 // Every list of it is empty, and none is null.
 func TestAChallengeWithoutAPlanIsStillShown(t *testing.T) {
-	b, err := board.Open(t.TempDir() + "/hive.db")
+	b, err := board.Open(t.TempDir() + "/lance.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +289,7 @@ func TestAChallengeWithoutAPlanIsStillShown(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A fact rests on an artifact: the board refuses one that names none.
-	if _, err := b.AddFact(ctx, board.Fact{ChallengeID: "pwn-01", Kind: "binary", Title: "echo: 64-bit PIE", Summary: "reads a length then that many bytes", EvidenceArtifactID: art, CreatorBee: "pwn-01_scout_primary_1", CreatedAt: time.Unix(1_700_000_000, 0)}); err != nil {
+	if _, err := b.AddFact(ctx, board.Fact{ChallengeID: "pwn-01", Kind: "binary", Title: "echo: 64-bit PIE", Summary: "reads a length then that many bytes", EvidenceArtifactID: art, CreatorOperator: "pwn-01_scout_primary_1", CreatedAt: time.Unix(1_700_000_000, 0)}); err != nil {
 		t.Fatal(err)
 	}
 	must := func(err error) {
@@ -298,8 +298,8 @@ func TestAChallengeWithoutAPlanIsStillShown(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	must(b.StartBeeRun(ctx, board.BeeRun{ID: "pwn-01_scout_primary_1", ChallengeID: "pwn-01", Role: "scout", Tier: "fast", StartedAt: 1_700_000_000, StartedNS: 1_700_000_000_000000000, Mission: "recon"}))
-	must(b.EndBeeRun(ctx, "pwn-01_scout_primary_1", "completed", 3))
+	must(b.StartOperatorRun(ctx, board.OperatorRun{ID: "pwn-01_scout_primary_1", ChallengeID: "pwn-01", Role: "scout", Tier: "fast", StartedAt: 1_700_000_000, StartedNS: 1_700_000_000_000000000, Mission: "recon"}))
+	must(b.EndOperatorRun(ctx, "pwn-01_scout_primary_1", "completed", 3))
 	base := startConsole(t, b)
 	resp, body := get(t, base+"/api/challenges/pwn-01")
 	if resp.StatusCode != http.StatusOK {
@@ -309,7 +309,7 @@ func TestAChallengeWithoutAPlanIsStillShown(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &d); err != nil {
 		t.Fatalf("the detail must be JSON: %v %s", err, body)
 	}
-	if d.Challenge.ID != "pwn-01" || d.Plan != nil || len(d.Facts) != 1 || len(d.Bees) != 1 {
+	if d.Challenge.ID != "pwn-01" || d.Plan != nil || len(d.Facts) != 1 || len(d.Operators) != 1 {
 		t.Fatalf("the challenge is not shown: %+v", d)
 	}
 	// Every list is there and empty; a page reads list.length on each.
@@ -318,7 +318,7 @@ func TestAChallengeWithoutAPlanIsStillShown(t *testing.T) {
 			d.Signals == nil, d.DeadEnds == nil, d.Room == nil, d.Links == nil)
 	}
 	// And as the page reads it: the lists are written as [], never as null.
-	for _, list := range []string{`"signals":[]`, `"dead_ends":[]`, `"room":[]`, `"links":[]`, `"artifacts":[{`, `"bees":[{`} {
+	for _, list := range []string{`"signals":[]`, `"dead_ends":[]`, `"room":[]`, `"links":[]`, `"artifacts":[{`, `"operators":[{`} {
 		if !strings.Contains(body, list) {
 			t.Fatalf("the answer must carry %s: %s", list, body)
 		}
@@ -368,7 +368,7 @@ func TestConsoleShowsRoomsAndHelp(t *testing.T) {
 func TestConsoleTakesOutAFlagTheBoardKnows(t *testing.T) {
 	b := storyBoard(t)
 	ctx := context.Background()
-	if _, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "global", AuthorBee: "bee", Kind: board.MsgFinding, Body: "the key is zjctf{a_very_unusual_shape}"}); err != nil {
+	if _, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "global", AuthorOperator: "op", Kind: board.MsgFinding, Body: "the key is zjctf{a_very_unusual_shape}"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.MarkSolved(ctx, "web-01", "zjctf{a_very_unusual_shape}"); err != nil {
@@ -376,7 +376,7 @@ func TestConsoleTakesOutAFlagTheBoardKnows(t *testing.T) {
 	}
 	// A word of the pattern is not the key itself, so it stays: what is taken
 	// out is the flag the board holds, and nothing else.
-	if _, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "global", AuthorBee: "bee", Kind: board.MsgNote, Body: "the WAF logs every zjctf{ shaped word it sees"}); err != nil {
+	if _, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "global", AuthorOperator: "op", Kind: board.MsgNote, Body: "the WAF logs every zjctf{ shaped word it sees"}); err != nil {
 		t.Fatal(err)
 	}
 	base := startConsole(t, b)
@@ -407,10 +407,10 @@ func TestALogLineCarriesNoFlag(t *testing.T) {
 	c := New(b, nil)
 	// The gate's list of known flags is read once a second: make it a
 	// second old, as it is when a run has just started.
-	c.Logf(`[flag] refused chal=web-01 bee=web-01_exploit_1 flag=%q reason=%q`, "flag{refused_and_never_on_a_page}", "arena rejected flag")
-	c.Logf("[flag] accepted chal=web-01 bee=web-01_blitz_2")
-	c.Logf("[bee] web-01_blitz_2 ended: 3 turns, 512 tokens")
-	c.Logf(`[bee] report names a record of another challenge: %s`, "fact_does_not_exist")
+	c.Logf(`[flag] refused chal=web-01 operator=web-01_exploit_1 flag=%q reason=%q`, "flag{refused_and_never_on_a_page}", "arena rejected flag")
+	c.Logf("[flag] accepted chal=web-01 operator=web-01_blitz_2")
+	c.Logf("[operator] web-01_blitz_2 ended: 3 turns, 512 tokens")
+	c.Logf(`[operator] report names a record of another challenge: %s`, "fact_does_not_exist")
 	// A flag of the default shape that the board never holds at all.
 	c.Logf("[guard] refused: the command carried flag{made_up_on_the_spot_9f2}")
 	base := startConsoleWith(t, c)
@@ -430,7 +430,7 @@ func TestALogLineCarriesNoFlag(t *testing.T) {
 	}
 	// The line still says what happened, with the flag taken out.
 	// Inside the JSON of the answer the quotes of the line are escaped.
-	if !strings.Contains(body, `[flag] refused chal=web-01 bee=web-01_exploit_1 flag=\"[flag]\"`) {
+	if !strings.Contains(body, `[flag] refused chal=web-01 operator=web-01_exploit_1 flag=\"[flag]\"`) {
 		t.Fatalf("the refused line must say what it saw, without the flag: %s", body)
 	}
 	if !strings.Contains(body, "[flag] accepted") || !strings.Contains(body, "fact_does_not_exist") {
@@ -441,7 +441,7 @@ func TestALogLineCarriesNoFlag(t *testing.T) {
 	c.logMu.Lock()
 	kept := c.log[0].Text
 	c.logMu.Unlock()
-	if kept != `[flag] refused chal=web-01 bee=web-01_exploit_1 flag="flag{refused_and_never_on_a_page}" reason="arena rejected flag"` {
+	if kept != `[flag] refused chal=web-01 operator=web-01_exploit_1 flag="flag{refused_and_never_on_a_page}" reason="arena rejected flag"` {
 		t.Fatalf("the line the engine wrote must be kept as it was: %s", kept)
 	}
 }
@@ -456,13 +456,13 @@ func TestEveryReadOfThePageIsUnderTheGate(t *testing.T) {
 	b := storyBoard(t)
 	c := New(b, nil)
 	// A flag on a line of the log, refused, which the board need not hold yet.
-	c.Logf(`[flag] refused chal=web-01 bee=web-01_exploit_1 flag=%q reason=%q`, "flag{refused_on_a_log_line}", "arena rejected flag")
+	c.Logf(`[flag] refused chal=web-01 operator=web-01_exploit_1 flag=%q reason=%q`, "flag{refused_on_a_log_line}", "arena rejected flag")
 	base := startConsoleWith(t, c)
 	// Reads of one thing, by names that are on the board.
 	one := map[string][]string{
 		"GET /api/challenges/{id}":           {"/api/challenges/web-01"},
 		"GET /api/challenges/{id}/graph":     {"/api/challenges/web-01/graph"},
-		"GET /api/bees/{id}/calls":           {"/api/bees/web-01_exploit_plan0_2/calls"},
+		"GET /api/operators/{id}/calls":      {"/api/operators/web-01_exploit_plan0_2/calls"},
 		"GET /api/rooms/{channel}":           {"/api/rooms/web-01", "/api/rooms/global"},
 		"GET /api/runs/{id}/telemetry":       {"/api/runs/all/telemetry"},
 		"GET /api/runs/{id}/rooms":           {"/api/runs/all/rooms"},
@@ -491,7 +491,7 @@ func TestEveryReadOfThePageIsUnderTheGate(t *testing.T) {
 	}
 	// Nothing under /api/ answers a GET that is not in the list: a read
 	// nobody has looked at cannot be reached.
-	for _, path := range []string{"/api/", "/api/nothing", "/api/challenges/web-01/calls", "/api/flags", "/api/bee_calls"} {
+	for _, path := range []string{"/api/", "/api/nothing", "/api/challenges/web-01/calls", "/api/flags", "/api/operator_calls"} {
 		resp, _ := get(t, base+path)
 		if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusMethodNotAllowed {
 			t.Errorf("%s: status=%d, want 404", path, resp.StatusCode)
@@ -538,10 +538,10 @@ func TestConsoleTextCannotBecomeMarkup(t *testing.T) {
 	ctx := context.Background()
 	// A fact whose text looks like markup, and a message with a flag of the
 	// default shape in it.
-	if _, err := b.AddFact(ctx, board.Fact{ChallengeID: "web-01", Kind: "note", Title: "</script><img src=x onerror=alert(1)>", Summary: "<b>not bold</b>", EvidenceArtifactID: mustArtifact(t, b), CreatorBee: "bee"}); err != nil {
+	if _, err := b.AddFact(ctx, board.Fact{ChallengeID: "web-01", Kind: "note", Title: "</script><img src=x onerror=alert(1)>", Summary: "<b>not bold</b>", EvidenceArtifactID: mustArtifact(t, b), CreatorOperator: "op"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "global", AuthorBee: "bee", Kind: board.MsgFinding, Body: "found flag{default_shape_secret} in a comment"}); err != nil {
+	if _, _, err := b.PostMessage(ctx, board.ChatMessage{Channel: "global", AuthorOperator: "op", Kind: board.MsgFinding, Body: "found flag{default_shape_secret} in a comment"}); err != nil {
 		t.Fatal(err)
 	}
 	base := startConsole(t, b)

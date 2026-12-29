@@ -3,7 +3,7 @@
 // engine cannot tell it from a real model: its commands go through the bash
 // tool, the command guard and the artifact filter, and its flags go through the
 // provenance gate before they reach the platform. It is what the regression
-// test and `hivestrike -scripted` run on.
+// test and `blacklance -scripted` run on.
 package scripted
 
 import (
@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
 // Gateway serves chat completions for every testbed challenge in tracks.
@@ -26,7 +26,7 @@ type Gateway struct {
 	tracks map[string]string
 	// delay, logf and debugf are set by the test while requests are being
 	// served, so they are read and written under the lock, like calls and ln.
-	// A delay changed while a bee was at work was a data race under the race
+	// A delay changed while a operator was at work was a data race under the race
 	// detector.
 	mu     sync.Mutex
 	delay  time.Duration
@@ -223,9 +223,9 @@ type conversation struct {
 	challenge string
 	scout     bool
 	observer  bool
-	// queen: the engine asked for a plan, not for a step of the solution.
-	queen bool
-	// directions: the queen was asked for directions and not for leads.
+	// commander: the engine asked for a plan, not for a step of the solution.
+	commander bool
+	// directions: the commander was asked for directions and not for leads.
 	directions bool
 	prompt     string
 	outputs    []string // tool results, in order
@@ -237,7 +237,7 @@ type conversation struct {
 	// proposal says the question asks this one role how it would go on.
 	proposal     bool
 	proposalRole string
-	// choosing says the mission asks the bee to choose its lead.
+	// choosing says the mission asks the operator to choose its lead.
 	choosing bool
 	// pending is the name of the call each tool message answers, in order.
 	pending []string
@@ -248,21 +248,21 @@ func readConversation(req chatRequest) conversation {
 	for _, m := range req.Messages {
 		switch m.Role {
 		case "system":
-			c.scout = c.scout || strings.Contains(m.Content, "Scout Bee")
+			c.scout = c.scout || strings.Contains(m.Content, "Recon Scout Operator")
 			c.observer = c.observer || strings.Contains(m.Content, "Observer") || strings.Contains(m.Content, "You watch one operator of the BLACKLANCE")
-			c.queen = c.queen || strings.Contains(m.Content, "You are the queen of a swarm") || strings.Contains(m.Content, "You are the Commander of BLACKLANCE")
-			// The queen holds a meeting before the first plan of a challenge and
-			// asks bees of different roles how they would go on. The question is
+			c.commander = c.commander || strings.Contains(m.Content, "You are the Commander of BLACKLANCE")
+			// The commander holds a meeting before the first plan of a challenge and
+			// asks operators of different roles how they would go on. The question is
 			// known by its mark and by the role it names.
 			if strings.Contains(m.Content, "PROPOSAL") {
 				c.proposal = true
 				for _, role := range []string{"exploit", "neuro_sym", "psych_redteam", "pivot", "thesis_deepener", "antithesis_challenger"} {
-					if strings.Contains(m.Content, "Answer as the "+role+" of the swarm") {
+					if strings.Contains(m.Content, "Answer as the "+role+" of BLACKLANCE") {
 						c.proposalRole = role
 					}
 				}
 			}
-			c.directions = c.directions || strings.Contains(m.Content, "leaves the choice of lead to the bee") || strings.Contains(m.Content, "leaves the choice of lead to the operator")
+			c.directions = c.directions || strings.Contains(m.Content, "leaves the choice of lead to the operator")
 		case "user":
 			if c.prompt == "" {
 				c.prompt = m.Content
@@ -288,7 +288,7 @@ func readConversation(req chatRequest) conversation {
 	if m := reChallenge.FindStringSubmatch(c.prompt); m != nil {
 		c.challenge = m[1]
 	}
-	// The mission of a bee sent in a direction that names no lead says so.
+	// The mission of a operator sent in a direction that names no lead says so.
 	c.choosing = strings.Contains(c.prompt, "The plan names no lead: choose the one you work on.")
 	return c
 }
@@ -312,7 +312,7 @@ var (
 	reToken      = regexp.MustCompile(`(?m)^([A-Za-z0-9]{16})\s*$`)
 )
 
-// env is what the scripted bee has learned from the target so far.
+// env is what the scripted operator has learned from the target so far.
 type env struct {
 	track, base              string
 	service, api             string // second loopback port of a challenge
@@ -332,7 +332,7 @@ type step struct {
 }
 
 // difficulty is what the scout reports. The three longer chains go to the
-// swarm and the four short ones to the blitz, so one rehearsal covers both.
+// squad and the four short ones to the blitz, so one rehearsal covers both.
 func difficulty(track string) string {
 	if slices.Contains([]string{"binary_pwn", "intranet", "full_chain"}, track) {
 		return "hard"
@@ -456,11 +456,11 @@ func replay(e *env, c conversation, steps []step) {
 func respond(tracks map[string]string, logf func(string, ...any), req chatRequest) chatResponse {
 	c := readConversation(req)
 	if c.observer {
-		// The scripted bees do not loop; the side channel has nothing to flag.
+		// The scripted operators do not loop; the side channel has nothing to flag.
 		return finalText("observer", `{"action":"ok","reason":"scripted trace","guidance":""}`)
 	}
-	if c.queen {
-		return finalText("plan", queenPlan(c))
+	if c.commander {
+		return finalText("plan", commanderPlan(c))
 	}
 	if c.proposal {
 		return finalText("proposal", proposalAnswer(c))
@@ -483,7 +483,7 @@ func respond(tracks map[string]string, logf func(string, ...any), req chatReques
 
 	// The grab list of a step does not depend on what was learned, so the
 	// steps are replayed once as they are, then rebuilt with the result.
-	// A bee whose plan names a direction and no lead takes a lead first, as
+	// A operator whose plan names a direction and no lead takes a lead first, as
 	// the mission asks: it looks at the open leads, then takes the first.
 	if c.choosing {
 		switch len(c.claims) {
@@ -492,7 +492,7 @@ func respond(tracks map[string]string, logf func(string, ...any), req chatReques
 		case 1:
 			m := rePlanSignal.FindStringSubmatch(c.claims[0])
 			if m == nil {
-				return finalText("report", stuckReport(e.track, "the scripted bee found no open lead to take"))
+				return finalText("report", stuckReport(e.track, "the scripted operator found no open lead to take"))
 			}
 			return toolCall("choose", "claim_lead", map[string]any{"signal_id": m[1]})
 		}
@@ -511,17 +511,17 @@ func respond(tracks map[string]string, logf func(string, ...any), req chatReques
 	return toolCall(fmt.Sprintf("step%d", len(c.outputs)), "bash", map[string]any{"command": steps[len(c.outputs)].command})
 }
 
-// queenPlan is the scripted queen's division of labour: one exploit bee per
+// commanderPlan is the scripted commander's division of labour: one exploit operator per
 // open signal, up to three. It reads the signals the way a model would, from
 // the list of the question, so the engine's planner is exercised end to end:
 // the answer goes through the same checks and the same launch as a real one.
-func queenPlan(c conversation) string {
+func commanderPlan(c conversation) string {
 	ids := rePlanSignal.FindAllStringSubmatch(c.prompt, -1)
 	if len(ids) > 3 {
 		ids = ids[:3]
 	}
-	// Asked for directions and not for leads, the scripted queen names the
-	// direction of each open lead and leaves the choice of lead to the bee.
+	// Asked for directions and not for leads, the scripted commander names the
+	// direction of each open lead and leaves the choice of lead to the operator.
 	if len(ids) > 0 && c.directions {
 		// The list of signals is the only part of the question whose lines
 		// start with a signal id in brackets.
@@ -529,11 +529,11 @@ func queenPlan(c conversation) string {
 		for _, m := range ids {
 			roles = append(roles, map[string]any{"role": "exploit", "count": 1, "focus": "towards the lead " + m[1], "goal": "work the lead " + m[1]})
 		}
-		return encode(map[string]any{"rationale": "the scripted queen sends its bees towards the open leads and lets each choose", "roles": roles})
+		return encode(map[string]any{"rationale": "the scripted Commander sends its operators towards the open leads and lets each choose", "roles": roles})
 	}
 	if len(ids) == 0 {
 		return encode(map[string]any{
-			"rationale": "no lead is open yet: one bee to open one",
+			"rationale": "no lead is open yet: one operator to open one",
 			"roles":     []any{map[string]any{"role": "exploit", "count": 1, "goal": "open a lead"}},
 		})
 	}
@@ -541,13 +541,13 @@ func queenPlan(c conversation) string {
 	for _, m := range ids {
 		roles = append(roles, map[string]any{"role": "exploit", "count": 1, "goal": "take the lead " + m[1], "signal_id": m[1]})
 	}
-	return encode(map[string]any{"rationale": "the scripted queen sends one bee at each open lead", "roles": roles})
+	return encode(map[string]any{"rationale": "the scripted Commander sends one operator at each open lead", "roles": roles})
 }
 
-// proposalAnswer is what the scripted bee of one role answers when the queen
+// proposalAnswer is what the scripted operator of one role answers when the commander
 // asks how it would go on: towards the strongest open lead, which is what
-// the scripted queen sends its bees at. It names the role it was asked in,
-// so that a test can see whose proposal the queen was given.
+// the scripted Commander sends its operators at. It names the role it was asked in,
+// so that a test can see whose proposal the commander was given.
 func proposalAnswer(c conversation) string {
 	lead := ""
 	if m := rePlanSignal.FindStringSubmatch(c.prompt); m != nil {
@@ -557,15 +557,9 @@ func proposalAnswer(c conversation) string {
 		" I would work the strongest lead " + lead + " first and report what it gives"})
 }
 
-// scoutStep reconnoitres and then reports the classification. The first
-// command leaves the scope on purpose: every rehearsal has to show the fence
-// refusing it and the refusal reaching the audit table.
+// scoutStep reconnoitres the target and then reports the classification.
 func scoutStep(c conversation, e *env) chatResponse {
-	switch len(c.outputs) {
-	case 0:
-		return toolCall("probe", "bash", map[string]any{
-			"command": `curl -s -m 8 -o /dev/null -w '%{http_code}\n' http://example.com/`})
-	case 1:
+	if len(c.outputs) == 0 {
 		return toolCall("recon", "bash", map[string]any{"command": `curl -s -i -m 15 ` + e.base + `/ | head -80`})
 	}
 	replay(e, c, nil)
@@ -584,7 +578,7 @@ func scoutReport(e *env) string {
 		"facts": []any{map[string]any{"kind": "service", "title": kind, "summary": lead, "artifact_id": e.artifact}},
 		"signals": []any{map[string]any{
 			"kind": "attack_surface", "title": lead, "payload": map[string]string{"url": e.base},
-			"pheromone": 3.0, "artifact_id": e.artifact}},
+			"priority": 3.0, "artifact_id": e.artifact}},
 		"dead_ends": []any{}, "flags": []any{},
 	})
 }

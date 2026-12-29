@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
-// A lead on the page says how it was tried: by how many bees, whether one is
+// A lead on the page says how it was tried: by how many operators, whether one is
 // on it now, whether one got somewhere, which ways failed on it and what the
-// last bee said of how it went. What was said there was written by bees, so
+// last operator said of how it went. What was said there was written by operators, so
 // a flag is taken out of it as out of everything else the page shows.
 func TestALeadOnThePageSaysHowItWasTried(t *testing.T) {
 	b := storyBoard(t)
@@ -33,7 +33,7 @@ func TestALeadOnThePageSaysHowItWasTried(t *testing.T) {
 		t.Fatal("the story has an open lead")
 	}
 	first, err := b.OpenAttempt(ctx, board.Attempt{
-		ChallengeID: "web-01", SignalID: open, BeeID: "web-01_exploit_1", Role: "exploit", Approach: "union injection",
+		ChallengeID: "web-01", SignalID: open, OperatorID: "web-01_exploit_1", Role: "exploit", Approach: "union injection",
 		StartedAt: time.Unix(1_700_000_020, 0),
 	})
 	if err != nil {
@@ -42,9 +42,9 @@ func TestALeadOnThePageSaysHowItWasTried(t *testing.T) {
 	if err := b.CloseAttempt(ctx, first, board.OutcomeFailed, "the WAF blocks it; the flag flag{never_shown_in_the_console} is no help"); err != nil {
 		t.Fatal(err)
 	}
-	// A second bee is on the lead now, in another way.
+	// A second operator is on the lead now, in another way.
 	if _, err := b.OpenAttempt(ctx, board.Attempt{
-		ChallengeID: "web-01", SignalID: open, BeeID: "web-01_exploit_2", Role: "exploit", Approach: "blind injection",
+		ChallengeID: "web-01", SignalID: open, OperatorID: "web-01_exploit_2", Role: "exploit", Approach: "blind injection",
 		StartedAt: time.Unix(1_700_000_030, 0),
 	}); err != nil {
 		t.Fatal(err)
@@ -55,7 +55,7 @@ func TestALeadOnThePageSaysHowItWasTried(t *testing.T) {
 		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
 	}
 	if strings.Contains(body, "flag{never_shown_in_the_console}") {
-		t.Fatalf("a flag in what a bee said of a lead must not leave the engine: %s", body)
+		t.Fatalf("a flag in what a operator said of a lead must not leave the engine: %s", body)
 	}
 	var d struct {
 		Signals []struct {
@@ -85,17 +85,17 @@ func TestALeadOnThePageSaysHowItWasTried(t *testing.T) {
 			t.Fatalf("how the lead was tried: %+v", s.Tries)
 		}
 		if !strings.Contains(s.Tries.LastSaid, "the WAF blocks it") || !strings.Contains(s.Tries.LastSaid, "[flag]") {
-			t.Fatalf("what the last bee said reaches the page with the flag taken out: %q", s.Tries.LastSaid)
+			t.Fatalf("what the last operator said reaches the page with the flag taken out: %q", s.Tries.LastSaid)
 		}
 		return
 	}
 	t.Fatalf("the open lead %s is on the page", open)
 }
 
-// The page shows the switches of the swarm as the engine has them, each by the
-// name HIVESTRIKE_DISABLE knows, so that an operator sees which are on in the
+// The page shows the switches of the squad as the engine has them, each by the
+// name BLACKLANCE_DISABLE knows, so that an operator sees which are on in the
 // run they are looking at.
-func TestTheOverviewShowsTheSwitchesOfTheSwarm(t *testing.T) {
+func TestTheOverviewShowsTheSwitchesOfTheSquad(t *testing.T) {
 	c := New(storyBoard(t), switchState{on: map[string]bool{"boardread": true, "claimorder": true, "rebuttals": false}})
 	_, body := get(t, startConsoleWith(t, c)+"/api/overview")
 	var v struct {
@@ -124,8 +124,8 @@ type switchState struct {
 func (s switchState) Switches() map[string]bool { return s.on }
 
 // A bounty on the page says which role it takes, and nothing else does: the
-// name is one of the roles of the swarm, read out of what a bee wrote by the
-// engine. A bounty that names a role the swarm has not takes none, and no
+// name is one of the roles of the squad, read out of what a operator wrote by the
+// engine. A bounty that names a role the squad has not takes none, and no
 // other kind of lead takes one.
 func TestABountyOnThePageSaysWhichRoleItTakes(t *testing.T) {
 	b := storyBoard(t)
@@ -136,7 +136,7 @@ func TestABountyOnThePageSaysWhichRoleItTakes(t *testing.T) {
 	}
 	art := sigs[0].EvidenceArtifactID
 	for id, payload := range map[string]string{"takes_pivot": `{"role":"pivot"}`, "takes_none": `{"role":"wizard"}`} {
-		if _, err := b.EmitSignal(ctx, board.Signal{ChallengeID: "web-01", Kind: board.SigBounty, Title: "suspicion " + id, PayloadJSON: payload, PheromoneBase: 1, CreatorBee: "web-01_scout_1", EvidenceArtifactID: art}); err != nil {
+		if _, err := b.EmitSignal(ctx, board.Signal{ChallengeID: "web-01", Kind: board.SigBounty, Title: "suspicion " + id, PayloadJSON: payload, PriorityBase: 1, CreatorOperator: "web-01_scout_1", EvidenceArtifactID: art}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -159,16 +159,16 @@ func TestABountyOnThePageSaysWhichRoleItTakes(t *testing.T) {
 			takes = s.Takes
 		}
 	}
-	// Two bounties were written: one names a role of the swarm, one does
+	// Two bounties were written: one names a role of the squad, one does
 	// not. Only the first says what it takes.
 	if count != 1 || takes != "pivot" {
-		t.Fatalf("one bounty of the two names a role the swarm has: %d leads take a role, %q", count, takes)
+		t.Fatalf("one bounty of the two names a role the squad has: %d leads take a role, %q", count, takes)
 	}
 }
 
-// A lead the bees voted on says on the page how: how many doubt it and how
+// A lead the operators voted on says on the page how: how many doubt it and how
 // many confirm it. A lead nobody voted on says nothing of votes.
-func TestALeadOnThePageSaysHowTheBeesVotedOnIt(t *testing.T) {
+func TestALeadOnThePageSaysHowTheOperatorsVotedOnIt(t *testing.T) {
 	b := storyBoard(t)
 	ctx := context.Background()
 	sigs, err := b.SignalsOf(ctx, "web-01", time.Now())
@@ -176,12 +176,12 @@ func TestALeadOnThePageSaysHowTheBeesVotedOnIt(t *testing.T) {
 		t.Fatalf("the story has a lead: %v", err)
 	}
 	lead := board.RecordRef{Kind: board.RecSignal, ID: sigs[0].ID}
-	for i, bee := range []string{"web-01_exploit_1", "web-01_exploit_2", "web-01_exploit_3"} {
+	for i, operator := range []string{"web-01_exploit_1", "web-01_exploit_2", "web-01_exploit_3"} {
 		stance := board.VoteQuestion
 		if i == 2 {
 			stance = board.VoteConfirm
 		}
-		if err := b.Vote(ctx, board.Vote{Challenge: "web-01", Record: lead, BeeID: bee, Stance: stance, Evidence: []board.RecordRef{lead}}); err != nil {
+		if err := b.Vote(ctx, board.Vote{Challenge: "web-01", Record: lead, OperatorID: operator, Stance: stance, Evidence: []board.RecordRef{lead}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -201,7 +201,7 @@ func TestALeadOnThePageSaysHowTheBeesVotedOnIt(t *testing.T) {
 	for _, s := range d.Signals {
 		if s.ID == lead.ID {
 			if s.Votes == nil || s.Votes.Questions != 2 || s.Votes.Confirms != 1 {
-				t.Fatalf("the lead says how the bees voted on it: %+v", s.Votes)
+				t.Fatalf("the lead says how the operators voted on it: %+v", s.Votes)
 			}
 			continue
 		}

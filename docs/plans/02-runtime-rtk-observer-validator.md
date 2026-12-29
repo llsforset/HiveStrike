@@ -9,13 +9,13 @@
 > **2026-12-10 实现后说明：** 本计划的代码块已按实现同步（做法见子计划 01 顶部的说明），示例测试和真实测试文件一致。和设计相比变了的地方：
 >
 > - **上下文压缩**（`internal/runtime/loop.go`）：估算上下文（含工具定义，`llm.EstimateTokens`）超过窗口 70% 时折叠旧消息，保留 system、任务和最近 4 轮完整消息（一轮是一条 assistant 消息加回答它的全部 tool 结果），不足 8 条时保留 8 条；尾部不以失去请求的 tool 结果开头（网关会以 400 拒绝），上一次的摘要带入新摘要。
-> - **断流与截断**：丢了回答的请求由 `complete` 隔 2 秒、4 秒重发，最多 2 次；回答完整之前不执行任何工具。`finish_reason` 为 `length` 的回答不执行其中的工具调用，以 `[TRUNCATED]` 回填（`appendTruncated`），连续最多 2 次。**2026-12-15 改了**：被截断的回答一段也不留在对话历史里（截断的工具调用参数不是完整的 JSON，网关以 400 拒绝带着它的每一次请求，第一次真实运行里有一只蜂就这样结束了），只作为一条 user 消息告诉模型上一段被截断了。下面的代码块已换成现在的源码，契约见总方案 6.13。
-> - **对话记录**：每只蜂的对话逐条写到 `<工作目录>/.bees/<蜂 id>/transcript.jsonl`，目录由 `appendMsg` 创建。改造前这个目录没人建，记录从来没有写出来过。
-> - **权限分离**（新文件 `internal/runtime/exec.go`）：引擎是 root、系统里有 `bee` 用户和 `setpriv` 时，bash、后台进程、MCP 服务都经 `ExecWrap` 加上降权前缀启动（`InitExecDrop`、`DropActive`），并带上 `net_admin`、`net_raw`、`net_bind_service` 能力；子进程的环境由 `ScopedEnv(home, proxyURL, socksURL)` 给出，回环地址不走代理。
-> - **工具**：bash 超时默认 60 秒、上限 180 秒（`bashTimeout`），空命令直接返回，写出的文件属主交给 `bee`（`ownFile`）。后台进程改成一题一个 `BackgroundRegistry`（`NewBackgroundRegistry`），随题目取消，日志里出现的 Flag 也会被扫到并提交。
+> - **断流与截断**：丢了回答的请求由 `complete` 隔 2 秒、4 秒重发，最多 2 次；回答完整之前不执行任何工具。`finish_reason` 为 `length` 的回答不执行其中的工具调用，以 `[TRUNCATED]` 回填（`appendTruncated`），连续最多 2 次。**2026-12-15 改了**：被截断的回答一段也不留在对话历史里（截断的工具调用参数不是完整的 JSON，网关以 400 拒绝带着它的每一次请求，第一次真实运行里有一名干员就这样结束了），只作为一条 user 消息告诉模型上一段被截断了。下面的代码块已换成现在的源码，契约见总方案 6.13。
+> - **对话记录**：每名干员的对话逐条写到 `<工作目录>/.operators/<干员 id>/transcript.jsonl`，目录由 `appendMsg` 创建。改造前这个目录没人建，记录从来没有写出来过。
+> - **权限分离**（新文件 `internal/runtime/exec.go`）：引擎是 root、系统里有 `operator` 用户和 `setpriv` 时，bash、后台进程、MCP 服务都经 `ExecWrap` 加上降权前缀启动（`InitExecDrop`、`DropActive`），并带上 `net_admin`、`net_raw`、`net_bind_service` 能力；子进程的环境由 `ScopedEnv(home, proxyURL, socksURL)` 给出，回环地址不走代理。
+> - **工具**：bash 超时默认 60 秒、上限 180 秒（`bashTimeout`），空命令直接返回，写出的文件属主交给 `operator`（`ownFile`）。后台进程改成一题一个 `BackgroundRegistry`（`NewBackgroundRegistry`），随题目取消，日志里出现的 Flag 也会被扫到并提交。
 > - **RTK**：消融开关 `rtk` 关掉时用 `Filter.WithoutCompression()`，只关语义降噪，落盘、Flag 扫描、`untrusted_output` 包裹照常；回显在命令里的 Flag 不算捕获（`splitEchoedFlags`）。
 > - **Observer**：`Inspect` 分两种环：完全相同的调用 4 步内 3 次、只改数字的调用窗口内 6 次（翻页类工具不计入后一种）；新增 `Stats()`。
-> - **绕圈的蜂分三步处理**（2026-12-11，`internal/observer/observer.go`）：第一次转向（`steer`）；第二次在讨论室里替它求助（`ask`，由运行器的 `askRoomFor` 以它的名义发一条 `help` 消息，见子计划 03），它继续干别的、等回答；第三次才终止（`kill`）并把这条路记成死路。蜂不再重复自己时，它的 strike 清零（以前这一步不清零，被警告过的蜂下次一绕圈就直接被终止）。新增 `Asks()`，运行报告多一项 `observer_asks`。契约见总方案 6.9。
+> - **绕圈的干员分三步处理**（2026-12-11，`internal/observer/observer.go`）：第一次转向（`steer`）；第二次在讨论室里替它求助（`ask`，由运行器的 `askRoomFor` 以它的名义发一条 `help` 消息，见子计划 03），它继续干别的、等回答；第三次才终止（`kill`）并把这条路记成死路。干员不再重复自己时，它的 strike 清零（以前这一步不清零，被警告过的干员下次一绕圈就直接被终止）。新增 `Asks()`，运行报告多一项 `observer_asks`。契约见总方案 6.9。
 > - **Validator**：门禁在 `VerifyAndSubmitArtifact` 里。模型给的 `artifact_id` 不含这面 Flag 时，在本题最近的其它原件里找证据，找不到才拒绝；`VerifyAndSubmitFlag` 是它的薄封装。
 
 **Architecture:** 工具执行输出统一经 `RTK Filter` 落盘原件 → 语义压缩 → 包裹随机 `Nonce` 边界 → 自动扫描潜在 Flag；`Runtime` 循环内只读工具并发、写/Bash 独占且 `Setpgid` 按进程组清理；`Observer` 异步盯轨迹纠偏；`Validator` 强制校验磁盘原件防模型编造 Flag。
@@ -52,13 +52,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 func TestRTKCompressionAndArtifactPreservation(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	b, err := board.Open(filepath.Join(tmp, "hive.db"))
+	b, err := board.Open(filepath.Join(tmp, "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -99,7 +99,7 @@ func TestRTKCompressionAndArtifactPreservation(t *testing.T) {
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test ./internal/rtk/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test ./internal/rtk/... -v`
 Expected: FAIL.
 
 - [ ] **Step 3: 实现 `internal/rtk/parsers.go` 与 `filter.go`**
@@ -345,8 +345,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/firewall"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/firewall"
 )
 
 type FilteredResult struct {
@@ -460,12 +460,12 @@ func (f *Filter) WithoutCompression() *Filter {
 
 - [ ] **Step 4: 运行测试确认通过并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test -race ./internal/rtk/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test -race ./internal/rtk/... -v`
 Expected: PASS (`TestRTKCompressionAndArtifactPreservation`).
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
+cd /Users/lensen/Desktop/project/BlackLance
 git add internal/rtk && git commit -m "feat(rtk): add domain output compression, artifact spill, flag scan, and nonce wrapping"
 ```
 
@@ -508,7 +508,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/blacklance/internal/llm"
 )
 
 type mockCompleter struct {
@@ -546,9 +546,9 @@ func (echoTool) Execute(ctx context.Context, args string) (string, error) {
 func TestSessionSteerAndTimeoutConclude(t *testing.T) {
 	s := NewSession(SessionConfig{
 		ChallengeID:    "c01",
-		BeeID:          "blitz-1",
+		OperatorID:          "blitz-1",
 		Tier:           "fast",
-		SystemPrompt:   "You are a test bee.",
+		SystemPrompt:   "You are a test operator.",
 		MaxTurns:       10,
 		RunBudget:      5 * time.Second,
 		ConcludeBudget: 2 * time.Second,
@@ -571,7 +571,7 @@ func TestSessionSteerAndTimeoutConclude(t *testing.T) {
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test ./internal/runtime/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test ./internal/runtime/... -v`
 Expected: FAIL.
 
 - [ ] **Step 3: 实现 `internal/runtime/tool.go` 与 `loop.go`**
@@ -593,9 +593,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/firewall"
-	"github.com/llsforset/HiveStrike/internal/llm"
-	"github.com/llsforset/HiveStrike/internal/rtk"
+	"github.com/llsforset/blacklance/internal/firewall"
+	"github.com/llsforset/blacklance/internal/llm"
+	"github.com/llsforset/blacklance/internal/rtk"
 )
 
 type Tool interface {
@@ -726,7 +726,7 @@ func pathAllowed(path string, roots []string) bool {
 	}
 	for _, c := range candidates {
 		base := strings.ToLower(filepath.Base(c))
-		if base == "config.yaml" || strings.Contains(base, "hivestrike.db") || strings.HasPrefix(c, "/proc") {
+		if base == "config.yaml" || strings.Contains(base, "blacklance.db") || strings.HasPrefix(c, "/proc") {
 			return false
 		}
 	}
@@ -967,7 +967,7 @@ import (
 
 // Everything a model can steer (bash tools, background processes, MCP servers)
 // is launched through this prefix. When the engine runs as root the children
-// become the unprivileged bee user, so the arena token, the model keys, the
+// become the unprivileged operator user, so the arena token, the model keys, the
 // blackboard database and the engine's own /proc/<pid>/environ are out of reach
 // by file permission rather than by a pattern list.
 type execDrop struct {
@@ -980,9 +980,9 @@ var (
 	drop     *execDrop
 )
 
-// Network capabilities handed to the bee user as ambient capabilities, so raw
+// Network capabilities handed to the operator user as ambient capabilities, so raw
 // sockets and tunnel interfaces keep working without root.
-var defaultBeeCaps = []string{"net_admin", "net_raw", "net_bind_service"}
+var defaultOperatorCaps = []string{"net_admin", "net_raw", "net_bind_service"}
 
 // InitExecDrop resolves the privilege prefix once. When the user is missing,
 // setpriv is absent, or the process cannot switch user, children run unchanged.
@@ -993,17 +993,17 @@ func InitExecDrop(name string, caps []string) {
 		}
 		u, err := user.Lookup(name)
 		if err != nil {
-			log.Printf("[exec] bee user %q not found, model subprocesses keep the engine uid", name)
+			log.Printf("[exec] operator user %q not found, model subprocesses keep the engine uid", name)
 			return
 		}
 		uid, _ := strconv.Atoi(u.Uid)
 		gid, _ := strconv.Atoi(u.Gid)
 		if uid == 0 {
-			log.Printf("[exec] bee user %q is root, no privilege drop", name)
+			log.Printf("[exec] operator user %q is root, no privilege drop", name)
 			return
 		}
 		if len(caps) == 0 {
-			caps = defaultBeeCaps
+			caps = defaultOperatorCaps
 		}
 		base := []string{"setpriv", "--reuid=" + u.Uid, "--regid=" + u.Gid, "--clear-groups"}
 		// The container's bounding set decides which capabilities exist; keep the ones granted.
@@ -1046,7 +1046,7 @@ func ExecWrap(argv []string) []string {
 // DropActive reports whether model subprocesses run as a different user.
 func DropActive() bool { return drop != nil }
 
-// OwnDir makes a directory writable by the bee user.
+// OwnDir makes a directory writable by the operator user.
 func OwnDir(dir string) {
 	if drop != nil {
 		_ = os.Chown(dir, drop.uid, drop.gid)
@@ -1076,9 +1076,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/firewall"
-	"github.com/llsforset/HiveStrike/internal/llm"
-	"github.com/llsforset/HiveStrike/internal/rtk"
+	"github.com/llsforset/blacklance/internal/firewall"
+	"github.com/llsforset/blacklance/internal/llm"
+	"github.com/llsforset/blacklance/internal/rtk"
 )
 
 type bgProc struct {
@@ -1091,7 +1091,7 @@ type bgProc struct {
 }
 
 // BackgroundRegistry owns the long-lived processes of one challenge. They are
-// shared by every bee working on it and die with the challenge context.
+// shared by every operator working on it and die with the challenge context.
 type BackgroundRegistry struct {
 	ctx         context.Context
 	challengeID string
@@ -1118,7 +1118,7 @@ func (p *bgProc) exited() bool {
 const bgLogTailRunes = 6000
 
 // NewBackgroundRegistry makes the registry of one challenge. Its processes are
-// shared by every bee on that challenge and are killed when ctx ends.
+// shared by every operator on that challenge and are killed when ctx ends.
 func NewBackgroundRegistry(ctx context.Context, challengeID, workDir, proxyURL, socksURL string, scope *firewall.Scope, filter *rtk.Filter, onFlags FlagsFunc) *BackgroundRegistry {
 	r := &BackgroundRegistry{
 		ctx: ctx, challengeID: challengeID, dir: workDir, proxy: proxyURL, socks: socksURL,
@@ -1303,7 +1303,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/blacklance/internal/llm"
 )
 
 type Completer interface {
@@ -1333,7 +1333,7 @@ type RunResult struct {
 
 type SessionConfig struct {
 	ChallengeID     string
-	BeeID           string
+	OperatorID           string
 	Tier            string
 	PinnedProfileID string
 	SystemPrompt    string
@@ -1345,7 +1345,7 @@ type SessionConfig struct {
 	Tools           []Tool
 	TranscriptPath  string
 	OnTurnComplete  func(turn int, trace []TraceEvent)
-	// IsFinalText decides whether a reply without tool calls is the bee's final
+	// IsFinalText decides whether a reply without tool calls is the operator's final
 	// answer. A nil value accepts every such reply, which is what a plain agent expects.
 	IsFinalText func(text string) bool
 }
@@ -1498,7 +1498,7 @@ func (s *Session) appendMsg(m llm.Message) {
 	if s.cfg.TranscriptPath == "" {
 		return
 	}
-	// The transcript sits in a directory of the bee's own, which does not exist
+	// The transcript sits in a directory of the operator's own, which does not exist
 	// yet. Without this the open failed and nothing was ever written down.
 	if err := os.MkdirAll(filepath.Dir(s.cfg.TranscriptPath), 0o750); err != nil {
 		return
@@ -1570,7 +1570,7 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 
 		if len(resp.ToolCalls) == 0 {
 			// A reply that is neither a tool call nor the required final answer is
-			// the model thinking out loud. Nudge it back to work instead of ending the bee.
+			// the model thinking out loud. Nudge it back to work instead of ending the operator.
 			if s.cfg.IsFinalText != nil && !s.cfg.IsFinalText(resp.Content) && s.nudges < maxNudges {
 				s.nudges++
 				res.Nudges = s.nudges
@@ -1608,7 +1608,7 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 		res.TerminatedBy = "cancelled"
 		return res, ctx.Err()
 	}
-	// The bee spent its own budget, by time or by turns. Summarize while the
+	// The operator spent its own budget, by time or by turns. Summarize while the
 	// parent is still alive so concrete leads reach the blackboard.
 	res.TerminatedBy = "max_turns"
 	if res.TimedOut {
@@ -1621,7 +1621,7 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 		Role: "user",
 		Content: "[BUDGET EXHAUSTED — CONCLUDE PHASE]\n" +
 			"Execution tools are now disabled. Output strict JSON summarizing confirmed facts (with artifact_id), " +
-			"hot signals for next bees, dead_ends to avoid, and any verbatim flag found.",
+			"hot signals for next operators, dead_ends to avoid, and any verbatim flag found.",
 	})
 	resp, err := s.complete(concludeCtx, false)
 	res.LostAnswers = s.lostAnswers
@@ -1694,7 +1694,7 @@ const summaryHeader = "[COMPACTED earlier turns. You already ran these; do not r
 
 // Messages that must stay complete: the system prompt, the mission, and the
 // most recent turns. Everything in between is folded into one summary. A turn
-// is one assistant message with the tool results that answer it, so a bee that
+// is one assistant message with the tool results that answer it, so a operator that
 // runs tools in parallel spends several messages per turn: the tail counts
 // turns first and only then falls back to a number of messages.
 const (
@@ -1741,11 +1741,11 @@ func clipLine(s string, n int) string {
 // same request again after a pause. A stream that breaks after it started and
 // a connection that carries nothing are both common over a long day of real
 // gateways, and neither leaves anything behind: an answer is only acted on
-// once it is complete. The bee gives up after maxLostAnswers in a row.
+// once it is complete. The operator gives up after maxLostAnswers in a row.
 func (s *Session) complete(ctx context.Context, withTools bool) (*llm.CompletionResponse, error) {
 	req := llm.CompletionRequest{
 		ChallengeID:     s.cfg.ChallengeID,
-		BeeID:           s.cfg.BeeID,
+		OperatorID:           s.cfg.OperatorID,
 		Tier:            s.cfg.Tier,
 		PinnedProfileID: s.cfg.PinnedProfileID,
 		Messages:        s.messages,
@@ -1794,12 +1794,12 @@ func (s *Session) appendTruncated(resp *llm.CompletionResponse) {
 
 - [ ] **Step 4: 运行测试确认通过并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test -race ./internal/runtime/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test -race ./internal/runtime/... -v`
 Expected: PASS (`TestSessionSteerAndTimeoutConclude`).
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
+cd /Users/lensen/Desktop/project/BlackLance
 git add internal/runtime && git commit -m "feat(runtime): add minimal concurrent ReAct loop with Setpgid, steer inbox, and Conclude wrap-up"
 ```
 
@@ -1817,7 +1817,7 @@ git add internal/runtime && git commit -m "feat(runtime): add minimal concurrent
 - Consumes: `runtime.TraceEvent`, `llm.Router` (可选 `Tier-Fast` 语义审计), `board.Board` (`RecordDeadEnd`)
 - Produces:
   - `observer.New(router runtime.Completer, b *board.Board) *Observer`
-  - `(*Observer).Inspect(ctx, challengeID, beeID string, trace []runtime.TraceEvent) Decision` (`Action: "ok" | "steer" | "kill"`)
+  - `(*Observer).Inspect(ctx, challengeID, operatorID string, trace []runtime.TraceEvent) Decision` (`Action: "ok" | "steer" | "kill"`)
   - `(*Observer).Stats() (steers, kills int)`（2026-12-10 新增）
 
 - [ ] **Step 1: 编写失败测试 `internal/observer/observer_test.go`**
@@ -1830,8 +1830,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/runtime"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/runtime"
 )
 
 func TestObserverDetectsLoopAndEscalatesToKill(t *testing.T) {
@@ -1850,7 +1850,7 @@ func TestObserverDetectsLoopAndEscalatesToKill(t *testing.T) {
 	}
 	deads, _ := b.ListDeadEnds(ctx, "c01")
 	if len(deads) != 1 {
-		t.Fatalf("kill should automatically record DeadEnd negative pheromone, got %+v", deads)
+		t.Fatalf("kill should automatically record DeadEnd negative priority, got %+v", deads)
 	}
 	steers, kills := obs.Stats()
 	if steers != 1 || kills != 1 {
@@ -1862,7 +1862,7 @@ func TestObserverDetectsLoopAndEscalatesToKill(t *testing.T) {
 
 func openBoard(t *testing.T) *board.Board {
 	t.Helper()
-	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := board.Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -1883,7 +1883,7 @@ func sameCall(n int) []runtime.TraceEvent {
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test ./internal/observer/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test ./internal/observer/... -v`
 Expected: FAIL.
 
 - [ ] **Step 3: 实现 `internal/observer/observer.go`**
@@ -1899,12 +1899,12 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/llm"
-	"github.com/llsforset/HiveStrike/internal/runtime"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/llm"
+	"github.com/llsforset/blacklance/internal/runtime"
 )
 
-// A decision is what the observer does about a bee it looked at: leave it
+// A decision is what the observer does about a operator it looked at: leave it
 // alone ("ok"), tell it to change course ("steer"), ask the room for it
 // ("ask") or stop it ("kill").
 type Decision struct {
@@ -1914,7 +1914,7 @@ type Decision struct {
 	Fingerprint string `json:"fingerprint"`
 }
 
-// askGuidance is what a bee that loops a second time is told: it has asked the
+// askGuidance is what a operator that loops a second time is told: it has asked the
 // room, and keeps working on something else while it waits.
 const askGuidance = "STOP repeating that call. You are going in circles: a help request was posted to the discussion room for you. Keep working on something else while you wait, and read the answer when it is handed to you."
 
@@ -1943,18 +1943,18 @@ func normalizeCmd(s string) string {
 }
 
 // Inspect looks for two kinds of loops before asking the model. An identical
-// call repeated back to back is a stuck bee. A call that only changes a number
+// call repeated back to back is a stuck operator. A call that only changes a number
 // is manual enumeration, which is fine for a few steps and a waste after that.
 //
-// A looping bee is dealt with in three steps: the first time it is told to
-// change course; the second time the room is asked for it (the bee keeps
+// A looping operator is dealt with in three steps: the first time it is told to
+// change course; the second time the room is asked for it (the operator keeps
 // working, and the answer reaches it before its next step); the third time it
 // is stopped, and what it was trying goes on the board as a dead end.
-func (o *Observer) Inspect(ctx context.Context, challengeID, beeID string, trace []runtime.TraceEvent) Decision {
+func (o *Observer) Inspect(ctx context.Context, challengeID, operatorID string, trace []runtime.TraceEvent) Decision {
 	if len(trace) < exactRepeatLimit {
-		// Too little to judge, which is also a bee that is not repeating itself:
+		// Too little to judge, which is also a operator that is not repeating itself:
 		// its earlier strike no longer counts.
-		o.resetStrike(beeID)
+		o.resetStrike(operatorID)
 		return Decision{Action: "ok"}
 	}
 	// 阶段 1：零成本确定性规则检测。看窗口内最高频模式，而不是只和第一条比较。
@@ -1971,14 +1971,14 @@ func (o *Observer) Inspect(ctx context.Context, challengeID, beeID string, trace
 	}
 	for fp, n := range exact {
 		if n >= exactRepeatLimit {
-			return o.strike(ctx, challengeID, beeID, fp,
+			return o.strike(ctx, challengeID, operatorID, fp,
 				"the same call was repeated "+fmt.Sprint(n)+" times without progress",
 				"STOP repeating that call. Read the result you already have, change the approach, or record a dead_end.")
 		}
 	}
 	for fp, n := range pattern {
 		if n >= patternLimit {
-			return o.strike(ctx, challengeID, beeID, fp,
+			return o.strike(ctx, challengeID, operatorID, fp,
 				"manual enumeration repeated "+fmt.Sprint(n)+" times with only a number changed",
 				"STOP stepping through values by hand. Script the enumeration in one command, or record a dead_end.")
 		}
@@ -1986,13 +1986,13 @@ func (o *Observer) Inspect(ctx context.Context, challengeID, beeID string, trace
 
 	// 阶段 2：若配置了 Tier-Fast 模型，进行低成本语义偏航/反注入巡检
 	if o.completer == nil {
-		o.resetStrike(beeID)
+		o.resetStrike(operatorID)
 		return Decision{Action: "ok"}
 	}
 	rawTrace, _ := json.Marshal(trace)
 	resp, err := o.completer.Complete(ctx, llm.CompletionRequest{
 		ChallengeID: challengeID,
-		BeeID:       "observer:" + beeID,
+		OperatorID:       "observer:" + operatorID,
 		Tier:        "fast",
 		MaxTokens:   256,
 		Messages: []llm.Message{
@@ -2013,17 +2013,17 @@ Flag "steer" if the worker is stuck in a semantic loop, rabbit hole, or drifting
 		return Decision{Action: "ok"}
 	}
 	if dec.Action == "steer" || dec.Action == "kill" {
-		return o.strike(ctx, challengeID, beeID, dec.Fingerprint, dec.Reason, dec.Guidance)
+		return o.strike(ctx, challengeID, operatorID, dec.Fingerprint, dec.Reason, dec.Guidance)
 	}
-	o.resetStrike(beeID)
+	o.resetStrike(operatorID)
 	return Decision{Action: "ok"}
 }
 
-// strike counts a looping bee and says what to do with it.
-func (o *Observer) strike(ctx context.Context, challengeID, beeID, fp, reason, guidance string) Decision {
+// strike counts a looping operator and says what to do with it.
+func (o *Observer) strike(ctx context.Context, challengeID, operatorID, fp, reason, guidance string) Decision {
 	o.mu.Lock()
-	o.strikes[beeID]++
-	cnt := o.strikes[beeID]
+	o.strikes[operatorID]++
+	cnt := o.strikes[operatorID]
 	switch {
 	case cnt >= killStrike:
 		o.kills++
@@ -2035,7 +2035,7 @@ func (o *Observer) strike(ctx context.Context, challengeID, beeID, fp, reason, g
 	o.mu.Unlock()
 
 	if fp == "" {
-		fp = fmt.Sprintf("loop:%s", beeID)
+		fp = fmt.Sprintf("loop:%s", operatorID)
 	}
 	if cnt >= killStrike {
 		if o.board != nil {
@@ -2043,7 +2043,7 @@ func (o *Observer) strike(ctx context.Context, challengeID, beeID, fp, reason, g
 				ChallengeID: challengeID,
 				Fingerprint: fp,
 				Reason:      reason,
-				CreatorBee:  "observer:" + beeID,
+				CreatorOperator:  "observer:" + operatorID,
 			})
 		}
 		return Decision{Action: "kill", Reason: reason, Guidance: guidance, Fingerprint: fp}
@@ -2054,16 +2054,16 @@ func (o *Observer) strike(ctx context.Context, challengeID, beeID, fp, reason, g
 	return Decision{Action: "steer", Reason: reason, Guidance: guidance, Fingerprint: fp}
 }
 
-// askStrike is the strike on which the room is asked for a bee, and killStrike
+// askStrike is the strike on which the room is asked for a operator, and killStrike
 // the one on which it is stopped.
 const (
 	askStrike  = 2
 	killStrike = 3
 )
 
-func (o *Observer) resetStrike(beeID string) {
+func (o *Observer) resetStrike(operatorID string) {
 	o.mu.Lock()
-	delete(o.strikes, beeID)
+	delete(o.strikes, operatorID)
 	o.mu.Unlock()
 }
 
@@ -2087,14 +2087,14 @@ func (o *Observer) Stats() (steers, kills int) {
 
 // ---- 2026-12-11 实现时新增（逐字取自 internal/observer/observer.go）----
 
-// Asks is how many help requests the observer posted for a looping bee.
+// Asks is how many help requests the observer posted for a looping operator.
 func (o *Observer) Asks() int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.asks
 }
 
-// Tools whose arguments differ only by an offset while a bee reads through
+// Tools whose arguments differ only by an offset while a operator reads through
 // something. Changing the offset is paging, not looping.
 var pagingTools = map[string]struct{}{"read_file": {}, "bg_logs": {}, "search_mcp_tools": {}}
 
@@ -2107,12 +2107,12 @@ const (
 
 - [ ] **Step 4: 运行测试确认通过并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test -race ./internal/observer/... -v`
-Expected: PASS (`TestALoopingBeeIsSteeredAskedForAndStopped`、`TestPagingThroughAFileIsNotALoop`、`TestShortManualEnumerationIsAllowedLongOneIsStopped`、`TestAStoppedStrikeDoesNotCountAgainstTheBee`；2026-12-11：绕圈的蜂现在是「转向 → 在房间里求助 → 终止」三步）。
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test -race ./internal/observer/... -v`
+Expected: PASS (`TestALoopingOperatorIsSteeredAskedForAndStopped`、`TestPagingThroughAFileIsNotALoop`、`TestShortManualEnumerationIsAllowedLongOneIsStopped`、`TestAStoppedStrikeDoesNotCountAgainstTheOperator`；2026-12-11：绕圈的干员现在是「转向 → 在房间里求助 → 终止」三步）。
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
+cd /Users/lensen/Desktop/project/BlackLance
 git add internal/observer && git commit -m "feat(observer): add side-channel loop and drift detector with DeadEnd escalation"
 ```
 
@@ -2144,8 +2144,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 type okArena struct{}
@@ -2162,7 +2162,7 @@ func (okArena) PollOperatorMessages(context.Context) ([]arena.OperatorMessage, e
 func TestVerbatimFlagProvenanceGate(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	b, _ := board.Open(filepath.Join(tmp, "hive.db"))
+	b, _ := board.Open(filepath.Join(tmp, "lance.db"))
 	defer b.Close()
 	_ = b.UpsertChallenge(ctx, board.Challenge{ID: "c01", Title: "t"})
 
@@ -2188,7 +2188,7 @@ func TestVerbatimFlagProvenanceGate(t *testing.T) {
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test ./internal/validator/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test ./internal/validator/... -v`
 Expected: FAIL.
 
 - [ ] **Step 3: 实现 `internal/validator/validator.go`**
@@ -2202,8 +2202,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 type Validator struct {
@@ -2315,11 +2315,11 @@ func fileContains(path, needle string) (bool, error) {
 
 - [ ] **Step 4: 运行全量 Plan 02 测试并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test -race ./... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test -race ./... -v`
 Expected: PASS（全部 9 个 Task 包全绿）。
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
+cd /Users/lensen/Desktop/project/BlackLance
 git add internal/validator && git commit -m "feat(validator): enforce verbatim artifact provenance gate before flag submission"
 ```

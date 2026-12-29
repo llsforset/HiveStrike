@@ -15,9 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/firewall"
-	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/llm"
 )
 
 // recordingCompleter answers with tool calls until it has seen `stopAfter` of
@@ -93,7 +92,7 @@ func validatePairing(t *testing.T, msgs []llm.Message) {
 func TestHistoryStaysIntactWhileContextIsSmall(t *testing.T) {
 	rc := &recordingCompleter{stopAfter: 30, payload: "x"}
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "b", Tier: "code", SystemPrompt: "operator",
 		RunBudget: 20 * time.Second, Completer: rc, Tools: []Tool{echoTool{}},
 	})
 	if _, err := s.Run(context.Background(), "MISSION-MARKER solve it"); err != nil {
@@ -108,7 +107,7 @@ func TestHistoryStaysIntactWhileContextIsSmall(t *testing.T) {
 func TestCompactionKeepsMissionAndPairsTools(t *testing.T) {
 	rc := &recordingCompleter{stopAfter: 40, payload: strings.Repeat("data ", 300)}
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "b", Tier: "code", SystemPrompt: "operator",
 		RunBudget: 20 * time.Second, ContextWindow: 1500, Completer: rc, Tools: []Tool{echoTool{}},
 	})
 	if _, err := s.Run(context.Background(), "MISSION-MARKER solve it"); err != nil {
@@ -149,7 +148,7 @@ func TestCompactionKeepsMissionAndPairsTools(t *testing.T) {
 }
 
 // A turn is an assistant message with the results of every tool it called.
-// Eight messages are only two such turns for a bee that calls three tools at
+// Eight messages are only two such turns for a operator that calls three tools at
 // once, and the contract keeps four.
 func TestCompactionKeepsFourWholeRounds(t *testing.T) {
 	payload := strings.Repeat("data ", 100)
@@ -187,7 +186,7 @@ func TestCompactionKeepsFourWholeRounds(t *testing.T) {
 		return &llm.CompletionResponse{ToolCalls: calls}, nil
 	})
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "b", Tier: "code", SystemPrompt: "operator",
 		RunBudget: 20 * time.Second, ContextWindow: 16000, Completer: c, Tools: []Tool{echoTool{}},
 	})
 	if _, err := s.Run(context.Background(), "MISSION-MARKER solve it"); err != nil {
@@ -257,7 +256,7 @@ func TestChatterIsNudgedBackToWork(t *testing.T) {
 		return &llm.CompletionResponse{Content: `{"track":"web","difficulty":"easy"}`}, nil
 	})
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "scout", Tier: "fast", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "scout", Tier: "fast", SystemPrompt: "operator",
 		RunBudget: 5 * time.Second, Completer: c, IsFinalText: looksLikeFinalJSON,
 	})
 	res, err := s.Run(context.Background(), "go")
@@ -277,20 +276,20 @@ func TestChatterStopsAfterMaxNudges(t *testing.T) {
 		return &llm.CompletionResponse{Content: "still thinking out loud"}, nil
 	})
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "b", Tier: "fast", SystemPrompt: "operator",
 		RunBudget: 5 * time.Second, Completer: c, IsFinalText: looksLikeFinalJSON,
 	})
 	res, err := s.Run(context.Background(), "go")
 	if err != nil || res.Nudges != maxNudges || res.TerminatedBy != "completed" {
-		t.Fatalf("a bee that keeps chatting ends after %d nudges: %+v err=%v", maxNudges, res, err)
+		t.Fatalf("a operator that keeps chatting ends after %d nudges: %+v err=%v", maxNudges, res, err)
 	}
 }
 
-// A bee that spends its time still hands over a summary: the model is asked
+// A operator that spends its time still hands over a summary: the model is asked
 // for its last word without its tools, and the leads it found reach the board.
-// A bee is bound by its time alone (TestABeeIsBoundByTimeAlone); this is the
-// other half of that change, that the time ending a bee is not a silent one.
-func TestABeeOutOfTimeStillConcludes(t *testing.T) {
+// A operator is bound by its time alone (TestAOperatorIsBoundByTimeAlone); this is the
+// other half of that change, that the time ending a operator is not a silent one.
+func TestAOperatorOutOfTimeStillConcludes(t *testing.T) {
 	c := CompleterFunc(func(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
 		for _, m := range req.Messages {
 			if strings.Contains(m.Content, "BUDGET EXHAUSTED") {
@@ -303,7 +302,7 @@ func TestABeeOutOfTimeStillConcludes(t *testing.T) {
 		return &llm.CompletionResponse{ToolCalls: []llm.ToolCall{{ID: "x", Name: "echo_tool", Arguments: `{"text":"p"}`}}}, nil
 	})
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "b", Tier: "code", SystemPrompt: "operator",
 		RunBudget: 60 * time.Millisecond, ConcludeBudget: time.Second, Completer: c, Tools: []Tool{echoTool{}},
 	})
 	res, err := s.Run(context.Background(), "go")
@@ -335,12 +334,12 @@ func TestScopedEnvCarriesOnlyTheAllowlist(t *testing.T) {
 		"00000000-0000-4000-8000-0000000000ff", "BENCHMARK_TOKEN", "BENCHMARK_BASE_URL", "tsec.example",
 	} {
 		if strings.Contains(env, forbidden) {
-			t.Fatalf("bee environment leaked %q:\n%s", forbidden, env)
+			t.Fatalf("operator environment leaked %q:\n%s", forbidden, env)
 		}
 	}
 	for _, wanted := range []string{"HOME=/data/workspaces/c1", "NO_PROXY=localhost,127.0.0.1,::1", "http_proxy=http://127.0.0.1:18888", "ALL_PROXY=socks5://127.0.0.1:20000", "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright"} {
 		if !strings.Contains(env, wanted) {
-			t.Fatalf("bee environment is missing %q:\n%s", wanted, env)
+			t.Fatalf("operator environment is missing %q:\n%s", wanted, env)
 		}
 	}
 }
@@ -367,12 +366,8 @@ func TestReadFileRefusesSymlinkEscape(t *testing.T) {
 }
 
 func TestBackgroundProcessesDieWithTheChallenge(t *testing.T) {
-	scope, err := firewall.NewScope(nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
-	reg := NewBackgroundRegistry(ctx, "c01", t.TempDir(), "", "", scope, nil, nil)
+	reg := NewBackgroundRegistry(ctx, "c01", t.TempDir(), "", "", nil, nil)
 	tools := reg.Tools()
 	if _, err := tools[0].Execute(ctx, `{"name":"sleeper","command":"sleep 60"}`); err != nil {
 		t.Fatal(err)
@@ -401,13 +396,9 @@ func TestBackgroundProcessesDieWithTheChallenge(t *testing.T) {
 }
 
 func TestBackgroundLogCanBeReadWhileWritten(t *testing.T) {
-	scope, err := firewall.NewScope(nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	reg := NewBackgroundRegistry(ctx, "c01", t.TempDir(), "", "", scope, nil, nil)
+	reg := NewBackgroundRegistry(ctx, "c01", t.TempDir(), "", "", nil, nil)
 	tools := reg.Tools()
 	if _, err := tools[0].Execute(ctx, `{"name":"flood","command":"yes 012345678901234567890123456789 | head -c 300000"}`); err != nil {
 		t.Fatal(err)
@@ -438,7 +429,7 @@ func (c countingTool) Execute(ctx context.Context, args string) (string, error) 
 
 // A real gateway drops a stream now and then over a long day. The router does
 // not replay a stream that had started, so the kernel sends the request again
-// itself: nothing had been executed, and the bee goes on instead of ending.
+// itself: nothing had been executed, and the operator goes on instead of ending.
 func TestStreamThatBreaksAfterItStartedIsSentAgain(t *testing.T) {
 	old := lostAnswerPause
 	lostAnswerPause = 5 * time.Millisecond
@@ -456,13 +447,13 @@ func TestStreamThatBreaksAfterItStartedIsSentAgain(t *testing.T) {
 	defer srv.Close()
 	router := llm.NewRouter([]config.ModelProfile{{ID: "m", Tier: "fast", Model: "x", BaseURL: srv.URL}}, nil)
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "b", Tier: "fast", SystemPrompt: "operator",
 		RunBudget: 20 * time.Second, Completer: router, Tools: []Tool{echoTool{}},
 		IsFinalText: looksLikeFinalJSON,
 	})
 	res, err := s.Run(context.Background(), "solve it")
 	if err != nil {
-		t.Fatalf("the bee ended on two dropped streams: %v", err)
+		t.Fatalf("the operator ended on two dropped streams: %v", err)
 	}
 	if res.FinalText != `{"done":true}` || res.Turns != 1 || res.LostAnswers != 2 || calls.Load() != 3 {
 		t.Fatalf("res=%+v calls=%d", res, calls.Load())
@@ -483,9 +474,9 @@ func TestRefusalToServeIsNotSentAgain(t *testing.T) {
 		calls.Add(1)
 		return nil, fmt.Errorf("%w: quota", llm.ErrExhausted)
 	})
-	s := NewSession(SessionConfig{ChallengeID: "c01", BeeID: "b", Tier: "fast", RunBudget: 5 * time.Second, Completer: c})
+	s := NewSession(SessionConfig{ChallengeID: "c01", OperatorID: "b", Tier: "fast", RunBudget: 5 * time.Second, Completer: c})
 	if _, err := s.Run(context.Background(), "solve it"); !errors.Is(err, llm.ErrExhausted) {
-		t.Fatalf("the error must reach the bee as it is: %v", err)
+		t.Fatalf("the error must reach the operator as it is: %v", err)
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("the request was sent %d times", calls.Load())
@@ -509,7 +500,7 @@ func TestTruncatedAnswerIsNotExecuted(t *testing.T) {
 		}, nil
 	})
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "b", Tier: "code", SystemPrompt: "operator",
 		RunBudget: 5 * time.Second, Completer: c,
 		Tools: []Tool{countingTool{echoTool{}, &runs}}, IsFinalText: looksLikeFinalJSON,
 	})
@@ -535,7 +526,7 @@ func TestTruncatedAnswerIsNotExecuted(t *testing.T) {
 	}
 
 	// Without a tool call the notice goes to the model as a user message.
-	s = NewSession(SessionConfig{ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
+	s = NewSession(SessionConfig{ChallengeID: "c01", OperatorID: "b", Tier: "code", SystemPrompt: "operator",
 		RunBudget: 5 * time.Second, Completer: CompleterFunc(func(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
 			if len(req.Messages) > 3 {
 				return &llm.CompletionResponse{Content: `{"done":true}`, FinishReason: "stop"}, nil
@@ -554,8 +545,8 @@ func TestTruncatedAnswerIsNotExecuted(t *testing.T) {
 // A gateway checks what it is sent. It refuses a conversation that holds a
 // tool call whose arguments are not valid JSON, as one cut off by max_tokens
 // is: the whole request is answered with 400, and every request after it, for
-// the cut-off call stays in the history. The bee is asked to say less, and
-// that request is refused too. In the first real run an exploit bee ended
+// the cut-off call stays in the history. The operator is asked to say less, and
+// that request is refused too. In the first real run an exploit operator ended
 // this way after fifteen turns, with the fault written as the gateway's.
 //
 // So a cut-off tool call is not kept in the history at all. The model is told
@@ -611,13 +602,13 @@ func TestACutOffToolCallIsNotSentBackToTheGateway(t *testing.T) {
 
 	router := llm.NewRouter([]config.ModelProfile{{ID: "m", Tier: "fast", Model: "x", BaseURL: srv.URL}}, nil)
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "b", Tier: "fast", SystemPrompt: "operator",
 		RunBudget: 20 * time.Second, Completer: router, Tools: []Tool{echoTool{}},
 		IsFinalText: looksLikeFinalJSON,
 	})
 	res, err := s.Run(context.Background(), "solve it")
 	if err != nil {
-		t.Fatalf("the bee ended on its own cut-off answer: %v", err)
+		t.Fatalf("the operator ended on its own cut-off answer: %v", err)
 	}
 	if res.FinalText != `{"done":true}` || res.Truncations != 1 {
 		t.Fatalf("res=%+v", res)
@@ -645,14 +636,14 @@ func TestACutOffToolCallIsNotSentBackToTheGateway(t *testing.T) {
 	}
 }
 
-// The transcript is the record of what a bee saw and did. It lives in a
-// directory of the bee's own that nobody had created, so it was never written.
+// The transcript is the record of what a operator saw and did. It lives in a
+// directory of the operator's own that nobody had created, so it was never written.
 func TestTranscriptIsWrittenIntoItsOwnDirectory(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "c01", ".bees", "bee-1", "transcript.jsonl")
+	path := filepath.Join(t.TempDir(), "c01", ".operators", "operator-1", "transcript.jsonl")
 	c := CompleterFunc(func(_ context.Context, _ llm.CompletionRequest) (*llm.CompletionResponse, error) {
 		return &llm.CompletionResponse{Content: `{"done":true}`, FinishReason: "stop"}, nil
 	})
-	s := NewSession(SessionConfig{ChallengeID: "c01", BeeID: "bee-1", Tier: "fast", SystemPrompt: "bee",
+	s := NewSession(SessionConfig{ChallengeID: "c01", OperatorID: "operator-1", Tier: "fast", SystemPrompt: "operator",
 		Completer: c, TranscriptPath: path, IsFinalText: looksLikeFinalJSON})
 	if _, err := s.Run(context.Background(), "solve it"); err != nil {
 		t.Fatal(err)
@@ -671,12 +662,12 @@ func TestTranscriptIsWrittenIntoItsOwnDirectory(t *testing.T) {
 	}
 }
 
-// A bee is bound by time alone. It used to be stopped by its number of turns,
+// A operator is bound by time alone. It used to be stopped by its number of turns,
 // while it was still in the middle of what it had found: in a real run every
-// bee of a challenge ended on its turns, none on its time, and none had
-// reached the step the challenge was about. A bee that keeps working now runs
+// operator of a challenge ended on its turns, none on its time, and none had
+// reached the step the challenge was about. A operator that keeps working now runs
 // until its time is spent, and the reason it ended never names its turns.
-func TestABeeIsBoundByTimeAlone(t *testing.T) {
+func TestAOperatorIsBoundByTimeAlone(t *testing.T) {
 	c := CompleterFunc(func(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
 		for _, m := range req.Messages {
 			if strings.Contains(m.Content, "BUDGET EXHAUSTED") {
@@ -689,21 +680,21 @@ func TestABeeIsBoundByTimeAlone(t *testing.T) {
 		return &llm.CompletionResponse{ToolCalls: []llm.ToolCall{{ID: "x", Name: "echo_tool", Arguments: `{"text":"p"}`}}}, nil
 	})
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "bee",
-		// Two turns, as the smallest budget a bee could be sent with.
+		ChallengeID: "c01", OperatorID: "b", Tier: "code", SystemPrompt: "operator",
+		// Two turns, as the smallest budget a operator could be sent with.
 		RunBudget: 700 * time.Millisecond, ConcludeBudget: time.Second, Completer: c, Tools: []Tool{echoTool{}},
 	})
 	res, err := s.Run(context.Background(), "go")
 	if err != nil || !res.Concluded {
-		t.Fatalf("a bee that spent its time must hand over a summary: %+v err=%v", res, err)
+		t.Fatalf("a operator that spent its time must hand over a summary: %+v err=%v", res, err)
 	}
 	if strings.Contains(res.TerminatedBy, "turns") {
-		t.Fatalf("a bee is bound by time alone, and ended on %q after %d turns", res.TerminatedBy, res.Turns)
+		t.Fatalf("a operator is bound by time alone, and ended on %q after %d turns", res.TerminatedBy, res.Turns)
 	}
 	if !res.TimedOut || res.TerminatedBy != "timeout_concluded" {
-		t.Fatalf("a bee that spent its time ends on its time, got %+v", res)
+		t.Fatalf("a operator that spent its time ends on its time, got %+v", res)
 	}
 	if res.Turns <= 2 {
-		t.Fatalf("the bee was stopped by its number of turns: %d turns", res.Turns)
+		t.Fatalf("the operator was stopped by its number of turns: %d turns", res.Turns)
 	}
 }

@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // The engine hands every flag to a ledger, and the ledger speaks to a
@@ -21,7 +21,7 @@ import (
 // openLedger wires a ledger over the adapter and answers the board it writes.
 func openLedger(t *testing.T, c *Client) (*arena.FlagLedger, *board.Board) {
 	t.Helper()
-	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := board.Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

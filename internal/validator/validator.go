@@ -9,8 +9,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 type Validator struct {

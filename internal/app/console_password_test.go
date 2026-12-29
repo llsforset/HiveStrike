@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
 // The management page with a password: it asks for it on every request, and
@@ -27,7 +27,7 @@ const consolePassword = "correct horse battery"
 func wiredPage(t *testing.T, listen string, password []byte) (*App, error) {
 	t.Helper()
 	cfg := testConfig(t)
-	cfg.Models = []config.ModelProfile{{ID: "fast", Tier: "fast", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "HIVESTRIKE_TEST_KEY"}}
+	cfg.Models = []config.ModelProfile{{ID: "fast", Tier: "fast", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "BLACKLANCE_TEST_KEY"}}
 	var mu sync.Mutex
 	pageLines = nil
 	logf := func(format string, args ...any) {

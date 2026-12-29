@@ -8,23 +8,23 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/queen"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/commander"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
-// A challenge the bees cannot solve, on a range that starts its targets:
-// before the queen gives it up it has its target reset, as many times as the
+// A challenge the operators cannot solve, on a range that starts its targets:
+// before the commander gives it up it has its target reset, as many times as the
 // configuration allows, and then it is parked. The whole engine does this:
-// the queen asks, the coordinator closes and the range answers, and the next
-// bee sent at the challenge starts a new target.
+// the commander asks, the coordinator closes and the range answers, and the next
+// operator sent at the challenge starts a new target.
 
 // wornOut brings a challenge to the line where the ladder parks it. The line
 // is read from the configuration the engine runs with, so that the challenge
 // stands there whatever the challenge budget is.
 func wornOut(t *testing.T, app *App, id string) {
 	t.Helper()
-	if err := app.Board().SetActiveElapsed(context.Background(), id, int64((queen.ChallengeBudget(app.cfg.ChallengeBudget) + time.Minute).Seconds())); err != nil {
+	if err := app.Board().SetActiveElapsed(context.Background(), id, int64((commander.ChallengeBudget(app.cfg.ChallengeBudget) + time.Minute).Seconds())); err != nil {
 		t.Fatalf("set the active time of %s: %v", id, err)
 	}
 }
@@ -32,14 +32,14 @@ func wornOut(t *testing.T, app *App, id string) {
 // A challenge that refuses every flag has its target reset as often as the
 // configuration allows, a close and a new start each time, and is parked
 // only after the last of them.
-func TestAChallengeTheBeesCannotSolveHasItsTargetResetThenIsParked(t *testing.T) {
+func TestAChallengeTheOperatorsCannotSolveHasItsTargetResetThenIsParked(t *testing.T) {
 	rng := newRehearsalTSecBench(nil, 3)
 	rng.stubborn["web-01"] = true
 	cfg := testConfig(t)
 	cfg.TSecBench = config.TSecBenchSettings{Hints: config.HintsNever, ResetsPerChallenge: 2}
 	// The engine writes its log from its own goroutines, so the lines the
 	// test counts are kept under a lock. Only the engine's own lines come
-	// this way (the coordinator's, the runner's); the queen writes to the
+	// this way (the coordinator's, the runner's); the commander writes to the
 	// standard log.
 	var logMu sync.Mutex
 	var lines []string
@@ -71,7 +71,7 @@ func TestAChallengeTheBeesCannotSolveHasItsTargetResetThenIsParked(t *testing.T)
 	// challenge is done, and that unfreezing is written on the board: a budget
 	// bonus. It is the mark that the challenge has been parked, and the
 	// moment from which no reset may be made for it any more: the resets are
-	// what the queen tries before it parks a challenge.
+	// what the commander tries before it parks a challenge.
 	endgame := func() bool {
 		ch, err := app.Board().GetChallenge(context.Background(), "web-01")
 		return err == nil && ch.BudgetBonusSec > 0
@@ -84,7 +84,7 @@ func TestAChallengeTheBeesCannotSolveHasItsTargetResetThenIsParked(t *testing.T)
 			" starts=" + fmt.Sprint(starts) + " stops=" + fmt.Sprint(stops) + " wrong=" + fmt.Sprint(wrong)
 	}
 	// The challenge's budget runs out while the others are being solved. The
-	// run ends when every challenge is solved or parked, and the queen does
+	// run ends when every challenge is solved or parked, and the commander does
 	// not park this one before it has used its resets.
 	for i := 0; i < 400 && !endgame(); i++ {
 		if ch, err := app.Board().GetChallenge(context.Background(), "web-01"); err == nil && ch.Status != board.StatusPending {
@@ -99,7 +99,7 @@ func TestAChallengeTheBeesCannotSolveHasItsTargetResetThenIsParked(t *testing.T)
 	if !endgame() {
 		t.Fatalf("web-01 was not parked, so the endgame never unfroze it: %s", saw())
 	}
-	// The queen reset its target before it parked it, and not after.
+	// The commander reset its target before it parked it, and not after.
 	// Every reset the configuration allows was made before the challenge was
 	// parked, and none after it: the resets are what stands between a
 	// challenge and its parking.

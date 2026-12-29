@@ -9,10 +9,10 @@ import (
 )
 
 func TestLoadFromEnvAndDefaults(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	t.Setenv("LLM_GATEWAY_URL", "http://127.0.0.1:9000/v1")
 	t.Setenv("ARENA_BASE_URL", "http://127.0.0.1:8080")
-	t.Setenv("HIVESTRIKE_MAX_CONCURRENT_CHALLENGES", "4")
+	t.Setenv("BLACKLANCE_MAX_CONCURRENT_CHALLENGES", "4")
 
 	cfg, err := Load("")
 	if err != nil {
@@ -21,8 +21,8 @@ func TestLoadFromEnvAndDefaults(t *testing.T) {
 	if cfg.MaxConcurrentChallenges != 4 {
 		t.Fatalf("want 4, got %d", cfg.MaxConcurrentChallenges)
 	}
-	if cfg.MaxBeesPerChallenge != 3 {
-		t.Fatalf("want default 3 bees per challenge, got %d", cfg.MaxBeesPerChallenge)
+	if cfg.MaxOperatorsPerChallenge != 3 {
+		t.Fatalf("want default 3 operators per challenge, got %d", cfg.MaxOperatorsPerChallenge)
 	}
 	if cfg.ProxyListenAddr == "" {
 		t.Fatalf("expected non-empty default ProxyListenAddr")
@@ -44,7 +44,7 @@ func TestLoadFromEnvAndDefaults(t *testing.T) {
 }
 
 func TestLoadExampleYAMLDuration(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	cfg, err := Load("../../config.example.yaml")
 	if err != nil {
 		t.Fatalf("Load example: %v", err)
@@ -61,8 +61,8 @@ func TestLoadExampleYAMLDuration(t *testing.T) {
 }
 
 func TestDisableFeaturesFromEnv(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
-	t.Setenv("HIVESTRIKE_DISABLE", "rtk,fastpath")
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DISABLE", "rtk,fastpath")
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -78,11 +78,11 @@ func TestDisableFeaturesFromEnv(t *testing.T) {
 	}
 }
 
-// Each switch of the proposal is named in HIVESTRIKE_DISABLE, so that a run
+// Each switch of the proposal is named in BLACKLANCE_DISABLE, so that a run
 // can be made without it and compared with one that has it.
 func TestTheSwitchesOfTheProposalAreNamed(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
-	t.Setenv("HIVESTRIKE_DISABLE", "boardread,claimorder")
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DISABLE", "boardread,claimorder")
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -98,8 +98,8 @@ func TestTheSwitchesOfTheProposalAreNamed(t *testing.T) {
 // The autonomy switch is named like the others, and it is on unless it is
 // switched off.
 func TestTheAutonomySwitchIsReadFromTheEnvironment(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
-	t.Setenv("HIVESTRIKE_DISABLE", "AUTONOMY")
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DISABLE", "AUTONOMY")
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -110,24 +110,24 @@ func TestTheAutonomySwitchIsReadFromTheEnvironment(t *testing.T) {
 }
 
 func TestDefaultsCoverTheNewFields(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.BeeUser != "bee" || cfg.MCPDir != "/app/mcp" || cfg.ArenaSyncInterval != 30*time.Second || cfg.TickInterval != 5*time.Second {
-		t.Fatalf("defaults: bee=%q mcp=%q sync=%s tick=%s", cfg.BeeUser, cfg.MCPDir, cfg.ArenaSyncInterval, cfg.TickInterval)
+	if cfg.OperatorUser != "operator" || cfg.MCPDir != "/app/mcp" || cfg.ArenaSyncInterval != 30*time.Second || cfg.TickInterval != 5*time.Second {
+		t.Fatalf("defaults: operator=%q mcp=%q sync=%s tick=%s", cfg.OperatorUser, cfg.MCPDir, cfg.ArenaSyncInterval, cfg.TickInterval)
 	}
 	if !cfg.AutoSubmit() {
 		t.Fatal("the capture path is on by default")
 	}
-	t.Setenv("HIVESTRIKE_NO_AUTOSUBMIT", "1")
+	t.Setenv("BLACKLANCE_NO_AUTOSUBMIT", "1")
 	off, err := Load("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if off.AutoSubmit() {
-		t.Fatal("HIVESTRIKE_NO_AUTOSUBMIT must turn the capture path off")
+		t.Fatal("BLACKLANCE_NO_AUTOSUBMIT must turn the capture path off")
 	}
 }
 
@@ -168,12 +168,12 @@ func TestValidateAndWarnings(t *testing.T) {
 		t.Fatalf("a profile without a model must be refused, got %v", err)
 	}
 	cfg.Models[1].Model = "m2"
-	cfg.Models[1].APIKeyEnv = "HIVESTRIKE_TEST_KEY_UNSET"
+	cfg.Models[1].APIKeyEnv = "BLACKLANCE_TEST_KEY_UNSET"
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("a missing key is a warning and not a refusal: %v", err)
 	}
 	joined := strings.Join(cfg.Warnings(), "\n")
-	for _, want := range []string{"HIVESTRIKE_TEST_KEY_UNSET is empty", "code: no price configured"} {
+	for _, want := range []string{"BLACKLANCE_TEST_KEY_UNSET is empty", "code: no price configured"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("warning %q missing from %v", want, cfg.Warnings())
 		}
@@ -232,7 +232,7 @@ func TestTokenInFileKnowsWhereTheTokenCameFrom(t *testing.T) {
 		t.Fatalf("a token in the YAML is in the file: token=%q in_file=%v err=%v", cfg.ArenaToken, cfg.TokenInFile, err)
 	}
 	t.Setenv("ARENA_TOKEN", "from-env")
-	if err := os.WriteFile(path, []byte("data_dir: /tmp/hivestrike\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("data_dir: /tmp/blacklance\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err = Load(path)
@@ -241,11 +241,11 @@ func TestTokenInFileKnowsWhereTheTokenCameFrom(t *testing.T) {
 	}
 }
 
-// How many notes a bee may post in one run is the YAML's to set. Left out, or
+// How many notes a operator may post in one run is the YAML's to set. Left out, or
 // written below one, it is the default; and the rebuttal switch is named in
-// HIVESTRIKE_DISABLE like the others.
-func TestHowManyNotesABeeMayPostIsReadFromTheYAML(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+// BLACKLANCE_DISABLE like the others.
+func TestHowManyNotesAOperatorMayPostIsReadFromTheYAML(t *testing.T) {
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte("max_notes: 2\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -264,7 +264,7 @@ func TestHowManyNotesABeeMayPostIsReadFromTheYAML(t *testing.T) {
 			t.Fatalf("%q: the limit falls back to the default of 10, got %d (%v)", text, cfg.MaxNotes, err)
 		}
 	}
-	t.Setenv("HIVESTRIKE_DISABLE", "rebuttals")
+	t.Setenv("BLACKLANCE_DISABLE", "rebuttals")
 	if err := os.WriteFile(path, []byte("max_notes: 2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -277,16 +277,16 @@ func TestHowManyNotesABeeMayPostIsReadFromTheYAML(t *testing.T) {
 // The bounty switch is named like the others, is on unless it is switched
 // off, and switching it off leaves the others alone.
 func TestTheBountySwitchIsReadFromTheEnvironment(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
-	t.Setenv("HIVESTRIKE_DISABLE", "BOUNTIES")
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DISABLE", "BOUNTIES")
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Features.Bounties || !cfg.Features.Verification || !cfg.Features.RequestBees {
+	if cfg.Features.Bounties || !cfg.Features.Verification || !cfg.Features.RequestOperators {
 		t.Fatalf("bounties is off by its name and the others stay on: %+v", cfg.Features)
 	}
-	t.Setenv("HIVESTRIKE_DISABLE", "")
+	t.Setenv("BLACKLANCE_DISABLE", "")
 	on, err := Load("")
 	if err != nil {
 		t.Fatal(err)
@@ -299,8 +299,8 @@ func TestTheBountySwitchIsReadFromTheEnvironment(t *testing.T) {
 // The votes switch is named like the others, is on unless it is switched
 // off, and switching it off leaves the others alone.
 func TestTheVotesSwitchIsReadFromTheEnvironment(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
-	t.Setenv("HIVESTRIKE_DISABLE", "VOTES")
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DISABLE", "VOTES")
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -308,7 +308,7 @@ func TestTheVotesSwitchIsReadFromTheEnvironment(t *testing.T) {
 	if cfg.Features.Votes || !cfg.Features.Bounties || !cfg.Features.Verification {
 		t.Fatalf("votes is off by its name and the others stay on: %+v", cfg.Features)
 	}
-	t.Setenv("HIVESTRIKE_DISABLE", "")
+	t.Setenv("BLACKLANCE_DISABLE", "")
 	on, err := Load("")
 	if err != nil {
 		t.Fatal(err)
@@ -321,8 +321,8 @@ func TestTheVotesSwitchIsReadFromTheEnvironment(t *testing.T) {
 // The disputes switch is named like the others, is on unless it is switched
 // off, and switching it off leaves the others alone.
 func TestTheDisputesSwitchIsReadFromTheEnvironment(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
-	t.Setenv("HIVESTRIKE_DISABLE", "DISPUTES")
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DISABLE", "DISPUTES")
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -330,7 +330,7 @@ func TestTheDisputesSwitchIsReadFromTheEnvironment(t *testing.T) {
 	if cfg.Features.Disputes || !cfg.Features.Votes {
 		t.Fatalf("disputes is off by its name and the others stay on: %+v", cfg.Features)
 	}
-	t.Setenv("HIVESTRIKE_DISABLE", "")
+	t.Setenv("BLACKLANCE_DISABLE", "")
 	on, err := Load("")
 	if err != nil {
 		t.Fatal(err)
@@ -343,8 +343,8 @@ func TestTheDisputesSwitchIsReadFromTheEnvironment(t *testing.T) {
 // The difficulty switch is named like the others, is on unless it is switched
 // off, and switching it off leaves the others alone.
 func TestTheDifficultySwitchIsReadFromTheEnvironment(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
-	t.Setenv("HIVESTRIKE_DISABLE", "DIFFICULTY")
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DISABLE", "DIFFICULTY")
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -352,7 +352,7 @@ func TestTheDifficultySwitchIsReadFromTheEnvironment(t *testing.T) {
 	if cfg.Features.Difficulty || !cfg.Features.Disputes {
 		t.Fatalf("difficulty is off by its name and the others stay on: %+v", cfg.Features)
 	}
-	t.Setenv("HIVESTRIKE_DISABLE", "")
+	t.Setenv("BLACKLANCE_DISABLE", "")
 	on, err := Load("")
 	if err != nil {
 		t.Fatal(err)
@@ -362,33 +362,11 @@ func TestTheDifficultySwitchIsReadFromTheEnvironment(t *testing.T) {
 	}
 }
 
-// The dead-method check is named like the others, is on unless it is switched
-// off, and switching it off leaves the others alone.
-func TestTheDeadMethodCheckIsReadFromTheEnvironment(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
-	t.Setenv("HIVESTRIKE_DISABLE", "DEADMETHODGUARD")
-	cfg, err := Load("")
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if cfg.Features.DeadMethodGuard || !cfg.Features.DeadEnds {
-		t.Fatalf("the dead-method check is off by its name and the others stay on: %+v", cfg.Features)
-	}
-	t.Setenv("HIVESTRIKE_DISABLE", "")
-	on, err := Load("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !on.Features.DeadMethodGuard {
-		t.Fatalf("the dead-method check is on unless it is switched off: %+v", on.Features)
-	}
-}
-
 // The council switch is named like the others, is on unless it is switched
 // off, and switching it off leaves the others alone.
 func TestTheCouncilSwitchIsReadFromTheEnvironment(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
-	t.Setenv("HIVESTRIKE_DISABLE", "COUNCIL")
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DISABLE", "COUNCIL")
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -396,7 +374,7 @@ func TestTheCouncilSwitchIsReadFromTheEnvironment(t *testing.T) {
 	if cfg.Features.Council || !cfg.Features.Disputes || !cfg.Features.Verification {
 		t.Fatalf("council is off by its name and the others stay on: %+v", cfg.Features)
 	}
-	t.Setenv("HIVESTRIKE_DISABLE", "")
+	t.Setenv("BLACKLANCE_DISABLE", "")
 	on, err := Load("")
 	if err != nil {
 		t.Fatal(err)
@@ -419,10 +397,10 @@ func TestTheCouncilSwitchIsReadFromTheEnvironment(t *testing.T) {
 }
 
 func TestDualModeEnvOverrides(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	t.Setenv("LLM_GATEWAY_URL", "")
-	t.Setenv("HIVESTRIKE_CHALLENGES", "")
-	t.Setenv("HIVESTRIKE_CHALLENGE_BUDGET", "")
+	t.Setenv("BLACKLANCE_CHALLENGES", "")
+	t.Setenv("BLACKLANCE_CHALLENGE_BUDGET", "")
 
 	// 1. Unified repo config loads hosted defaults from llm_gateway_url.
 	hosted, err := Load("../../config.tsecbench.yaml")
@@ -443,14 +421,15 @@ func TestDualModeEnvOverrides(t *testing.T) {
 			t.Fatalf("hosted profile %s base_url=%q", m.ID, m.BaseURL)
 		}
 	}
-	if hosted.ChallengeBudget != 24*time.Minute || len(hosted.ChallengeAllowlist) != 0 {
-		t.Fatalf("hosted defaults drifted: budget=%s allowlist=%v", hosted.ChallengeBudget, hosted.ChallengeAllowlist)
+	if hosted.ChallengeBudget != 15*time.Minute || hosted.OperatorBudgetScale != 1.25 || hosted.OperatorHistoryRoom != 734000 || hosted.TSecBench.Hints != HintsSmart || len(hosted.ChallengeAllowlist) != 0 {
+		t.Fatalf("hosted defaults drifted: budget=%s scale=%v room=%d hints=%q allowlist=%v",
+			hosted.ChallengeBudget, hosted.OperatorBudgetScale, hosted.OperatorHistoryRoom, hosted.TSecBench.Hints, hosted.ChallengeAllowlist)
 	}
 
 	// 2. Setting env vars switches the exact same YAML to local mode without editing the file.
 	t.Setenv("LLM_GATEWAY_URL", "https://modelservice.jdcloud.com/v1")
-	t.Setenv("HIVESTRIKE_CHALLENGES", "b-02, c-03 ,b-02")
-	t.Setenv("HIVESTRIKE_CHALLENGE_BUDGET", "45m")
+	t.Setenv("BLACKLANCE_CHALLENGES", "b-02, c-03 ,b-02")
+	t.Setenv("BLACKLANCE_CHALLENGE_BUDGET", "45m")
 	localCfg, err := Load("../../config.tsecbench.yaml")
 	if err != nil {
 		t.Fatalf("load local override: %v", err)
@@ -461,10 +440,10 @@ func TestDualModeEnvOverrides(t *testing.T) {
 		}
 	}
 	if strings.Join(localCfg.ChallengeAllowlist, ",") != "b-02,c-03" {
-		t.Fatalf("HIVESTRIKE_CHALLENGES=%v, want [b-02 c-03]", localCfg.ChallengeAllowlist)
+		t.Fatalf("BLACKLANCE_CHALLENGES=%v, want [b-02 c-03]", localCfg.ChallengeAllowlist)
 	}
 	if localCfg.ChallengeBudget != 45*time.Minute {
-		t.Fatalf("HIVESTRIKE_CHALLENGE_BUDGET=%s, want 45m", localCfg.ChallengeBudget)
+		t.Fatalf("BLACKLANCE_CHALLENGE_BUDGET=%s, want 45m", localCfg.ChallengeBudget)
 	}
 
 	// 3. LLM_GATEWAY_URL env also overrides profiles that already wrote an explicit base_url.

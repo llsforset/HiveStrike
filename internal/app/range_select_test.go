@@ -9,9 +9,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/arena/tsecbench"
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/arena/tsecbench"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
 // Which range the engine talks to is one setting. The engine is the same for
@@ -89,7 +89,7 @@ func TestNoAddressMeansNoPlatform(t *testing.T) {
 
 // A run can be told to work on some challenges of the Tencent range only:
 // the first run on a range of dozens is made on one challenge, to see how
-// the swarm behaves on a real target. The list then holds those, the ledger
+// the squad behaves on a real target. The list then holds those, the ledger
 // submits to those only, and the range is still one where a wrong submission
 // costs score.
 func TestTheTSecBenchRangeCanBeSeenThroughSelectedChallenges(t *testing.T) {

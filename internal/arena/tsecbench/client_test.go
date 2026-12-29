@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
+	"github.com/llsforset/blacklance/internal/arena"
 )
 
 // Every call carries the token in the header the document names and in no

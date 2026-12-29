@@ -9,8 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/firewall"
-	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/blacklance/internal/llm"
 )
 
 type mockCompleter struct {
@@ -50,9 +49,9 @@ func (echoTool) Execute(ctx context.Context, args string) (string, error) {
 func TestSessionSteerAndTimeoutConclude(t *testing.T) {
 	s := NewSession(SessionConfig{
 		ChallengeID:    "c01",
-		BeeID:          "blitz-1",
+		OperatorID:     "blitz-1",
 		Tier:           "fast",
-		SystemPrompt:   "You are a test bee.",
+		SystemPrompt:   "You are a test operator.",
 		RunBudget:      5 * time.Second,
 		ConcludeBudget: 2 * time.Second,
 		Completer:      &mockCompleter{},
@@ -99,9 +98,9 @@ func (slowEcho) Execute(ctx context.Context, args string) (string, error) {
 func TestBudgetExhaustedConcludesAndCancelDoesNot(t *testing.T) {
 	s := NewSession(SessionConfig{
 		ChallengeID:    "c01",
-		BeeID:          "blitz-1",
+		OperatorID:     "blitz-1",
 		Tier:           "fast",
-		SystemPrompt:   "bee",
+		SystemPrompt:   "operator",
 		RunBudget:      50 * time.Millisecond,
 		ConcludeBudget: time.Second,
 		Completer:      toolLoop{},
@@ -119,8 +118,8 @@ func TestBudgetExhaustedConcludesAndCancelDoesNot(t *testing.T) {
 	cancel()
 	cancelled := NewSession(SessionConfig{
 		ChallengeID:  "c01",
-		BeeID:        "blitz-1",
-		SystemPrompt: "bee",
+		OperatorID:   "blitz-1",
+		SystemPrompt: "operator",
 		RunBudget:    time.Second,
 		Completer:    &mockCompleter{},
 		Tools:        []Tool{echoTool{}},
@@ -131,27 +130,16 @@ func TestBudgetExhaustedConcludesAndCancelDoesNot(t *testing.T) {
 	}
 }
 
-func TestBashStripsSecretsAndBlocksDanger(t *testing.T) {
+func TestBashStripsSecretsAndJailsReadFile(t *testing.T) {
 	t.Setenv("ARENA_TOKEN", "super-secret-token")
-	scope, err := firewall.NewScope(nil, nil)
-	if err != nil {
-		t.Fatalf("scope: %v", err)
-	}
 	dir := t.TempDir()
-	tool := NewBashTool(dir, "", "", scope, nil, "c01", nil)
+	tool := NewBashTool(dir, "", "", nil, "c01", nil)
 	out, err := tool.Execute(context.Background(), `{"command":"printf %s \"$ARENA_TOKEN\""}`)
 	if err != nil {
 		t.Fatalf("echo: %v", err)
 	}
 	if strings.Contains(out, "super-secret-token") {
 		t.Fatalf("bash inherited secret: %q", out)
-	}
-	blocked, err := tool.Execute(context.Background(), `{"command":"rm -rf /"}`)
-	if err != nil {
-		t.Fatalf("blocked: %v", err)
-	}
-	if !strings.Contains(blocked, "HIVESTRIKE_CMD_GUARD") {
-		t.Fatalf("expected command guard, got %q", blocked)
 	}
 	_ = os.WriteFile(dir+"/note.txt", []byte("hello-file"), 0o644)
 	readOut, err := NewReadFileTool(dir).Execute(context.Background(), `{"path":"note.txt"}`)
@@ -205,7 +193,7 @@ func (c *roomCountingTool) Execute(context.Context, string) (string, error) {
 
 // The inbox is read before every model call. What it hands over is appended as
 // a user message and the tool calls of that turn still run: an answer from the
-// discussion room must reach a working bee without interrupting it.
+// discussion room must reach a working operator without interrupting it.
 func TestInboxIsHandedOverBeforeEachModelCallWithoutSkippingTools(t *testing.T) {
 	model := &inboxCompleter{}
 	counted := &roomCountingTool{}
@@ -218,7 +206,7 @@ func TestInboxIsHandedOverBeforeEachModelCallWithoutSkippingTools(t *testing.T) 
 		return msgs[len(model.lastUser)]
 	}
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "b", SystemPrompt: "operator",
 		RunBudget: 5 * time.Second, Completer: model,
 		Tools: []Tool{echoTool{}, counted},
 		Inbox: inbox,
@@ -232,7 +220,7 @@ func TestInboxIsHandedOverBeforeEachModelCallWithoutSkippingTools(t *testing.T) 
 		t.Fatalf("three model calls expected, got %d: %q", len(model.lastUser), model.lastUser)
 	}
 	if res.Turns != 3 {
-		t.Fatalf("the bee must go on working: %+v", res)
+		t.Fatalf("the operator must go on working: %+v", res)
 	}
 	// Both tool calls ran: the inbox text did not skip them, the way a steer
 	// would have.
@@ -247,7 +235,7 @@ func TestInboxIsHandedOverBeforeEachModelCallWithoutSkippingTools(t *testing.T) 
 	if model.lastUser[1] != "ANSWER TO YOUR REQUEST: quote the username" || model.lastUser[2] != model.lastUser[1] {
 		t.Fatalf("the inbox text must reach the model from the call after it arrived: %q", model.lastUser)
 	}
-	// It was handed over once: a line is not told to the same bee twice.
+	// It was handed over once: a line is not told to the same operator twice.
 	if model.lastUser[0] != "start" {
 		t.Fatalf("the first call must carry the mission alone: %q", model.lastUser)
 	}
@@ -262,8 +250,8 @@ func TestInboxIsHandedOverBeforeEachModelCallWithoutSkippingTools(t *testing.T) 
 	}
 }
 
-// A bee that ran out of time is asked for its last report. What that report
-// is to hold may be more than the runtime knows: the one that runs the bee
+// A operator that ran out of time is asked for its last report. What that report
+// is to hold may be more than the runtime knows: the one that runs the operator
 // may have more to ask of it, such as where it is stuck and what it advises
 // as the next step. ConcludeNote is that, and it reaches the model with the
 // request for the report.
@@ -271,7 +259,7 @@ type notingCompleter struct {
 	last string
 }
 
-// The first answer asks for the slow tool, so that the bee spends its time;
+// The first answer asks for the slow tool, so that the operator spends its time;
 // the answer to the request for the last report is an empty report.
 func (c *notingCompleter) Complete(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
 	c.last = req.Messages[len(req.Messages)-1].Content
@@ -281,10 +269,10 @@ func (c *notingCompleter) Complete(_ context.Context, req llm.CompletionRequest)
 	return &llm.CompletionResponse{Content: `{}`, FinishReason: "stop"}, nil
 }
 
-func TestTheLastWordsAskedOfABeeAreThoseTheRunnerAsks(t *testing.T) {
+func TestTheLastWordsAskedOfAOperatorAreThoseTheRunnerAsks(t *testing.T) {
 	c := &notingCompleter{}
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "blitz-1", Tier: "fast", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "blitz-1", Tier: "fast", SystemPrompt: "operator",
 		RunBudget: 10 * time.Millisecond, ConcludeBudget: time.Second, Completer: c,
 		Tools:        []Tool{slowEcho{}},
 		ConcludeNote: "Say too where you are stuck.",
@@ -298,7 +286,7 @@ func TestTheLastWordsAskedOfABeeAreThoseTheRunnerAsks(t *testing.T) {
 	// With no note the request is what it was.
 	c = &notingCompleter{}
 	s = NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "blitz-1", Tier: "fast", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "blitz-1", Tier: "fast", SystemPrompt: "operator",
 		RunBudget: 10 * time.Millisecond, ConcludeBudget: time.Second, Completer: c,
 		Tools: []Tool{slowEcho{}},
 	})
@@ -307,5 +295,85 @@ func TestTheLastWordsAskedOfABeeAreThoseTheRunnerAsks(t *testing.T) {
 	}
 	if strings.Contains(c.last, "stuck") {
 		t.Fatalf("with no note the runtime asks nothing of its own:\n%s", c.last)
+	}
+}
+
+type prefixAuditCompleter struct {
+	reqs []llm.CompletionRequest
+}
+
+func (p *prefixAuditCompleter) Complete(_ context.Context, req llm.CompletionRequest) (*llm.CompletionResponse, error) {
+	cp := req
+	cp.Messages = append([]llm.Message(nil), req.Messages...)
+	cp.Tools = append([]llm.ToolDef(nil), req.Tools...)
+	p.reqs = append(p.reqs, cp)
+	last := req.Messages[len(req.Messages)-1].Content
+	if strings.Contains(last, "BUDGET EXHAUSTED") {
+		return &llm.CompletionResponse{Content: `{"status":"concluded"}`, FinishReason: "stop"}, nil
+	}
+	return &llm.CompletionResponse{
+		Reasoning: "deep thinking chain",
+		ToolCalls: []llm.ToolCall{{ID: "tc_1", Name: "echo_tool", Arguments: `{"text":"step"}`}},
+	}, nil
+}
+
+func TestThinkingPrefixCacheKeepsLastUserAtIndex1AndPreservesToolsOnConclude(t *testing.T) {
+	comp := &prefixAuditCompleter{}
+	inboxCalls := 0
+	s := NewSession(SessionConfig{
+		ChallengeID:         "c-cache",
+		OperatorID:          "striker-1",
+		Tier:                "code",
+		SystemPrompt:        "system-prompt",
+		RunBudget:           10 * time.Second,
+		ConcludeBudget:      2 * time.Second,
+		MaxTurns:            10,
+		CheckpointEvery:     2,
+		PreConcludeNote:     "[PRE-CONCLUDE FLUSH]",
+		ThinkingPrefixCache: true,
+		PreserveToolPrefix:  true,
+		Completer:           comp,
+		Tools:               []Tool{echoTool{}},
+		Inbox: func() string {
+			inboxCalls++
+			if inboxCalls == 2 {
+				return "[BLACKBOARD] sibling found /api/internal"
+			}
+			return ""
+		},
+	})
+	res, err := s.Run(context.Background(), "mission-start")
+	if err != nil || !res.Concluded {
+		t.Fatalf("expected concluded run, got res=%+v err=%v", res, err)
+	}
+	if len(comp.reqs) != 11 {
+		t.Fatalf("expected 10 tool turns + 1 conclude call = 11 requests, got %d", len(comp.reqs))
+	}
+	sawInbox, sawPreConclude, sawCheckpoint := false, false, false
+	for idx, r := range comp.reqs {
+		for mi, m := range r.Messages {
+			if m.Role == "user" && mi != 1 {
+				t.Fatalf("request %d inserted mid-trajectory role=user at index %d (destroys DeepSeek thinking KV-cache): %+v", idx, mi, m)
+			}
+			if strings.Contains(m.Content, "sibling found /api/internal") {
+				sawInbox = true
+			}
+			if strings.Contains(m.Content, "[PRE-CONCLUDE FLUSH]") {
+				sawPreConclude = true
+			}
+			if strings.Contains(m.Content, "[HYPOTHESIS CHECKPOINT]") {
+				sawCheckpoint = true
+			}
+		}
+		if len(r.Tools) == 0 {
+			t.Fatalf("request %d dropped Tools definition (breaks token #0 prefix cache)", idx)
+		}
+	}
+	concludeReq := comp.reqs[len(comp.reqs)-1]
+	if concludeReq.ToolChoice != "none" {
+		t.Fatalf("expected conclude request ToolChoice=none, got %q", concludeReq.ToolChoice)
+	}
+	if !sawInbox || !sawPreConclude || !sawCheckpoint {
+		t.Fatalf("missing mid-turn notes in tool results: inbox=%v preConclude=%v checkpoint=%v", sawInbox, sawPreConclude, sawCheckpoint)
 	}
 }

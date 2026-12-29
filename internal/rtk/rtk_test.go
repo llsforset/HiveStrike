@@ -7,13 +7,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 func TestRTKCompressionAndArtifactPreservation(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	b, err := board.Open(filepath.Join(tmp, "hive.db"))
+	b, err := board.Open(filepath.Join(tmp, "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -89,7 +89,7 @@ func TestEchoedFlagIsNotACapture(t *testing.T) {
 		t.Fatalf("the echoed candidate must be reported separately, got %v", echoed)
 	}
 
-	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := board.Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -106,11 +106,11 @@ func TestEchoedFlagIsNotACapture(t *testing.T) {
 	}
 }
 
-// The rtk switch asks for raw output, not for a bee without artifacts: a flag
+// The rtk switch asks for raw output, not for a operator without artifacts: a flag
 // is only ever accepted when it is on disk. With the denoising off, the raw
 // text is what gets archived, scanned and wrapped.
 func TestWithoutCompressionKeepsTheArtifactAndTheFlagScan(t *testing.T) {
-	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := board.Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

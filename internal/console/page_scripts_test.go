@@ -61,7 +61,7 @@ const before = new Set(Object.getOwnPropertyNames(global));
 // app.js, the shell, is not loaded: it wires the page to its elements and
 // polls the engine from the moment it loads, so it never comes to an end
 // here. What it hands the factories is the kit below.
-for (const file of ["pages.js", "graph.js", "detail.js", "range.js", "telemetry.js", "models.js"]) {
+for (const file of ["pages.js", "graph.js", "detail.js", "range.js", "telemetry.js", "models.js", "chat.js", "mask.js", "egress.js"]) {
   try {
     new Function(fs.readFileSync(file, "utf8") + "\n//# sourceURL=" + file)();
   } catch (e) {
@@ -86,8 +86,11 @@ const kit = new Proxy(shared, { get: (t, key) => {
 // Every list the page reads is there, empty, as the engine sends it: a page
 // reads length and filter on each before it looks at what is in it.
 const emptyState = () => ({ view: "overview", challenge: null, room: "global", tab: "graph", overview: null, range: null,
-  challenges: [], detail: null, graph: { nodes: [], edges: [], bees: [], challenges: [] }, roomData: { channel: "global", messages: [] },
+  challenges: [], detail: null, graph: { nodes: [], edges: [], operators: [], challenges: [] }, roomData: { channel: "global", messages: [] },
   rooms: [], logs: [], help: [], runs: [], runID: "all", telemetry: null, allowlist: [], models: [], modelsCanControl: false,
+  chatAvailable: true, chatCanLaunch: true, chatReason: "", chatSessions: [], chatSessionID: "", chatDetail: null,
+  maskConfig: null, maskCatalog: null, maskHits: [],
+  egressAvailable: true, egressActive: null, egressServers: [], egressProfiles: [], egressCommandLists: [],
   translations: {}, chatLang: "en", busy: false });
 kit.state = emptyState();
 // The factories are built once and answer their real functions, and each
@@ -116,12 +119,12 @@ for (const name of factories) {
       // The same state object throughout: the factories took a reference to
       // it when they were built, and read its fields when they draw.
       Object.assign(kit.state, emptyState());
-      kit.state.overview = filled ? { mode: "tsecbench", now: 100, started: 0, challenges: 7, challenges_solved: 2, bees_active: 1,
-        bees_done: 3, tokens: 10, tokens_by_tier: {}, queen: "running", help_open: 0, rooms: {}, by_status: {}, by_track: {} } : null;
+      kit.state.overview = filled ? { mode: "tsecbench", now: 100, started: 0, challenges: 7, challenges_solved: 2, operators_active: 1,
+        operators_done: 3, tokens: 10, tokens_by_tier: {}, commander: "running", help_open: 0, rooms: {}, by_status: {}, by_track: {} } : null;
       kit.state.range = filled ? { name: "tsecbench", lifecycle: true, challenges: 7, completed: 2, flags: 9, flags_taken: 4, slots: 3,
         started: 2, waiting: 1, targets: [{ id: "c1", title: "t", state: "available", addresses: ["http://127.0.0.1:1/"] },
           { id: "c2", title: "t", state: "waiting", addresses: [] }], deadline_sec: 21600, ends_at: 1900000000, seconds_left: 500, hints: "last_resort" } : null;
-      kit.state.challenges = filled ? [{ id: "c1", title: "t", status: "swarm", track: "web", difficulty: "easy", points: 100,
+      kit.state.challenges = filled ? [{ id: "c1", title: "t", status: "squad", track: "web", difficulty: "easy", points: 100,
         endpoints: ["http://127.0.0.1:1/"], active_sec: 60, solved: false, flags: 3, flags_taken: 1, range_state: "waiting" }] : [];
       // The range card is drawn by the overview of a page whose range
       // starts targets; with no range there is nothing for it to draw.
@@ -135,9 +138,9 @@ for (const name of factories) {
         // the row writer, and the graph its element and a node of the graph.
         const nodeOfGraph = { id: "n1", kind: "target", label: "t", detail: "{}" };
         const args = { rangeCard: [kit.state.overview, kit.state.range], intoSettings: [node("dl"), () => {}],
-          render: [node("svg"), { id: "c1", nodes: [], edges: [], bees: [], challenges: [] }],
-          layout: [{ id: "c1", nodes: [], edges: [], bees: [], challenges: [] }], describe: [nodeOfGraph], show: ["n1"],
-          // A graph with nothing in it: no card, no Flag and no bee to open.
+          render: [node("svg"), { id: "c1", nodes: [], edges: [], operators: [], challenges: [] }],
+          layout: [{ id: "c1", nodes: [], edges: [], operators: [], challenges: [] }], describe: [nodeOfGraph], show: ["n1"],
+          // A graph with nothing in it: no card, no Flag and no operator to open.
           reopen: ["c1"] }[fn] || [root];
         const out = draw(...args);
         if (out && typeof out.then === "function") await out;

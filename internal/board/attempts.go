@@ -9,20 +9,20 @@ import (
 )
 
 // A lead remembers how often it was tried, by whom and how. The rows are
-// written by the engine at two moments: when a bee claims a signal (the
-// attempt opens) and when that bee's run ends (the attempt is closed with
+// written by the engine at two moments: when a operator claims a signal (the
+// attempt opens) and when that operator's run ends (the attempt is closed with
 // how it went).
 
 // How an attempt on a lead ended.
 const (
-	// OutcomeOpen: the bee is still working on the lead.
+	// OutcomeOpen: the operator is still working on the lead.
 	OutcomeOpen = "open"
-	// OutcomeProgress: the bee got further along the lead. A fact or a lead
+	// OutcomeProgress: the operator got further along the lead. A fact or a lead
 	// that rests on it was written, or the lead was solved.
 	OutcomeProgress = "progress"
-	// OutcomeFailed: the bee worked the lead and nothing came of it.
+	// OutcomeFailed: the operator worked the lead and nothing came of it.
 	OutcomeFailed = "failed"
-	// OutcomeTimeout: the bee ran out of time or was stopped before it could
+	// OutcomeTimeout: the operator ran out of time or was stopped before it could
 	// tell how it went.
 	OutcomeTimeout = "timeout"
 )
@@ -31,24 +31,24 @@ const (
 // that is not a signal of its challenge.
 var ErrNoSignal = errors.New("no such signal on this challenge")
 
-// Attempt is one bee's try at one lead.
+// Attempt is one operator's try at one lead.
 type Attempt struct {
 	ID          string
 	ChallengeID string
 	SignalID    string
-	BeeID       string
+	OperatorID  string
 	Role        string
-	// Approach is how the bee meant to work the lead, in its own words or
-	// the queen's: what is tried, so that the same thing is not sent again.
+	// Approach is how the operator meant to work the lead, in its own words or
+	// the commander's: what is tried, so that the same thing is not sent again.
 	Approach string
 	Outcome  string
-	// Note is what the bee said of how it went, when it said something.
+	// Note is what the operator said of how it went, when it said something.
 	Note      string
 	StartedAt time.Time
 	EndedAt   time.Time
 }
 
-// OpenAttempt writes down that a bee set to work on a signal, and answers the
+// OpenAttempt writes down that a operator set to work on a signal, and answers the
 // id of the attempt. The signal must be one of the challenge.
 func (b *Board) OpenAttempt(ctx context.Context, a Attempt) (string, error) {
 	ok, err := b.exists(ctx, `SELECT COUNT(*) FROM signals WHERE id = ? AND challenge_id = ?`, a.SignalID, a.ChallengeID)
@@ -68,9 +68,9 @@ func (b *Board) OpenAttempt(ctx context.Context, a Attempt) (string, error) {
 		a.StartedAt = time.Now()
 	}
 	_, err = b.db.ExecContext(ctx, `
-		INSERT INTO signal_attempts (id, challenge_id, signal_id, bee_id, role, approach, outcome, note, started_at, ended_at)
+		INSERT INTO signal_attempts (id, challenge_id, signal_id, operator_id, role, approach, outcome, note, started_at, ended_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.ID, a.ChallengeID, a.SignalID, a.BeeID, clipRunes(a.Role, 40), clipRunes(a.Approach, 300),
+		a.ID, a.ChallengeID, a.SignalID, a.OperatorID, clipRunes(a.Role, 40), clipRunes(a.Approach, 300),
 		a.Outcome, clipRunes(a.Note, 400), a.StartedAt.Unix(), unixOrZero(a.EndedAt))
 	if err != nil {
 		return "", err
@@ -124,7 +124,7 @@ func unixOrZero(t time.Time) int64 {
 
 func (b *Board) queryAttempts(ctx context.Context, where string, args ...any) ([]Attempt, error) {
 	rows, err := b.db.QueryContext(ctx, `
-		SELECT id, challenge_id, signal_id, bee_id, role, approach, outcome, note, started_at, ended_at
+		SELECT id, challenge_id, signal_id, operator_id, role, approach, outcome, note, started_at, ended_at
 		FROM signal_attempts WHERE `+where+` ORDER BY started_at ASC, id ASC`, args...)
 	if err != nil {
 		return nil, err
@@ -134,7 +134,7 @@ func (b *Board) queryAttempts(ctx context.Context, where string, args ...any) ([
 	for rows.Next() {
 		var a Attempt
 		var started, ended int64
-		if err := rows.Scan(&a.ID, &a.ChallengeID, &a.SignalID, &a.BeeID, &a.Role, &a.Approach, &a.Outcome, &a.Note, &started, &ended); err != nil {
+		if err := rows.Scan(&a.ID, &a.ChallengeID, &a.SignalID, &a.OperatorID, &a.Role, &a.Approach, &a.Outcome, &a.Note, &started, &ended); err != nil {
 			return nil, err
 		}
 		a.StartedAt = time.Unix(started, 0)
@@ -149,7 +149,7 @@ func (b *Board) AttemptsOf(ctx context.Context, signalID string) ([]Attempt, err
 	return b.queryAttempts(ctx, `signal_id = ?`, signalID)
 }
 
-// OpenAttempts is the attempts on a signal whose bees are still working.
+// OpenAttempts is the attempts on a signal whose operators are still working.
 func (b *Board) OpenAttempts(ctx context.Context, signalID string) ([]Attempt, error) {
 	return b.queryAttempts(ctx, `signal_id = ? AND outcome = 'open'`, signalID)
 }
@@ -160,14 +160,14 @@ type SignalHistory struct {
 	Tries int
 	// Worked says whether any attempt got further along the signal.
 	Worked bool
-	// Open is how many bees are working on it now.
+	// Open is how many operators are working on it now.
 	Open int
 	// Failed is how many attempts on it came to nothing.
 	Failed int
 	// FailedApproaches are the approaches that failed on it, in order, each
 	// named once.
 	FailedApproaches []string
-	// LastNote is what the bee that ended last said of how it went.
+	// LastNote is what the operator that ended last said of how it went.
 	LastNote string
 }
 
@@ -196,7 +196,7 @@ func (b *Board) SignalHistory(ctx context.Context, signalID string) (SignalHisto
 			}
 		}
 	}
-	// What the bee that ended last said. The attempts are read newest first
+	// What the operator that ended last said. The attempts are read newest first
 	// here, so the first note met is the newest.
 	for _, a := range attempts {
 		if a.Outcome != OutcomeOpen {
@@ -205,13 +205,6 @@ func (b *Board) SignalHistory(ctx context.Context, signalID string) (SignalHisto
 		}
 	}
 	return h, nil
-}
-
-// AttemptsWrittenSince is the attempts on a challenge that were closed after
-// the unix moment since. It is what tells a bee that a lead it has read was
-// made to work, or given up on, while it was working.
-func (b *Board) AttemptsClosedSince(ctx context.Context, challengeID string, since int64) ([]Attempt, error) {
-	return b.queryAttempts(ctx, `challenge_id = ? AND ended_at > ? AND outcome != 'open'`, challengeID, since)
 }
 
 // triesLine is one line under a signal on the compact board, saying how the
@@ -237,16 +230,16 @@ func (b *Board) triesLine(ctx context.Context, signalID string) string {
 		fmt.Fprintf(&sb, "    failed before: %s (do not try this again)\n", failed)
 	}
 	if h.LastNote != "" {
-		fmt.Fprintf(&sb, "    last bee said: %s\n", h.LastNote)
+		fmt.Fprintf(&sb, "    last operator said: %s\n", h.LastNote)
 	}
 	return sb.String()
 }
 
-// workingOn lists, for each lead of the challenge that a bee is working on
+// workingOn lists, for each lead of the challenge that a operator is working on
 // now, who is on it and with what approach.
 func (b *Board) workingOn(ctx context.Context, challengeID string) string {
 	rows, err := b.db.QueryContext(ctx, `
-		SELECT signal_id, bee_id, role, approach FROM signal_attempts
+		SELECT signal_id, operator_id, role, approach FROM signal_attempts
 		WHERE challenge_id = ? AND outcome = 'open' ORDER BY signal_id, started_at`, challengeID)
 	if err != nil {
 		return ""
@@ -255,16 +248,16 @@ func (b *Board) workingOn(ctx context.Context, challengeID string) string {
 	bySignal := map[string][]string{}
 	var order []string
 	for rows.Next() {
-		var signal, bee, role, approach string
-		if err := rows.Scan(&signal, &bee, &role, &approach); err != nil {
+		var signal, opID, role, approach string
+		if err := rows.Scan(&signal, &opID, &role, &approach); err != nil {
 			return ""
 		}
 		if _, ok := bySignal[signal]; !ok {
 			order = append(order, signal)
 		}
-		line := bee
+		line := opID
 		if role != "" {
-			line = role + " " + bee
+			line = role + " " + opID
 		}
 		if approach != "" {
 			line += ": " + approach
@@ -284,10 +277,10 @@ func (b *Board) workingOn(ctx context.Context, challengeID string) string {
 }
 
 // DeadEndsSince is the dead ends of a challenge written after the unix
-// moment since, oldest first. A bee that left at that moment wrote them.
+// moment since, oldest first. A operator that left at that moment wrote them.
 func (b *Board) DeadEndsSince(ctx context.Context, challengeID string, since int64) ([]DeadEnd, error) {
 	rows, err := b.db.QueryContext(ctx, `
-		SELECT id, challenge_id, fingerprint, reason, creator_bee, created_at
+		SELECT id, challenge_id, fingerprint, reason, creator_operator, created_at
 		FROM dead_ends WHERE challenge_id = ? AND created_at > ? ORDER BY created_at ASC, id ASC`, challengeID, since)
 	if err != nil {
 		return nil, err
@@ -297,7 +290,7 @@ func (b *Board) DeadEndsSince(ctx context.Context, challengeID string, since int
 	for rows.Next() {
 		var d DeadEnd
 		var ts int64
-		if err := rows.Scan(&d.ID, &d.ChallengeID, &d.Fingerprint, &d.Reason, &d.CreatorBee, &ts); err != nil {
+		if err := rows.Scan(&d.ID, &d.ChallengeID, &d.Fingerprint, &d.Reason, &d.CreatorOperator, &ts); err != nil {
 			return nil, err
 		}
 		d.CreatedAt = time.Unix(ts, 0)

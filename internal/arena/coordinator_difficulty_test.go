@@ -4,12 +4,12 @@ import (
 	"context"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // The first difficulty of a challenge comes from the range when the range
-// grades its challenges; otherwise the challenge stays ungraded until a bee
-// classifies it. The range's grade is a starting point only: what the bees
+// grades its challenges; otherwise the challenge stays ungraded until a operator
+// classifies it. The range's grade is a starting point only: what the operators
 // found out later is never written over by a list from the range.
 
 // A challenge the range grades enters the board with that grade; one the
@@ -34,22 +34,22 @@ func TestAChallengeTheRangeGradesEntersTheBoardWithItsGrade(t *testing.T) {
 	}
 }
 
-// What the bees found out is not written over by the range: a challenge the
-// queen classified keeps its grade through every later list, whatever the
+// What the operators found out is not written over by the range: a challenge the
+// commander classified keeps its grade through every later list, whatever the
 // range says. A challenge new to the board starts at the grade the range
 // gives it then.
-func TestTheRangeDoesNotWriteOverWhatTheBeesFoundOut(t *testing.T) {
+func TestTheRangeDoesNotWriteOverWhatTheOperatorsFoundOut(t *testing.T) {
 	f := newFixture(t, 3)
 	later := f.r.add("later")
 	later.info.Difficulty = "easy"
 	f.bringUp(t)
-	// The scout found the challenge easy and the queen wrote it down.
+	// The scout found the challenge easy and the commander wrote it down.
 	if err := f.b.SetClassification(context.Background(), "later", board.TrackWeb, board.DiffEasy); err != nil {
 		t.Fatal(err)
 	}
 	// The range changes its mind, and a challenge graded by the range enters
 	// the board now: it starts at its grade, and the one already there
-	// keeps what the bees found out.
+	// keeps what the operators found out.
 	later.info.Difficulty = "hard"
 	now := f.r.add("now")
 	now.info.Difficulty = "medium"

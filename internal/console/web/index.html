@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<title>BLACKLANCE · HiveStrike 战术控制台</title>
+<title>BLACKLANCE · BlackLance 战术控制台</title>
 <link rel="stylesheet" href="/style.css">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23080b10'/%3E%3Cpath d='M16 3 25 22l-9-4.5L7 22 16 3z' fill='%2322d3ee'/%3E%3Cpath d='M16 19.5 20.5 29 16 26.2 11.5 29 16 19.5z' fill='%2367e8f9' opacity='.7'/%3E%3C/svg%3E">
 </head>
@@ -27,7 +27,7 @@
 <div class="shell">
 
   <aside class="sidebar" id="sidebar">
-    <a class="brand" href="#overview" title="BLACKLANCE · HiveStrike">
+    <a class="brand" href="#overview" title="BLACKLANCE · BlackLance">
       <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2.5 25.5 22l-9.5-4.6L6.5 22 16 2.5z"/><path class="brand-mark-in" d="M16 19.6 20.6 29.5 16 26.6 11.4 29.5 16 19.6z"/></svg>
       <div class="brand-words">
         <span class="brand-name">BLACKLANCE</span>
@@ -37,6 +37,10 @@
 
     <nav class="nav" id="nav" aria-label="主导航">
       <p class="nav-label">作战</p>
+      <a class="nav-item" href="#chat" data-view="chat">
+        <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 4.5h13a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1H8l-3.5 2.8V14h-1a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1z"/><path d="M6.5 8.5h7M6.5 11h4.5"/></svg>
+        <span class="nav-text">任务对话</span>
+      </a>
       <a class="nav-item" href="#overview" data-view="overview">
         <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="2.5" width="6" height="6" rx="1.5"/><rect x="11.5" y="2.5" width="6" height="6" rx="1.5"/><rect x="2.5" y="11.5" width="6" height="6" rx="1.5"/><rect x="11.5" y="11.5" width="6" height="6" rx="1.5"/></svg>
         <span class="nav-text">总览</span>
@@ -72,6 +76,14 @@
         <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="4" width="12" height="12" rx="2"/><rect x="7.5" y="7.5" width="5" height="5" rx="0.8"/><path d="M8 2v2M12 2v2M8 16v2M12 16v2M2 8h2M2 12h2M16 8h2M16 12h2"/></svg>
         <span class="nav-text">模型配置</span>
       </a>
+      <a class="nav-item" href="#egress" data-view="egress">
+        <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="4.5" cy="10" r="2.2"/><circle cx="15.5" cy="5.5" r="2.2"/><circle cx="15.5" cy="14.5" r="2.2"/><path d="M6.6 9.1 13.4 6.4M6.6 10.9 13.4 13.6"/></svg>
+        <span class="nav-text">出口与转发</span>
+      </a>
+      <a class="nav-item" href="#mask" data-view="mask">
+        <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5 16.5 5v4.8c0 3.7-2.6 6.5-6.5 7.7-3.9-1.2-6.5-4-6.5-7.7V5z"/><path d="M7.5 10l1.8 1.8 3.4-3.6"/></svg>
+        <span class="nav-text">数据脱敏</span>
+      </a>
       <a class="nav-item" href="#settings" data-view="settings">
         <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.6"/><path d="M10 2.8v2.4M10 14.8v2.4M2.8 10h2.4M14.8 10h2.4M4.9 4.9l1.7 1.7M13.4 13.4l1.7 1.7M15.1 4.9l-1.7 1.7M6.6 13.4l-1.7 1.7"/></svg>
         <span class="nav-text">运行设置</span>
@@ -105,6 +117,7 @@
     </header>
 
     <main class="content" id="content">
+      <section class="view" id="view-chat" hidden></section>
       <section class="view" id="view-overview" hidden></section>
       <section class="view" id="view-challenges" hidden></section>
       <section class="view" id="view-graph" hidden></section>
@@ -112,6 +125,8 @@
       <section class="view" id="view-telemetry" hidden></section>
       <section class="view" id="view-logs" hidden></section>
       <section class="view" id="view-models" hidden></section>
+      <section class="view" id="view-egress" hidden></section>
+      <section class="view" id="view-mask" hidden></section>
       <section class="view" id="view-settings" hidden></section>
     </main>
   </div>
@@ -124,6 +139,9 @@
 <script src="/range.js"></script>
 <script src="/telemetry.js"></script>
 <script src="/models.js"></script>
+<script src="/chat.js"></script>
+<script src="/mask.js"></script>
+<script src="/egress.js"></script>
 <script src="/gate.js"></script>
 <script src="/app.js"></script>
 </body>

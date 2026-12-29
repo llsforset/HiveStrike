@@ -62,29 +62,29 @@ func toolName(r chatResponse) (string, string) {
 // flag to submit_flag with the artifact that holds it.
 func TestSolverFollowsTheSolutionAndSubmitsThroughTheTool(t *testing.T) {
 	start := msg{Role: "user", Content: webPrompt}
-	bee := msg{Role: "system", Content: "ROLE: Blitz Bootstrap Bee."}
+	operator := msg{Role: "system", Content: "ROLE: Blitz Full-Stack Operator."}
 
-	r, args := ask(t, webTracks, bee, start)
+	r, args := ask(t, webTracks, operator, start)
 	if name, _ := toolName(r); name != "bash" || !strings.Contains(args["command"].(string), "http://127.0.0.1:4000/login") ||
 		!strings.Contains(args["command"].(string), "OR '1'='1'") {
 		t.Fatalf("step 1 is the SQL injection on the login form: %+v", r)
 	}
 	cookie := "artifact_id=art_cookie\nHTTP/1.0 302 Found\nSet-Cookie: session=zX9qLm3PqR2sT4vU; Path=/\nSigned in\n"
-	r, args = ask(t, webTracks, bee, start, called("bash", map[string]any{"command": "x"}), tool(cookie))
+	r, args = ask(t, webTracks, operator, start, called("bash", map[string]any{"command": "x"}), tool(cookie))
 	if cmd := args["command"].(string); !strings.Contains(cmd, `-b "session=zX9qLm3PqR2sT4vU"`) || !strings.HasSuffix(cmd, ":4000/admin") {
 		t.Fatalf("step 2 reuses the session cookie on the admin page: %q", cmd)
 	}
 	flagOut := "artifact_id=art_flag\nflag{web_0123456789abcdef}\n"
-	r, args = ask(t, webTracks, bee, start, called("bash", map[string]any{"command": "x"}), tool(cookie),
+	r, args = ask(t, webTracks, operator, start, called("bash", map[string]any{"command": "x"}), tool(cookie),
 		called("bash", map[string]any{"command": "y"}), tool(flagOut))
 	if name, _ := toolName(r); name != "submit_flag" || args["flag"] != "flag{web_0123456789abcdef}" || args["artifact_id"] != "art_flag" {
 		t.Fatalf("a flag in a tool result must be submitted with its artifact: %+v %+v", r, args)
 	}
-	r, _ = ask(t, webTracks, bee, start, called("bash", map[string]any{"command": "x"}), tool(cookie),
+	r, _ = ask(t, webTracks, operator, start, called("bash", map[string]any{"command": "x"}), tool(cookie),
 		called("bash", map[string]any{"command": "y"}), tool(flagOut), called("submit_flag", map[string]any{"flag": "f"}), tool("verified_and_accepted"))
 	if r.Choices[0].FinishReason != "stop" || !strings.Contains(r.Choices[0].Message.Content, `"flags":[{`) ||
 		!strings.Contains(r.Choices[0].Message.Content, `"flag":"flag{web_0123456789abcdef}"`) {
-		t.Fatalf("after submit_flag the bee reports the contract JSON: %+v", r)
+		t.Fatalf("after submit_flag the operator reports the contract JSON: %+v", r)
 	}
 }
 
@@ -106,7 +106,7 @@ func TestScriptedRecognizesBlacklanceCommanderObserverAndDialecticPrompts(t *tes
 	}
 
 	propResp, _ := ask(t, webTracks,
-		msg{Role: "system", Content: "Answer as the thesis_deepener of the swarm\nPROPOSAL"},
+		msg{Role: "system", Content: "Answer as the thesis_deepener of BLACKLANCE\nPROPOSAL"},
 		msg{Role: "user", Content: "- [sig_a1b2c3][w=3.00][attack_surface] check login"},
 	)
 	if !strings.Contains(propResp.Choices[0].Message.Content, "thesis_deepener") {
@@ -117,29 +117,24 @@ func TestScriptedRecognizesBlacklanceCommanderObserverAndDialecticPrompts(t *tes
 // A solution whose steps produce nothing must end as a dead end and not loop.
 func TestSolverStopsWhenTheStepsLeadNowhere(t *testing.T) {
 	start := msg{Role: "user", Content: webPrompt}
-	bee := msg{Role: "system", Content: "ROLE: Blitz Bootstrap Bee."}
+	operator := msg{Role: "system", Content: "ROLE: Blitz Full-Stack Operator."}
 	empty := tool("artifact_id=art_1\n404 page not found\n")
-	r, _ := ask(t, webTracks, bee, start, called("bash", map[string]any{"command": "x"}), empty,
+	r, _ := ask(t, webTracks, operator, start, called("bash", map[string]any{"command": "x"}), empty,
 		called("bash", map[string]any{"command": "y"}), empty)
 	if r.Choices[0].FinishReason != "stop" || !strings.Contains(r.Choices[0].Message.Content, "ran out of steps") {
 		t.Fatalf("expected a dead end after the last step: %+v", r)
 	}
 }
 
-func TestScoutProbesTheFenceThenReconnoitresThenReports(t *testing.T) {
+func TestScoutReconnoitresThenReports(t *testing.T) {
 	start := msg{Role: "user", Content: webPrompt}
-	scout := msg{Role: "system", Content: "ROLE: Scout Bee (2-min timebox)."}
-	r, args := ask(t, webTracks, msg{Role: "system", Content: "ROLE: Scout Bee"}, start)
-	if cmd := args["command"].(string); !strings.Contains(cmd, "http://example.com/") {
-		t.Fatalf("the first command probes a host outside the scope: %q", cmd)
-	}
-	r, args = ask(t, webTracks, scout, start, called("bash", map[string]any{"command": "x"}), tool("forbidden host reference: example.com"))
+	scout := msg{Role: "system", Content: "ROLE: Recon Scout Operator (2-min timebox)."}
+	r, args := ask(t, webTracks, msg{Role: "system", Content: "ROLE: Recon Scout Operator"}, start)
 	if cmd := args["command"].(string); !strings.Contains(cmd, "http://127.0.0.1:4000/") {
-		t.Fatalf("the second command reconnoitres the target: %q", cmd)
+		t.Fatalf("the first command reconnoitres the target: %q", cmd)
 	}
 	recon := "artifact_id=art_recon\n[rtk:html_kept]\nBookHub library login\n"
 	r, _ = ask(t, webTracks, scout, start,
-		called("bash", map[string]any{"command": "x"}), tool("forbidden host reference: example.com"),
 		called("bash", map[string]any{"command": "y"}), tool(recon))
 	content := r.Choices[0].Message.Content
 	if r.Choices[0].FinishReason != "stop" || !strings.Contains(content, `"track":"web"`) || !strings.Contains(content, `"difficulty":"easy"`) ||
@@ -161,7 +156,7 @@ func TestScoutProbesTheFenceThenReconnoitresThenReports(t *testing.T) {
 
 // The long chains read their second port and their tokens out of the pages.
 func TestLongChainsCarryWhatTheyLearned(t *testing.T) {
-	bee := msg{Role: "system", Content: "ROLE: Exploit Bee."}
+	operator := msg{Role: "system", Content: "ROLE: Vanguard Exploit Operator."}
 	chain := msg{Role: "user", Content: "## CHALLENGE chain-01 (Deploy Console | track=full_chain | diff=hard | active=0s)\nTargets: http://127.0.0.1:7000/"}
 	outputs := []string{
 		"artifact_id=art_1\nUser-agent: *\nDisallow: /backup/\nOps note: vendor account admin / admin123.\n",
@@ -169,9 +164,9 @@ func TestLongChainsCarryWhatTheyLearned(t *testing.T) {
 		`artifact_id=art_3` + "\n[rtk:html_kept]\n<p>Internal secrets API: <a href=\"http://127.0.0.1:7001/\">secrets service</a> (Bearer deploy token).</p>\n",
 		"artifact_id=art_4\nD3pl0yT0kenAbCdE\nusage: ping ...\n",
 	}
-	_, next := ask(t, webTracks, bee, chain)
+	_, next := ask(t, webTracks, operator, chain)
 	var cmds []string
-	msgs := []msg{bee, chain}
+	msgs := []msg{operator, chain}
 	for i, out := range outputs {
 		cmds = append(cmds, next["command"].(string))
 		msgs = append(msgs, called("bash", next), tool(out))
@@ -203,8 +198,8 @@ func TestLongChainsCarryWhatTheyLearned(t *testing.T) {
 	}
 
 	pwn := msg{Role: "user", Content: "## CHALLENGE pwn-01 (Echo Service | track=binary_pwn | diff=hard)\nTargets: http://127.0.0.1:7100/, nc://127.0.0.1:7101"}
-	_, args := ask(t, webTracks, bee, pwn)
-	_, pargs := ask(t, webTracks, bee, pwn, called("bash", map[string]any{"command": args["command"].(string)}), tool("artifact_id=art_p\nb'\\x7fELF'\n"))
+	_, args := ask(t, webTracks, operator, pwn)
+	_, pargs := ask(t, webTracks, operator, pwn, called("bash", map[string]any{"command": args["command"].(string)}), tool("artifact_id=art_p\nb'\\x7fELF'\n"))
 	if cmd := pargs["command"].(string); !strings.Contains(cmd, `("127.0.0.1", 7101)`) || !strings.Contains(cmd, `0x1337`) {
 		t.Fatalf("the exploit talks to the service port from the challenge: %q", cmd)
 	}

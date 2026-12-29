@@ -95,17 +95,17 @@ window.makeBasePages = function (k) {
     hero.appendChild(meter(o.challenges_solved || 0, o.challenges || 0));
     hero.appendChild(el("div", "tile-sub", Math.max(0, (o.challenges || 0) - (o.challenges_solved || 0)) + " 道待攻克"));
     kpis.appendChild(hero);
-    kpis.appendChild(tile("在线干员", String(o.bees_active || 0), "已结束 " + (o.bees_done || 0) + " 名", true, (o.bees_active || 0) > 0 ? "accent" : ""));
+    kpis.appendChild(tile("在线干员", String(o.operators_active || 0), "已结束 " + (o.operators_done || 0) + " 名", true, (o.operators_active || 0) > 0 ? "accent" : ""));
     const bt = o.tokens_by_tier || {};
     kpis.appendChild(tile("已用 token", compact(o.tokens), "推理档 " + compact(bt.reason || 0) + " · 代码档 " + compact(bt.code || 0)));
-    kpis.appendChild(tile("指挥官", o.queen === "paused" ? "已暂停" : "在调度", o.queen === "paused" ? "不再派遣，在线干员跑完为止" : "按动态池与阶段策略调度", false, o.queen === "paused" ? "" : "good"));
+    kpis.appendChild(tile("指挥官", o.commander === "paused" ? "已暂停" : "在调度", o.commander === "paused" ? "不再派遣，在线干员跑完为止" : "按动态池与阶段策略调度", false, o.commander === "paused" ? "" : "good"));
     root.appendChild(kpis);
 
     if (state.range && (state.range.lifecycle || state.range.goals)) root.appendChild(rangePage.rangeCard(o, state.range));
 
     const two = el("div", "grid two");
     const byStatus = card("题目状态", "共 " + (o.challenges || 0) + " 道");
-    const order = ["solved", "swarm", "blitz", "scouting", "parked", "pending"];
+    const order = ["solved", "squad", "blitz", "scouting", "parked", "pending"];
     const bars = el("div", "bars card-pad");
     const bs = o.by_status || {};
     const most = Math.max(1, ...order.map((s) => bs[s] || 0));
@@ -165,19 +165,19 @@ window.makeBasePages = function (k) {
       chals.appendChild(el("p", "muted pad", "黑板上没有题目。"));
     } else {
       const chalList = el("div", "list");
-      const sorted = state.challenges.slice().sort((x, y) => (Number(!!x.solved) - Number(!!y.solved)) || (Number(y.status === "swarm") - Number(x.status === "swarm")) || (y.active_sec || 0) - (x.active_sec || 0));
+      const sorted = state.challenges.slice().sort((x, y) => (Number(!!x.solved) - Number(!!y.solved)) || (Number(y.status === "squad") - Number(x.status === "squad")) || (y.active_sec || 0) - (x.active_sec || 0));
       for (const c of sorted.slice(0, 10)) {
         const a = el("a", "mini-row");
         a.href = "#challenge/" + encodeURIComponent(c.id);
         const words = el("div", "mini-words");
         words.appendChild(el("div", "title", c.title || c.id));
-        const activeBees = Number(c.bees_active || 0);
-        const totalBees = activeBees + Number(c.bees_done || 0);
-        const beeSub = totalBees > 0 ? (" · 在岗 " + activeBees + " / 累计 " + totalBees + " 名") : "";
-        words.appendChild(el("div", "sub", c.id + " · " + (TRACK[c.track] || c.track) + " · " + (DIFF[c.difficulty] || c.difficulty) + " · " + (c.points || 0) + " 分" + (flagCount(c) ? " · " + flagCount(c) : "") + beeSub));
+        const activeOps = Number(c.operators_active || 0);
+        const totalOps = activeOps + Number(c.operators_done || 0);
+        const opSub = totalOps > 0 ? (" · 在岗 " + activeOps + " / 累计 " + totalOps + " 名") : "";
+        words.appendChild(el("div", "sub", c.id + " · " + (TRACK[c.track] || c.track) + " · " + (DIFF[c.difficulty] || c.difficulty) + " · " + (c.points || 0) + " 分" + (flagCount(c) ? " · " + flagCount(c) : "") + opSub));
         a.appendChild(words);
         const chips = el("span", "row-chips");
-        if (activeBees > 0) chips.appendChild(el("span", "chip going", "工作中 " + activeBees + " 名"));
+        if (activeOps > 0) chips.appendChild(el("span", "chip going", "工作中 " + activeOps + " 名"));
         chips.appendChild(statusChip(c.status));
         a.appendChild(chips);
         const queued = TARGET_WORD[c.range_state] && c.status !== "solved";
@@ -226,7 +226,7 @@ window.makeBasePages = function (k) {
       input.placeholder = "按标题、编号或入口筛选…";
       input.value = chalQuery.text;
       const select = el("select");
-      for (const s of ["", "pending", "scouting", "blitz", "swarm", "parked", "solved"]) {
+      for (const s of ["", "pending", "scouting", "blitz", "squad", "parked", "solved"]) {
         const opt = el("option", null, s ? STATUS[s] : "全部状态");
         opt.value = s;
         select.appendChild(opt);
@@ -270,12 +270,12 @@ window.makeBasePages = function (k) {
       words.appendChild(el("div", "title", c.title || c.id));
       const entry = (c.endpoints || [])[0];
       words.appendChild(el("div", "sub", c.id + " · " + (TRACK[c.track] || c.track) + " · " + (DIFF[c.difficulty] || c.difficulty) + (entry ? " · " + entry : "")));
-      const activeBees = Number(c.bees_active || 0);
-      const totalBees = activeBees + Number(c.bees_done || 0);
-      if (flagCount(c) || totalBees > 0 || (TARGET_WORD[c.range_state] && c.status !== "solved")) {
+      const activeOps = Number(c.operators_active || 0);
+      const totalOps = activeOps + Number(c.operators_done || 0);
+      if (flagCount(c) || totalOps > 0 || (TARGET_WORD[c.range_state] && c.status !== "solved")) {
         const marks = el("div", "row-marks");
-        if (activeBees > 0) marks.appendChild(el("span", "chip going", "工作中 " + activeBees + " 名"));
-        if (totalBees > 0) marks.appendChild(el("span", "chip", activeBees > 0 ? ("累计 " + totalBees + " 名") : ("在岗 0 · 累计 " + totalBees + " 名")));
+        if (activeOps > 0) marks.appendChild(el("span", "chip going", "工作中 " + activeOps + " 名"));
+        if (totalOps > 0) marks.appendChild(el("span", "chip", activeOps > 0 ? ("累计 " + totalOps + " 名") : ("在岗 0 · 累计 " + totalOps + " 名")));
         if (flagCount(c)) marks.appendChild(el("span", "chip chip-ink", flagCount(c)));
         if (TARGET_WORD[c.range_state] && c.status !== "solved") marks.appendChild(el("span", "chip warn", TARGET_WORD[c.range_state]));
         words.appendChild(marks);
@@ -346,11 +346,11 @@ window.makeBasePages = function (k) {
     themeRow.appendChild(words);
     const group = el("div", "btn-row");
     for (const [name, theme] of [["深色", "dark"], ["浅色", "light"], ["跟随系统", "auto"]]) {
-      const active = (document.documentElement.dataset.hiveTheme || "dark") === theme;
+      const active = (document.documentElement.dataset.lanceTheme || "dark") === theme;
       const btn = el("button", "btn btn-small" + (active ? " btn-solid" : ""), name);
       btn.type = "button";
       btn.addEventListener("click", () => {
-        try { localStorage.setItem("hive-theme", theme); } catch (e) { /* 忽略 */ }
+        try { localStorage.setItem("lance-theme", theme); } catch (e) { /* 忽略 */ }
         if (window.applyTheme) window.applyTheme();
         settings(root);
       });
@@ -365,14 +365,14 @@ window.makeBasePages = function (k) {
     const dl = el("dl", "kv card-pad");
     const row = (name, value) => { dl.appendChild(el("dt", null, name)); dl.appendChild(el("dd", null, value)); };
     row("对阵", o ? (o.mode || "—") : "—");
-    row("指挥官", o ? (o.queen === "paused" ? "已暂停，不再派遣" : "在调度") : "—");
+    row("指挥官", o ? (o.commander === "paused" ? "已暂停，不再派遣" : "在调度") : "—");
     row("已运行", o ? uptime(o) : "—");
     row("题目", o ? (o.challenges || 0) + " 道，已解出 " + (o.challenges_solved || 0) + " 道" : "—");
-    row("干员", o ? (o.bees_active || 0) + " 名在线，已结束 " + (o.bees_done || 0) + " 名" : "—");
+    row("干员", o ? (o.operators_active || 0) + " 名在线，已结束 " + (o.operators_done || 0) + " 名" : "—");
     const bt = (o && o.tokens_by_tier) || {};
     row("token", o ? num(o.tokens) + "（推理档 " + num(bt.reason || 0) + " · 代码档 " + num(bt.code || 0) + " · 快速档 " + num(bt.fast || 0) + "）" : "—");
     row("控制权限", o && o.can_control ? "可操作：暂停、发提示、回复、白名单、模型热更新" : "只读模式");
-    row("在线翻译", o && o.can_translate ? "已启用（讨论室可切换中文译文，结果缓存在 SQLite）" : "未启用（零额外 token 消耗；启动时加 -ui-translate 或配置 HIVESTRIKE_TRANSLATE_* 开启）");
+    row("在线翻译", o && o.can_translate ? "已启用（讨论室可切换中文译文，结果缓存在 SQLite）" : "未启用（零额外 token 消耗；启动时加 -ui-translate 或配置 BLACKLANCE_TRANSLATE_* 开启）");
     const switches = o && o.switches ? Object.keys(o.switches) : [];
     if (switches.length) {
       switches.sort();

@@ -17,7 +17,7 @@ import (
 type Limits struct {
 	// MemoryKB is the address space one command may map, in KiB.
 	MemoryKB int
-	// Processes is how many processes the bee user may have at once.
+	// Processes is how many processes the operator user may have at once.
 	Processes int
 	// FileKB is the largest file one command may write, in KiB.
 	FileKB int
@@ -27,8 +27,8 @@ type Limits struct {
 
 // DefaultLimits is what a command may take when the configuration names
 // nothing. Four gigabytes is more than any tool of the arsenal needs and far
-// from what fills a small host; 2048 processes gives the shared bee UID enough
-// headroom across concurrent bees, MCP servers, and multi-threaded tools while
+// from what fills a small host; 2048 processes gives the shared operator UID enough
+// headroom across concurrent operators, MCP servers, and multi-threaded tools while
 // still stopping a runaway fork bomb (combine with --init / zombie reaping);
 // half a gigabyte is far more than a log and far less than a disk; two hours
 // of processor time is longer than any tool of a stage runs.
@@ -67,7 +67,7 @@ func ExecWrapLimited(argv []string, limits Limits) []string {
 	if limits == (Limits{}) {
 		return ExecWrap(argv)
 	}
-	return ExecWrap(append([]string{"/bin/bash", "-c", limitsScript(limits), "bee-limit"}, argv...))
+	return ExecWrap(append([]string{"/bin/bash", "-c", limitsScript(limits), "operator-limit"}, argv...))
 }
 
 // The limits of this process's commands: set by the engine before the first
@@ -83,7 +83,7 @@ func init() { limitsState.limits = DefaultLimits }
 // SetLimits makes limits hold for every command the model steers from now
 // on. It is called by the engine before any command is started. The
 // engine decides what an unnamed limit is (the defaults, or nothing where a
-// limit cannot hold, as the count of processes where the bees share the
+// limit cannot hold, as the count of processes where the operators share the
 // engine's user); what it passes is what holds.
 func SetLimits(limits Limits) {
 	limitsState.Lock()

@@ -14,7 +14,7 @@ const deadlineMargin = 2 * time.Minute
 // duration of zero, or none, means the run waits for a signal.
 //
 // The task's deadline is the outer bound whatever the configuration asks
-// for: a run that outlasts its task spends bees and tokens on a task that
+// for: a run that outlasts its task spends operators and tokens on a task that
 // takes no more answers. A range with no deadline, which is deadline <= 0,
 // bounds nothing. A task shorter than the margin is run for its whole
 // length: there is nothing to save a part of it for.

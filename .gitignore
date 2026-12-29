@@ -11,7 +11,7 @@ data/
 *.jsonl
 
 # Go build & hosted image export outputs
-/hivestrike
+/blacklance
 /bin/
 /dist/
 *.test

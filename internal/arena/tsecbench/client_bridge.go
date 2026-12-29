@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
-// The engine's ledger and queen speak to a platform through arena.Client:
+// The engine's ledger and commander speak to a platform through arena.Client:
 // a submission is accepted or not, with an error when no answer arrived.
 // This file is the bridge from the adapter's verdicts to that language. The
 // calls themselves are in calls.go; nothing is asked of the platform here

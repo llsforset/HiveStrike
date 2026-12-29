@@ -7,7 +7,7 @@
    - 签名跳过（轮询无变化不重绘）、仅切换 .picked 选中态、点击干员懒加载工具调用 */
 window.makeGraphPage = function (k) {
   "use strict";
-  const { state, $, el, svgEl, num, compact, flat, command, loadGraphFor, loadBeeCalls, schedule, paint,
+  const { state, $, el, svgEl, num, compact, flat, command, loadGraphFor, loadOperatorCalls, schedule, paint,
     ROLE, ROLE_TAG, TIER, STATUS, DIFF, TRACK, FACT_KIND, SIG_KIND, NODE, EDGE, MSG_KIND, OUTCOME } = k;
 
   const CAUSAL_EDGES = { launched: 1, wrote: 1, claimed: 1, based_on: 1, replies: 1, captured: 1, observer: 1 };
@@ -15,7 +15,7 @@ window.makeGraphPage = function (k) {
   const EDGE_RANK = ["captured", "observer", "wrote", "based_on", "replies", "evidence", "claimed", "read", "launched"];
   const CARD_SIZE = {
     target: { w: 252, h: 68 },
-    bee: { w: 252, h: 68 },
+    operator: { w: 252, h: 68 },
     flag: { w: 232, h: 64 },
     signal: { w: 238, h: 62 },
     fact: { w: 224, h: 52 },
@@ -29,10 +29,10 @@ window.makeGraphPage = function (k) {
   const TOP = 54;
   const CLUSTER_THRESHOLD = 4;
 
-  const graphData = () => state.graph || { nodes: [], edges: [], bees: [], challenges: [] };
+  const graphData = () => state.graph || { nodes: [], edges: [], operators: [], challenges: [] };
   const nodeById = (id, g) => ((g || graphData()).nodes || []).find((n) => n.id === id);
-  const beeById = (id, g) => ((g || graphData()).bees || []).find((b) => b.id === id);
-  const shortBee = (id) => String(id || "").replace(/_(scout|blitz|exploit|neuro_sym|psych_redteam|pivot)_(plan\d+|primary|angle_a|angle_b)_(\d+)$/, " #$3");
+  const operatorById = (id, g) => ((g || graphData()).operators || []).find((b) => b.id === id);
+  const shortOperator = (id) => String(id || "").replace(/_(scout|blitz|striker|verifier|exploit|neuro_sym|psych_redteam|pivot)_(plan\d+|primary|angle_a|angle_b)_(\d+)$/, " #$3");
 
   function accent(n) {
     if (n.kind === "fact") return "var(--fact)";
@@ -41,11 +41,12 @@ window.makeGraphPage = function (k) {
     if (n.kind === "flag") return "var(--good)";
     if (n.kind === "target") return "var(--accent)";
     if (n.kind === "cluster") return n.detail && n.detail.itemKind === "dead" ? "var(--critical)" : "var(--fact)";
-    if (n.kind === "bee") {
+    if (n.kind === "operator") {
       const r = (n.detail || {}).role;
       if (r === "neuro_sym") return "var(--violet)";
       if (r === "pivot") return "var(--signal)";
-      if (r === "scout" || r === "blitz") return "var(--accent)";
+      if (r === "verifier") return "var(--good)";
+      if (r === "scout" || r === "blitz" || r === "striker") return "var(--accent)";
       return "var(--fact)";
     }
     return "var(--axis)";
@@ -59,7 +60,7 @@ window.makeGraphPage = function (k) {
   }
   function triedText(t) {
     const parts = ["试过 " + t.tries + " 次"];
-    if (t.open) parts.push(t.open + " 只在上面");
+    if (t.open) parts.push(t.open + " 名在上面");
     if (t.failed) parts.push(t.failed + " 次没成");
     if (t.worked) parts.push("有一条走通了");
     return parts.join("，");
@@ -75,7 +76,7 @@ window.makeGraphPage = function (k) {
           sub: "难度 " + (DIFF[d.difficulty] || d.difficulty || "未定级") + " · " + (STATUS[d.status] || d.status) + " · " + (d.points || 0) + " 分",
           tip: (d.endpoints || []).join("\n"),
         };
-      case "bee": {
+      case "operator": {
         let sub = (d.calls || 0) + " 次调用 · " + compact(d.tokens) + " tok";
         if (d.refused) sub += " · " + d.refused + " 拒收";
         if (d.stopped) sub += " · 中断";
@@ -98,7 +99,7 @@ window.makeGraphPage = function (k) {
         const doubted = d.voted && d.voted.questions ? d.voted.questions + " 名干员质疑  ·  " : "";
         return {
           kind: "线索 · " + (SIG_KIND[d.kind] || d.kind || "其他"),
-          sub: takes + doubted + (d.creator ? "由 " + shortBee(d.creator) + " 写下" : "") + (when ? "  ·  " + when : "") + tried,
+          sub: takes + doubted + (d.creator ? "由 " + shortOperator(d.creator) + " 写下" : "") + (when ? "  ·  " + when : "") + tried,
           tip: n.label + "\n证据原件 " + (d.artifact || "无") + (tried ? "\n" + triedText(d.tried) : ""),
         };
       }
@@ -147,7 +148,7 @@ window.makeGraphPage = function (k) {
       return true;
     });
 
-    // 仅关键路径过滤：从所有 flag（无 flag 则从最高层 bee/signal）沿因果边回溯
+    // 仅关键路径过滤：从所有 flag（无 flag 则从最高层 operator/signal）沿因果边回溯
     if (o.onlyCritical && ns.length) {
       const keepSet = new Set();
       const causalIn = new Map();
@@ -254,12 +255,12 @@ window.makeGraphPage = function (k) {
         if (nd === 0) q.push(v);
       }
     }
-    // 孤立无 target 的 bee 放第 1 列，target 固定第 0 列，flag 置最后一列
+    // 孤立无 target 的 operator 放第 1 列，target 固定第 0 列，flag 置最后一列
     const hasTarget = ns.some((n) => n.kind === "target");
     let maxLayer = 0;
     for (const n of ns) {
       let l = layer.get(n.id) || 0;
-      if (hasTarget && n.kind === "bee" && l === 0) l = 1;
+      if (hasTarget && n.kind === "operator" && l === 0) l = 1;
       layer.set(n.id, l);
       if (n.kind !== "flag" && l > maxLayer) maxLayer = l;
     }
@@ -275,7 +276,7 @@ window.makeGraphPage = function (k) {
       (cols[c] = cols[c] || []).push(n);
     }
     for (let i = 0; i < cols.length; i++) cols[i] = cols[i] || [];
-    const kindOrder = { target: 0, bee: 1, signal: 2, fact: 3, cluster: 4, chat: 5, dead: 6, flag: 7 };
+    const kindOrder = { target: 0, operator: 1, signal: 2, fact: 3, cluster: 4, chat: 5, dead: 6, flag: 7 };
     for (const col of cols) {
       col.sort((a, b) => ((kindOrder[a.kind] ?? 9) - (kindOrder[b.kind] ?? 9)) || ((a.t ?? 1e9) - (b.t ?? 1e9)) || String(a.id).localeCompare(String(b.id)));
     }
@@ -628,10 +629,10 @@ window.makeGraphPage = function (k) {
         line(n.label, 35, "label");
       } else if (box.h <= 52) {
         line(d.kind, 17, "kind");
-        line(n.kind === "bee" ? shortBee(n.label) : n.label, 36, "label");
+        line(n.kind === "operator" ? shortOperator(n.label) : n.label, 36, "label");
       } else {
         line(d.kind, 18, "kind");
-        line(n.kind === "bee" ? shortBee(n.label) : n.label, 37, "label");
+        line(n.kind === "operator" ? shortOperator(n.label) : n.label, 37, "label");
         if (d.sub) line(d.sub, 54, "sub");
       }
       gNodes.appendChild(g);
@@ -683,7 +684,7 @@ window.makeGraphPage = function (k) {
     if (picked && picked.chal === chal && nodeById(picked.id, g)) { show(picked.id, false, inst); return; }
     const flag = ns.find((n) => n.chal === chal && n.kind === "flag");
     if (flag) { show(flag.id, false, inst); return; }
-    const first = ns.find((n) => n.chal === chal && n.kind === "bee");
+    const first = ns.find((n) => n.chal === chal && n.kind === "operator");
     if (first) { show(first.id, false, inst); return; }
     const tgt = ns.find((n) => n.chal === chal && n.kind === "target");
     if (tgt) show(tgt.id, false, inst);
@@ -716,10 +717,10 @@ window.makeGraphPage = function (k) {
       row("分值", d.points);
       for (const e of d.endpoints || []) row("入口", e);
     }
-    if (n.kind === "bee") {
-      const bid = id.slice(4);
-      const b = beeById(bid, g) || { id: bid, calls: [] };
-      row("编号", bid);
+    if (n.kind === "operator") {
+      const oid = id.replace(/^operator:/, "");
+      const b = operatorById(oid, g) || { id: oid, calls: [] };
+      row("编号", oid);
       row("角色", ROLE[d.role] || d.role || "干员");
       row("模型档位", TIER[d.tier] || d.tier);
       row("token", num(d.tokens));
@@ -732,9 +733,9 @@ window.makeGraphPage = function (k) {
       panel.appendChild(callsWrap);
       if (b.calls && b.calls.length) {
         steps(callsWrap, b.calls);
-      } else if ((d.calls || 0) > 0 && typeof loadBeeCalls === "function") {
+      } else if ((d.calls || 0) > 0 && typeof loadOperatorCalls === "function") {
         callsWrap.appendChild(el("p", "panel-text muted", "正在按需加载 " + d.calls + " 条工具调用…"));
-        const p = loadBeeCalls(bid);
+        const p = loadOperatorCalls(oid);
         if (p && typeof p.then === "function") {
           p.then((list) => {
             if (selected !== id) return;
@@ -768,15 +769,15 @@ window.makeGraphPage = function (k) {
       row("证据原件", d.artifact);
       const taker = ((g.edges || []).filter((e) => e.to === id && e.kind === "captured"))[0];
       panel.appendChild(el("h3", null, "捕获者工具调用"));
-      if (taker && taker.from.indexOf("bee:") === 0) {
-        const bid = taker.from.slice(4);
-        const b = beeById(bid, g) || { calls: [] };
+      if (taker && taker.from.indexOf("operator:") === 0) {
+        const oid = taker.from.replace(/^operator:/, "");
+        const b = operatorById(oid, g) || { calls: [] };
         const callsWrap = el("div");
         panel.appendChild(callsWrap);
         if (b.calls && b.calls.length) steps(callsWrap, b.calls);
-        else if (typeof loadBeeCalls === "function") {
+        else if (typeof loadOperatorCalls === "function") {
           callsWrap.appendChild(el("p", "panel-text muted", "正在加载捕获者调用记录…"));
-          const p = loadBeeCalls(bid);
+          const p = loadOperatorCalls(oid);
           if (p && typeof p.then === "function") {
             p.then((list) => {
               if (selected !== id) return;

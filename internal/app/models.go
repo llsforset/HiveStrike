@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/console"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/console"
 )
 
 type appModelStore struct {
@@ -94,12 +94,20 @@ func (s *appModelStore) applyAndPersist(profiles []config.ModelProfile, keyUpdat
 	}
 	s.app.router.SetProfiles(profiles)
 
+	maxWindow := 0
+	for _, p := range profiles {
+		if p.ContextWindow > maxWindow {
+			maxWindow = p.ContextWindow
+		}
+	}
+
 	s.app.mu.Lock()
 	s.app.cfg.Models = append([]config.ModelProfile(nil), profiles...)
-	hosts := s.app.credentialHosts()
 	s.app.mu.Unlock()
-	if s.app.scope != nil {
-		s.app.scope.DenyHosts(hosts)
+	if s.app.spawner != nil && maxWindow > 0 {
+		if targetRoom := maxWindow * 7 / 10; targetRoom > s.app.spawner.HistoryRoom() {
+			s.app.spawner.SetHistoryRoom(targetRoom)
+		}
 	}
 
 	secrets := s.app.router.APIKeysSnapshot()

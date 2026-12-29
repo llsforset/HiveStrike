@@ -6,12 +6,12 @@ import (
 )
 
 // The discussion room of a challenge is shown as a conversation, and what the
-// bees said in the room of a fact or a lead is shown under it.
+// operators said in the room of a fact or a lead is shown under it.
 //
 // Before, the room was one flat list in the order the messages came, and a
 // reply said only "回复 msg_…" with the id inside the engine: a reader could
 // not see which message it answered without hunting for that id. What the
-// bees said of a fact or a lead was nowhere near it: it was in the room
+// operators said of a fact or a lead was nowhere near it: it was in the room
 // alone, and only the other way round, as a chip under a message.
 const roomThreadScript = `
 const fs = require("fs");
@@ -58,13 +58,13 @@ function allText(n) {
   return out.join("\n");
 }
 // A room with a finding, a reply to it, a reply to that reply, and a line of
-// the queen's that answers nothing. The finding rests on a fact of the board.
+// the commander's that answers nothing. The finding rests on a fact of the board.
 const state = { view: "challenge", challenge: "web-01", room: "web-01", tab: "plan", busy: false,
-  graph: { nodes: [], edges: [], bees: [], challenges: [] }, overview: { switches: {} } };
+  graph: { nodes: [], edges: [], operators: [], challenges: [] }, overview: { switches: {} } };
 const factTitle = "the approval endpoint takes any employee's session";
-const detail = { challenge: { id: "web-01", title: "BookHub", status: "swarm", endpoints: [], flags: 0, flags_taken: 0 },
+const detail = { challenge: { id: "web-01", title: "BookHub", status: "squad", endpoints: [], flags: 0, flags_taken: 0 },
   facts: [{ id: "fact_1", kind: "vuln", title: factTitle, summary: "/api/approve answered 200", artifact: "art_1", at: 100 }],
-  signals: [], dead_ends: [], bees: [],
+  signals: [], dead_ends: [], operators: [],
   room: [
     { id: "msg_1", ref: "web-01#1", author: "web-01_exploit_plan0_1", role: "exploit", kind: "finding",
       body: "The approval endpoint takes any employee's session.", at: 100, based_on: [{ kind: "fact", id: "fact_1" }] },
@@ -72,7 +72,7 @@ const detail = { challenge: { id: "web-01", title: "BookHub", status: "swarm", e
       body: "It does not: with the intern's cookie it answers 403.", reply_to: "msg_1", at: 110 },
     { id: "msg_3", ref: "web-01#3", author: "web-01_exploit_plan0_1", role: "exploit", kind: "reply",
       body: "Nine times out of ten; the tenth answers 200.", reply_to: "msg_2", at: 120 },
-    { id: "msg_4", ref: "web-01#4", author: "queen", role: "queen", kind: "plan",
+    { id: "msg_4", ref: "web-01#4", author: "commander", role: "commander", kind: "plan",
       body: "PLAN for this stage (council): exploit x1.", at: 130 },
   ],
   links: [], artifacts: [], plan: { id: "plan_1", source: "council", at: 130, rationale: "two ways in", roles: [] } };
@@ -136,7 +136,7 @@ if (pageText.indexOf("msg_1") >= 0 || pageText.indexOf("回复 msg_") >= 0) {
   console.log("the id of a message is on the page:\n" + pageText.slice(0, 600));
   process.exit(1);
 }
-// What the bees said in the room of a fact is shown under the fact, with who
+// What the operators said in the room of a fact is shown under the fact, with who
 // said it. A line that rests on nothing else is shown there and nowhere twice.
 const recordsRoot = draw("records");
 const recordsText = allText(recordsRoot);
@@ -153,7 +153,7 @@ if (factRows.length !== 1) {
 }
 const said = findClass(factRows[0], "r-said");
 if (!said || said.children.length !== 1) {
-  console.log("what the bees said of a fact is not shown under it, once for each message:\n" + allText(factRows[0]));
+  console.log("what the operators said of a fact is not shown under it, once for each message:\n" + allText(factRows[0]));
   process.exit(1);
 }
 const saidText = allText(said.children[0]);
@@ -161,10 +161,10 @@ if (saidText.indexOf("The approval endpoint takes any employee's session") < 0 |
   console.log("what was said of a fact does not say who said it and what:\n" + saidText);
   process.exit(1);
 }
-// The queen's line answers nothing and rests on nothing: it is not a comment.
-const queenRow = roomBox.children[1];
-if (findClass(queenRow, "r-said")) {
-  console.log("a message that rests on no record is shown as a comment:\n" + allText(queenRow));
+// The commander's line answers nothing and rests on nothing: it is not a comment.
+const commanderRow = roomBox.children[1];
+if (findClass(commanderRow, "r-said")) {
+  console.log("a message that rests on no record is shown as a comment:\n" + allText(commanderRow));
   process.exit(1);
 }
 console.log("a room is a conversation, and what was said of a record is shown under it");

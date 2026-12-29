@@ -42,12 +42,12 @@ global.localStorage = { getItem: () => null, setItem() {} };
 global.matchMedia = () => ({ matches: false, addEventListener() {} });
 global.fetch = async () => ({ ok: false, status: 0, json: async () => ({}) });
 new Function(fs.readFileSync("graph.js", "utf8") + "\n//# sourceURL=graph.js")();
-// A solved challenge: a bee, a lead and the Flag.
-const bee = { id: "bee:c1_exploit_plan0_1", kind: "bee", chal: "c1", label: "c1_exploit_plan0_1", t: 5, detail: { role: "exploit" } };
+// A solved challenge: a operator, a lead and the Flag.
+const operator = { id: "operator:c1_exploit_plan0_1", kind: "operator", chal: "c1", label: "c1_exploit_plan0_1", t: 5, detail: { role: "exploit" } };
 const lead = { id: "signal:sig_a", kind: "signal", chal: "c1", label: "sqli in /login", t: 12, detail: { kind: "vuln_lead", creator: "c1_scout_primary_1" } };
 const flag = { id: "flag:c1", kind: "flag", chal: "c1", label: "Flag", t: 400, detail: { artifact: "art_1" } };
 const other = { id: "signal:sig_b", kind: "signal", chal: "c2", label: "another challenge's lead", t: 12, detail: { kind: "vuln_lead" } };
-const state = { graph: { nodes: [bee, lead, flag, other], edges: [], bees: [], challenges: [] } };
+const state = { graph: { nodes: [operator, lead, flag, other], edges: [], operators: [], challenges: [] } };
 const panel = node("div");
 const el = (tag, cls, text) => { const e = node(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const kit = new Proxy({ state, el, svgEl: (t) => node(t), $: () => panel }, { get: (t, key) => {
@@ -69,10 +69,10 @@ page.show(lead.id, true);
 page.reopen("c1");
 if (shown().indexOf("sqli in /login") < 0) missing.push("after the reader opened the lead and the graph was drawn again, the panel still shows it:\n" + shown());
 // The card that was opened is gone from the graph (the challenge was changed): the Flag is shown again.
-state.graph.nodes = [bee, flag, other];
+state.graph.nodes = [operator, flag, other];
 page.reopen("c1");
 if (shown().indexOf("Flag") < 0 || shown().indexOf("sqli in /login") >= 0) missing.push("when the opened card is gone the panel goes back to the Flag:\n" + shown());
-// An unsolved challenge: nothing was opened, the first bee is shown.
+// An unsolved challenge: nothing was opened, the first operator is shown.
 page.reopen("c2");
 if (shown().indexOf("c1_exploit_plan0_1") >= 0) missing.push("a card of another challenge is not opened for this one:\n" + shown());
 if (missing.length) { console.log(missing.join("\n\n")); process.exit(1); }

@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/console"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/console"
 )
 
 // wired is an engine on the built-in testbed with the built-in model, with its
 // challenges on the board and not yet run: the operator is tried on it before
-// the queen has sent a single bee.
+// the commander has sent a single operator.
 func wired(t *testing.T) *App {
 	t.Helper()
 	app, err := Wire(Options{
@@ -45,11 +45,11 @@ func oneChallenge(t *testing.T, app *App) board.Challenge {
 	return all[0]
 }
 
-// A hint from the page reaches the bees twice over: a line in the room of the
-// challenge, which a bee at work reads before its next turn, and a lead on the
-// board, which a bee that leaves after it reads. The words are kept as they
+// A hint from the page reaches the operators twice over: a line in the room of the
+// challenge, which a operator at work reads before its next turn, and a lead on the
+// board, which a operator that leaves after it reads. The words are kept as they
 // were typed, and a challenge that is not on the board is refused in words.
-func TestAHintReachesTheBees(t *testing.T) {
+func TestAHintReachesTheOperators(t *testing.T) {
 	app := wired(t)
 	ctx := context.Background()
 	op := app.Operator()
@@ -59,7 +59,7 @@ func TestAHintReachesTheBees(t *testing.T) {
 		t.Fatalf("hint: %v", err)
 	}
 	msgs, err := app.Board().MessagesOf(ctx, first.ID, 0)
-	if err != nil || len(msgs) != 1 || msgs[0].AuthorBee != "operator" || msgs[0].Kind != board.MsgNote || msgs[0].Body != text {
+	if err != nil || len(msgs) != 1 || msgs[0].AuthorOperator != "operator" || msgs[0].Kind != board.MsgNote || msgs[0].Body != text {
 		t.Fatalf("the room must hold the operator's line as it was typed: %v %+v", err, msgs)
 	}
 	sigs, err := app.Board().SignalsOf(ctx, first.ID, time.Now())
@@ -67,7 +67,7 @@ func TestAHintReachesTheBees(t *testing.T) {
 		t.Fatalf("the board must hold a lead for the hint: %v %+v", err, sigs)
 	}
 	// The same words again are refused: the room keeps one line and the board
-	// one lead, so no bee is sent twice at the same hint.
+	// one lead, so no operator is sent twice at the same hint.
 	var dup *console.ControlError
 	if err := op.Hint(first.ID, text); !errors.As(err, &dup) || dup.Status != 409 {
 		t.Fatalf("the same hint again must be refused: %v", err)
@@ -84,9 +84,9 @@ func TestAHintReachesTheBees(t *testing.T) {
 	}
 }
 
-// While the operator holds the queen nothing is sent at a challenge and the
-// clocks of the challenges stand still; released, the queen moves again.
-func TestTheOperatorHoldsTheQueen(t *testing.T) {
+// While the operator holds the commander nothing is sent at a challenge and the
+// clocks of the challenges stand still; released, the commander moves again.
+func TestTheOperatorHoldsTheCommander(t *testing.T) {
 	app := wired(t)
 	ctx := context.Background()
 	op := app.Operator()
@@ -98,15 +98,15 @@ func TestTheOperatorHoldsTheQueen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !app.Queen().Paused() {
-		t.Fatalf("the queen must be held")
+	if !app.Commander().Paused() {
+		t.Fatalf("the commander must be held")
 	}
 	if st := app.Runner().Stats(); st.Active != 0 || st.LaunchedByChallenge != nil && len(st.LaunchedByChallenge) != 0 {
-		t.Fatalf("a held queen sends no bee: %+v", st)
+		t.Fatalf("a held commander sends no operator: %+v", st)
 	}
 	for _, c := range mustList(t, app) {
 		if c.Status != board.StatusPending || c.FirstStartedAt != 0 {
-			t.Fatalf("%s must be untouched while the queen is held: %+v", c.ID, c)
+			t.Fatalf("%s must be untouched while the commander is held: %+v", c.ID, c)
 		}
 	}
 	if err := op.Release(); err != nil {
@@ -117,8 +117,8 @@ func TestTheOperatorHoldsTheQueen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if app.Queen().Paused() || app.Runner().Stats().Active == 0 {
-		t.Fatalf("a released queen sends bees: paused=%v %+v", app.Queen().Paused(), app.Runner().Stats())
+	if app.Commander().Paused() || app.Runner().Stats().Active == 0 {
+		t.Fatalf("a released commander sends operators: paused=%v %+v", app.Commander().Paused(), app.Runner().Stats())
 	}
 	// A redispatch stops them.
 	if err := op.Redispatch(oneChallenge(t, app).ID); err != nil {
@@ -126,10 +126,10 @@ func TestTheOperatorHoldsTheQueen(t *testing.T) {
 	}
 }
 
-// A line for every bee goes into the global room and nowhere else: every bee
+// A line for every operator goes into the global room and nowhere else: every operator
 // reads it at its next turn, no challenge gets a lead from it, and the same
-// words are not handed to a bee twice.
-func TestALineForEveryBeeGoesToTheGlobalRoomOnly(t *testing.T) {
+// words are not handed to a operator twice.
+func TestALineForEveryOperatorGoesToTheGlobalRoomOnly(t *testing.T) {
 	app := wired(t)
 	ctx := context.Background()
 	op := app.Operator()
@@ -138,13 +138,13 @@ func TestALineForEveryBeeGoesToTheGlobalRoomOnly(t *testing.T) {
 		t.Fatalf("say: %v", err)
 	}
 	msgs, err := app.Board().MessagesOf(ctx, board.GlobalChannel, 0)
-	if err != nil || len(msgs) != 1 || msgs[0].AuthorBee != "operator" || msgs[0].Kind != board.MsgNote || msgs[0].Body != text {
+	if err != nil || len(msgs) != 1 || msgs[0].AuthorOperator != "operator" || msgs[0].Kind != board.MsgNote || msgs[0].Body != text {
 		t.Fatalf("the global room must hold the operator's line as it was typed: %v %+v", err, msgs)
 	}
 	// No lead is left on any challenge.
 	for _, c := range mustList(t, app) {
 		if sigs, _ := app.Board().SignalsOf(ctx, c.ID, time.Now()); len(sigs) != 0 {
-			t.Fatalf("a line for every bee is a lead on no challenge: %s %+v", c.ID, sigs)
+			t.Fatalf("a line for every operator is a lead on no challenge: %s %+v", c.ID, sigs)
 		}
 	}
 	var dup *console.ControlError
@@ -170,7 +170,7 @@ func mustList(t *testing.T, app *App) []board.Challenge {
 	return all
 }
 
-// A solved challenge is not sent bees again, and a challenge that is not on
+// A solved challenge is not sent operators again, and a challenge that is not on
 // the board is refused in words.
 func TestRedispatchRefusesWhatCannotBeSentAgain(t *testing.T) {
 	app := wired(t)
@@ -188,7 +188,7 @@ func TestRedispatchRefusesWhatCannotBeSentAgain(t *testing.T) {
 	}
 }
 
-// ui mode serves the management page beside the swarm, on the loopback
+// ui mode serves the management page beside the squad, on the loopback
 // interface; ctf mode, the default, opens no listener for it at all.
 func TestTheManagementPageIsServedOnlyInUIMode(t *testing.T) {
 	cfg := testConfig(t)
@@ -233,15 +233,15 @@ func TestTheManagementPageIsServedOnlyInUIMode(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"mode":"local testbed, scripted model"`) {
 		t.Fatalf("the page answers with the state of the engine: status=%d %s", resp.StatusCode, raw)
 	}
-	// An operator on the page works the engine: the queen is held.
+	// An operator on the page works the engine: the commander is held.
 	req, _ := http.NewRequest("POST", "http://"+app.ConsoleAddr()+"/api/control/hold", strings.NewReader("{}"))
 	req.Header.Set("Content-Type", "application/json")
 	if resp, err = http.DefaultClient.Do(req); err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("hold from the page: %v %v", err, resp)
 	}
 	_ = resp.Body.Close()
-	if !app.Queen().Paused() {
-		t.Fatalf("the page holds the queen")
+	if !app.Commander().Paused() {
+		t.Fatalf("the page holds the commander")
 	}
 	cancel()
 	if err := <-done; err != nil {

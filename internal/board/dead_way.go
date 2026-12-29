@@ -7,11 +7,11 @@ import (
 )
 
 // DeadWay is a dead end told in three parts: the method that was tried, how
-// much of it, and why it leads nowhere. A bee that reads it knows what not to
+// much of it, and why it leads nowhere. A operator that reads it knows what not to
 // do again and how far the trying went.
 type DeadWay struct {
-	ChallengeID string
-	CreatorBee  string
+	ChallengeID     string
+	CreatorOperator string
 	// Method is what was tried, in a few words.
 	Method string
 	// Scope is how much of it was tried.
@@ -20,20 +20,20 @@ type DeadWay struct {
 	Why string
 	// Matches are words that tell the method in a command: a command that
 	// holds all of them uses the method. The fence reads them when it is
-	// asked to keep a bee off a method that is dead on its challenge.
+	// asked to keep a operator off a method that is dead on its challenge.
 	Matches []string
 }
 
 // methodKey is a method as the board tells one from another: small letters,
 // single spaces, and nothing but spaces at either end. The signs inside a
-// method stay, for they are part of it: /api/admin is not apiadmin. Bees name
+// method stay, for they are part of it: /api/admin is not apiadmin. Operators name
 // one method in many ways, and a trailing space once made one dead end into
 // two.
 func methodKey(method string) string {
 	return strings.Trim(strings.Join(strings.Fields(strings.ToLower(method)), " "), " .,;:!-–—")
 }
 
-// DeadWayText is what a dead end says on the board and to a bee: the method,
+// DeadWayText is what a dead end says on the board and to a operator: the method,
 // how much of it was tried, and why it leads nowhere.
 func DeadWayText(w DeadWay) string {
 	text := methodKey(w.Method)
@@ -58,7 +58,7 @@ func (b *Board) RecordDeadWay(ctx context.Context, w DeadWay) (string, error) {
 	}
 	id, err := b.RecordDeadEnd(ctx, DeadEnd{
 		ChallengeID: w.ChallengeID, Fingerprint: key, Reason: DeadWayText(w),
-		CreatorBee: w.CreatorBee, CreatedAt: time.Now(),
+		CreatorOperator: w.CreatorOperator, CreatedAt: time.Now(),
 	})
 	if err != nil {
 		return "", err
@@ -154,10 +154,10 @@ func (b *Board) DeadWays(ctx context.Context, challengeID string) ([]DeadWay, er
 	for _, d := range deads {
 		// Unverified single-operator dead-ends decayed on target reset should
 		// not remain hard-blocked by DeadMethodGuard.
-		if strings.HasPrefix(d.Reason, "[stale-unverified]") && !strings.Contains(d.CreatorBee, ",") {
+		if strings.HasPrefix(d.Reason, "[stale-unverified]") && !strings.Contains(d.CreatorOperator, ",") {
 			continue
 		}
-		w := DeadWay{ChallengeID: d.ChallengeID, CreatorBee: d.CreatorBee, Method: d.Fingerprint}
+		w := DeadWay{ChallengeID: d.ChallengeID, CreatorOperator: d.CreatorOperator, Method: d.Fingerprint}
 		for _, p := range partsByDead[d.ID] {
 			switch p.kind {
 			case wayScope:

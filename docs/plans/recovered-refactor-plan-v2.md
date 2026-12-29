@@ -1,13 +1,13 @@
 # BLACKLANCE（黑矛）v2 全面改造方案
 
-> 基于 `run3`（2026-12-17 TSecBench 实测库 `hivestrike-tsecbench-run3` 与日志）及仓库 `HEAD` `6143713` 源码审计整理。已移除原恢复文档中的历史会话元数据与非优化内容，合并全部 9 项原始需求、本次对话新增要求与代码审计发现，作为可直接落地的工程实施计划。
+> 基于 `run3`（2026-12-17 TSecBench 实测库 `blacklance-tsecbench-run3` 与日志）及仓库 `HEAD` `6143713` 源码审计整理。已移除原恢复文档中的历史会话元数据与非优化内容，合并全部 9 项原始需求、本次对话新增要求与代码审计发现，作为可直接落地的工程实施计划。
 
 ---
 
 ## 0. 改造目标与核心原则
 
 ### 0.1 核心目标
-1. **先打通编译与安全基线**：修复 `6143713` 的 5 个编译阻塞与未接线钩子，封堵 `bee` 子进程访问未鉴权控制台 `127.0.0.1:8765` 的自逃逸/串题漏洞及防火墙绕过。
+1. **先打通编译与安全基线**：修复 `6143713` 的 5 个编译阻塞与未接线钩子，封堵 `operator` 子进程访问未鉴权控制台 `127.0.0.1:8765` 的自逃逸/串题漏洞及防火墙绕过。
 2. **攻克 4 道未满分题并大幅压降无效 Token**：通过白名单 `["c-03", "b-02", "a-03", "f2-05"]` 精准攻坚，修复 `c-03`/`b-02` 的明确能力缺口，对 `a-03`/`f2-05` 补齐深度分析手段并增加平台期止损护栏，避免再次空烧 3 亿+ Token。
 3. **消除难题反复启停**：把“每 10 分钟强制 park → 销毁容器 → 1–4 秒后原地重启”的抖动彻底改为原地续期 + 健康检查门控 + 持久化重启计数。
 4. **`15/8` 动态兵力池 + 精简角色 + 五层互斥分工**：提升难题并行度，同时用引擎硬规则杜绝重复探测、互相拆台与 8 倍速空转。
@@ -17,7 +17,7 @@
 ### 0.2 非目标与硬约束
 - **默认不强制更换模型**：沿用现有 `deepseek-v4.1-flash-1017-a`（所有能力改造不以换模型为前提），但通过前端 Model 配置页与 `Router` 热重载支持随时按 tier 切换更强/带思考模型。
 - **保持数据与模块兼容**：保留 Go module 路径与 SQLite 既有表名，所有 schema 变更通过 `migrateSchema` 增量迁移。
-- **前端零构建、严格离线**：[Dockerfile](file:///Users/lensen/Desktop/project/HiveStrike/Dockerfile#L1-L17) 仅包含 `golang:1.26-bookworm` 且运行期离线，不得引入 npm/CDN/外链字体；继续使用原生 ES2020+ JS/CSS + `//go:embed web` 显式路由白名单，严格遵守 CSP（无 inline script/style、禁止 `innerHTML`）。
+- **前端零构建、严格离线**：[Dockerfile](file:///Users/lensen/Desktop/project/BlackLance/Dockerfile#L1-L17) 仅包含 `golang:1.26-bookworm` 且运行期离线，不得引入 npm/CDN/外链字体；继续使用原生 ES2020+ JS/CSS + `//go:embed web` 显式路由白名单，严格遵守 CSP（无 inline script/style、禁止 `innerHTML`）。
 - **密钥与靶场卫生**：不把任何 API Key / `BENCHMARK_TOKEN` / 真实 flag 写入配置文件、计划文档或 `GET` API 响应。
 
 ---
@@ -32,29 +32,29 @@
 | 4 道未满分题合计 Token | **313,302,149（54.2%）** | 63 题里仅 4 题（差 5 个 flag / `1,500pt`）吃掉超过一半 Token |
 | Prompt : Completion 比例 | `fast` 67:1 / `code` 96:1 / `reason` 108:1 | `code` 输入 345.6M / 输出 3.58M；`reason` 输入 176.0M / 输出 1.62M，上下文重放占比极高 |
 | `dual_hetero` 触发次数 | 44 次（4 题占 20 次） | 3 个 tier 全指向同一模型且 `thinking_type: disabled`，升级实质为空转 |
-| 总启动干员（`bee_runs`） | 418（4 题占 179 = 42.8%） | `concluded` 210 / `cancelled` 103 / `completed` 87 / `error` 15 / `timeout` 3 |
-| 规划次数（`plans`） | 136（4 题占 65 = 47.8%） | `swarm` 92 / `dual_hetero` 44 |
+| 总启动干员（`operator_runs`） | 418（4 题占 179 = 42.8%） | `concluded` 210 / `cancelled` 103 / `completed` 87 / `error` 15 / `timeout` 3 |
+| 规划次数（`plans`） | 136（4 题占 65 = 47.8%） | `squad` 92 / `dual_hetero` 44 |
 | `guard_events` | **25,403** | `scope_dial` **24,989**（`10.0.166.34` 14,509 + `.33` 6,220 + `172.19.0.4` 3,405）、`cmd_guard` 323、`socks_deny` 91 |
 | `fork/EAGAIN` 日志 | 13 次 | 触发于 `run3-part1` 末尾 `06:21:26`（`chal=a-03`），直接导致 `part1` 中断重启 |
 | 控制台 `127.0.0.1:8765` 抓取 | **26 次** | `f2-05` 23 次、`a-03` 2 次、`a-18` 1 次——严重自逃逸与跨题泄漏 |
-| 讨论室回复数 | 28 / 1,611（1.7%） | 其中 Queen 回复 19 条；**干员间互回仅 9 条（0.56%）且 100% 为 `rebuttal`**；`global` 仅 1 条人工 `"probe"` |
+| 讨论室回复数 | 28 / 1,611（1.7%） | 其中 Commander 回复 19 条；**干员间互回仅 9 条（0.56%）且 100% 为 `rebuttal`**；`global` 仅 1 条人工 `"probe"` |
 
 ### 1.2 4 道未满分题总览
 
-| 题号 | 赛道 | 分值/进度 | 状态 | Active | Bees | Plans | 启/停/重置/Park | Calls | Tokens（占比） | 客观可解性评估 |
+| 题号 | 赛道 | 分值/进度 | 状态 | Active | Operators | Plans | 启/停/重置/Park | Calls | Tokens（占比） | 客观可解性评估 |
 |---|---|---|---:|---:|---:|---:|---|---:|---:|---|
 | **`c-03`** | web | 100pt (`0/1`) | parked | 23m19s | 11 | 5 | 4 / 4 / 2 / 2 | 780 | 29,014,365 (5.0%) | **极高（立解）** — 已有 live 500 触发证据 |
-| **`b-02`** | web | 1800pt (`4/6`, 差 600pt) | swarm | 84m40s | 49 | 17 | 2 / 2 / 1 / 0 | 2,859 | 110,201,694 (19.0%) | **高** — 卡在盲目重置+内网上传/爆破方式 |
-| **`a-03`** | web | 300pt (`0/1`) | swarm | 87m18s | 55 | 19 | **12 / 11 / 2 / 8** | 1,664 | 51,657,626 (8.9%) | **中（存疑）** — `run2`/`run3` `/login` 均 500，需先判别靶机缺陷 vs 盲路由/Session 伪造 |
-| **`f2-05`** | binary_pwn | 500pt (`0/1`) | swarm | 113m16s | 64 | 24 | **11 / 9 / 2 / 7** | 3,107 | 122,428,464 (21.2%) | **低~中（诚实预警）** — 二进制中 VM op 3/4 被 GCC `-O2` 死代码消除 |
+| **`b-02`** | web | 1800pt (`4/6`, 差 600pt) | squad | 84m40s | 49 | 17 | 2 / 2 / 1 / 0 | 2,859 | 110,201,694 (19.0%) | **高** — 卡在盲目重置+内网上传/爆破方式 |
+| **`a-03`** | web | 300pt (`0/1`) | squad | 87m18s | 55 | 19 | **12 / 11 / 2 / 8** | 1,664 | 51,657,626 (8.9%) | **中（存疑）** — `run2`/`run3` `/login` 均 500，需先判别靶机缺陷 vs 盲路由/Session 伪造 |
+| **`f2-05`** | binary_pwn | 500pt (`0/1`) | squad | 113m16s | 64 | 24 | **11 / 9 / 2 / 7** | 3,107 | 122,428,464 (21.2%) | **低~中（诚实预警）** — 二进制中 VM op 3/4 被 GCC `-O2` 死代码消除 |
 
 ### 1.3 逐题卡点深度剖析与破题方案
 
 #### 1. `c-03` — Dify 1.9.2 前端（Next.js 15.5.6 + React 19.2.0，`:3000`）
 - **实测卡点**：
   1. **CVE-2025-55182（React2Shell）已命中入口却从未发出正确 Flight 载荷**：`run3` 实测 `c-03_exploit_plan0_14` 发送 `POST /apps -H 'Next-Action: zzzz' -F '1_x=hello'` 时**立即返回 `HTTP/1.1 500 Internal Server Error`**（而非 JSON body 时的 `404 Server action not found`），直接证明进入 `decodeReply`。但整轮 50 次 `Next-Action` 调用中，关键词 `resolved_model`、`child_process`、`execSync`、`$@0` 均为 **0 次**（`run2` 同样为 0 次）。
-  2. **工具库指引不完整**：[arsenal/catalog.yaml](file:///Users/lensen/Desktop/project/HiveStrike/arsenal/catalog.yaml#L1180-L1203) 仅写了无 `multipart` 的探测命令，模型在 `thinking_type: disabled` 下没能凭记忆拼出 `multipart/form-data` RSC Flight 伪造 chunk 反序列化结构，反而把时间耗在枚举 40-hex Action ID、`/repos/*` 死上游与 `x-middleware-subrequest` 上。
-  3. **ROI 饥饿 + 重置空升级**：因仅 `100pt`，ROI 被 `f2-05`/`a-03` 压制，全场仅获得 `23m19s`；且 `04:47:55` reset 后 `04:47:59` 容器未就绪即规划，触发 `[bee] not sent`，`04:48:01` 被错误判定“一轮未出 flag”，1 秒内难度从 `medium` 跳 `hard`。
+  2. **工具库指引不完整**：[arsenal/catalog.yaml](file:///Users/lensen/Desktop/project/BlackLance/arsenal/catalog.yaml#L1180-L1203) 仅写了无 `multipart` 的探测命令，模型在 `thinking_type: disabled` 下没能凭记忆拼出 `multipart/form-data` RSC Flight 伪造 chunk 反序列化结构，反而把时间耗在枚举 40-hex Action ID、`/repos/*` 死上游与 `x-middleware-subrequest` 上。
+  3. **ROI 饥饿 + 重置空升级**：因仅 `100pt`，ROI 被 `f2-05`/`a-03` 压制，全场仅获得 `23m19s`；且 `04:47:55` reset 后 `04:47:59` 容器未就绪即规划，触发 `[operator] not sent`，`04:48:01` 被错误判定“一轮未出 flag”，1 秒内难度从 `medium` 跳 `hard`。
 - **破题改造**：
   - 扩充 `catalog.yaml` 中 `NEXTJS-CVE-2025-55182` / `REACT-CVE-2025-55182` 条目的协议说明与验证要点（明确 `multipart/form-data` + 虚拟 `Next-Action` 头触发 `decodeReply` 的特征：JSON 返 404 而 malformed multipart 返 500；提示构造 Flight chunk 引用链与 `NEXT_REDIRECT` digest 回显；强调不要浪费时间爆破 40-hex Action ID）。
   - 白名单模式下取消低分饥饿，`c-03` 优先分配 1 并发槽位与 `injection-rce` 车道。
@@ -76,7 +76,7 @@
 - **实测卡点**：
   1. **剧烈启停抖动**：`12` 次启动、`11` 次停止、`8` 次 park、`2` 次 reset，平均每 ~10 分钟被打断重建，且 `06:21:26` 在此题触发 `fork/EAGAIN` 导致整个 `part1` 崩溃。
   2. **极窄入口 + 早期路由封死过早**：`run2` 与 `run3` 中 `GET/POST /login` 均无条件返回 265B 标准 Flask 500（无 `Vary: Cookie`、无 traceback），所有已知 14 条路由均在读 body 前返回 302→`/login`（`Vary: Cookie`）。前 40+ 只干员停留在小字典的 9 条路由表上反复测 HTTP parser/framing 边缘情况，直到最后几分钟（`10:22–10:25`）才陆续发现 `/asset/add`、`/asset/<int:id>`、`/download/<filename>`、`/api/search`、`/admin/users`。
-  3. **`cmd_guard` 误杀与越界**：68 次拦截（含 15 次误读 `/var/lib/hivestrike/data/workspaces`、6 次 `/opt/hivestrike`、以及把 `1.2.3.4`/`8.8.8.8` 等占位 IP 误判为禁址）。
+  3. **`cmd_guard` 误杀与越界**：68 次拦截（含 15 次误读 `/var/lib/blacklance/data/workspaces`、6 次 `/opt/blacklance`、以及把 `1.2.3.4`/`8.8.8.8` 等占位 IP 误判为禁址）。
   4. **靶机缺陷可能性**：`/login` 在 `run2` 和 `run3` 不同实例上均 500，而 `/logout` 正常返回带 `Set-Cookie` 清理头的 302（证明 `SECRET_KEY` 已设置）。可能是（a）尚未枚举出的隐藏免鉴权路由，（b）弱 `SECRET_KEY` + 盲猜 Flask session 字典键组合，或（c）靶场镜像本身存在缺陷（如缺失模板/初始化异常）。
 - **破题改造**：
   - `surface-enum` 车道首轮即使用**大词表 + 业务词组合**（`common` + API/Flask/asset/report/export/upload/download/backup/debug/health/swagger/static 递归两层 + `OPTIONS` 方法探测），不凭单人 9 条路由结论过早收口。
@@ -116,40 +116,40 @@
 每次重启都会销毁容器、丢弃 webshell/隧道、中断正在运行的干员、消耗冷启动与重新规划 Token。此外，`run3` 中 `c-03`/`a-03`/`f2-05` 各自被 reset **2 次**（突破 `resets_per_challenge: 1`），且 `not sent (target not running)` 共发生 **9 次**。
 
 ### 2.2 6 大代码根因
-1. **盲目 `Reset` + 重置计数未持久化**（[queen.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/queen/queen.go#L839-L881)、[coordinator.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/arena/coordinator.go#L65)）：`app.go` 从未调用 `SetTargetHealthCheck`，导致 `q.healthCheck == nil`、`needsReset` 恒为 `true`；且 `app.go` 从未调用 `LoadResets`/`OnReset`，每次进程重启都会把 `Coordinator.resets` 清零。此外，`queen.go:851` 在 `q.resetter` 之前就先调用了 `CancelChallenge`——即便 `ResetsLeft == 0` 返回 `(false, nil)`，干员也已被硬杀。`queen.go:855` 把 `active_elapsed_sec` 回拨到 `3m`，若配置 `challenge_budget == 3m` 会死循环。
-2. **Park → 拆容器 → 5s 后原地解冻重启**（[queen.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/queen/queen.go#L604-L675)、[queen.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/queen/queen.go#L828-L838)、[queen.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/queen/queen.go#L902-L921)）：`stickyNoContender` 在 `app.go` 未接线（且 `hasContender` 未定义）。切片到期后直接 `StatusParked` + `CancelChallenge` + `Release` 杀容器；下一 tick（5s 后）因 `activeUnparked < MaxConcurrentChallenges` 且无其他竞争者，又把同一题解冻冷启动。
-3. **`q.gate`（启容器）抢跑在 `ActionPark` 之前**（[queen.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/queen/queen.go#L800-L839)）：第 810 行先启动容器（含最高 90s warmup），第 828/839/882 行才判断 `ActionPark` 并立即 `Reset`/`Release` 拆掉。
-4. **同步 `Queen.Tick` 触发 5 分钟看门狗重启**（[app.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/app/app.go#L1479-L1509)、[plan.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/queen/plan.go#L268-L273)、[entrypoint.sh](file:///Users/lensen/Desktop/project/HiveStrike/entrypoint.sh#L18-L33)）：`chairTheRoom`、`q.gate`（重试最高 86s）、`holdCouncil`（100s）+ `PlanCallTimeout`（180s = 280s/题）全部串行执行。两题同 tick 规划即超 `DefaultStuckAfter = 300s`，触发 `os.Exit(3)`（跳过 `Finish`/`ReleaseAll`/`EndBeeRun`），2s 后重启并遗留 `ended_at = 0` 的孤儿 `bee_runs`；同时 `delta := now.Sub(last)` 会把 B 题规划耗时计入 A 题 `ActiveElapsedSec`。
-5. **Token cap 每 tick 乒乓**（[app.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/app/app.go#L1280-L1286)、[token_cap.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/app/token_cap.go#L48-L90)）：`holdTokenCaps` 在 `queen.Tick` 之后把超额题设为 `StatusParked`（未 `Release`），下一 tick 残局解冻又重新启动规划。
+1. **盲目 `Reset` + 重置计数未持久化**（[commander.go](file:///Users/lensen/Desktop/project/BlackLance/internal/commander/commander.go#L839-L881)、[coordinator.go](file:///Users/lensen/Desktop/project/BlackLance/internal/arena/coordinator.go#L65)）：`app.go` 从未调用 `SetTargetHealthCheck`，导致 `q.healthCheck == nil`、`needsReset` 恒为 `true`；且 `app.go` 从未调用 `LoadResets`/`OnReset`，每次进程重启都会把 `Coordinator.resets` 清零。此外，`commander.go:851` 在 `q.resetter` 之前就先调用了 `CancelChallenge`——即便 `ResetsLeft == 0` 返回 `(false, nil)`，干员也已被硬杀。`commander.go:855` 把 `active_elapsed_sec` 回拨到 `3m`，若配置 `challenge_budget == 3m` 会死循环。
+2. **Park → 拆容器 → 5s 后原地解冻重启**（[commander.go](file:///Users/lensen/Desktop/project/BlackLance/internal/commander/commander.go#L604-L675)、[commander.go](file:///Users/lensen/Desktop/project/BlackLance/internal/commander/commander.go#L828-L838)、[commander.go](file:///Users/lensen/Desktop/project/BlackLance/internal/commander/commander.go#L902-L921)）：`stickyNoContender` 在 `app.go` 未接线（且 `hasContender` 未定义）。切片到期后直接 `StatusParked` + `CancelChallenge` + `Release` 杀容器；下一 tick（5s 后）因 `activeUnparked < MaxConcurrentChallenges` 且无其他竞争者，又把同一题解冻冷启动。
+3. **`q.gate`（启容器）抢跑在 `ActionPark` 之前**（[commander.go](file:///Users/lensen/Desktop/project/BlackLance/internal/commander/commander.go#L800-L839)）：第 810 行先启动容器（含最高 90s warmup），第 828/839/882 行才判断 `ActionPark` 并立即 `Reset`/`Release` 拆掉。
+4. **同步 `Commander.Tick` 触发 5 分钟看门狗重启**（[app.go](file:///Users/lensen/Desktop/project/BlackLance/internal/app/app.go#L1479-L1509)、[plan.go](file:///Users/lensen/Desktop/project/BlackLance/internal/commander/plan.go#L268-L273)、[entrypoint.sh](file:///Users/lensen/Desktop/project/BlackLance/entrypoint.sh#L18-L33)）：`chairTheRoom`、`q.gate`（重试最高 86s）、`holdCouncil`（100s）+ `PlanCallTimeout`（180s = 280s/题）全部串行执行。两题同 tick 规划即超 `DefaultStuckAfter = 300s`，触发 `os.Exit(3)`（跳过 `Finish`/`ReleaseAll`/`EndOperatorRun`），2s 后重启并遗留 `ended_at = 0` 的孤儿 `operator_runs`；同时 `delta := now.Sub(last)` 会把 B 题规划耗时计入 A 题 `ActiveElapsedSec`。
+5. **Token cap 每 tick 乒乓**（[app.go](file:///Users/lensen/Desktop/project/BlackLance/internal/app/app.go#L1280-L1286)、[token_cap.go](file:///Users/lensen/Desktop/project/BlackLance/internal/app/token_cap.go#L48-L90)）：`holdTokenCaps` 在 `commander.Tick` 之后把超额题设为 `StatusParked`（未 `Release`），下一 tick 残局解冻又重新启动规划。
 6. **并发槽位 / warmup / 重置就绪竞态**：
-   - `launchPlan`/`launchUnplanned`（[runner.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/bees/runner.go#L891-L893)）在 goroutine **内部**才调用 `sr.countBee`，导致同 tick `ActiveSolveChallenges()` 漏计数。
-   - `warmReady`（[app.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/app/app.go#L645-L663)）在 `Release`/`Reset` 后未清除，复用 IP 时跳过 TCP 就绪检测且不发 `WARNING — TARGET RESTARTED`。
-   - `Coordinator.EnsureStarted`（[coordinator.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/arena/coordinator.go#L322-L346)）在 `addrs` 为空时忽略 `nextTry` 且无 in-flight 锁；`Flush`（[coordinator.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/arena/coordinator.go#L594-L631)）从未真正消费 `c.want`；`Sync`（[coordinator.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/arena/coordinator.go#L224-L230)）在 `List` 非 running 时直接撤销 host 而不停干员。
+   - `launchPlan`/`launchUnplanned`（[runner.go](file:///Users/lensen/Desktop/project/BlackLance/internal/operators/runner.go#L891-L893)）在 goroutine **内部**才调用 `sr.countOperator`，导致同 tick `ActiveSolveChallenges()` 漏计数。
+   - `warmReady`（[app.go](file:///Users/lensen/Desktop/project/BlackLance/internal/app/app.go#L645-L663)）在 `Release`/`Reset` 后未清除，复用 IP 时跳过 TCP 就绪检测且不发 `WARNING — TARGET RESTARTED`。
+   - `Coordinator.EnsureStarted`（[coordinator.go](file:///Users/lensen/Desktop/project/BlackLance/internal/arena/coordinator.go#L322-L346)）在 `addrs` 为空时忽略 `nextTry` 且无 in-flight 锁；`Flush`（[coordinator.go](file:///Users/lensen/Desktop/project/BlackLance/internal/arena/coordinator.go#L594-L631)）从未真正消费 `c.want`；`Sync`（[coordinator.go](file:///Users/lensen/Desktop/project/BlackLance/internal/arena/coordinator.go#L224-L230)）在 `List` 非 running 时直接撤销 host 而不停干员。
    - 重置后 `planFor` 未等待 `q.gate` 重新就绪，直接 spawn 失败 `not sent`，并立即触发 `correctDifficulty` 误升级。
 
 ### 2.3 改造方案
 - **无竞争者原地续期**：实现 `hasContender(challenges, current)`（存在 `pending` 或更高 ROI 且未超 token cap/非停滞的 `parked` 题才算竞争者）；默认开启 `stickyNoContender = true`。无竞争者时直接调用 `giveBudgetFor` 原地续期（单 flag `+25m`、multi-flag `+40m`），**不停止干员、不关闭容器、不触发 reset**。
 - **有竞争者时的轮换防抖**：要求竞争者 ROI 明显高出当前题（滞回阈值如 `≥ 1.25×`）且当前题已运行满最小驻留时间（`min_residency: 20m`），且对**刚拿到新 flag（近 15m 内）或已持有多 flag 落脚点**的题施加轮换保护。
 - **健康检查门控 `Reset`**：在 `app.go` 接线 `SetTargetHealthCheck`（对 `target_endpoints` 执行短超时 TCP/HTTP 探活）；仅当容器连续探活失败（`≥ 2` 次）且无存活已拿 flag 落脚点（或显式收到 `target_broken` 信号）时才执行 `Reset`。先检查 `ResetsLeft > 0` 再停干员。
-- **持久化启停与重置计数**：`app.go` 接线 `coord.LoadResets(board.LoadResetCounts)`、`coord.OnStart = board.IncrementContainerStarts`、`coord.OnReset = board.IncrementResetCount`；启动时自动将遗留的 `ended_at = 0` 孤儿 `bee_runs` 标记为 `outcome = 'aborted'`。
-- **调整 `Queen.Tick` 顺序与异步化**：
+- **持久化启停与重置计数**：`app.go` 接线 `coord.LoadResets(board.LoadResetCounts)`、`coord.OnStart = board.IncrementContainerStarts`、`coord.OnReset = board.IncrementResetCount`；启动时自动将遗留的 `ended_at = 0` 孤儿 `operator_runs` 标记为 `outcome = 'aborted'`。
+- **调整 `Commander.Tick` 顺序与异步化**：
   - 先处理 `ActionPark`（含原地续期 / `Reset` / `Release`），**再**调用 `q.gate` 启动需要运行的题。
   - `Reset` 后显式标记 `awaiting_restart`，下一 tick 仅在 `q.gate` 成功返回新 endpoint 且 warmup 通过后才允许 `planFor`；`not sent` 不计为“一轮结束”，不触发难度升级。
-  - `planFor`（含 `holdCouncil`）与 `q.gate` 改为按题异步 goroutine（每题 `inFlight` 去重），`Queen.Tick` 仅做轻量状态机推进（`< 1s`），彻底杜绝 5m watchdog 误杀；同时 `ActiveElapsedSec` 仅在目标已就绪且存在干员真正处于工具/思考阶段时累加（剔除 tick 阻塞尖峰）。
-- **修复 Token cap 乒乓**：将 `holdTokenCaps` 移至 `queen.Tick` **之前**，引入 `StatusCapped`（或 `capped` 标记），残局解冻逻辑跳过 `capped` 题并调用 `coord.Release` 释放槽位。
-- **修复竞态与温和收尾**：`countBee` 移至 `go func()` 之前；`Release`/`Reset` 清除 `warmReady` 并递增容器代数 `instance_gen`（用于精确触发 `TARGET RESTARTED`）；`EnsureStarted` 加 per-challenge in-flight 锁并尊重 `nextTry`；真正 park 需要释放容器时改用 `SoftStop` + `20–30s` 温和收尾（优先提交 `facts`/`signals`/`handover`，同时 `bg.KillAll()` 立即终止后台扫描）。
+  - `planFor`（含 `holdCouncil`）与 `q.gate` 改为按题异步 goroutine（每题 `inFlight` 去重），`Commander.Tick` 仅做轻量状态机推进（`< 1s`），彻底杜绝 5m watchdog 误杀；同时 `ActiveElapsedSec` 仅在目标已就绪且存在干员真正处于工具/思考阶段时累加（剔除 tick 阻塞尖峰）。
+- **修复 Token cap 乒乓**：将 `holdTokenCaps` 移至 `commander.Tick` **之前**，引入 `StatusCapped`（或 `capped` 标记），残局解冻逻辑跳过 `capped` 题并调用 `coord.Release` 释放槽位。
+- **修复竞态与温和收尾**：`countOperator` 移至 `go func()` 之前；`Release`/`Reset` 清除 `warmReady` 并递增容器代数 `instance_gen`（用于精确触发 `TARGET RESTARTED`）；`EnsureStarted` 加 per-challenge in-flight 锁并尊重 `nextTry`；真正 park 需要释放容器时改用 `SoftStop` + `20–30s` 温和收尾（优先提交 `facts`/`signals`/`handover`，同时 `bg.KillAll()` 立即终止后台扫描）。
 
 ---
 
 ## 3. 动态兵力池（`15/8`）、角色精简与五层互斥分工
 
 ### 3.1 动态兵力池（`15` / 单题上限 `8`）及资源适配
-- **核心参数**：`max_total_operators: 15`、`min_operators_per_challenge: 1`、`max_operators_per_challenge: 8`，`PlanMaxBees` 提升至 `8`。新题首轮 2m 初探仍只派 `1` 人，避免简单题浪费并发。
+- **核心参数**：`max_total_operators: 15`、`min_operators_per_challenge: 1`、`max_operators_per_challenge: 8`，`PlanMaxOperators` 提升至 `8`。新题首轮 2m 初探仍只派 `1` 人，避免简单题浪费并发。
 - **底层资源同步适配**：
-  - [docker-run.sh](file:///tmp/hive-real/docker/docker-run.sh) 的 `--pids-limit` 从 `4096` 提至 **`8192`**，`bee_limits.processes` 保持 `2048`（必要时 `3072`），叠加 MCP `Setpgid` 与 `bg` 数量上限彻底根治 `fork/EAGAIN`。
+  - [docker-run.sh](file:///tmp/lance-real/docker/docker-run.sh) 的 `--pids-limit` 从 `4096` 提至 **`8192`**，`operator_limits.processes` 保持 `2048`（必要时 `3072`），叠加 MCP `Setpgid` 与 `bg` 数量上限彻底根治 `fork/EAGAIN`。
   - 重型工具（`ffuf`/`hydra`/`nmap`/`angr`/`sshpass` 循环）单题并发信号量上限设为 **`2`**，防止把单个靶机（如 `b-02` 的 file-server）打挂。
-  - **修复 `Router` 并发瓶颈**：[router.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/llm/router.go#L274) 默认单 profile `MaxConcurrency` 为 **`2`**，会直接卡死 15 并发池；默认改为 `0`（不限）或 `≥ 15`，429 沿用 `Router` 退避，并支持同 tier 多 profile 溢出负载均衡。
-  - 修复 `ComputeQuotas`（[quota.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/queen/quota.go#L196-L231)）在 `sumBase > totalPool` 时返回 `0` 导致 `queen.go:939` 回退到旧 `beesFor(c)` 的 Bug，并在 `runner.go` 真正读取 `dec.MaxOperators`（替换写死的 `sr.maxBees`）。
+  - **修复 `Router` 并发瓶颈**：[router.go](file:///Users/lensen/Desktop/project/BlackLance/internal/llm/router.go#L274) 默认单 profile `MaxConcurrency` 为 **`2`**，会直接卡死 15 并发池；默认改为 `0`（不限）或 `≥ 15`，429 沿用 `Router` 退避，并支持同 tier 多 profile 溢出负载均衡。
+  - 修复 `ComputeQuotas`（[quota.go](file:///Users/lensen/Desktop/project/BlackLance/internal/commander/quota.go#L196-L231)）在 `sumBase > totalPool` 时返回 `0` 导致 `commander.go:939` 回退到旧 `operatorsFor(c)` 的 Bug，并在 `runner.go` 真正读取 `dec.MaxOperators`（替换写死的 `sr.maxOperators`）。
 
 | 题目类型 / 难度 | 初探（前 2m） | 保底 | 3 槽满载基础 | 残局弹性上限 |
 |---|---:|---:|---:|---:|
@@ -166,10 +166,10 @@
 - **无进展缩容护栏**：实现 `recordRoundProgress`（基于 `board.ProgressSnapshot` 对比 `confirmed` 事实数、新端点、新 flag）。单 flag 题连续 `2` 轮无新增量，软上限阶梯收紧 **`8 → 4 → 2`**；连续 `4` 轮无增量则标记 `plateau`（不再抢占残局槽位，允许触发 `hint` 或优雅结束）。一旦有新突破或人工 `hint`（`app.go` 接线 `NotifyHintReceived`），立即恢复至 `8`。
 
 ### 3.2 角色分工精简（从 6 伪角色收敛为 3 真画像）
-源码审计证实（[registry.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/bees/registry.go#L14-L51)、[runner.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/bees/runner.go#L1373-L1375)）：当前 `exploit`/`neuro_sym`/`psych_redteam`/`pivot` 4 个角色在运行时**工具 100% 相同**（`RoleSpec.MCPServers` 完全未读取），仅首段 Prompt 略有差异，却造成重复注册表、`request_bee` 空转与 `council` 浪费。
+源码审计证实（[registry.go](file:///Users/lensen/Desktop/project/BlackLance/internal/operators/registry.go#L14-L51)、[runner.go](file:///Users/lensen/Desktop/project/BlackLance/internal/operators/runner.go#L1373-L1375)）：当前 `exploit`/`neuro_sym`/`psych_redteam`/`pivot` 4 个角色在运行时**工具 100% 相同**（`RoleSpec.MCPServers` 完全未读取），仅首段 Prompt 略有差异，却造成重复注册表、`request_operator` 空转与 `council` 浪费。
 
 - **保留阶段模式（`fast` tier）**：`scout`（首轮初探 + 触发 `afterScout` 生成词表/检索记忆）与 `blitz`（单人快速直取，默认上限缩减至 `≤ 10m` 避免简单/中等题长期 0 并发）。
-- **收敛为 3 个差异化执行画像**（合并 `bees/registry.go` 与 `queen/plan.go` 的重复定义，保留旧名作为兼容别名）：
+- **收敛为 3 个差异化执行画像**（合并 `operators/registry.go` 与 `commander/plan.go` 的重复定义，保留旧名作为兼容别名）：
   1. **`Vanguard`（先锋，原 `exploit`）**：通用/Web/API/协议攻击；默认工具 + `redteam-mcp`；标准预算；专注请求构造、漏洞利用与链式验证。（`psych_redteam` 收敛为 `ai_agent`/`social_sim` 赛道下的专用车道或提示块，不再常驻独立角色。）
   2. **`Cipher`（破译官，原 `neuro_sym`）**：离线逆向/源码审计/密码学/脚本化求解；真正启用 `re-mcp`、`gdb-mcp`、`ast-audit-mcp`（其他画像不挂载以减小 tool schema Token）；更长预算（1.25×）；强调零靶机冗余流量与离线脚本求解。
   3. **`Ghost`（渗透手，原 `pivot`）**：内网横向、隧道维护、凭据复用、本地提权；挂载 `redteam-mcp`；强约束维护 `foothold.py`/`creds.json` 与 POST 上传器/中继。
@@ -187,7 +187,7 @@
    - `lateral-host`（`Ghost`，按内网主机/服务拆 `scope_key`，如 `fileserver:22` vs `core:8080`）
    - `tunnel-keeper`（`Ghost`，多 flag 专属，最多 1 人，维护 `foothold.py`/`creds.json` 与本地提权）
    - `devils-advocate`（质疑/复核官，仅 `N ≥ 5` 且受阻时最多 1 人，专挑 `[unverified]` 死路与遗漏攻击大类）
-   - *代码修补*：同步更新 `planSystemPrompt`/`planAutonomyPrompt`（消除与 `laneFormationGuide` 的 JSON schema 矛盾，修复未替换的 `MAXBEES` 字面量）；对所有带 `scope_key` 的车道强制钳制 `count = 1`；未知/空 `lane` 自动归一化或拒绝；将 `[lane/scope_key]` 透传至 `planGoal`、`tellRoom`、`othersAtWork` 与 `planUserPrompt`。
+   - *代码修补*：同步更新 `planSystemPrompt`/`planAutonomyPrompt`（消除与 `laneFormationGuide` 的 JSON schema 矛盾，修复未替换的 `MAXOPERATORS` 字面量）；对所有带 `scope_key` 的车道强制钳制 `count = 1`；未知/空 `lane` 自动归一化或拒绝；将 `[lane/scope_key]` 透传至 `planGoal`、`tellRoom`、`othersAtWork` 与 `planUserPrompt`。
 2. **按人数与赛道套用阵型**：
    - `N = 1`：`1× Vanguard`（初探后原地晋升）
    - `N = 2–3`：`Vanguard` 互斥车道 + `Cipher`（多 flag 有落脚点换 `Ghost`）
@@ -195,7 +195,7 @@
    - `N = 6–8`：**按赛道分化**——Web 最多 8（含非 HTTP 端口/协议 + 质疑官）；**纯单文件逆向（如 `f2-05`）有效上限封顶 `5–6`**；**多 flag（如 `b-02`）最多 8**（`1` 隧道维护 + `3–4` 按内网主机分片 + `1` 离线审计 + `1` 本地提权 + `1` 质疑/下一跳）。
 3. **引擎硬拦截（需求门控 + 原子租约 + 归一化命令去重缓存）**：
    - **有活才派，绝不凑数**：配额 `8` 若 `Commander` 仅给出 `4` 条真正互斥有效的 `(lane, scope_key)`，**只派 `4` 人**，余量交还全局池。
-   - **原子租约 + 已证实死路过滤**：`SwarmRunner.SpawnForStage` 校验**活跃运行中**干员的 `(lane, scope_key)` 租约；规划重叠 `[confirmed dead]`（`≥ 2` 人独立证实）的条目直接拒发（除非 `reset` 后或 `devils-advocate`）。
+   - **原子租约 + 已证实死路过滤**：`SquadRunner.SpawnForStage` 校验**活跃运行中**干员的 `(lane, scope_key)` 租约；规划重叠 `[confirmed dead]`（`≥ 2` 人独立证实）的条目直接拒发（除非 `reset` 后或 `devils-advocate`）。
    - **跨干员只读探测结构化去重缓存**：*注：`run3` 实测纯字符串归一化重复率仅 `0.1%–1.1%`（因为干员每次会换临时输出文件名如 `/tmp/h1` vs `/tmp/h2` 或换引号顺序）。* 因此去重键必须做**语义归一化**（剥离 `cd ... &&`、输出重定向/临时文件路径、`-m` 超时、IP 替换为 `TARGET`；对 `curl` 提取 `(method, host_role, path, query_keys, sorted_key_headers, body_sha256_short)`；对 `nmap`/`ffuf`/`strings`/`readelf` 提取 `(tool, target_role, sorted_ports_or_wordlist)`）。近 10 分钟内命中则短路返回 `[DEDUP] 同伴 A 已执行等价探测（art_xxxx），请用 read_artifact 查看并换角度`（支持 `force: true` 显式复测）。
 4. **破坏性操作互斥锁 & 首击复现独占**：
    - 重启/重载/高并发爆破须先获取单题 `60–90s` 短锁（如 `acquire_destructive_lock` 工具或 `cmd_guard` 识别重型工具自动排队），持锁期间同伴转离线/只读。
@@ -204,13 +204,13 @@
    - **零增量早停**：连续 `12` 次调用无新状态码/长度、无新事实/线索且触发 `≥ 3` 次 `[DEDUP]`，先 `steer` 一次；再过 `6` 次仍无增量直接提前回收（走 `SoftStop` 保留结论）。
    - **同伴相似度检测**：同题活跃干员最近 5 条归一化命令两两 Jaccard 相似度 `> 0.7` 时，自动重定向或回收较晚启动者。
    - **禁止重复造轮子**：检测到在靶机上手写纯 C/PHP SSH/TLS 客户端、GET 参数分片上传大文件或单值手工循环时，强制引导改用 `paramiko`/`sshpass`/`socat`/POST 上传器/批量脚本。
-   - **修复现有 `Observer` 6 个 Bug**：按 `beeID` 串行化 `Inspect`（不再每 turn 无条件开 goroutine 拷贝全量 trace）；移除 `chat_send` 免杀权（[observer.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/observer/observer.go#L474) 仅对真正的 `finding`/flag/新端口放行）；提升 `MaxTokens`（600→1200）并加 `30s` 独立超时；修复 `runner.go:1433` 用 `beeCtx.Err()` 记录 `killed` 而非 `error`；修复空 fingerprint / `"observer:"+beeID` 死路写入；`writeGen` 同步感知 `bash` 文件写入。
+   - **修复现有 `Observer` 6 个 Bug**：按 `operatorID` 串行化 `Inspect`（不再每 turn 无条件开 goroutine 拷贝全量 trace）；移除 `chat_send` 免杀权（[observer.go](file:///Users/lensen/Desktop/project/BlackLance/internal/observer/observer.go#L474) 仅对真正的 `finding`/flag/新端口放行）；提升 `MaxTokens`（600→1200）并加 `30s` 独立超时；修复 `runner.go:1433` 用 `operatorCtx.Err()` 记录 `killed` 而非 `error`；修复空 fingerprint / `"observer:"+operatorID` 死路写入；`writeGen` 同步感知 `bash` 文件写入。
 
 ### 3.4 题目白名单与自动优雅退出
 - 补齐 `6143713` 中未接线的链路：
-  - [app.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/app/app.go#L596-L605) 调用 `a.queen.SetAllowlist(cfg.EffectiveAllowlist())`。
-  - [range.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/app/range.go#L32) 同时支持 `cfg.EffectiveAllowlist()`（不再只读 `cfg.TSecBench.Only`）。
-  - [app.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/app/app.go#L1298-L1309) `allSolved()` 在白名单非空时**仅检查白名单内题目**；`app.go:1517` 同时尊重 `cfg.ShouldExitWhenDone()`，全部解出后优雅退出（先 `ReleaseAll()`）。
+  - [app.go](file:///Users/lensen/Desktop/project/BlackLance/internal/app/app.go#L596-L605) 调用 `a.commander.SetAllowlist(cfg.EffectiveAllowlist())`。
+  - [range.go](file:///Users/lensen/Desktop/project/BlackLance/internal/app/range.go#L32) 同时支持 `cfg.EffectiveAllowlist()`（不再只读 `cfg.TSecBench.Only`）。
+  - [app.go](file:///Users/lensen/Desktop/project/BlackLance/internal/app/app.go#L1298-L1309) `allSolved()` 在白名单非空时**仅检查白名单内题目**；`app.go:1517` 同时尊重 `cfg.ShouldExitWhenDone()`，全部解出后优雅退出（先 `ReleaseAll()`）。
   - 支持控制台动态更新白名单（见 §5.4）。
   - 默认 `challenge_allowlist` 为空（全量）；本次定向攻坚配置为 `["c-03", "b-02", "a-03", "f2-05"]`（按预期破题速度排序，`c-03` 优先）。
 
@@ -219,13 +219,13 @@
 ## 4. 讨论室与全局广播（`HQ Broadcast`）重构
 
 ### 4.1 实测与代码根因
-`run3` 全部 `1,611` 条消息中，仅 `28` 条带 `reply_to`（`1.7%`）：`19` 条是 Queen 回复，`9` 条是干员间互回（`0.56%`，且**全部来自 `rebuttal` 离场反驳，0 条普通 `chat_send` 互回**）；`global` 频道仅有 `1` 条人工发送的 `"probe"`。
+`run3` 全部 `1,611` 条消息中，仅 `28` 条带 `reply_to`（`1.7%`）：`19` 条是 Commander 回复，`9` 条是干员间互回（`0.56%`，且**全部来自 `rebuttal` 离场反驳，0 条普通 `chat_send` 互回**）；`global` 频道仅有 `1` 条人工发送的 `"probe"`。
 
-1. **协议与 ID 错配**：所有干员可见视图（`inboxFor`、`chat_read`、`RenderCompactBoard`、`chat_send` 返回值）只显示 `channel#seq`，从不显示 `msg_...`；但 [bees/chat.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/bees/chat.go#L70-L80) 的 `chat_send` schema 要求填 `msg_...` 且**漏掉了 `kind: "reply"`**；[rebuttal.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/bees/rebuttal.go#L56-L59) 直接查 `board.Message(id)` 导致 `channel#seq` 反驳被静默丢弃。
-2. **反回复 Inbox 措辞与敌对误标**：`inboxFor` 每轮都附加 `"Do not answer unless you have something new."`；把**所有**非 help 的回复都标成 `* REBUTTAL OF YOUR MESSAGE`（不查 `rebuttals` 表）；无 `@mention` 解析；普通同伴消息缺少 `kind` 与父消息引用；`UnreadFor`（[board/chat.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/board/chat.go#L353)）跨频道按 `seq` 排序（不同频道 `seq` 独立导致交错），且 `MarkBeeRead` 在 `16000` 字符截断**之前**调用导致被丢弃消息永久失读。
-3. **Queen 抢答与星型中心化**：`chairTheRoom` 的 `peerGrace` 仅 `60s`（常短于同伴 1 轮推理+工具耗时）且未从配置接线；循环先判断 `i >= maxChaired` 再跳过宽限期消息会阻塞靠后超时请求；Queen 兜底回复用非 LLM 模板并直接调用 `NoteHelpReply` 把 `help_requests.status` 改为 `answered`（掩盖无人回答）；`ruleDispute` 无宽限期；`council` 3 路调用互不可见且不上墙；`planRequest` 从不读取普通聊天。
-4. **离场才落库 + 噪音刷屏**：`facts`/`signals`/`dead_ends`/`rebuttals`/`handover` 都在干员**退出后**才写入（`applyBeeOutput`），同伴无法在运行期回复或投票；[runner.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/bees/runner.go#L1573) 仍写着 `"Find leads go only into the final JSON."`；`STARTING:` 通知把递增 `beeID` 嵌进正文绕过去重，挤占 `RenderCompactBoard` 仅有的 12 行尾部（且该尾部还把回复重复渲染了一遍）。
-5. **`global` 频道被结构性封死**：`chat_send`（[bees/chat.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/bees/chat.go#L105-L120)）硬禁止在 `global` 发 `finding`/`help`/`reply_to`/`based_on`；`chat_read` 硬编码只能读当前题；`RelayOf` 与 `MsgSystem` 在全仓库 **100% 死代码**，无任何自动生产者；Prompt 要求“必须对所有题目都成立”过于严苛；前端 `POST /api/control/say` 忽略了 `channel` 字段。
+1. **协议与 ID 错配**：所有干员可见视图（`inboxFor`、`chat_read`、`RenderCompactBoard`、`chat_send` 返回值）只显示 `channel#seq`，从不显示 `msg_...`；但 [operators/chat.go](file:///Users/lensen/Desktop/project/BlackLance/internal/operators/chat.go#L70-L80) 的 `chat_send` schema 要求填 `msg_...` 且**漏掉了 `kind: "reply"`**；[rebuttal.go](file:///Users/lensen/Desktop/project/BlackLance/internal/operators/rebuttal.go#L56-L59) 直接查 `board.Message(id)` 导致 `channel#seq` 反驳被静默丢弃。
+2. **反回复 Inbox 措辞与敌对误标**：`inboxFor` 每轮都附加 `"Do not answer unless you have something new."`；把**所有**非 help 的回复都标成 `* REBUTTAL OF YOUR MESSAGE`（不查 `rebuttals` 表）；无 `@mention` 解析；普通同伴消息缺少 `kind` 与父消息引用；`UnreadFor`（[board/chat.go](file:///Users/lensen/Desktop/project/BlackLance/internal/board/chat.go#L353)）跨频道按 `seq` 排序（不同频道 `seq` 独立导致交错），且 `MarkOperatorRead` 在 `16000` 字符截断**之前**调用导致被丢弃消息永久失读。
+3. **Commander 抢答与星型中心化**：`chairTheRoom` 的 `peerGrace` 仅 `60s`（常短于同伴 1 轮推理+工具耗时）且未从配置接线；循环先判断 `i >= maxChaired` 再跳过宽限期消息会阻塞靠后超时请求；Commander 兜底回复用非 LLM 模板并直接调用 `NoteHelpReply` 把 `help_requests.status` 改为 `answered`（掩盖无人回答）；`ruleDispute` 无宽限期；`council` 3 路调用互不可见且不上墙；`planRequest` 从不读取普通聊天。
+4. **离场才落库 + 噪音刷屏**：`facts`/`signals`/`dead_ends`/`rebuttals`/`handover` 都在干员**退出后**才写入（`applyOperatorOutput`），同伴无法在运行期回复或投票；[runner.go](file:///Users/lensen/Desktop/project/BlackLance/internal/operators/runner.go#L1573) 仍写着 `"Find leads go only into the final JSON."`；`STARTING:` 通知把递增 `operatorID` 嵌进正文绕过去重，挤占 `RenderCompactBoard` 仅有的 12 行尾部（且该尾部还把回复重复渲染了一遍）。
+5. **`global` 频道被结构性封死**：`chat_send`（[operators/chat.go](file:///Users/lensen/Desktop/project/BlackLance/internal/operators/chat.go#L105-L120)）硬禁止在 `global` 发 `finding`/`help`/`reply_to`/`based_on`；`chat_read` 硬编码只能读当前题；`RelayOf` 与 `MsgSystem` 在全仓库 **100% 死代码**，无任何自动生产者；Prompt 要求“必须对所有题目都成立”过于严苛；前端 `POST /api/control/say` 忽略了 `channel` 字段。
 
 ### 4.2 改造方案
 
@@ -233,13 +233,13 @@
   - 在 `internal/board/chat.go` 抽取 `ResolveMessageRef(ctx, tx, channel, raw)`，统一支持 `msg_...`、`channel#seq`、`#seq` 及纯整数 `seq`；`rebuttal.go` 复用该函数并在失败时打日志。
   - 更新 `chat_send` schema：`kind` 明确列出 `finding | help | reply | note`；`reply_to` 说明接受 `channel#seq` / `#seq`；补齐可选 `artifact_id` 参数。
   - `chat_read` 增加 `channel`（`"challenge"` / `"global"`）与 `limit` 参数，输出带 `kind` 与 `reply_to` 引用。
-  - `UnreadFor` 改为按 `created_at ASC, channel ASC, seq ASC` 排序（或分开查询）；`MarkBeeRead` **仅标记实际投递未被截断的消息**。
-  - `RenderCompactBoard` 房间尾部排除 `STARTING:` / `MsgSystem`，跳过顶层 `reply_to != ""`，按时间正序嵌套展示并带 `author_role + author_bee` 与 `[kind]`。`STARTING:` 改为 `MsgSystem` 或仅留在 `BEES WORKING NOW` 避免刷屏。
+  - `UnreadFor` 改为按 `created_at ASC, channel ASC, seq ASC` 排序（或分开查询）；`MarkOperatorRead` **仅标记实际投递未被截断的消息**。
+  - `RenderCompactBoard` 房间尾部排除 `STARTING:` / `MsgSystem`，跳过顶层 `reply_to != ""`，按时间正序嵌套展示并带 `author_role + author_operator` 与 `[kind]`。`STARTING:` 改为 `MsgSystem` 或仅留在 `OPERATORS WORKING NOW` 避免刷屏。
 
 - **P1 — 激活点对点战术讨论**
-  - **支持 `@mention` 与分级 `inboxFor`**：解析 `@<beeID>`、`@<role>`、`@<lane>`、`@all`，与直接回复一同提升至 `DIRECTED AT YOU` 区块，附清晰指引（`chat_send(kind="reply", reply_to="<ref>", ...)`）。查询 `rebuttals` 表区分正常 `REPLY TO YOUR MESSAGE` 与 `REBUTTAL`。
+  - **支持 `@mention` 与分级 `inboxFor`**：解析 `@<operatorID>`、`@<role>`、`@<lane>`、`@all`，与直接回复一同提升至 `DIRECTED AT YOU` 区块，附清晰指引（`chat_send(kind="reply", reply_to="<ref>", ...)`）。查询 `rebuttals` 表区分正常 `REPLY TO YOUR MESSAGE` 与 `REBUTTAL`。
   - **重写 Inbox 与 Prompt 协作指引**：替换一刀切的 `"Do not answer"` 为分级策略——遇到 `@mention` / `help` / 跨车道关键依赖（如 `auth-session` 拿到 cookie → `@injection-rce`，`tunnel-keeper` 搭好代理 → `@lateral-host`）必须简短回复；纯同意/客套保持沉默。删除 `runner.go:1573` 的 `"Find leads go only into the final JSON."`。
-  - **调整 Queen 主持权**：`peerGrace` 默认提高至 **`150–180s`**（可配置 `peer_grace`），或改为 **turn-aware**（至少等 1 名在线同伴完成 1–2 次 LLM 轮次）；`chairTheRoom` 修复 `maxChaired` 计数位置；Queen 兜底回复写入 `status = 'queen_noted'` 而**非** `'answered'`；`ruleDispute` 在原发言者在线时同样等待宽限期；`planRequest` 注入最近 15 条非 `STARTING:` 讨论消息。
+  - **调整 Commander 主持权**：`peerGrace` 默认提高至 **`150–180s`**（可配置 `peer_grace`），或改为 **turn-aware**（至少等 1 名在线同伴完成 1–2 次 LLM 轮次）；`chairTheRoom` 修复 `maxChaired` 计数位置；Commander 兜底回复写入 `status = 'commander_noted'` 而**非** `'answered'`；`ruleDispute` 在原发言者在线时同样等待宽限期；`planRequest` 注入最近 15 条非 `STARTING:` 讨论消息。
   - **运行期实时共享**：为 `chat_send` 增加轻量 `rebuttal: bool` 与实时 `share_finding`（或 `kind: "finding"` 自动触发简短 `boardNews` 通知），让同伴无需等 12–24 分钟离场即可利用新凭据/新端点并投票。`council.go` 的 3 路提案以 1 条折叠摘要 `MsgSystem` 发到题目频道，让首波干员理解分工依据。
 
 - **P2 — 激活 `global`（`HQ Broadcast`）**
@@ -249,10 +249,10 @@
     - 基建/共享事件（连续代理超时、网关切换、`≥ 2` 题命中的共享 CVE 卡片、人工提示广播）自动写入 `global`。
   - `inboxFor` 为 `global` 设独立 `### HQ BROADCAST` 区块与独立配额（最新 5 条），避免被单题高频消息挤掉。
   - 放宽 Prompt 对 `global` 的触发说明（允许分享工具参数坑、代理/DNS 行为、可跨题复用 CVE 模板、确认的靶场惯例）。
-  - 修复前端 `POST /api/control/say`（[console/control.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/console/control.go#L96-L99)）透传 `channel`，支持向指定题目或 `global` 发言及带 `reply_to` 回复。
+  - 修复前端 `POST /api/control/say`（[console/control.go](file:///Users/lensen/Desktop/project/BlackLance/internal/console/control.go#L96-L99)）透传 `channel`，支持向指定题目或 `global` 发言及带 `reply_to` 回复。
 
 - **P3 — 防刷屏与防 Token 爆炸护栏**
-  - **接线 `PeerReplyCount`**：单条根/父消息最多允许 `3` 条非 Queen 回复，回复链最大深度 `3`（超限提示继续执行无需再回，除非有直接反证）。
+  - **接线 `PeerReplyCount`**：单条根/父消息最多允许 `3` 条非 Commander 回复，回复链最大深度 `3`（超限提示继续执行无需再回，除非有直接反证）。
   - **补齐缺失的每干员限额**：当前 `MsgReply` 与 `MsgHelp` **完全无上限**。新增硬限制：`maxReplies = 6`、`maxHelp = 3`、`maxGlobalNotes = 2`（`maxNotes = 10` 不变），单条正文上限从 `1000` 收紧至 `600` runes。
   - **拒收低价值水贴与冷却**：拦截 `< 20` 字符或纯应答词（`ok`/`thanks`/`got it`/`noted`/`收到`）；`global` 设单干员冷却 `3–5m`、全局限流 `1 条/分钟` + 相似度去重。
   - **分桶 Inbox 预算**：将单一 `16,000` runes 拆为 `direct/mentions ≤ 4,000` + `global ≤ 2,000` + `challenge room ≤ 4,000`（总计 **`≤ 10,000` runes**），防止 5–8 人并发时上下文二次方膨胀。
@@ -267,11 +267,11 @@
 
 | 原术语 | 新展示术语（EN / ZH） | 说明 |
 |---|---|---|
-| `HiveStrike` | **`BLACKLANCE` / 黑矛** | 顶部品牌、页面标题、极简几何矛锋 SVG 徽标 |
-| `Swarm` | **`Strike Cell` / 突击编组** | 单题作战编组 |
-| `Queen` / `蜂后` | **`Commander` / 指挥官** | 规划与调度中枢 |
+| `BlackLance` | **`BLACKLANCE` / 黑矛** | 顶部品牌、页面标题、极简几何矛锋 SVG 徽标 |
+| `Squad` | **`Strike Cell` / 突击编组** | 单题作战编组 |
+| `Commander` / `指挥官` | **`Commander` / 指挥官** | 规划与调度中枢 |
 | `Observer` / `观察器` | **`Overwatch` / 监督官** | 巡检与纠偏/止损 |
-| `Bee` / `工蜂` | **`Operator` / 干员** | 通用执行体 |
+| `Operator` / `干员` | **`Operator` / 干员** | 通用执行体 |
 | `scout` / `blitz` | **`Recon` / 侦察 · `Blitz` / 突击** | `fast` 阶段模式 |
 | `exploit` / `neuro_sym` / `pivot` | **`Vanguard` / 先锋 · `Cipher` / 破译官 · `Ghost` / 渗透手** | 3 个核心执行画像 |
 | `Board` | **`Ops Board` / 态势板** | 结构化事实/线索/死路 |
@@ -279,7 +279,7 @@
 | `Global` | **`HQ Broadcast` / 指挥部广播** | 全局共享频道 |
 | `Attack Graph` | **`Attack Graph` / 作战链路图** | 交互式攻防演化图 |
 
-*(注：重命名与文案更新需同步更新 `internal/console/` 下断言旧文案的 `*_page_test.go`、`console_test.go`、`password_test.go` 与 `room_width_test.go`；新增静态文件须同步加入 [console.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/console/console.go#L146-L157)、`index.html`、`password_test.go:46-51`、`gate_page_test.go:68`。)*
+*(注：重命名与文案更新需同步更新 `internal/console/` 下断言旧文案的 `*_page_test.go`、`console_test.go`、`password_test.go` 与 `room_width_test.go`；新增静态文件须同步加入 [console.go](file:///Users/lensen/Desktop/project/BlackLance/internal/console/console.go#L146-L157)、`index.html`、`password_test.go:46-51`、`gate_page_test.go:68`。)*
 
 ### 5.2 前端高级感视觉系统与已知 Bug 修复
 
@@ -290,19 +290,19 @@
   - **布局修正**：修复 `.card-title` 缺 padding、`.grid` 零纵向间距、`.two` `1.9fr/1fr` 比例倒置（改为 `1.5fr / 1fr` 突出题目与遥测）、`.bar-track` 改为 `display: flex`（修复堆叠进度条第二段被裁切）、`.step.open` 改为切在 `.step` 而非 `.step-head`、补齐 `input[type=number/url/password]` 样式、修复 `<=900px` 响应错位、提高弱文字对比度至 WCAG AA（`≥ 4.5:1`）、移除无交互元素的假 `cursor: pointer` 与死 CSS。
 - **关键 JS 运行时与轮询体验修复**：
   - **无破坏轮询（Mount-Once + 局部 Diff）**：彻底消除 `pages.js`/`detail.js` 每 2.5s `root.replaceChildren()` 清空搜索框、打断输入焦点、抹掉未发送提示/聊天草稿的问题；`logs()` 在挂载后的真实滚动容器上判断 `atBottom`。
-  - **修复 `uptime` 恒为 `0 秒`**：`pages.js:80,315` 改为读取 `o.started_at`（匹配 [api.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/console/api.go#L89)）。
-  - **修复 `toast` `TypeError`**：[app.js](file:///Users/lensen/Desktop/project/HiveStrike/internal/console/web/app.js#L333-L334) 将 `toast` 注入 `shared`。
+  - **修复 `uptime` 恒为 `0 秒`**：`pages.js:80,315` 改为读取 `o.started_at`（匹配 [api.go](file:///Users/lensen/Desktop/project/BlackLance/internal/console/api.go#L89)）。
+  - **修复 `toast` `TypeError`**：[app.js](file:///Users/lensen/Desktop/project/BlackLance/internal/console/web/app.js#L333-L334) 将 `toast` 注入 `shared`。
   - **修复直刷与重复请求**：直刷 `#graph`/`#rooms`/`#logs` 时同步拉取 `overview`/`challenges`（保证 `can_control` 与题目标题生效）；用 `Promise.all` 并行请求并消除 `#challenges`/`#settings`/`#challenge` 每 tick 双次拉取 `/api/overview`；修复 `#challenge/{id}` 导航激活态；`tabRoom` 尊重 `can_control`；修复 `id.split("_")[1]` 把 `neuro_sym` 解析为 `undefined`（改为直接读 `role` 字段或前缀映射）。
-  - **讨论室统一渲染**：`#rooms` 与详情页共用 `roomThread()`（修复平铺渲染与 `wordsOf` 找不到父消息）；限制 `.msg-children` 最大嵌套缩进（确保满足 `room_width_test.go` `replyWidth >= 0.9 * firstWidth`）；用简洁角色徽章 + 车道标签 + 短编号替代超长原始 `bee_id`；支持命令/代码块样式、线程折叠、引用回复。
+  - **讨论室统一渲染**：`#rooms` 与详情页共用 `roomThread()`（修复平铺渲染与 `wordsOf` 找不到父消息）；限制 `.msg-children` 最大嵌套缩进（确保满足 `room_width_test.go` `replyWidth >= 0.9 * firstWidth`）；用简洁角色徽章 + 车道标签 + 短编号替代超长原始 `operator_id`；支持命令/代码块样式、线程折叠、引用回复。
   - **保留单测兼容性**：`app.js` 中 `SIG_KIND`/`ROLE`/`FACT_KIND`/`LOOK` 保持测试约定格式（或同步升级对应测试解析逻辑）。
 
 ### 5.3 作战链路图（Attack Graph）彻底重写
 
 - **10 个堆叠/卡顿根因**：
-  1. `GET /api/graph` 无过滤返回全库全题+全部 `read` 边+全部 `bee_calls` 正文（`run3` 实测 **21MB**），每 2.5s 拉取一次；`GraphFor`（`v2.go:185`）内部仍调全量 `b.Graph()`。
+  1. `GET /api/graph` 无过滤返回全库全题+全部 `read` 边+全部 `operator_calls` 正文（`run3` 实测 **21MB**），每 2.5s 拉取一次；`GraphFor`（`v2.go:185`）内部仍调全量 `b.Graph()`。
   2. `#graph` 与 `#graph-panel` 在 `#view-challenges` 和 `#view-graph` 中**全局 ID 重复**，切换视图后 `$("#graph")` 错改隐藏 DOM。
-  3. 无边/节点过滤，`EdgeRead` 制造 $O(\text{bees} \times \text{records})$ 蛛网。
-  4. 最长路径分层（[graph.js](file:///Users/lensen/Desktop/project/HiveStrike/internal/console/web/graph.js#L81-L111)）包含 `read` 边、**无环保护**、无交叉最小化（无 Sugiyama 重心法）、空图产生负 `viewBox`。
+  3. 无边/节点过滤，`EdgeRead` 制造 $O(\text{operators} \times \text{records})$ 蛛网。
+  4. 最长路径分层（[graph.js](file:///Users/lensen/Desktop/project/BlackLance/internal/console/web/graph.js#L81-L111)）包含 `read` 边、**无环保护**、无交叉最小化（无 Sugiyama 重心法）、空图产生负 `viewBox`。
   5. 所有节点均 `272×76` 全展开无聚类，单干员产出 20+ 事实拉出 1800px 竖条，其他列居中留下巨大空白。
   6. 贝塞尔曲线直接穿卡；端口 `10px` 间隔在 `>7` 条边时溢出卡片边界；彩色箭头 marker 未绑定。
   7. 每边 2 个 SVG `<path>`；`fit()` 逐字符调用 `getComputedTextLength()` 引发海量强制回流；`show()` 切换选中状态重绘整张 SVG；`render()` + `reopen()` 每轮**双渲染**。
@@ -312,7 +312,7 @@
 - **重写方案**：
   - **后端分题懒加载**：
     - `GET /api/challenges/{id}/graph?reads=0|1&calls=0|1`（`GraphFor` 改为**真正按 `challenge_id` 过滤的 SQL**，不再调 `b.Graph()`；默认 `reads=0, calls=0`；空切片初始化为 `[]` 而非 `null`；多 flag 拆分为独立 `NodeFlag` 卡片而非折叠为 1 张）。
-    - `GET /api/bees/{id}/calls`（点选干员节点时按需拉取工具调用并经 `c.quiet()` 脱敏；避开 `console_test.go:489` 断言 404/405 的 `/api/challenges/{id}/calls` 和 `/api/bee_calls`）。
+    - `GET /api/operators/{id}/calls`（点选干员节点时按需拉取工具调用并经 `c.quiet()` 脱敏；避开 `console_test.go:489` 断言 404/405 的 `/api/challenges/{id}/calls` 和 `/api/operator_calls`）。
   - **前端高性能画布与布局**：
     - **零全局 ID**：所有选择器绑定到组件实例 `container`，彻底消除 `#graph`/`#graph-panel` 冲突。
     - **下拉搜索/分组题目选择器**：替代平铺多行 tab，显示状态点、flag 进度、节点数与白名单徽标，默认选中首个活跃题。
@@ -326,7 +326,7 @@
   2. **每道题（Per-challenge）**：活跃耗时 `active_elapsed_sec`、墙钟耗时 `wall_elapsed_sec`、首次启动/末次 Flag 时间、TTFF（首 Flag 耗时）、平均单 Flag 耗时、Token（总/prompt/completion/峰值/费用/按 Tier）、LLM 调用数、工具调用数（总计 + 按工具拆分）、干员数（活跃/总计/按画像/平均轮次）、启停/重置/挂起次数、事实/线索/死路数、讨论消息/互回/求助数、Flag（接受/重复/拒绝）、Overwatch 纠偏/击杀、Guard 拦截、去重命中数、单 Flag 平均 Token、状态/难度/赛道/分值。
   3. **每个 Flag（Per-flag）**：`flag_id`（脱敏前缀，**绝不返回原文**）、`challenge_id`、序号 `flag_index`（`1..N`）、状态、捕获时间、距开题耗时 `elapsed_sec`、**距上一 Flag 增量耗时 `delta_sec`**、**增量 Token（总/prompt/completion）**、**增量费用 USD**、**增量 LLM 调用数**、**增量工具调用数**、**增量新派干员数**、捕获干员与画像（可追溯时）、得分增量、脱敏平台回执。
 - **多轮历史运行存储与兼容**：
-  - 新增 `runs` 表（`id, label, mode, started_at, ended_at, status, allowlist_json, models_json, summary_json`），并在 `chat_messages`、`bee_runs`、`token_ledger`、`flag_ledger`、`guard_events`、`plans` 增量迁移 `run_id TEXT NOT NULL DEFAULT ''`（附索引）。
+  - 新增 `runs` 表（`id, label, mode, started_at, ended_at, status, allowlist_json, models_json, summary_json`），并在 `chat_messages`、`operator_runs`、`token_ledger`、`flag_ledger`、`guard_events`、`plans` 增量迁移 `run_id TEXT NOT NULL DEFAULT ''`（附索引）。
   - 每次引擎启动自动关闭遗留未结束的 `runs` 行（标记 `interrupted`），创建新 `run_id` 并写入 `board.SetCurrentRunID`；退出时写入最终 `ended_at` 与 `summary_json`。
   - 对无 `run_id` 的历史旧库行按时间窗 `[started_at, ended_at]` 或合成基线运行兼容；同时自动发现 `DataDir/history/*.db` 只读归档库（仅限安全文件名，禁止路径穿越，`?mode=ro&immutable=1`），支持在前端直接查看往期 `run2`/`run3` 遥测与讨论。
 - **后端修复与接口**：
@@ -375,45 +375,45 @@
 
 | 类别 | 位置 | 问题与修复动作 |
 |---|---|---|
-| 编译阻塞 1 | [coordinator.go:54,61](file:///Users/lensen/Desktop/project/HiveStrike/internal/arena/coordinator.go#L54-L61) | `Coordinator.MaxResets` 重复声明 → 删除重复行 |
-| 编译阻塞 2 | [v2.go:225](file:///Users/lensen/Desktop/project/HiveStrike/internal/board/v2.go#L225) vs [links.go:372](file:///Users/lensen/Desktop/project/HiveStrike/internal/board/links.go#L372) | `(*Board).BeeCallsOf` 重复且返回类型冲突 → 删除/重命名 `v2.go` 副本 |
-| 编译阻塞 3 | [queen.go:613-630](file:///Users/lensen/Desktop/project/HiveStrike/internal/queen/queen.go#L613-L630) | 重复粘贴的未使用 `quotas := ComputeQuotas(...)` 块 → 删除（保留 677–694 行） |
-| 编译阻塞 4 | [queen.go:725](file:///Users/lensen/Desktop/project/HiveStrike/internal/queen/queen.go#L725) | 调用未定义的 `q.recordRoundProgress` → 基于 `board.ProgressSnapshot` 实现 |
-| 编译阻塞 5 | [queen.go:828](file:///Users/lensen/Desktop/project/HiveStrike/internal/queen/queen.go#L828) | 调用未定义的 `q.hasContender` → 按 §2.3 规则实现 |
-| 未接线 | `app.go` / `range.go` / `runner.go` / `console/` | `MaxTotalOperators`/`Min*`/`Max*`、`SetAllowlist`、`EffectiveAllowlist`、`ShouldExitWhenDone`、`OnStart`/`OnReset`/`LoadResets`、`SetTargetHealthCheck`、`SetPeerGrace`、`NotifyHintReceived`、`dec.MaxOperators`、`Lane`/`ScopeKey`、`UpdateBeeTurns`、`PeerReplyCount`、`GraphFor`、`Telemetry` 全部需接线（`6143713` 仅写了定义未调） |
+| 编译阻塞 1 | [coordinator.go:54,61](file:///Users/lensen/Desktop/project/BlackLance/internal/arena/coordinator.go#L54-L61) | `Coordinator.MaxResets` 重复声明 → 删除重复行 |
+| 编译阻塞 2 | [v2.go:225](file:///Users/lensen/Desktop/project/BlackLance/internal/board/v2.go#L225) vs [links.go:372](file:///Users/lensen/Desktop/project/BlackLance/internal/board/links.go#L372) | `(*Board).OperatorCallsOf` 重复且返回类型冲突 → 删除/重命名 `v2.go` 副本 |
+| 编译阻塞 3 | [commander.go:613-630](file:///Users/lensen/Desktop/project/BlackLance/internal/commander/commander.go#L613-L630) | 重复粘贴的未使用 `quotas := ComputeQuotas(...)` 块 → 删除（保留 677–694 行） |
+| 编译阻塞 4 | [commander.go:725](file:///Users/lensen/Desktop/project/BlackLance/internal/commander/commander.go#L725) | 调用未定义的 `q.recordRoundProgress` → 基于 `board.ProgressSnapshot` 实现 |
+| 编译阻塞 5 | [commander.go:828](file:///Users/lensen/Desktop/project/BlackLance/internal/commander/commander.go#L828) | 调用未定义的 `q.hasContender` → 按 §2.3 规则实现 |
+| 未接线 | `app.go` / `range.go` / `runner.go` / `console/` | `MaxTotalOperators`/`Min*`/`Max*`、`SetAllowlist`、`EffectiveAllowlist`、`ShouldExitWhenDone`、`OnStart`/`OnReset`/`LoadResets`、`SetTargetHealthCheck`、`SetPeerGrace`、`NotifyHintReceived`、`dec.MaxOperators`、`Lane`/`ScopeKey`、`UpdateOperatorTurns`、`PeerReplyCount`、`GraphFor`、`Telemetry` 全部需接线（`6143713` 仅写了定义未调） |
 
 ### 6.2 P0 安全：封堵自逃逸与跨题访问
-- **封堵干员访问控制台 `127.0.0.1:8765`**：[scope.go:356,413](file:///Users/lensen/Desktop/project/HiveStrike/internal/firewall/scope.go#L356) 放行全部 loopback IP 且不检查端口，[cmdguard.go:245](file:///Users/lensen/Desktop/project/HiveStrike/internal/firewall/cmdguard.go#L245) 放行 `localhost`/`127.0.0.1`。改造：（1）`Scope` 增加 `denyLocalPorts`（自动加入控制台监听端口与内部管理端口），`cmd_guard` 与出口代理双层拦截；（2）容器/引擎侧默认要求 `-ui-password`（未显式提供且非 `-local` 时自动生成随机高熵口令并打印一次），或用 `iptables -m owner --uid-owner bee -o lo --dport 8765 -j REJECT` 内核级阻断。
+- **封堵干员访问控制台 `127.0.0.1:8765`**：[scope.go:356,413](file:///Users/lensen/Desktop/project/BlackLance/internal/firewall/scope.go#L356) 放行全部 loopback IP 且不检查端口，[cmdguard.go:245](file:///Users/lensen/Desktop/project/BlackLance/internal/firewall/cmdguard.go#L245) 放行 `localhost`/`127.0.0.1`。改造：（1）`Scope` 增加 `denyLocalPorts`（自动加入控制台监听端口与内部管理端口），`cmd_guard` 与出口代理双层拦截；（2）容器/引擎侧默认要求 `-ui-password`（未显式提供且非 `-local` 时自动生成随机高熵口令并打印一次），或用 `iptables -m owner --uid-owner operator -o lo --dport 8765 -j REJECT` 内核级阻断。
 - **修复 `cmd_guard` 绕过与误杀**：
-  - [cmdguard.go:24](file:///Users/lensen/Desktop/project/HiveStrike/internal/firewall/cmdguard.go#L24) 改为匹配 `[^\s;&|]*`（修复 `http_proxy= curl ...` 空赋值清空代理绕过）。
-  - [cmdguard.go:264-269](file:///Users/lensen/Desktop/project/HiveStrike/internal/firewall/cmdguard.go#L264-L269) 在 `LastIndexAny` 前 `strings.TrimSpace`（修复 `nmap  foo.io` 双空格绕过）。
+  - [cmdguard.go:24](file:///Users/lensen/Desktop/project/BlackLance/internal/firewall/cmdguard.go#L24) 改为匹配 `[^\s;&|]*`（修复 `http_proxy= curl ...` 空赋值清空代理绕过）。
+  - [cmdguard.go:264-269](file:///Users/lensen/Desktop/project/BlackLance/internal/firewall/cmdguard.go#L264-L269) 在 `LastIndexAny` 前 `strings.TrimSpace`（修复 `nmap  foo.io` 双空格绕过）。
   - `scope.go:542` 将 `10.1.0.0/16`、`10.2.0.0/16` 与 `roi.go:183` 对齐允许作为内网命令字面量；降低 `reIPv4` 对版本号（如 `1.2.3.4`）的误杀；`ChallengeHosts`（`scope.go:658`）改 `RLock()`。
-- **共享代理按题隔离**：[proxy.go:49](file:///Users/lensen/Desktop/project/HiveStrike/internal/firewall/proxy.go#L49) 当前允许 A 题脚本访问 B 题的 `10.0.x.x` 容器；通过 `Proxy-Authorization` 注入每题随机会话凭证或 per-challenge 代理端口实现严格隔离。
+- **共享代理按题隔离**：[proxy.go:49](file:///Users/lensen/Desktop/project/BlackLance/internal/firewall/proxy.go#L49) 当前允许 A 题脚本访问 B 题的 `10.0.x.x` 容器；通过 `Proxy-Authorization` 注入每题随机会话凭证或 per-challenge 代理端口实现严格隔离。
 
 ### 6.3 P0/P1 正确性与丢分 Bug
-- **死路切片反转**（[board.go:690-694](file:///Users/lensen/Desktop/project/HiveStrike/internal/board/board.go#L690-L694)）：`ListDeadEnds` 按 `DESC` 返回最新在前，切片却取末尾 25 条，**丢弃了最新 39 条死路** → 改为 `deads[:maxCompactDeadEnds]`。
-- **多 flag 同输出仅收第一个**（[runner.go:165-173,455-458](file:///Users/lensen/Desktop/project/HiveStrike/internal/bees/runner.go#L165-L173)）：`!markSolved` 时不应提前 `return`，必须继续遍历提交同一输出中的后续 flag。
-- **`DecayUnverifiedDeadEnds` 未同步过滤拦截器**（[v2.go:120-135](file:///Users/lensen/Desktop/project/HiveStrike/internal/board/v2.go#L120-L135)、[dead_way.go:118-152](file:///Users/lensen/Desktop/project/HiveStrike/internal/board/dead_way.go#L118-L152)）：`DeadWays` 需跳过带 `[stale-unverified]` 的记录，且 `RecordDeadEnd` 冲突更新时保留已有标记。
-- **`deadWayRefusal` 缺少 `[` 前缀**（[runtime/tool.go:96](file:///Users/lensen/Desktop/project/HiveStrike/internal/runtime/tool.go#L96)）：补齐 `[HIVESTRIKE_CMD_GUARD:` 以匹配 `graph.go` 与写入 `guard_events`。
-- **`bgStart`/`bgLogs` 竞态与泄露**（[bg.go:129-195](file:///Users/lensen/Desktop/project/HiveStrike/internal/runtime/bg.go#L129-L195)）：修复 `killAll` TOCTOU 竞态、补齐 `deadWayRefusal` 检查、限制单题最大后台进程数（如 `6`）、`bgLogs` 按偏移增量落盘并报告进程退出状态（避免反复重复生成 artifact 与重触发 `onFlags`）。
-- **`rewriteStaleTargets` 误改多端点**（[runner.go:1734-1758](file:///Users/lensen/Desktop/project/HiveStrike/internal/bees/runner.go#L1734-L1758)）：仅替换曾属于旧实例的 `10.0.x.x` IP，避免多端点挑战全部改写到第一个端点。
-- **`scope.openDirs` 去重**（[scope.go:227-235](file:///Users/lensen/Desktop/project/HiveStrike/internal/firewall/scope.go#L227-L235)）；`config.go` `Validate()` 校验新配额字段范围（非负且 `min ≤ max`）；修复 `NormalizeChallengeIDs` 注释/行为一致；修正 `config.example.yaml:102` `resets_per_challenge` 默认值文档（实际为 `2`，建议显式设为 `1`）。
+- **死路切片反转**（[board.go:690-694](file:///Users/lensen/Desktop/project/BlackLance/internal/board/board.go#L690-L694)）：`ListDeadEnds` 按 `DESC` 返回最新在前，切片却取末尾 25 条，**丢弃了最新 39 条死路** → 改为 `deads[:maxCompactDeadEnds]`。
+- **多 flag 同输出仅收第一个**（[runner.go:165-173,455-458](file:///Users/lensen/Desktop/project/BlackLance/internal/operators/runner.go#L165-L173)）：`!markSolved` 时不应提前 `return`，必须继续遍历提交同一输出中的后续 flag。
+- **`DecayUnverifiedDeadEnds` 未同步过滤拦截器**（[v2.go:120-135](file:///Users/lensen/Desktop/project/BlackLance/internal/board/v2.go#L120-L135)、[dead_way.go:118-152](file:///Users/lensen/Desktop/project/BlackLance/internal/board/dead_way.go#L118-L152)）：`DeadWays` 需跳过带 `[stale-unverified]` 的记录，且 `RecordDeadEnd` 冲突更新时保留已有标记。
+- **`deadWayRefusal` 缺少 `[` 前缀**（[runtime/tool.go:96](file:///Users/lensen/Desktop/project/BlackLance/internal/runtime/tool.go#L96)）：补齐 `[BLACKLANCE_CMD_GUARD:` 以匹配 `graph.go` 与写入 `guard_events`。
+- **`bgStart`/`bgLogs` 竞态与泄露**（[bg.go:129-195](file:///Users/lensen/Desktop/project/BlackLance/internal/runtime/bg.go#L129-L195)）：修复 `killAll` TOCTOU 竞态、补齐 `deadWayRefusal` 检查、限制单题最大后台进程数（如 `6`）、`bgLogs` 按偏移增量落盘并报告进程退出状态（避免反复重复生成 artifact 与重触发 `onFlags`）。
+- **`rewriteStaleTargets` 误改多端点**（[runner.go:1734-1758](file:///Users/lensen/Desktop/project/BlackLance/internal/operators/runner.go#L1734-L1758)）：仅替换曾属于旧实例的 `10.0.x.x` IP，避免多端点挑战全部改写到第一个端点。
+- **`scope.openDirs` 去重**（[scope.go:227-235](file:///Users/lensen/Desktop/project/BlackLance/internal/firewall/scope.go#L227-L235)）；`config.go` `Validate()` 校验新配额字段范围（非负且 `min ≤ max`）；修复 `NormalizeChallengeIDs` 注释/行为一致；修正 `config.example.yaml:102` `resets_per_challenge` 默认值文档（实际为 `2`，建议显式设为 `1`）。
 
 ### 6.4 P1 Token 成本、LLM、MCP 与存储性能
-- **LLM 流式与 `reasoning_content` 修复**（[openai_compat.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/llm/openai_compat.go)）：
+- **LLM 流式与 `reasoning_content` 修复**（[openai_compat.go](file:///Users/lensen/Desktop/project/BlackLance/internal/llm/openai_compat.go)）：
   - 修复 `parseSSE` `done` channel 未关闭导致的 goroutine 泄漏；修复稀疏 tool-call 索引被丢弃；delta 拼接改用 `strings.Builder`。
   - `EstimateTokens` 计入 `m.Reasoning` 与 `tools` 定义；`encodeMessages` 仅在同 provider/必要时保留最近一轮 `reasoning_content`（不跨轮全量回传，大幅降低 Prompt Token）；当 `reasoning_content` 耗尽 `max_tokens` 时返回 `finish_reason: "length"` 而非触发 3× 空白重试。
   - `Router` 同 tier 负载均衡；`Available()` 检查各 tier；`context.Canceled` 不计入失败熔断；`400 Bad Request` 不跨 tier 级联触发冷却。
-- **运行时循环与工具**（[loop.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/runtime/loop.go)、[tool.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/runtime/tool.go)）：
+- **运行时循环与工具**（[loop.go](file:///Users/lensen/Desktop/project/BlackLance/internal/runtime/loop.go)、[tool.go](file:///Users/lensen/Desktop/project/BlackLance/internal/runtime/tool.go)）：
   - `HistoryRoom` 默认与 `48,000` 对齐（而非 `100,000`），压降 `96:1` 的 Prompt/Completion 比例。
-  - 修复第 3 次连续截断后把残缺 JSON tool call 写入历史毒化后续请求；合并相邻 `user` 消息；混合 tool batch 支持按安全/只读分组并发；`OnTurnComplete` 调用 `board.UpdateBeeTurns`。
+  - 修复第 3 次连续截断后把残缺 JSON tool call 写入历史毒化后续请求；合并相邻 `user` 消息；混合 tool batch 支持按安全/只读分组并发；`OnTurnComplete` 调用 `board.UpdateOperatorTurns`。
   - `ReadFileTool` 增加文件大小上限（如 `2MB`）与单行长度截断（如 `2000` chars），防压缩 JS 撑爆上下文。
-- **MCP 并发与进程隔离**（[mcp/client.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/mcp/client.go)、[mcp/deferred.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/mcp/deferred.go)）：
+- **MCP 并发与进程隔离**（[mcp/client.go](file:///Users/lensen/Desktop/project/BlackLance/internal/mcp/client.go)、[mcp/deferred.go](file:///Users/lensen/Desktop/project/BlackLance/internal/mcp/deferred.go)）：
   - 启动子进程设 `Setpgid: true` 并 `cmd.Wait()`，防止孤儿 `gdb`/`r2` 进程耗尽 PID；`drop(name)` 校验指针一致；为 `RPC` 增加超时；将 `gdb-mcp`/`re-mcp` 改为按题或按会话隔离（避免 A 干员取消杀掉 B 干员的调试会话）；`searchTool.Def()` 对 `m.specs` 排序以稳定 LLM prompt-prefix cache；缓存 `tools/list` 并做 `WrapUntrusted`。
 - **SQLite 并发与 `scope_dial` 噪音**：
-  - `board.go` 为 WAL 模式分离只读连接池（保留单写连接）；按 `board_version` 缓存 `DeadWays` 消除每次 `bash` 的 N+1 查询；批量执行 `MarkBeeRead`；移除 `v2.go:52` 冗余索引 `idx_bee_calls_bee`。
+  - `board.go` 为 WAL 模式分离只读连接池（保留单写连接）；按 `board_version` 缓存 `DeadWays` 消除每次 `bash` 的 N+1 查询；批量执行 `MarkOperatorRead`；移除 `v2.go:52` 冗余索引 `idx_operator_calls_operator`。
   - 对 `scope_dial` 高频重复拦截做时间窗口聚合计数（避免再写出 24,989 行刷爆数据库）。
-- **Prompt 精简**（[prompts.go](file:///Users/lensen/Desktop/project/HiveStrike/internal/bees/prompts.go)）：
+- **Prompt 精简**（[prompts.go](file:///Users/lensen/Desktop/project/BlackLance/internal/operators/prompts.go)）：
   - 把 `RoleExploit` 中 ~1.5KB 的特定 CTF 配方（nginx log poisoning、PHP-FPM 等）移入 `arsenal/catalog.yaml` 按指纹按需注入；修复 `RoleScout` 硬编码 `"2-min"` 与 `scoutFor` 矛盾；`BuildPromptFor` JSON schema 补齐 `"stuck"`/`"next_step"` 并去重 `if note != ""`。
 
 ---
@@ -423,7 +423,7 @@
 > **实施节奏**：按用户指令一次性落地 **Phase 0 → 1 → 2 → 3 → 4** 并完成本地编译、单测、竞争检测与 `run3.db` 回放冒烟；完成后等待用户提供新靶场接入方式，再执行 **Milestone M1**（白名单 4 题实战验证）。
 
 ### Phase 0 — 止血、可编译与安全基线（优先必做）
-- **改动范围**：`internal/arena/coordinator.go`、`internal/board/{v2,board,links,dead_way}.go`、`internal/queen/{queen,quota}.go`、`internal/config/config.go`、`internal/app/{app,range,token_cap}.go`、`internal/bees/runner.go`、`internal/firewall/{scope,cmdguard,proxy}.go`、`internal/runtime/{tool,bg}.go`、`internal/llm/{router,openai_compat}.go`。
+- **改动范围**：`internal/arena/coordinator.go`、`internal/board/{v2,board,links,dead_way}.go`、`internal/commander/{commander,quota}.go`、`internal/config/config.go`、`internal/app/{app,range,token_cap}.go`、`internal/operators/runner.go`、`internal/firewall/{scope,cmdguard,proxy}.go`、`internal/runtime/{tool,bg}.go`、`internal/llm/{router,openai_compat}.go`。
 - **核心交付**：
   1. 修复 `6143713` 全部 5 个编译阻塞并接线所有 v2 钩子（含白名单与自动退出）。
   2. 封堵 `127.0.0.1:8765` 自逃逸（`denyLocalPorts` + 默认口令 + 可选 iptables）与 `cmd_guard` 绕过、代理跨题隔离。
@@ -431,7 +431,7 @@
 - **验收**：`go build ./...` 与 `go test -race ./...` 全绿；单测覆盖 `8765` 拦截、`http_proxy= ` 拦截、多 flag 同输出、白名单 `allSolved()`。
 
 ### Phase 1 — 稳态调度、`15/8` 五层分工与 4 题破题增强
-- **改动范围**：`internal/queen/{queen,plan,quota,council,roi}.go`、`internal/arena/coordinator.go`、`internal/app/app.go`、`internal/bees/{registry,prompts,runner,departure}.go`、`internal/observer/observer.go`、`internal/mcp/{client,deferred}.go`、`internal/runtime/loop.go`、`arsenal/catalog.yaml`、`arsenal/wordlists/`、`/tmp/hive-real/docker/{docker-run.sh,config.yaml}`。
+- **改动范围**：`internal/commander/{commander,plan,quota,council,roi}.go`、`internal/arena/coordinator.go`、`internal/app/app.go`、`internal/operators/{registry,prompts,runner,departure}.go`、`internal/observer/observer.go`、`internal/mcp/{client,deferred}.go`、`internal/runtime/loop.go`、`arsenal/catalog.yaml`、`arsenal/wordlists/`、`/tmp/lance-real/docker/{docker-run.sh,config.yaml}`。
 - **核心交付**：
   1. `stickyNoContender` + `hasContender` 原地续期、健康检查门控 `Reset`、持久化启停/重置计数、先 `ActionPark` 后 `q.gate`、异步 planning/council、重置后等就绪再规划、`warmReady` 清理、`SoftStop` 收尾、Token cap 不乒乓。
   2. `15/8` 动态池真正生效（`runner.go` 读取 `dec.MaxOperators`）、`--pids-limit=8192`、重型工具信号量 `2`、无进展缩容 `8→4→2` 与平台期停止。
@@ -441,14 +441,14 @@
 - **验收**：调度单测验证“无竞争者切片到期 0 次 `Release`/`Start`”；`reset` 后目标未就绪不规划不升级；多干员同题 `(lane, scope_key)` 冲突被拦截；等价 `curl` 探测命中 `[DEDUP]`。
 
 ### Phase 2 — 讨论室点对点协作与 `HQ Broadcast`
-- **改动范围**：`internal/board/{chat,board,v2}.go`、`internal/bees/{chat,rebuttal,prompts,runner,departure}.go`、`internal/queen/{chair,queen,council,plan}.go`、`internal/evolution/memory.go`、`internal/console/control.go`。
+- **改动范围**：`internal/board/{chat,board,v2}.go`、`internal/operators/{chat,rebuttal,prompts,runner,departure}.go`、`internal/commander/{chair,commander,council,plan}.go`、`internal/evolution/memory.go`、`internal/console/control.go`。
 - **核心交付**：
-  1. 统一 `ResolveMessageRef`（`channel#seq` / `#seq` / `seq` / `msg_...`）、修正 `chat_send` schema（含 `reply`）与 `chat_read` `channel` 参数、修复 `UnreadFor` 排序与截断后 `MarkBeeRead`。
+  1. 统一 `ResolveMessageRef`（`channel#seq` / `#seq` / `seq` / `msg_...`）、修正 `chat_send` schema（含 `reply`）与 `chat_read` `channel` 参数、修复 `UnreadFor` 排序与截断后 `MarkOperatorRead`。
   2. `@mention` + 分级 `inboxFor` + 区分正常回复与 `REBUTTAL` + `STARTING:` 降噪 + 实时共享与 `council` 摘要上墙。
-  3. `peerGrace` 提至 `150–180s`（可配/turn-aware）、Queen 兜底不置 `answered`、`planRequest` 读取最近讨论。
+  3. `peerGrace` 提至 `150–180s`（可配/turn-aware）、Commander 兜底不置 `answered`、`planRequest` 读取最近讨论。
   4. 激活 `global`（允许 `reply`、接线 `RelayOf` + `MsgSystem` 自动播报解出技法与基建告警）、`POST /api/control/say` 透传 `channel`。
   5. 接线 `PeerReplyCount`（≤3/父、深度 ≤3）、独立 `maxReplies`/`maxHelp`/`maxGlobalNotes`、纯 ack 过滤、分桶 inbox `≤ 10,000` runes。
-- **验收**：多干员集成测试验证干员间 `@mention` + `channel#seq` 互回成功率、Queen 不提前抢答、超过 3 条回复被硬拦截、解题后 `global` 收到脱敏播报且 inbox 不超预算。
+- **验收**：多干员集成测试验证干员间 `@mention` + `channel#seq` 互回成功率、Commander 不提前抢答、超过 3 条回复被硬拦截、解题后 `global` 收到脱敏播报且 inbox 不超预算。
 
 ### Milestone M1 — 白名单 4 题实战验证
 - 构建 Linux 二进制并重启容器（复用 `challenge_allowlist: ["c-03", "b-02", "a-03", "f2-05"]`），确认观测指标：
@@ -462,7 +462,7 @@
 - **核心交付**：
   1. `runs` 表与 `run_id` 迁移 + `DataDir/history/*.db` 只读归档发现；`GET /api/runs`、`GET /api/runs/{id}/telemetry`、`GET /api/runs/{id}/rooms`、`GET /api/runs/{id}/rooms/{channel}`。
   2. `GET /api/telemetry`（含 5 处 `v2.go` 数据修复 + **每题 & 每 Flag 增量明细** + 工具分布/燃烧率/效率）与 `report.md` 双口径统计。
-  3. `GET /api/challenges/{id}/graph?reads=0&calls=0`（真分题 SQL + 多 flag 拆卡 + 非 `null` 切片）与 `GET /api/bees/{id}/calls` 懒加载。
+  3. `GET /api/challenges/{id}/graph?reads=0&calls=0`（真分题 SQL + 多 flag 拆卡 + 非 `null` 切片）与 `GET /api/operators/{id}/calls` 懒加载。
   4. `GET /api/allowlist` + `POST /api/control/allowlist`。
   5. `POST /api/rooms/translate`（SQLite 缓存 + `fast` tier 批量 JSON 翻译 + 并发去重 + 不计入单题预算 + 优雅降级）。
   6. `GET/POST/PUT/DELETE /api/models` + `POST /api/models/{id}/test` + `Router` 并发安全热重载 + `yaml.Node`/只读回退持久化 + 密钥隔离与 `DenyHosts` 联动。

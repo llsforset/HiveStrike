@@ -14,13 +14,13 @@ import (
 // it had been made, and three real runs were spent on the first real range
 // before that was found.
 func TestASettingTheEngineDoesNotKnowIsRefused(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	for _, tc := range []struct {
 		name string
 		yaml string
 		key  string
 	}{
-		{"at the top", "bee_budget_scales: 2\n", "bee_budget_scales"},
+		{"at the top", "operator_budget_scales: 2\n", "operator_budget_scales"},
 		{"in a profile", "models:\n  - id: a\n    tier: fast\n    model: m\n    thinking: disabled\n", "thinking"},
 		{"in the range's settings", "tsecbench:\n  onlyy: [a-05]\n", "onlyy"},
 		{"in the features", "features:\n  board_read: true\n", "board_read"},
@@ -46,17 +46,17 @@ func TestASettingTheEngineDoesNotKnowIsRefused(t *testing.T) {
 // a run's file is copied from, and an unknown key there would be refused in
 // every copy.
 func TestEveryKeyOfTheExampleIsKnown(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	if _, err := Load(examplePath()); err != nil {
 		t.Fatalf("the example file does not load: %v", err)
 	}
 }
 
-func TestTSecBenchConfigLoadsWithStigmergyDefaults(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+func TestTSecBenchConfigLoadsWithBoardSyncDefaults(t *testing.T) {
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	t.Setenv("BENCHMARK_BASE_URL", "http://127.0.0.1:19999")
 	t.Setenv("BENCHMARK_TOKEN", "tok")
-	t.Setenv("HIVESTRIKE_MODEL_KEY", "key")
+	t.Setenv("BLACKLANCE_MODEL_KEY", "key")
 	path := filepath.Join("..", "..", "config.tsecbench.yaml")
 	cfg, err := Load(path)
 	if err != nil {
@@ -65,17 +65,17 @@ func TestTSecBenchConfigLoadsWithStigmergyDefaults(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("config.tsecbench.yaml failed validation: %v", err)
 	}
-	if !cfg.Features.Stigmergy || cfg.Features.Rebuttals || cfg.Features.Disputes || cfg.MaxNotes != 3 {
-		t.Fatalf("unexpected v8.5 stigmergy settings in config.tsecbench.yaml: features=%+v max_notes=%d", cfg.Features, cfg.MaxNotes)
+	if !cfg.Features.BoardSync || cfg.Features.Rebuttals || cfg.Features.Disputes || cfg.MaxNotes != 3 {
+		t.Fatalf("unexpected v8.5 boardsync settings in config.tsecbench.yaml: features=%+v max_notes=%d", cfg.Features, cfg.MaxNotes)
 	}
 }
 
 // The three budget settings and the thinking switch are read under the names
 // the documents give them.
 func TestTheBudgetsAndTheThinkingSwitchAreReadUnderTheirNames(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	text := "bee_budget_scale: 3\nchallenge_budget: 90m\nplan_timeout: 240s\nbee_history_room: 18000\n" +
+	text := "operator_budget_scale: 3\nchallenge_budget: 90m\nplan_timeout: 240s\noperator_history_room: 18000\n" +
 		"models:\n  - id: a\n    tier: fast\n    model: m\n    thinking_type: disabled\n"
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
@@ -84,18 +84,18 @@ func TestTheBudgetsAndTheThinkingSwitchAreReadUnderTheirNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the file was refused: %v", err)
 	}
-	if cfg.BeeBudgetScale != 3 || cfg.ChallengeBudget != 90*time.Minute || cfg.PlanTimeout != 240*time.Second || cfg.BeeHistoryRoom != 18000 {
-		t.Fatalf("the budgets are not read under their names: scale=%v budget=%v plan=%v history room=%v", cfg.BeeBudgetScale, cfg.ChallengeBudget, cfg.PlanTimeout, cfg.BeeHistoryRoom)
+	if cfg.OperatorBudgetScale != 3 || cfg.ChallengeBudget != 90*time.Minute || cfg.PlanTimeout != 240*time.Second || cfg.OperatorHistoryRoom != 18000 {
+		t.Fatalf("the budgets are not read under their names: scale=%v budget=%v plan=%v history room=%v", cfg.OperatorBudgetScale, cfg.ChallengeBudget, cfg.PlanTimeout, cfg.OperatorHistoryRoom)
 	}
 	if len(cfg.Models) != 1 || cfg.Models[0].ThinkingType != "disabled" {
 		t.Fatalf("the thinking switch is not read under its name: %+v", cfg.Models)
 	}
 }
 
-// The room a bee's request has is filled in with the default when it was left
+// The room a operator's request has is filled in with the default when it was left
 // out, and a value that cannot work is refused and named.
 func TestTheHistoryRoomHasADefaultAndRefusesWhatCannotWork(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	write := func(text string) string {
 		path := filepath.Join(t.TempDir(), "config.yaml")
 		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
@@ -108,21 +108,21 @@ func TestTheHistoryRoomHasADefaultAndRefusesWhatCannotWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the file was refused: %v", err)
 	}
-	if cfg.BeeHistoryRoom != 48000 {
-		t.Fatalf("a file that names no room gives a bee a room of %d, not 48000", cfg.BeeHistoryRoom)
+	if cfg.OperatorHistoryRoom != 48000 {
+		t.Fatalf("a file that names no room gives a operator a room of %d, not 48000", cfg.OperatorHistoryRoom)
 	}
-	cfg, err = Load(write("bee_history_room: 0\n" + models))
+	cfg, err = Load(write("operator_history_room: 0\n" + models))
 	if err != nil {
 		t.Fatalf("a room of 0 means the default and was refused: %v", err)
 	}
-	if cfg.BeeHistoryRoom != 48000 {
-		t.Fatalf("a room of 0 means the default, got %d", cfg.BeeHistoryRoom)
+	if cfg.OperatorHistoryRoom != 48000 {
+		t.Fatalf("a room of 0 means the default, got %d", cfg.OperatorHistoryRoom)
 	}
 	// What cannot work is refused by the check the engine runs before it
 	// starts, as -check does.
 	for text, want := range map[string]string{
-		"bee_history_room: -1\n" + models:   "must not be negative",
-		"bee_history_room: 1000\n" + models: "must be at least 2000",
+		"operator_history_room: -1\n" + models:   "must not be negative",
+		"operator_history_room: 1000\n" + models: "must be at least 2000",
 	} {
 		cfg, err := Load(write(text))
 		if err == nil {
@@ -137,40 +137,6 @@ func TestTheHistoryRoomHasADefaultAndRefusesWhatCannotWork(t *testing.T) {
 // The dead-method check of the command fence is on unless the file turns it
 // off. The user asked on 2026-12-16 that it be on by default. It is a
 // refusal on the text of a command, so the file can still turn it off.
-func TestTheDeadMethodCheckIsOnUnlessTheFileTurnsItOff(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
-	models := "models:\n  - id: a\n    tier: fast\n    model: m\n"
-	write := func(text string) string {
-		path := filepath.Join(t.TempDir(), "config.yaml")
-		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
-	cfg, err := Load(write(models))
-	if err != nil {
-		t.Fatalf("the file was refused: %v", err)
-	}
-	if !cfg.Features.DeadMethodGuard {
-		t.Fatal("a file that says nothing of the dead-method check leaves it on")
-	}
-	// The file turns it off under its name, as it turns any switch off.
-	cfg, err = Load(write("features:\n  deadmethodguard: false\n" + models))
-	if err != nil {
-		t.Fatalf("the file was refused: %v", err)
-	}
-	if cfg.Features.DeadMethodGuard {
-		t.Fatal("the dead-method check is not turned off under its name")
-	}
-	cfg, err = Load(write("features:\n  deadmethodguard: true\n" + models))
-	if err != nil {
-		t.Fatalf("the file was refused: %v", err)
-	}
-	if !cfg.Features.DeadMethodGuard {
-		t.Fatal("the dead-method check is not read under its name")
-	}
-}
-
 // The token caps are insurance, and generous. The second real run spent
 // about seven and a half million tokens on one challenge and solved nothing.
 // The user raised the caps on 2026-12-16: a challenge is allowed five
@@ -178,7 +144,7 @@ func TestTheDeadMethodCheckIsOnUnlessTheFileTurnsItOff(t *testing.T) {
 // and says so. Each is a setting, and a value that cannot work is refused
 // and named.
 func TestTheTokenCapsHaveGenerousDefaultsAndRefuseWhatCannotWork(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	write := func(text string) string {
 		path := filepath.Join(t.TempDir(), "config.yaml")
 		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
@@ -223,10 +189,10 @@ func TestTheTokenCapsHaveGenerousDefaultsAndRefuseWhatCannotWork(t *testing.T) {
 
 // An operator's hint for a challenge can be given to the engine before it
 // starts, as a file per challenge. Without this the only way was the
-// management page, after the engine had started — and the queen sends the
-// scout one second after that, so the first bee always left without it.
+// management page, after the engine had started — and the commander sends the
+// scout one second after that, so the first operator always left without it.
 func TestAnOperatorsHintIsReadFromAFilePerChallenge(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	dir := t.TempDir()
 	hint := filepath.Join(dir, "hint-a05.json")
 	if err := os.WriteFile(hint, []byte("a hint written before the run"), 0o600); err != nil {

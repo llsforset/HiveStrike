@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // A platform may answer a wrong flag with 200 and accepted=false, or with a
@@ -51,7 +51,7 @@ func TestHTTPClientSeparatesVerdictFromOutage(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+			b, err := board.Open(filepath.Join(t.TempDir(), "lance.db"))
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}

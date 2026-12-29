@@ -9,15 +9,15 @@ import (
 )
 
 // Control is how the page acts on the running engine. A console that has none
-// shows the swarm and can change nothing, which is what a console over a board
+// shows the squad and can change nothing, which is what a console over a board
 // alone does.
 //
 // Every operation is the operator's own act, so the engine writes each one
-// into its log and, where it is a word to the bees, into a room for the
+// into its log and, where it is a word to the operators, into a room for the
 // record.
 
 // maxHintRunes is how long a hint from the page may be. A hint is read by every
-// bee of the challenge after it; one that is too long is not a hint.
+// operator of the challenge after it; one that is too long is not a hint.
 const maxHintRunes = 2000
 
 // maxControlBody is the most a control request may carry. A control request is
@@ -45,14 +45,14 @@ var ErrNoControl = &ControlError{Status: http.StatusNotImplemented, Reason: "这
 // that fails returns a *ControlError; anything else is reported as a failure
 // of the engine without its words.
 type Operator interface {
-	// Hold stops the queen from deciding. The bees at work run to their end.
+	// Hold stops the commander from deciding. The operators at work run to their end.
 	Hold() error
-	// Release lets the queen decide again.
+	// Release lets the commander decide again.
 	Release() error
 	// Hint writes the operator's words to a challenge: a line in its room and
-	// a lead of its own on the board, so a bee that leaves after it reads it.
+	// a lead of its own on the board, so a operator that leaves after it reads it.
 	Hint(challengeID, text string) error
-	// Redispatch stops the bees on a challenge and lets the queen decide on it
+	// Redispatch stops the operators on a challenge and lets the commander decide on it
 	// again at the next tick.
 	Redispatch(challengeID string) error
 	// Say writes the operator's words into the global room.
@@ -86,7 +86,7 @@ func (c *Console) withOperator(op Operator) *Console {
 type controlView struct {
 	OK     bool   `json:"ok"`
 	Action string `json:"action"`
-	// Held is whether the queen is held after the call. It is read from the
+	// Held is whether the commander is held after the call. It is read from the
 	// engine, so it says what is true, not what was asked.
 	Held *bool `json:"held,omitempty"`
 }
@@ -158,7 +158,7 @@ func (c *Console) apiControl(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "say":
-		// A line in the global room is a word to every bee, so it is kept as
+		// A line in the global room is a word to every operator, so it is kept as
 		// short as a hint and refuses to be empty for the same reason.
 		in.Text = strings.TrimSpace(in.Text)
 		if in.Text == "" {
@@ -202,10 +202,10 @@ func (c *Console) apiControl(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	// Hold and release answer with what is true of the queen afterwards.
+	// Hold and release answer with what is true of the commander afterwards.
 	if action == "hold" || action == "release" {
 		if c.state != nil {
-			paused, _ := c.state.QueenState()
+			paused, _ := c.state.CommanderState()
 			held = &paused
 		}
 	}

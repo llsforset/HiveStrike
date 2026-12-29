@@ -54,7 +54,7 @@ func startControlled(t *testing.T, op Operator) string {
 	return "http://" + ln.Addr().String()
 }
 
-// A console with no operator can show the swarm and change nothing.
+// A console with no operator can show the squad and change nothing.
 func TestAConsoleWithoutAnOperatorCannotAct(t *testing.T) {
 	base := startConsole(t, storyBoard(t))
 	for _, action := range []string{"hold", "hint", "redispatch", "say"} {
@@ -65,8 +65,8 @@ func TestAConsoleWithoutAnOperatorCannotAct(t *testing.T) {
 	}
 }
 
-// The page holds and releases the queen, writes a hint to a challenge and
-// sends bees at it again; each is refused when it names something that is not
+// The page holds and releases the commander, writes a hint to a challenge and
+// sends operators at it again; each is refused when it names something that is not
 // there.
 func TestThePageActsOnTheEngine(t *testing.T) {
 	op := &fakeOperator{}
@@ -112,7 +112,7 @@ func TestThePageActsOnTheEngine(t *testing.T) {
 	// A line in the global room names no challenge. It is kept as short as a
 	// hint, and an empty one is refused for the same reason.
 	if resp, _ := post(t, base+"/api/control/say", "application/json", `{"channel":"global","text":"the platform profile is /profile"}`); resp.StatusCode != http.StatusOK || len(op.lines) != 1 || op.lines[0] != "the platform profile is /profile" {
-		t.Fatalf("a line for every bee: status=%d lines=%v", resp.StatusCode, op.lines)
+		t.Fatalf("a line for every operator: status=%d lines=%v", resp.StatusCode, op.lines)
 	}
 	for _, text := range []string{"", "   ", strings.Repeat("长", 2001)} {
 		if resp, _ := post(t, base+"/api/control/say", "application/json", `{"text":"`+text+`"}`); resp.StatusCode != http.StatusBadRequest {
@@ -122,7 +122,7 @@ func TestThePageActsOnTheEngine(t *testing.T) {
 	if len(op.lines) != 1 {
 		t.Fatalf("a refused line must not reach the engine: %v", op.lines)
 	}
-	// GET is not a way to act: a link or an image cannot hold the queen.
+	// GET is not a way to act: a link or an image cannot hold the commander.
 	if resp, _ := get(t, base+"/api/control/hold"); resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Errorf("GET on a control endpoint: status=%d, want 405", resp.StatusCode)
 	}
@@ -168,7 +168,7 @@ func TestAnotherSiteCannotWorkTheControls(t *testing.T) {
 		t.Errorf("a JSON request with a foreign Origin: status=%d, want 403", resp.StatusCode)
 	}
 	if resp, _ := request(t, "POST", base+"/api/control/say", "application/json", `{"text":"from elsewhere"}`, cross); resp.StatusCode != http.StatusForbidden {
-		t.Errorf("a line for every bee from another site: status=%d, want 403", resp.StatusCode)
+		t.Errorf("a line for every operator from another site: status=%d, want 403", resp.StatusCode)
 	}
 	// No origin at all, as a script outside a browser sends: still not JSON's
 	// content type is refused above; with it, a missing Origin is read as

@@ -6,7 +6,7 @@ import (
 )
 
 // This file is the line between the engine and a range. The engine (the
-// queen, the bees, the blackboard and the fence) is written once; everything
+// commander, the operators, the blackboard and the fence) is written once; everything
 // that differs between ranges is behind Range. A new range is a package that
 // implements it and one line in app.Wire.
 //
@@ -45,7 +45,7 @@ const (
 	ChStopped ChallengeState = "stopped"
 	// ChPending is a target that is starting and has no address yet.
 	ChPending ChallengeState = "pending"
-	// ChRunning is a target with an address a bee can reach.
+	// ChRunning is a target with an address a operator can reach.
 	ChRunning ChallengeState = "available"
 	// ChStopping is a target that is being closed.
 	ChStopping ChallengeState = "stop_pending"
@@ -79,13 +79,13 @@ type Verdict struct {
 
 // ChallengeInfo is what a range knows about a challenge: its identity and its
 // progress. It never carries the engine's own columns (status, track,
-// clocks), which belong to the queen and the board.
+// clocks), which belong to the commander and the board.
 type ChallengeInfo struct {
 	ID          string
 	Title       string
 	Description string
 	// Difficulty is the range's grade of the challenge in the range's own
-	// words ("easy", "medium", "hard"). It is a hint for the queen's
+	// words ("easy", "medium", "hard"). It is a hint for the commander's
 	// classification and never replaces it.
 	Difficulty string
 	Level      int
@@ -99,6 +99,12 @@ type ChallengeInfo struct {
 	// Endpoints holds the target addresses while the target runs; the
 	// coordinator writes them into the challenge row and the scope.
 	Endpoints []string
+	// TaskKind names the non-CTF task mode ("ctf", "pentest", "audit",
+	// "workflow") when the range distinguishes task types.
+	TaskKind string
+	// WorkspaceDir optionally points at an existing local directory (e.g. a
+	// source repo to audit or a local workflow folder).
+	WorkspaceDir string
 }
 
 // Capabilities says which calls a range has.
@@ -112,7 +118,7 @@ type Capabilities struct {
 	// complete as solved. A range with a lifecycle tracks progress; so does a
 	// penetration test, where what is counted is the goals of a target.
 	TracksProgress bool
-	// NoFlags: the range has no flag. Nothing is submitted anywhere, no bee
+	// NoFlags: the range has no flag. Nothing is submitted anywhere, no operator
 	// is offered submit_flag, and what ends a challenge is what the range
 	// says of it. The zero value says the range takes flags, as every range
 	// did before this field.
@@ -157,15 +163,6 @@ type Range interface {
 	// ErrUnsupported.
 	PollOperatorMessages(ctx context.Context) ([]OperatorMessage, error)
 	Capabilities() Capabilities
-}
-
-// Hinted is a range that tells what a hint costs before it is taken. A range
-// that does not implement it has hints whose cost is unknown until read.
-type Hinted interface {
-	// HintCost answers the share of a challenge's score that is deducted
-	// after its hint is read, and whether a hint exists at all. It must not
-	// take the hint: taking it is UnlockHint.
-	HintCost(ctx context.Context, id string) (share float64, exists bool, err error)
 }
 
 // Penalises is implemented by a range where a wrong or repeated submission

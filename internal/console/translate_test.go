@@ -210,7 +210,7 @@ global.document = {
 };
 global.location = { hash: "#rooms/b-02" };
 global.navigator = {};
-global.localStorage = { getItem: (k) => (k === "hive-chat-lang" ? "zh" : null), setItem() {} };
+global.localStorage = { getItem: (k) => (k === "lance-chat-lang" ? "zh" : null), setItem() {} };
 global.matchMedia = () => ({ matches: false, addEventListener() {} });
 
 let shared = null;
@@ -221,6 +221,9 @@ global.makeGraphPage = () => ({ page() {}, renderInto() {} });
 global.makeBasePages = () => ({ overview() {}, challenges() {}, logs() {}, settings() {} });
 global.makeTelemetryPage = () => ({ page() {} });
 global.makeModelsPage = () => ({ page() {} });
+global.makeChatPage = () => ({ page() {} });
+global.makeMaskPage = () => ({ page() {} });
+global.makeEgressPage = () => ({ page() {} });
 global.makeDetailPages = (k) => {
   shared = k;
   return { challenge() {}, rooms() { if (onPaint) onPaint(); } };

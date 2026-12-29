@@ -18,26 +18,25 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/arsenal"
-	"github.com/llsforset/HiveStrike/internal/bees"
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/console"
-	"github.com/llsforset/HiveStrike/internal/firewall"
-	"github.com/llsforset/HiveStrike/internal/llm"
-	"github.com/llsforset/HiveStrike/internal/manual"
-	"github.com/llsforset/HiveStrike/internal/mcp"
-	"github.com/llsforset/HiveStrike/internal/observer"
-	"github.com/llsforset/HiveStrike/internal/queen"
-	"github.com/llsforset/HiveStrike/internal/rtk"
-	"github.com/llsforset/HiveStrike/internal/runtime"
-	"github.com/llsforset/HiveStrike/internal/scripted"
-	"github.com/llsforset/HiveStrike/internal/testbed"
-	"github.com/llsforset/HiveStrike/internal/validator"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/arsenal"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/commander"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/console"
+	"github.com/llsforset/blacklance/internal/egress"
+	"github.com/llsforset/blacklance/internal/llm"
+	"github.com/llsforset/blacklance/internal/masking"
+	"github.com/llsforset/blacklance/internal/mcp"
+	"github.com/llsforset/blacklance/internal/observer"
+	"github.com/llsforset/blacklance/internal/operators"
+	"github.com/llsforset/blacklance/internal/rtk"
+	"github.com/llsforset/blacklance/internal/runtime"
+	"github.com/llsforset/blacklance/internal/scripted"
+	"github.com/llsforset/blacklance/internal/testbed"
+	"github.com/llsforset/blacklance/internal/validator"
 )
 
 // Options are the switches that have no place in the YAML.
@@ -64,7 +63,7 @@ type Options struct {
 	// CheckOnly validates configuration and wiring without mutating persisted
 	// run history (no CloseStaleRuns or StartRun).
 	CheckOnly bool
-	// Console serves the management page beside the swarm. Without it the
+	// Console serves the management page beside the squad. Without it the
 	// engine opens no listener at all, which is what a competition run needs.
 	Console bool
 	// ConsoleAddr is where the management page listens. Only the port of
@@ -105,10 +104,7 @@ type Options struct {
 const (
 	shutdownGrace = 10 * time.Second
 	summaryEvery  = 60 * time.Second
-	guardQueueLen = 256
 )
-
-type guardEvent struct{ kind, challengeID, detail string }
 
 type App struct {
 	cfg   *config.Config
@@ -118,38 +114,34 @@ type App struct {
 	runID string
 	start time.Time
 
-	board  *board.Board
-	scope  *firewall.Scope
-	proxy  *firewall.ScopeProxy
-	socks  *firewall.SOCKS5Proxy
-	mcpMgr *mcp.Manager
-	arena  arena.Client
+	board      *board.Board
+	httpRelay  *egress.HTTPRelay
+	socksRelay *egress.SOCKSRelay
+	mcpMgr     *mcp.Manager
+	arena      arena.Client
 	// rng is the range the engine talks to; nil when there is none.
 	rng arena.Range
 	// coord owns the lifecycle calls of a range that starts its targets;
 	// nil for a range that has nothing to start.
-	coord    *arena.Coordinator
-	ledger   *arena.FlagLedger
-	router   *llm.Router
-	filter   *rtk.Filter
-	observer *observer.Observer
-	queen    *queen.Queen
-	spawner  *bees.SwarmRunner
-	gateway  *scripted.Gateway
-	testbed  *testbed.Testbed
+	coord     *arena.Coordinator
+	ledger    *arena.FlagLedger
+	router    *llm.Router
+	filter    *rtk.Filter
+	observer  *observer.Observer
+	commander *commander.Commander
+	spawner   *operators.SquadRunner
+	gateway   *scripted.Gateway
+	testbed   *testbed.Testbed
 	// console is the management page; nil unless the engine runs in ui mode.
 	console *console.Console
+	// egressMgr manages jump-host SSH tunnels & selective command forwarding in ui mode.
+	egressMgr *appEgressManager
 
 	// warnings are legal but costly; leaks are the ones that hand the arena
-	// token to the bees. Both are written while the engine is wired and read
+	// token to the operators. Both are written while the engine is wired and read
 	// under mu.
 	warnings []string
 	leaks    []string
-
-	guard      chan guardEvent
-	guardDrops atomic.Int64
-	guardWG    sync.WaitGroup
-	guardStop  chan struct{}
 
 	counts *arena.CountingClient
 	floor  board.LedgerFloor
@@ -158,32 +150,36 @@ type App struct {
 	// hintsGiven holds the challenges whose operator hint (OperatorHints)
 	// is on the board, so that it is put there once. See operator_hint.go.
 	hintsGiven map[string]bool
+	// A read-only baseline for end-of-run reporting, separate from operator hints.
+	hintHistory *hintHistory
 
-	mu          sync.Mutex
-	lastSync    time.Time
-	syncs       int
-	syncErrors  int
-	known       int
-	lastSummary time.Time
+	mu             sync.Mutex
+	startedTargets map[string]bool
+	lastSync       time.Time
+	syncs          int
+	syncErrors     int
+	known          int
+	lastSummary    time.Time
 	// lastTrim is when the disk under the data directory was last looked at.
 	lastTrim time.Time
 	report   *Report
 	finished bool
 	// closed is set by Close, for an engine that was never run. Finish
 	// closes the engine its own way and does not look at it.
-	closed bool
+	closed   bool
+	tornDown bool
 }
 
-// tokenRecorder writes usage under a context of its own: a bee that is
+// tokenRecorder writes usage under a context of its own: a operator that is
 // cancelled while a completion is in flight still spent those tokens, and the
 // reason-tier quota is driven by this ledger.
 type tokenRecorder struct{ b *board.Board }
 
-func (r tokenRecorder) RecordTokens(ctx context.Context, chalID, beeID, modelID, tier string, pTok, cTok int, cost float64) {
+func (r tokenRecorder) RecordTokens(ctx context.Context, chalID, operatorID, modelID, tier string, pTok, cTok int, cost float64) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	_ = r.b.RecordTokenUsage(wctx, board.TokenUsageEntry{
-		ChallengeID: chalID, BeeID: beeID, ModelID: modelID, Tier: tier,
+		ChallengeID: chalID, OperatorID: operatorID, ModelID: modelID, Tier: tier,
 		PromptTokens: pTok, CompletionTokens: cTok, CostUSD: cost,
 	})
 }
@@ -208,15 +204,15 @@ func Wire(opts Options) (*App, error) {
 	if !opts.Scripted && len(cfg.Models) == 0 {
 		return nil, errors.New("no model profile configured: add one under `models:` in the YAML (see config.example.yaml), or rehearse with -local -scripted")
 	}
-	// The first bee of every challenge is a scout of the fast tier, and no
+	// The first operator of every challenge is a scout of the fast tier, and no
 	// request of that tier can fall back to another: without a fast profile
-	// every scout would end at once, and the queen would send the next.
+	// every scout would end at once, and the commander would send the next.
 	if !opts.Scripted && len(cfg.Models) > 0 && !hasFastModel(cfg) {
 		return nil, errors.New("no model profile of the fast tier: the scout of every challenge is sent with it. Add a profile with tier: fast under `models:` in the YAML (see config.example.yaml)")
 	}
 	a := &App{
 		cfg: cfg, opts: opts, logf: logf, start: time.Now(),
-		guard: make(chan guardEvent, guardQueueLen), guardStop: make(chan struct{}),
+		startedTargets: make(map[string]bool),
 	}
 	for _, w := range cfg.Warnings() {
 		// A rehearsal on the built-in model has no gateway, so what a warning
@@ -232,7 +228,7 @@ func Wire(opts Options) (*App, error) {
 			continue
 		}
 		a.warnings = append(a.warnings, w)
-		logf("[hivestrike] WARNING: %s", w)
+		logf("[blacklance] WARNING: %s", w)
 	}
 
 	// The children of an earlier run are ended before this one starts any:
@@ -245,26 +241,24 @@ func Wire(opts Options) (*App, error) {
 	runtime.MarkRun(runID)
 	ended, err := runtime.KillLeftovers(opts.ProcRoot, runID)
 	if err != nil {
-		logf("[hivestrike] children of an earlier run were not looked for: %v", err)
+		logf("[blacklance] children of an earlier run were not looked for: %v", err)
 	} else if ended > 0 {
-		logf("[hivestrike] ended %d processes left by an earlier run", ended)
+		logf("[blacklance] ended %d processes left by an earlier run", ended)
 	}
-	// Model-driven subprocesses drop to the bee user before anything is built
-	// on top of them: the command guard relaxes only when the drop really works.
-	runtime.InitExecDrop(cfg.BeeUser, nil)
-	firewall.SetCredentialIsolation(runtime.DropActive())
+	// Model-driven subprocesses drop to the operator user when available.
+	runtime.InitExecDrop(cfg.OperatorUser, nil)
 
 	// Every command the model steers is started under limits, so that one bad
 	// command ends by itself and not the engine with it. The count of
 	// processes is a limit on a user and not on a command: it is set only
-	// where the bees have a user of their own. Where they share the engine's,
+	// where the operators have a user of their own. Where they share the engine's,
 	// it would take in every other process of that user, the engine's own
 	// included, and no command could be started at all.
 	// A configuration built without the defaults (a test, a library caller)
 	// names nothing: it gets what the YAML would have given it.
-	cfgLimits := cfg.BeeLimits
+	cfgLimits := cfg.OperatorLimits
 	if cfgLimits.IsZero() {
-		cfgLimits = config.DefaultBeeLimits()
+		cfgLimits = config.DefaultOperatorLimits()
 	}
 	limits := runtime.Limits{
 		MemoryKB: cfgLimits.MemoryMB << 10,
@@ -273,9 +267,9 @@ func Wire(opts Options) (*App, error) {
 	}
 	if runtime.DropActive() {
 		limits.Processes = cfgLimits.Processes
-		logf("[hivestrike] a command of the bees may take: %s", limits)
+		logf("[blacklance] a command of the operators may take: %s", limits)
 	} else {
-		logf("[hivestrike] a command of the bees may take: %s; no limit on the count of processes, the bees share the engine's user", limits)
+		logf("[blacklance] a command of the operators may take: %s; no limit on the count of processes, the operators share the engine's user", limits)
 	}
 	runtime.SetLimits(limits)
 
@@ -284,43 +278,40 @@ func Wire(opts Options) (*App, error) {
 			return nil, err
 		}
 	}
-	dbPath := filepath.Join(cfg.DataDir, "hivestrike.db")
+	dbPath := filepath.Join(cfg.DataDir, "blacklance.db")
 	b, err := board.Open(dbPath)
 	if err != nil {
 		return nil, err
 	}
 	a.board = b
+	// Data masking & sensitive-word protection: strictly disabled by default
+	// in headless CTF mode; in interactive console mode restore persisted user
+	// configuration (still defaults to Enabled=false until toggled on).
+	masking.UseKeyFile(filepath.Join(cfg.DataDir, "mask.key"))
+	masking.SetStore(b)
+	if opts.Console {
+		if rawMask, ok, merr := b.GetSetting(context.Background(), "data_mask"); merr == nil && ok {
+			if mcfg, perr := masking.ParseConfig(rawMask); perr == nil {
+				masking.SetConfig(mcfg)
+			}
+		} else {
+			masking.SetConfig(masking.DefaultConfig())
+		}
+	} else {
+		masking.SetConfig(masking.DefaultConfig())
+	}
 	// Taken before anything writes: it is the line between this run and the
 	// runs that share the blackboard.
 	if a.floor, err = b.LedgerFloor(context.Background()); err != nil {
 		return nil, err
 	}
+	if cfg.Target == config.TargetTSecBench {
+		a.hintHistory = captureHintHistory(b, cfg.TSecBench.Hints)
+		logf("[report] automatic platform hints %s", a.hintHistory.policy)
+	}
 	fail := func(err error) (*App, error) {
 		a.close()
 		return nil, err
-	}
-
-	scope, err := firewall.NewScope(nil, nil)
-	if err != nil {
-		return fail(err)
-	}
-	a.scope = scope
-	scope.ProtectPaths(dbPath, dbPath+"-wal", dbPath+"-shm", opts.ConfigPath)
-	// The engine's own directory is closed to the bees: the records of other
-	// bees, the files of other challenges, the logs. Each bee has the
-	// workspace of its challenge and the artifacts opened when it is sent.
-	// (On a machine where the engine and the bees share a user, this is a
-	// check of the commands' text and not a boundary of the system; in the
-	// container that is the bee user.)
-	scope.CloseToBees(cfg.DataDir)
-	scope.WorkspacesAreIn(filepath.Join(cfg.DataDir, "workspaces"))
-	// The engine's home is closed too: the directory the catalogue was read
-	// from lies in it (/app/arsenal in the image, the repository outside
-	// it). The engine's program, its configuration and whatever the key and
-	// the token were read from are there. Nothing a bee works with is: its
-	// workspace and the artifacts lie under the data directory.
-	if home := engineHome(opts.CatalogPath); home != "" {
-		scope.CloseToBees(home)
 	}
 
 	// Which range the engine talks to, and which platform takes its flags:
@@ -380,31 +371,25 @@ func Wire(opts Options) (*App, error) {
 		if opts.Scripted {
 			a.mode += ", scripted model"
 		}
+	case cfg.Target == config.TargetManual:
+		a.mode = "manual"
 	}
-	scope.DenyHosts(a.credentialHosts())
-	scope.SetCallbackIPs(localCallbackIPs())
-
-	proxy, err := firewall.StartScopeProxy(cfg.ProxyListenAddr, scope)
-	if err != nil {
-		return fail(fmt.Errorf("start scope proxy on %s: %w", cfg.ProxyListenAddr, err))
-	}
-	a.proxy = proxy
-	socks, err := firewall.StartSOCKS5("127.0.0.1:0", scope)
-	if err != nil {
-		return fail(err)
-	}
-	a.socks = socks
 	if err := rtk.SetFlagPattern(cfg.FlagRegex); err != nil {
 		return fail(fmt.Errorf("flag_regex: %w", err))
 	}
-	// What the board keeps of a bee's tool calls is shown on pages, so a flag
-	// is taken out of it there by the same pattern that finds one.
-	board.SetFlagRedactor(func(text string) string {
-		for _, flag := range rtk.ExtractCandidateFlags(text) {
-			text = strings.ReplaceAll(text, flag, "[flag]")
-		}
-		return text
-	})
+	noFlagsRange := rng != nil && rng.Capabilities().NoFlags
+	if !noFlagsRange {
+		// What the board keeps of an operator's tool calls is shown on pages, so
+		// a flag is taken out of it there by the same pattern that finds one.
+		board.SetFlagRedactor(func(text string) string {
+			for _, flag := range rtk.ExtractCandidateFlags(text) {
+				text = strings.ReplaceAll(text, flag, "[flag]")
+			}
+			return text
+		})
+	} else {
+		board.SetFlagRedactor(nil)
+	}
 
 	if a.arena != nil {
 		a.counts = arena.NewCountingClient(a.arena)
@@ -420,15 +405,23 @@ func Wire(opts Options) (*App, error) {
 	// the sync acts on what the list says is complete.
 	if rng != nil && (rng.Capabilities().HasLifecycle || rng.Capabilities().TracksProgress) {
 		a.coord = arena.NewCoordinator(rng, b)
-		a.coord.SetHosts = func(id string, hosts []string) { scope.SetChallengeHosts(id, hosts) }
+		a.coord.SetHosts = func(id string, hosts []string) {
+			a.mu.Lock()
+			if len(hosts) > 0 {
+				a.startedTargets[id] = true
+			} else {
+				delete(a.startedTargets, id)
+			}
+			a.mu.Unlock()
+		}
 		a.coord.Logf = logf
-		// A target the bees left unusable is closed and started again, at
+		// A target the operators left unusable is closed and started again, at
 		// most this many times per challenge. The setting is named for the
 		// TSecBench range, the one range today whose targets are started by
 		// the engine; it holds for any range with a lifecycle. A range that
 		// starts nothing holds no target to reset.
-		if n, err := b.AbortOrphanBeeRuns(context.Background()); err == nil && n > 0 {
-			logf("[hivestrike] closed %d orphaned running operator row(s) from prior exit", n)
+		if n, err := b.AbortOrphanOperatorRuns(context.Background()); err == nil && n > 0 {
+			logf("[blacklance] closed %d orphaned running operator row(s) from prior exit", n)
 		}
 		if counts, err := b.LoadResetCounts(context.Background()); err == nil && len(counts) > 0 {
 			a.coord.LoadResets(counts)
@@ -437,34 +430,16 @@ func Wire(opts Options) (*App, error) {
 		a.coord.OnReset = func(id string) { _ = b.IncrementResetCount(context.Background(), id) }
 		a.coord.MaxResets = cfg.TSecBench.ResetsPerChallenge
 		if a.coord.MaxResets > 0 && rng.Capabilities().HasLifecycle {
-			logf("[hivestrike] a challenge's target is reset at most %d times after its bees leave it unusable", a.coord.MaxResets)
+			logf("[blacklance] a challenge's target is reset at most %d times after its operators leave it unusable", a.coord.MaxResets)
 		} else if rng.Capabilities().HasLifecycle {
-			logf("[hivestrike] a challenge's target is never reset (tsecbench.resets_per_challenge is 0)")
-		}
-	}
-	// The addresses of a penetration test's targets are the operator's own,
-	// in the scope file: they are reachable from the start and for the whole
-	// run. Nothing else is, and nothing is started for them.
-	if mr, ok := rng.(*manual.Range); ok {
-		for _, t := range mr.Scope().Targets {
-			if err := scope.Add(endpointHosts(t.Addresses), nil); err != nil {
-				return fail(fmt.Errorf("scope: %w", err))
-			}
-		}
-		// What the operator forbade on this test is told to every bee (it is
-		// in the description of each target) and read against every command
-		// before it runs: a command that uses a forbidden technique is not
-		// run, and the bee that asked for it is ended.
-		if invalid := scope.Forbid(mr.Scope().Forbidden...); len(invalid) > 0 {
-			return fail(fmt.Errorf("config: scope file %s: these forbidden techniques are not valid regular expressions: %q", cfg.Manual.ScopeFile, invalid))
-		}
-		if n := len(mr.Scope().Forbidden); n > 0 {
-			logf("[hivestrike] %d technique(s) are forbidden on this test: a bee that uses one is ended", n)
+			logf("[blacklance] a challenge's target is never reset (tsecbench.resets_per_challenge is 0)")
 		}
 	}
 	a.ledger = arena.NewFlagLedger(b, a.arena)
-	if err := a.ledger.Recover(context.Background()); err != nil {
-		logf("[arena] could not recover unfinished flag submissions: %v", err)
+	if !noFlagsRange {
+		if err := a.ledger.Recover(context.Background()); err != nil {
+			logf("[arena] could not recover unfinished flag submissions: %v", err)
+		}
 	}
 
 	var profiles []config.ModelProfile
@@ -503,7 +478,6 @@ func Wire(opts Options) (*App, error) {
 			}
 			profiles = overlay
 			cfg.Models = overlay
-			scope.DenyHosts(a.credentialHosts())
 			logf("[models] loaded %d profile(s) from models.yaml overlay", len(overlay))
 		}
 	}
@@ -549,7 +523,7 @@ func Wire(opts Options) (*App, error) {
 
 	specs := mcpSpecs(cfg.MCPDir)
 	if len(specs) == 0 {
-		logf("[mcp] no servers under %s: the deferred MCP tools are not offered", cfg.MCPDir)
+		logf("[mcp] no servers under %s: direct MCP tools are not offered", cfg.MCPDir)
 	} else {
 		names := make([]string, 0, len(specs))
 		for name := range specs {
@@ -570,61 +544,68 @@ func Wire(opts Options) (*App, error) {
 		}
 	}
 
-	a.spawner = bees.NewSwarmRunner(
-		b, a.router, a.filter, a.observer, val, extraTools, a.mcpMgr, scope,
+	a.spawner = operators.NewSquadRunner(
+		b, a.router, a.filter, a.observer, val, extraTools, a.mcpMgr,
 		filepath.Join(cfg.DataDir, "workspaces"),
-		"http://"+proxy.Addr(), "socks5://"+socks.Addr(), cfg.EffectiveMaxOperatorsPerChallenge(),
+		"", "", cfg.EffectiveMaxOperatorsPerChallenge(),
 	)
+	if a.coord != nil && rng != nil && rng.Capabilities().HasLifecycle {
+		a.spawner.SetTargetRunning(func(id string) bool {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return a.startedTargets[id]
+		})
+	}
 	a.spawner.SetFeatures(cfg.Features)
 	a.spawner.SetMaxNotes(cfg.MaxNotes)
-	// What a bee may spend is the base time of its role times this.
-	a.spawner.SetBudgetScale(cfg.BeeBudgetScale)
-	// How much history one request of a bee carries at most.
-	a.spawner.SetHistoryRoom(cfg.BeeHistoryRoom)
-	// The budgets of the run are written once, so that a bee seen to end can
+	// What a operator may spend is the base time of its role times this.
+	a.spawner.SetBudgetScale(cfg.OperatorBudgetScale)
+	// How much history one request of an operator carries at most.
+	a.spawner.SetHistoryRoom(cfg.OperatorHistoryRoom)
+	// The budgets of the run are written once, so that a operator seen to end can
 	// be read against the time it was sent with, and a challenge seen parked
-	// against the time it was given. A bee is bound by its time alone.
+	// against the time it was given. A operator is bound by its time alone.
 	var budget strings.Builder
-	for _, role := range []bees.BeeRole{bees.RoleScout, bees.RoleBlitz, bees.RoleExploit} {
-		spec := bees.BudgetFor(role, cfg.BeeBudgetScale)
+	for _, role := range []operators.OperatorRole{operators.RoleScout, operators.RoleBlitz, operators.RoleExploit} {
+		spec := operators.BudgetFor(role, cfg.OperatorBudgetScale)
 		fmt.Fprintf(&budget, " %s %s,", role, spec.RunBudget)
 	}
 	planTimeout := cfg.PlanTimeout
 	if planTimeout <= 0 {
-		planTimeout = queen.PlanCallTimeout
+		planTimeout = commander.PlanCallTimeout
 	}
-	logf("[hivestrike] budgets: a bee is bound by its time alone and spends %v times the base time of its role (%s); one request of a bee carries at most %d tokens of history; a challenge is worked for %s before it is parked; a plan is waited for up to %s",
+	logf("[blacklance] budgets: an operator is bound by its time alone and spends %v times the base time of its role (%s); one request of an operator carries at most %d tokens of history; a challenge is worked for %s before it is parked; a plan is waited for up to %s",
 		a.spawner.BudgetScale(), strings.TrimSuffix(budget.String(), ","), a.spawner.HistoryRoom(),
-		queen.ChallengeBudget(cfg.ChallengeBudget), planTimeout)
+		commander.ChallengeBudget(cfg.ChallengeBudget), planTimeout)
 	// The caps are repeated here as they were read. Zero is a configuration
 	// built without Load, which has no cap (holdTokenCaps says the same).
 	switch {
 	case cfg.ChallengeTokenCap > 0 && cfg.RunTokenCap > 0:
-		logf("[hivestrike] token caps, as insurance: challenge_token_cap %s, run_token_cap %s", thousands(cfg.ChallengeTokenCap), thousands(cfg.RunTokenCap))
+		logf("[blacklance] token caps, as insurance: challenge_token_cap %s, run_token_cap %s", thousands(cfg.ChallengeTokenCap), thousands(cfg.RunTokenCap))
 	default:
-		logf("[hivestrike] token caps: none, challenge_token_cap and run_token_cap were left at 0 in this configuration")
+		logf("[blacklance] token caps: none, challenge_token_cap and run_token_cap were left at 0 in this configuration")
 	}
 	// On a range where a wrong submission costs score, the capture path is
-	// off unless the YAML chose otherwise: only the flags a bee hands in are
+	// off unless the YAML chose otherwise: only the flags a operator hands in are
 	// sent there. The log says so, because a run that sends nothing on its
 	// own looks like a run that found nothing.
 	_, penalises := rng.(arena.Penalises)
 	capture := cfg.CapturePath(penalises)
 	a.spawner.SetAutoSubmit(capture)
 	if rng != nil && rng.Capabilities().NoFlags {
-		// A penetration test has no flag: no bee is offered submit_flag or
+		// A penetration test has no flag: no operator is offered submit_flag or
 		// told to look for one, and nothing is sent anywhere, whatever the
 		// YAML chose for the capture path.
 		a.spawner.SetNoFlags(true)
 		capture = false
-		a.logf("[hivestrike] this range takes no flag: no bee is offered submit_flag, and nothing is submitted anywhere")
+		a.logf("[blacklance] this range takes no flag: no operator is offered submit_flag, and nothing is submitted anywhere")
 	}
 	if !capture {
-		// The second sentence speaks of submit_flag only where a bee has it.
+		// The second sentence speaks of submit_flag only where a operator has it.
 		if rng != nil && rng.Capabilities().NoFlags {
-			a.logf("[hivestrike] the capture path is off: nothing is taken from a tool output on its own")
+			a.logf("[blacklance] the capture path is off: nothing is taken from a tool output on its own")
 		} else {
-			a.logf("[hivestrike] the capture path is off: a flag seen in a tool output is not submitted on its own; only what a bee hands in through submit_flag")
+			a.logf("[blacklance] the capture path is off: a flag seen in a tool output is not submitted on its own; only what an operator hands in through submit_flag")
 		}
 	}
 	a.spawner.SetLogf(logf)
@@ -647,26 +628,54 @@ func Wire(opts Options) (*App, error) {
 		a.console.SetOperator(&operator{app: a})
 		a.console.SetHistoryDir(filepath.Join(cfg.DataDir, "history"))
 		a.console.SetModelStore(&appModelStore{app: a})
+		a.console.SetChatTaskManager(newAppChatTaskManager(a))
+		if em, eerr := newAppEgressManager(a); eerr != nil {
+			logf("[egress] init warning: %v", eerr)
+		} else {
+			a.egressMgr = em
+			a.console.SetEgressManager(em)
+			var proxyURL, socksURL string
+			if hr, herr := egress.StartHTTPRelay(cfg.ProxyListenAddr, func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return em.hub.DialContext(ctx, egress.KindHTTP, "", network, addr)
+			}); herr != nil {
+				logf("[egress] http relay warning: %v", herr)
+			} else {
+				a.httpRelay = hr
+				proxyURL = "http://" + hr.Addr()
+			}
+			if sr, serr := egress.StartSOCKSRelay("127.0.0.1:0", func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return em.hub.DialContext(ctx, egress.KindShell, "", network, addr)
+			}); serr != nil {
+				logf("[egress] socks relay warning: %v", serr)
+			} else {
+				a.socksRelay = sr
+				socksURL = "socks5://" + sr.Addr()
+			}
+			if proxyURL != "" || socksURL != "" {
+				a.spawner.SetProxies(proxyURL, socksURL)
+			}
+			llm.SetDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return em.hub.DialContext(ctx, egress.KindLLM, "", network, addr)
+			})
+			runtime.SetCommandForwardEnv(func(challengeID, currentPath string) []string {
+				return em.hub.ForwardPlan(challengeID).Env(currentPath)
+			})
+		}
 		if tr != nil {
 			a.console.SetTranslator(tr)
 		}
 		a.console.SetDedupHits(a.spawner.DedupHits)
 		a.console.SetPassword(opts.ConsolePassword)
-		// Block bees from reaching the engine's own management console port via
-		// loopback (prevents self-scraping /api/graph and cross-challenge leaks).
-		if _, port, err := net.SplitHostPort(a.ConsoleAddr()); err == nil && port != "" {
-			scope.DenyLocalPorts(port)
-		}
 		c := a.console
 		a.logf = func(format string, args ...any) {
 			logf(format, args...)
 			c.Logf(format, args...)
 		}
 		a.spawner.SetLogf(a.logf)
-		a.logf("[hivestrike] console translation: %s", trDesc)
+		a.logf("[blacklance] console translation: %s", trDesc)
 	}
 	// A call the gateway did not serve is in no other record. The log says
-	// which profile, for which bee, and what the gateway answered: it is how
+	// which profile, for which operator, and what the gateway answered: it is how
 	// a profile that was put into cooldown is told from a model that is down.
 	// The runner's log was set above, after the page's own writer replaced
 	// the engine's; the router's is set here for the same reason, so that its
@@ -676,74 +685,75 @@ func Wire(opts Options) (*App, error) {
 	a.sealFile(opts.ConfigPath, a.cfg.TokenInFile)
 	a.sealCredentials(dbPath, dbPath+"-wal", dbPath+"-shm")
 
-	a.queen = queen.New(b, a.arena, a.spawner, queen.QueenConfig{
+	a.commander = commander.New(b, a.arena, a.spawner, commander.CommanderConfig{
 		MaxConcurrentChallenges:  cfg.MaxConcurrentChallenges,
 		MaxScoutConcurrency:      cfg.MaxScoutConcurrency,
 		ReasonBudgetRatio:        cfg.ReasonTokenBudgetRatio,
 		DisableFastPath:          !cfg.Features.FastPath,
-		MaxBeesPerChallenge:      cfg.EffectiveMaxOperatorsPerChallenge(),
 		MaxTotalOperators:        cfg.MaxTotalOperators,
 		MinOperatorsPerChallenge: cfg.MinOperatorsPerChallenge,
-		MaxOperatorsPerChallenge: cfg.MaxOperatorsPerChallenge,
+		MaxOperatorsPerChallenge: cfg.EffectiveMaxOperatorsPerChallenge(),
 		ChallengeBudget:          cfg.ChallengeBudget,
 	})
 	if allow := cfg.EffectiveAllowlist(); len(allow) > 0 {
-		a.queen.SetAllowlist(allow)
+		a.commander.SetAllowlist(allow)
 		a.logf("[commander] challenge allowlist active (%d): %s", len(allow), strings.Join(allow, ", "))
 	}
 	if cfg.PeerGrace > 0 {
-		a.queen.SetPeerGrace(cfg.PeerGrace)
+		a.commander.SetPeerGrace(cfg.PeerGrace)
 	}
-	// The queen asks a model how to divide the work of a swarm stage. When no
+	// The commander asks a model how to divide the work of a squad stage. When no
 	// profile answers, or the answer is not usable, it divides by rule.
-	planner := queen.NewModelPlanner(a.router)
+	planner := commander.NewModelPlanner(a.router)
 	// How long the plan may be is the configuration's to say: a thinking
 	// model's reasoning counts toward it, and so does the time it takes.
 	planner.SetMaxTokens(cfg.PlanMaxTokens)
 	planner.SetTimeout(cfg.PlanTimeout)
-	a.queen.SetPlanner(planner)
-	// Plans name directions, and each bee chooses its lead, when the autonomy
-	// switch is on; the same switch is told to the bees below.
-	a.queen.SetAutonomy(cfg.Features.Autonomy)
-	// A bee may ask the queen for another bee; the queen answers in the room.
-	a.queen.SetRequestBees(cfg.Features.RequestBees)
-	// A conclusion no other bee checked may be checked by a bee of its own.
-	a.queen.SetVerification(cfg.Features.Verification)
-	// A bounty no bee took is a direction for the queen's next plan.
-	a.queen.SetBounties(cfg.Features.Bounties)
-	// The queen is told of the votes of the bees before it plans.
-	a.queen.SetVotes(cfg.Features.Votes)
-	// The queen reads what the room left open before it plans.
-	a.queen.SetDisputes(cfg.Features.Disputes)
+	a.commander.SetPlanner(planner)
+	// Plans name directions, and each operator chooses its lead, when the autonomy
+	// switch is on; the same switch is told to the operators below.
+	a.commander.SetAutonomy(cfg.Features.Autonomy)
+	// A operator may ask the commander for another operator; the commander answers in the room.
+	a.commander.SetRequestOperators(cfg.Features.RequestOperators)
+	// A conclusion no other operator checked may be checked by a operator of its own.
+	a.commander.SetVerification(cfg.Features.Verification)
+	// A bounty no operator took is a direction for the commander's next plan.
+	a.commander.SetBounties(cfg.Features.Bounties)
+	// The commander is told of the votes of the operators before it plans.
+	a.commander.SetVotes(cfg.Features.Votes)
+	// The commander reads what the room left open before it plans.
+	a.commander.SetDisputes(cfg.Features.Disputes)
 	// Deliberation council policy: adaptive stall-triggered heterogeneous mode
 	// ("auto") by default in live runs, classic "first" in scripted rehearsals.
-	councilMode := queen.CouncilAuto
+	councilMode := commander.CouncilAuto
 	rawMode := strings.ToLower(strings.TrimSpace(cfg.Features.CouncilMode))
 	switch {
 	case !cfg.Features.Council || rawMode == "off":
-		councilMode = queen.CouncilOff
+		councilMode = commander.CouncilOff
 	case rawMode == "first" || (opts.Scripted && rawMode == ""):
-		councilMode = queen.CouncilFirst
+		councilMode = commander.CouncilFirst
 	}
-	a.queen.SetCouncilPolicy(councilMode, a.router.DistinctPlanningProfiles)
-	if councilMode == queen.CouncilAuto {
+	a.commander.SetCouncilPolicy(councilMode, a.router.DistinctPlanningProfiles)
+	if councilMode == commander.CouncilAuto {
 		distinct := a.router.DistinctPlanningProfiles()
 		if len(distinct) < 2 {
-			a.logf("[queen] council mode=auto (%d distinct planning model configured -> bypassed on fresh waves; 2-seat dialectic on deep stall or 0-pt retry)", len(distinct))
+			a.logf("[commander] council mode=auto (%d distinct planning model configured -> bypassed on fresh waves; 2-seat dialectic on deep stall or 0-pt retry)", len(distinct))
 		} else {
-			a.logf("[queen] council mode=auto (armed with %d distinct planning models: %s)", len(distinct), strings.Join(distinct, ", "))
+			a.logf("[commander] council mode=auto (armed with %d distinct planning models: %s)", len(distinct), strings.Join(distinct, ", "))
 		}
 	}
 	// The difficulty of a challenge is corrected as the work goes.
-	a.queen.SetAdaptiveDifficulty(cfg.Features.Difficulty)
-	// On a range that takes no flag the queen's question says that a target
+	a.commander.SetAdaptiveDifficulty(cfg.Features.Difficulty)
+	// On a range that takes no flag the commander's question says that a target
 	// is done by its goals.
 	if rng != nil && rng.Capabilities().NoFlags {
-		a.queen.SetTakesFlags(false)
+		a.commander.SetTakesFlags(false)
 	}
-	a.queen.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
+	if !noFlagsRange {
+		a.commander.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
+	}
 	if a.coord != nil {
-		// No bee is sent at a challenge before its target is started and (on
+		// No operator is sent at a challenge before its target is started and (on
 		// live remote ranges) accepting TCP connections. Heavy Java/AI
 		// containers can take 30-90s after start before listening; holding the
 		// scout until the port accepts prevents false "connection refused" dead
@@ -766,7 +776,7 @@ func Wire(opts Options) (*App, error) {
 		}
 		a.coord.OnRelease = func(id string) { clearWarm(id) }
 		const maxWarmup = 90 * time.Second
-		a.queen.SetSpawnGate(func(ctx context.Context, id string) error {
+		a.commander.SetSpawnGate(func(ctx context.Context, id string) error {
 			if a.coord.Over() {
 				return arena.ErrTaskOver
 			}
@@ -809,10 +819,10 @@ func Wire(opts Options) (*App, error) {
 		// A range that starts its targets gives a challenge no address until
 		// its target is running. So a scout is sent through the gate as well,
 		// and it is told where the target is instead of being sent to look for
-		// one. The runner refuses on its own to send a bee at a challenge
+		// one. The runner refuses on its own to send a operator at a challenge
 		// whose target is not running.
 		if rng != nil && rng.Capabilities().HasLifecycle {
-			a.queen.SetStartsTargets(true)
+			a.commander.SetStartsTargets(true)
 			a.spawner.SetStartsTargets(true)
 		}
 		// A challenge with several flags stays open until every flag of it
@@ -823,29 +833,31 @@ func Wire(opts Options) (*App, error) {
 			taken, total, _, _ := a.flagProgress(id)
 			return taken, total
 		})
-		a.queen.SetFlagCount(func(id string) int {
+		a.commander.SetFlagCount(func(id string) int {
 			_, total, _, _ := a.flagProgress(id)
 			return total
 		})
-		a.queen.SetFlagProgress(func(id string) (int, int) {
+		a.commander.SetFlagProgress(func(id string) (int, int) {
 			taken, total, _, _ := a.flagProgress(id)
 			return taken, total
 		})
-		a.spawner.SetMultiFlagBonus(a.queen.MultiFlagBonus)
+		if !noFlagsRange {
+			a.spawner.SetMultiFlagBonus(a.commander.MultiFlagBonus)
+		}
 	}
 	if cfg.Target == config.TargetTSecBench {
 		// A hint on this range costs score by a share the range does not
-		// name until the hint is read. The queen asks before it reads one.
-		a.queen.SetHintGate(a.hintGate(cfg))
+		// name until the hint is read. The commander asks before it reads one.
+		a.commander.SetHintGate(a.hintGate(cfg))
 	}
 	if a.coord != nil {
 		// Before a challenge is parked, its target may be started again; once
 		// parked, its target is released so waiting challenges get the slot.
-		a.queen.SetResetter(a.coord.Reset)
-		a.queen.SetCanReset(a.coord.CanReset)
-		a.queen.SetReleaser(a.coord.Release)
+		a.commander.SetResetter(a.coord.Reset)
+		a.commander.SetCanReset(a.coord.CanReset)
+		a.commander.SetReleaser(a.coord.Release)
 		if !opts.Local && !opts.Scripted {
-			a.queen.SetTargetHealthCheck(func(hctx context.Context, endpoints []string) bool {
+			a.commander.SetTargetHealthCheck(func(hctx context.Context, endpoints []string) bool {
 				for attempt := 0; attempt < 3; attempt++ {
 					if anyTCPReady(endpoints, 2*time.Second) {
 						return true
@@ -860,9 +872,9 @@ func Wire(opts Options) (*App, error) {
 			})
 		}
 	}
-	// While no profile can take a request the queen holds the ladder: bees
+	// While no profile can take a request the commander holds the ladder: operators
 	// spawned into an outage would only burn every challenge's active budget.
-	a.queen.SetHealthProbe(a.router.Available)
+	a.commander.SetHealthProbe(a.router.Available)
 
 	if cat != nil {
 		matcher := func(text string) string {
@@ -877,90 +889,25 @@ func Wire(opts Options) (*App, error) {
 			}
 			return sb.String()
 		}
-		a.queen.SetArsenalMatcher(matcher)
+		a.commander.SetArsenalMatcher(matcher)
+		if a.spawner != nil {
+			a.spawner.SetArsenalMatcher(matcher)
+		}
 		if a.observer != nil {
 			a.observer.SetArsenalMatcher(matcher)
 		}
 	}
-	a.guardWG.Add(1)
-	go a.writeGuardEvents()
-	var denyMu sync.Mutex
-	denyLast := map[string]time.Time{}
-	denySuppressed := map[string]int{}
-	scope.OnDenyWithChallenge(func(challengeID, kind, host, detail string) {
-		if host != "" {
-			detail = host + ": " + detail
-		}
-		if kind == "scope_dial" {
-			key := challengeID + "|" + host
-			now := time.Now()
-			denyMu.Lock()
-			if prev, ok := denyLast[key]; ok && now.Sub(prev) < 10*time.Second {
-				denySuppressed[key]++
-				denyMu.Unlock()
-				return
-			}
-			if sup := denySuppressed[key]; sup > 0 {
-				detail = fmt.Sprintf("%s (+%d suppressed in 10s)", detail, sup)
-				denySuppressed[key] = 0
-			}
-			if len(denyLast) > 2048 {
-				denyLast = map[string]time.Time{}
-				denySuppressed = map[string]int{}
-			}
-			denyLast[key] = now
-			denyMu.Unlock()
-		}
-		if challengeID != "" {
-			a.logf("[guard] refused %s chal=%s: %s", kind, challengeID, detail)
-		} else {
-			a.logf("[guard] refused %s: %s", kind, detail)
-		}
-		select {
-		case a.guard <- guardEvent{kind: kind, challengeID: challengeID, detail: detail}:
-		default:
-			// Never block a tool call on the audit table.
-			a.guardDrops.Add(1)
-		}
-	})
-
-	isolation := "none (engine and bees share a user)"
+	isolation := "none (engine and operators share a user)"
 	if runtime.DropActive() {
-		isolation = "subprocesses run as " + cfg.BeeUser
+		isolation = "subprocesses run as " + cfg.OperatorUser
 	}
-	logf("[hivestrike] mode=%s | data=%s | proxy=%s | socks=%s | privilege separation: %s",
-		a.mode, cfg.DataDir, proxy.Addr(), socks.Addr(), isolation)
-	logf("[hivestrike] models: %s", describeModels(profiles))
-	if denied := a.credentialHosts(); len(denied) > 0 {
-		logf("[hivestrike] hosts closed to the bees: %s", strings.Join(denied, ", "))
-	}
-	// What was closed is said once, so that a run can be read against it.
-	if home := engineHome(opts.CatalogPath); home != "" {
-		logf("[hivestrike] the engine's home is closed to the bees: %s", home)
-	}
+	logf("[blacklance] mode=%s | data=%s | privilege separation: %s",
+		a.mode, cfg.DataDir, isolation)
+	logf("[blacklance] models: %s", describeModels(profiles))
 	return a, nil
 }
 
-// engineHome answers the directory the engine's own files live in, as told
-// by where its catalogue was read from: the catalogue lies in a directory
-// named arsenal inside it. The catalogue was not named, or lies directly in
-// the root: no home is answered, and nothing more is closed.
-func engineHome(catalogPath string) string {
-	if catalogPath == "" {
-		return ""
-	}
-	abs, err := filepath.Abs(catalogPath)
-	if err != nil || filepath.Base(filepath.Dir(abs)) != "arsenal" {
-		return ""
-	}
-	home := filepath.Dir(filepath.Dir(abs))
-	if home == string(filepath.Separator) {
-		return ""
-	}
-	return home
-}
-
-// sealCredentials proves that the user the bees run as cannot read the files
+// sealCredentials proves that the user the operators run as cannot read the files
 // that hold the arena token: the configuration and the blackboard. A file that
 // is bind-mounted into the container keeps the permissions of its host, which
 // are usually 0644.
@@ -980,87 +927,41 @@ func (a *App) sealCredentials(paths ...string) {
 // the token: the blackboard always does, the configuration only when the
 // token was written into it.
 func (a *App) sealFile(path string, sensitive bool) {
-	if !runtime.DropActive() || path == "" || !beeCanRead(path) {
+	if !runtime.DropActive() || path == "" || !operatorCanRead(path) {
 		return
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
-		a.logf("[hivestrike] %s is readable by %s and its permissions cannot be changed: %v", path, a.cfg.BeeUser, err)
+		a.logf("[blacklance] %s is readable by %s and its permissions cannot be changed: %v", path, a.cfg.OperatorUser, err)
 	}
-	if !beeCanRead(path) {
-		a.logf("[hivestrike] %s was readable by %s; permissions tightened to 0600", path, a.cfg.BeeUser)
+	if !operatorCanRead(path) {
+		a.logf("[blacklance] %s was readable by %s; permissions tightened to 0600", path, a.cfg.OperatorUser)
 		return
 	}
 	if !sensitive {
-		a.logf("[hivestrike] %s is readable by the %s user and holds no token", path, a.cfg.BeeUser)
+		a.logf("[blacklance] %s is readable by the %s user and holds no token", path, a.cfg.OperatorUser)
 		return
 	}
-	warning := fmt.Sprintf("%s is readable by the %s user: any bee can read the arena token. Give the file mode 0600, or leave arena_token out of it and pass ARENA_TOKEN in the environment", path, a.cfg.BeeUser)
+	warning := fmt.Sprintf("%s is readable by the %s user: any operator can read the arena token. Give the file mode 0600, or leave arena_token out of it and pass ARENA_TOKEN in the environment", path, a.cfg.OperatorUser)
 	a.mu.Lock()
 	a.warnings = append(a.warnings, warning)
 	a.leaks = append(a.leaks, warning)
 	a.mu.Unlock()
-	a.logf("[hivestrike] WARNING: %s", warning)
+	a.logf("[blacklance] WARNING: %s", warning)
 }
 
 // CredentialLeaks lists the files that hold the arena token and stayed
-// readable by the bees. -check refuses to pass while there is one.
+// readable by the operators. -check refuses to pass while there is one.
 func (a *App) CredentialLeaks() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]string(nil), a.leaks...)
 }
 
-// beeCanRead asks the bee user itself, through the same privilege prefix every
-// bee subprocess goes through.
-func beeCanRead(path string) bool {
+// operatorCanRead asks the operator user itself, through the same privilege prefix every
+// operator subprocess goes through.
+func operatorCanRead(path string) bool {
 	argv := runtime.ExecWrap([]string{"test", "-r", path})
 	return exec.Command(argv[0], argv[1:]...).Run() == nil
-}
-
-// endpointHosts names the host of every target a platform hands out. The
-// documented form is a URL, but a bare host:port, an address or a name must
-// work as well: a form that is not understood would leave its challenge
-// unreachable, because the fence refuses every command that names the target.
-// localCallbackIPs collects non-loopback, non-link-local IPv4 addresses on
-// local interfaces (e.g. VPN tun0) so bees can embed their own callback IP in
-// reverse-shell or OOB payloads without cmd_guard rejecting it.
-func localCallbackIPs() []string {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, a := range addrs {
-		ipNet, ok := a.(*net.IPNet)
-		if !ok || ipNet.IP == nil {
-			continue
-		}
-		ip := ipNet.IP.To4()
-		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
-			continue
-		}
-		out = append(out, ip.String())
-	}
-	return out
-}
-
-func endpointHosts(endpoints []string) []string {
-	var hosts []string
-	for _, ep := range endpoints {
-		ep = strings.TrimSpace(ep)
-		if u, err := url.Parse(ep); err == nil && u.Hostname() != "" {
-			hosts = append(hosts, u.Hostname())
-			continue
-		}
-		if host, _, err := net.SplitHostPort(ep); err == nil {
-			hosts = append(hosts, host)
-			continue
-		}
-		if ep != "" && !strings.ContainsAny(ep, "/ ") && !strings.Contains(ep, "://") {
-			hosts = append(hosts, ep)
-		}
-	}
-	return hosts
 }
 
 // anyTCPReady reports whether at least one endpoint accepts a TCP connection
@@ -1092,30 +993,6 @@ func anyTCPReady(endpoints []string, timeout time.Duration) bool {
 		}
 	}
 	return !checked
-}
-
-// credentialHosts are the hosts a bee must never touch: the platform itself
-// and every model endpoint. Traffic there is out of scope by definition and
-// would carry the engine's own credentials if any leaked. Each host is named
-// once, however many profiles share it.
-func (a *App) credentialHosts() []string {
-	hosts, seen := []string{}, map[string]bool{}
-	add := func(raw string) {
-		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.Hostname() != "" && !seen[u.Hostname()] {
-			seen[u.Hostname()] = true
-			hosts = append(hosts, u.Hostname())
-		}
-	}
-	if !a.opts.Local {
-		add(a.cfg.ArenaBaseURL)
-		add(a.cfg.BenchmarkBaseURL)
-	}
-	add(a.cfg.LLMGatewayURL)
-	add(a.opts.TranslateStandalone.BaseURL)
-	for _, p := range a.cfg.Models {
-		add(p.BaseURL)
-	}
-	return hosts
 }
 
 func describeModels(profiles []config.ModelProfile) string {
@@ -1160,42 +1037,15 @@ func mcpSpecs(dir string) map[string]mcp.ServerSpec {
 	return specs
 }
 
-func (a *App) writeGuardEvents() {
-	defer a.guardWG.Done()
-	write := func(ev guardEvent) {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if err := a.board.RecordGuardEvent(ctx, ev.kind, ev.challengeID, ev.detail); err != nil {
-			a.logf("[guard] could not record a refusal: %v", err)
-		}
-	}
-	for {
-		select {
-		case ev := <-a.guard:
-			write(ev)
-		case <-a.guardStop:
-			for {
-				select {
-				case ev := <-a.guard:
-					write(ev)
-				default:
-					return
-				}
-			}
-		}
-	}
-}
-
-// Board, Scope, Queen, Runner, Router and Testbed expose the wired parts to
+// Board, Commander, Runner, Router and Testbed expose the wired parts to
 // tests and to the run report.
-func (a *App) Board() *board.Board       { return a.board }
-func (a *App) Scope() *firewall.Scope    { return a.scope }
-func (a *App) Queen() *queen.Queen       { return a.queen }
-func (a *App) Runner() *bees.SwarmRunner { return a.spawner }
-func (a *App) Router() *llm.Router       { return a.router }
-func (a *App) Testbed() *testbed.Testbed { return a.testbed }
-func (a *App) Arena() arena.Client       { return a.arena }
-func (a *App) Mode() string              { return a.mode }
+func (a *App) Board() *board.Board             { return a.board }
+func (a *App) Commander() *commander.Commander { return a.commander }
+func (a *App) Runner() *operators.SquadRunner  { return a.spawner }
+func (a *App) Router() *llm.Router             { return a.router }
+func (a *App) Testbed() *testbed.Testbed       { return a.testbed }
+func (a *App) Arena() arena.Client             { return a.arena }
+func (a *App) Mode() string                    { return a.mode }
 
 // Targets is what the range runs for this engine: the ids of the challenges
 // whose target is started, and of those that asked for one and wait for a
@@ -1215,7 +1065,7 @@ func (a *App) Warnings() []string {
 
 // SyncChallenges pulls the challenge list into the board and the scope. A
 // challenge that comes back unchanged keeps its runtime state: no status
-// writes, no version bump, so running bees are not interrupted.
+// writes, no version bump, so running operators are not interrupted.
 func (a *App) SyncChallenges(ctx context.Context) error {
 	a.mu.Lock()
 	a.syncs++
@@ -1245,20 +1095,12 @@ func (a *App) SyncChallenges(ctx context.Context) error {
 	}
 	fresh := 0
 	for _, c := range chals {
-		hosts := endpointHosts(c.TargetEndpoints)
-		if err := a.scope.Add(hosts, c.AllowedCIDRs); err != nil {
-			a.logf("[scope] %s: %v", c.ID, err)
-		}
 		if !known[c.ID] {
 			fresh++
 			// What the engine understood from the platform, for the day the
 			// real endpoints are wired up.
 			a.logf("[arena] new challenge %s %q | points=%d hint_cost=%d | targets=%s | cidrs=%s",
 				c.ID, c.Title, c.BasePoints, c.HintCost, strings.Join(c.TargetEndpoints, " "), strings.Join(c.AllowedCIDRs, " "))
-			if len(hosts) == 0 && len(c.AllowedCIDRs) == 0 && len(c.TargetEndpoints) > 0 {
-				a.logf("[arena] WARNING: %s: no host could be read from its targets %q; the fence will refuse every command that names them",
-					c.ID, c.TargetEndpoints)
-			}
 		}
 		if err := a.board.UpsertChallenge(ctx, c); err != nil {
 			a.logf("[arena] could not store %s: %v", c.ID, err)
@@ -1283,7 +1125,7 @@ func (a *App) SyncChallenges(ctx context.Context) error {
 //     target is released, which frees a slot for a challenge still waiting,
 //     and it is recorded as solved if a flag of it was never the last one.
 //   - a challenge whose target the range no longer runs is out of reach for
-//     its bees, and nothing is written for it: it waits for its next start.
+//     its operators, and nothing is written for it: it waits for its next start.
 //
 // A challenge with several flags stays open for as long as the range lists
 // flags of it that were not taken.
@@ -1302,13 +1144,14 @@ func (a *App) syncThroughCoordinator(ctx context.Context) error {
 		return err
 	}
 	var released []string
+	hasLifecycle := a.rng != nil && a.rng.Capabilities().HasLifecycle
 	for _, c := range chals {
 		ci, listed := a.coord.Progress(c.ID)
 		if !listed {
 			continue
 		}
 		if c.Status == board.StatusParked && !ci.Completed {
-			if ci.State != arena.ChStopped {
+			if hasLifecycle && ci.State != arena.ChStopped {
 				if relErr := a.coord.Release(ctx, c.ID); relErr != nil && !errors.Is(relErr, arena.ErrTaskOver) {
 					a.logf("[range] could not release parked %s: %v", c.ID, relErr)
 				} else if relErr == nil {
@@ -1323,9 +1166,9 @@ func (a *App) syncThroughCoordinator(ctx context.Context) error {
 			// abandoning remaining flags.
 			if ci.FlagCount > 1 && ci.FlagsAccepted < ci.FlagCount {
 				a.logf("[range] %s is solved locally but platform reports %d/%d flags; reopening", c.ID, ci.FlagsAccepted, ci.FlagCount)
-				_ = a.board.SetStatus(ctx, c.ID, board.StatusSwarm)
+				_ = a.board.SetStatus(ctx, c.ID, board.StatusSquad)
 				a.spawner.UnfinalizeChallenge(c.ID)
-			} else if ci.State != arena.ChStopped {
+			} else if hasLifecycle && ci.State != arena.ChStopped {
 				if relErr := a.coord.Release(ctx, c.ID); relErr != nil && !errors.Is(relErr, arena.ErrTaskOver) {
 					a.logf("[range] could not release solved %s: %v", c.ID, relErr)
 				} else if relErr == nil {
@@ -1348,7 +1191,7 @@ func (a *App) syncThroughCoordinator(ctx context.Context) error {
 				a.logf("[range] %s is complete on the range", c.ID)
 			}
 		}
-		if ci.State != arena.ChStopped {
+		if hasLifecycle && ci.State != arena.ChStopped {
 			if relErr := a.coord.Release(ctx, c.ID); relErr != nil && !errors.Is(relErr, arena.ErrTaskOver) {
 				a.logf("[range] could not release %s: %v", c.ID, relErr)
 			} else if relErr == nil {
@@ -1386,7 +1229,7 @@ func (a *App) flagsOutstanding(id string) bool {
 // flagProgress is what the engine holds about the flags of one challenge: how
 // many were taken, how many it has, whether the range lists it, and whether the
 // range says it is complete. It is the one count of taken flags, for the
-// queen's closing of a challenge, for the page and for the hint gate.
+// commander's closing of a challenge, for the page and for the hint gate.
 func (a *App) flagProgress(id string) (taken, total int, listed, complete bool) {
 	if a.coord == nil {
 		return 0, 1, false, false
@@ -1415,9 +1258,9 @@ func (a *App) flagProgress(id string) (taken, total int, listed, complete bool) 
 	return taken, total, true, ci.Completed
 }
 
-// Tick syncs when due and runs one round of queen decisions. delta is the time
-// since the previous tick; the queen credits it only to challenges with
-// running bees.
+// Tick syncs when due and runs one round of commander decisions. delta is the time
+// since the previous tick; the commander credits it only to challenges with
+// running operators.
 func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) error {
 	a.mu.Lock()
 	due := now.Sub(a.lastSync) >= a.cfg.ArenaSyncInterval
@@ -1434,8 +1277,8 @@ func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) erro
 			a.logf("[arena] sync failed: %v", err)
 		}
 	}
-	// The operator's hints go on the board before the queen decides, so that
-	// no bee of this tick leaves without the one written for its challenge.
+	// The operator's hints go on the board before the commander decides, so that
+	// no operator of this tick leaves without the one written for its challenge.
 	if err := a.giveOperatorHints(ctx); err != nil {
 		a.logf("[operator] %v", err)
 	}
@@ -1444,16 +1287,16 @@ func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) erro
 			a.logf("[range] %v", err)
 		}
 	}
-	// Evaluate token caps BEFORE queen.Tick so a capped challenge is marked
+	// Evaluate token caps BEFORE commander.Tick so a capped challenge is marked
 	// capped and released rather than unfreezing every tick.
 	if capErr := a.holdTokenCaps(ctx); capErr != nil {
-		a.logf("[hivestrike] the token caps could not be read: %v", capErr)
+		a.logf("[blacklance] the token caps could not be read: %v", capErr)
 	}
-	err := a.queen.Tick(ctx, now, delta)
+	err := a.commander.Tick(ctx, now, delta)
 	if summaryDue {
 		a.logf("[run] %s", a.summary())
 	}
-	// The disk is looked at after the queen has had its tick: a nearly full
+	// The disk is looked at after the commander has had its tick: a nearly full
 	// disk is seen to without taking the time of a decision.
 	a.watchTheDisk(ctx, now)
 	return err
@@ -1467,8 +1310,8 @@ func (a *App) allSolved(ctx context.Context) bool {
 		return false
 	}
 	allow := a.cfg.EffectiveAllowlist()
-	if a.queen != nil {
-		if qa := a.queen.Allowlist(); len(qa) > 0 {
+	if a.commander != nil {
+		if qa := a.commander.Allowlist(); len(qa) > 0 {
 			allow = qa
 		}
 	}
@@ -1580,9 +1423,9 @@ func (a *App) serveConsole(ctx context.Context) error {
 	}()
 	go func() { _ = srv.Serve(ln) }()
 	if len(a.opts.ConsolePassword) > 0 {
-		a.logf("[hivestrike] management page on http://%s (it asks for its password on every request, and is reachable from other machines; the password travels as it is, so use it over a network you trust or through a tunnel)", ln.Addr())
+		a.logf("[blacklance] management page on http://%s (it asks for its password on every request, and is reachable from other machines; the password travels as it is, so use it over a network you trust or through a tunnel)", ln.Addr())
 	} else {
-		a.logf("[hivestrike] management page on http://%s (loopback only)", ln.Addr())
+		a.logf("[blacklance] management page on http://%s (loopback only)", ln.Addr())
 	}
 	return nil
 }
@@ -1600,11 +1443,11 @@ func (a *App) summary() string {
 	total, _, _ := a.board.TokenTotalsAfter(context.Background(), a.floor.Token)
 	stats := a.spawner.Stats()
 	state := "running"
-	if a.queen.Paused() {
-		state = "held (" + a.queen.WhyHeld() + ")"
+	if a.commander.Paused() {
+		state = "held (" + a.commander.WhyHeld() + ")"
 	}
-	return fmt.Sprintf("%s | %d challenges, %d solved | scouting=%d blitz=%d swarm=%d parked=%d | bees active=%d done=%d panics=%d | tokens=%d",
-		state, len(chals), solved, counts[board.StatusScouting], counts[board.StatusBlitz], counts[board.StatusSwarm],
+	return fmt.Sprintf("%s | %d challenges, %d solved | scouting=%d blitz=%d squad=%d parked=%d | operators active=%d done=%d panics=%d | tokens=%d",
+		state, len(chals), solved, counts[board.StatusScouting], counts[board.StatusBlitz], counts[board.StatusSquad],
 		counts[board.StatusParked], stats.Active, stats.Done, stats.Panics, total.Tokens)
 }
 
@@ -1626,19 +1469,19 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	duration, unbounded := runDuration(configured, deadline)
 	if unbounded {
-		a.logf("[hivestrike] no run duration: stopping on SIGTERM")
+		a.logf("[blacklance] no run duration: stopping on SIGTERM")
 	} else {
 		logf := a.logf
 		timer := time.AfterFunc(duration, func() {
-			logf("[hivestrike] run duration %s reached", duration)
+			logf("[blacklance] run duration %s reached", duration)
 			cancel()
 		})
 		defer timer.Stop()
 		if deadline > 0 && configured != duration {
-			a.logf("[hivestrike] the task ends %s from now: the run stops at %s, with %s to close targets and send the last flags",
+			a.logf("[blacklance] the task ends %s from now: the run stops at %s, with %s to close targets and send the last flags",
 				deadline, duration.Round(time.Second), deadlineMargin)
 		} else {
-			a.logf("[hivestrike] run duration %s", duration)
+			a.logf("[blacklance] run duration %s", duration)
 		}
 	}
 	// The management page, when the engine runs with one, is up before the
@@ -1660,7 +1503,7 @@ func (a *App) Run(ctx context.Context) error {
 		stuckAfter = a.cfg.StuckAfter
 	}
 	// Reap orphaned zombie descendants when running directly as container PID 1
-	// (without --init/tini) so they cannot exhaust the bee UID's RLIMIT_NPROC.
+	// (without --init/tini) so they cannot exhaust the operator UID's RLIMIT_NPROC.
 	runtime.StartZombieReaper(runCtx, a.logf)
 
 	var watch tickWatch
@@ -1703,10 +1546,13 @@ func (a *App) Run(ctx context.Context) error {
 		a.logf("[arena] first sync failed, retrying every %s: %v", a.cfg.ArenaSyncInterval, err)
 	}
 	if a.coord != nil && a.coord.Over() {
-		a.logf("[hivestrike] stopping: the scoring task has already ended on the range")
+		a.logf("[blacklance] stopping: the scoring task has already ended on the range")
 		return a.Finish()
 	}
 
+	if a.commander != nil {
+		a.commander.SetAsyncPlanning(true)
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	last := time.Now()
@@ -1718,14 +1564,15 @@ func (a *App) Run(ctx context.Context) error {
 		err := a.Tick(runCtx, now, delta)
 		watch.end()
 		if err != nil {
-			a.logf("[queen] tick error: %v", err)
+			a.logf("[commander] tick error: %v", err)
 		}
 		if a.coord != nil && a.coord.Over() {
-			a.logf("[hivestrike] stopping: the scoring task has ended on the range")
+			a.logf("[blacklance] stopping: the scoring task has ended on the range")
 			return a.Finish()
 		}
-		if a.cfg.ShouldExitWhenDone(a.opts.UntilSolved) && a.allSolved(runCtx) {
-			a.logf("[hivestrike] stopping: every target challenge is solved")
+		interactiveManual := a.opts.Console && a.cfg.Target == config.TargetManual && a.cfg.Manual.Dynamic && !a.opts.UntilSolved
+		if !interactiveManual && a.cfg.ShouldExitWhenDone(a.opts.UntilSolved) && a.allSolved(runCtx) {
+			a.logf("[blacklance] stopping: every target challenge is solved")
 			return a.Finish()
 		}
 		if a.runCapped() {
@@ -1734,17 +1581,18 @@ func (a *App) Run(ctx context.Context) error {
 		select {
 		case <-runCtx.Done():
 			if ctx.Err() == nil {
-				a.logf("[hivestrike] stopping: run duration reached")
+				a.logf("[blacklance] stopping: run duration reached")
 			} else {
-				a.logf("[hivestrike] stopping: %v", ctx.Err())
+				a.logf("[blacklance] stopping: %v", ctx.Err())
 			}
 			return a.Finish()
+		case <-a.commander.PlanReady():
 		case <-ticker.C:
 		}
 	}
 }
 
-// Finish drains the engine in order and writes the report: stop the bees, wait
+// Finish drains the engine in order and writes the report: stop the operators, wait
 // for their last writes, send flags still waiting, take the report while the
 // board is open, then close everything down to the database.
 func (a *App) Finish() error {
@@ -1757,9 +1605,17 @@ func (a *App) Finish() error {
 	a.mu.Unlock()
 
 	grace, cancelGrace := context.WithTimeout(context.Background(), shutdownGrace)
+	if a.commander != nil {
+		a.commander.CancelPlans()
+	}
 	a.spawner.CancelAll()
 	if err := a.spawner.WaitIdle(grace); err != nil {
-		a.logf("[hivestrike] bees were still running after %s; continuing the shutdown", shutdownGrace)
+		a.logf("[blacklance] operators were still running after %s; continuing the shutdown", shutdownGrace)
+	}
+	if a.commander != nil {
+		if err := a.commander.WaitPlans(grace); err != nil {
+			a.logf("[blacklance] async planner still finishing after %s; continuing the shutdown", shutdownGrace)
+		}
 	}
 	cancelGrace()
 
@@ -1775,7 +1631,7 @@ func (a *App) Finish() error {
 	if a.coord != nil {
 		closeCtx, cancelClose := context.WithTimeout(context.Background(), 15*time.Second)
 		if err := a.coord.ReleaseAll(closeCtx); err != nil {
-			a.logf("[hivestrike] WARNING: targets may still be running on the range: %v", err)
+			a.logf("[blacklance] WARNING: targets may still be running on the range: %v", err)
 		}
 		cancelClose()
 	}
@@ -1790,6 +1646,9 @@ func (a *App) Finish() error {
 			"llm_calls":    report.Tokens.Calls,
 			"flags_valid":  report.Flags.Accepted,
 			"duration_sec": int64(report.EndedAt.Sub(report.StartedAt).Seconds()),
+		}
+		if report.HintAudit != nil {
+			sumMap["hint_audit"] = report.HintAudit
 		}
 		sumJSON, _ := json.Marshal(sumMap)
 		status := "completed"
@@ -1808,14 +1667,14 @@ func (a *App) Finish() error {
 	if a.console != nil && len(a.opts.ConsolePassword) > 0 {
 		// Said once at the end, and not on each wrong password: a stranger
 		// trying passwords would otherwise fill the log.
-		a.logf("[hivestrike] %d requests to the management page came without the right password", a.console.WrongPasswords())
+		a.logf("[blacklance] %d requests to the management page came without the right password", a.console.WrongPasswords())
 	}
-	a.logf("[hivestrike] stopped: %s", report.headline())
+	a.logf("[blacklance] stopped: %s", report.headline())
 	if a.opts.ReportPath != "" {
 		if err := a.WriteReport(a.opts.ReportPath); err != nil {
-			a.logf("[hivestrike] could not write the report: %v", err)
+			a.logf("[blacklance] could not write the report: %v", err)
 		} else {
-			a.logf("[hivestrike] report written to %s", a.opts.ReportPath)
+			a.logf("[blacklance] report written to %s", a.opts.ReportPath)
 		}
 	}
 	return nil
@@ -1844,11 +1703,12 @@ func (a *App) Close() {
 // twice.
 func (a *App) close() {
 	a.mu.Lock()
-	closed := a.guardStop == nil
-	a.mu.Unlock()
-	if closed {
+	if a.tornDown {
+		a.mu.Unlock()
 		return
 	}
+	a.tornDown = true
+	a.mu.Unlock()
 	// This also runs when the engine could not be built: whatever made Wire
 	// fail calls it with the rest still missing. A part that was never built
 	// has nothing to close, and nothing here may fail, or the reason Wire
@@ -1856,19 +1716,19 @@ func (a *App) close() {
 	if a.spawner != nil {
 		a.spawner.CancelAll()
 	}
-	close(a.guardStop)
-	a.guardWG.Wait()
-	a.mu.Lock()
-	a.guardStop = nil
-	a.mu.Unlock()
 	if a.mcpMgr != nil {
 		a.mcpMgr.Close()
 	}
-	if a.socks != nil {
-		_ = a.socks.Close()
+	if a.egressMgr != nil {
+		llm.SetDialContext(nil)
+		runtime.SetCommandForwardEnv(nil)
+		a.egressMgr.close()
 	}
-	if a.proxy != nil {
-		_ = a.proxy.Close()
+	if a.socksRelay != nil {
+		_ = a.socksRelay.Close()
+	}
+	if a.httpRelay != nil {
+		_ = a.httpRelay.Close()
 	}
 	if a.gateway != nil {
 		_ = a.gateway.Close()
@@ -1907,7 +1767,7 @@ func (a *App) Report() *Report {
 		r.Duration = a.cfg.DailyRunDuration.String()
 	}
 	if runtime.DropActive() {
-		r.PrivilegeSeparation = "subprocesses run as " + a.cfg.BeeUser
+		r.PrivilegeSeparation = "subprocesses run as " + a.cfg.OperatorUser
 	} else {
 		r.PrivilegeSeparation = "none"
 	}
@@ -1915,20 +1775,20 @@ func (a *App) Report() *Report {
 	// say: on a range where a wrong submission costs score the capture path
 	// is off unless the YAML chose otherwise.
 	r.AutoSubmit = a.spawner.CapturePath()
-	r.QueenPaused = a.queen.Paused()
+	r.CommanderPaused = a.commander.Paused()
 	for _, p := range a.router.Profiles() {
 		r.Models = append(r.Models, p.ID)
 	}
 
 	ctx := context.Background()
-	chals, _ := a.board.ListChallenges(ctx)
+	chals, listErr := a.board.ListChallenges(ctx)
 	stats := a.spawner.Stats()
 	for _, c := range chals {
 		tok, _ := a.board.ChallengeTokensAfter(ctx, c.ID, a.floor.Token)
 		cr := ChallengeReport{
 			ID: c.ID, Title: c.Title, Track: string(c.Track), Difficulty: string(c.Difficulty),
 			Status: string(c.Status), Points: c.BasePoints, ActiveSec: c.ActiveElapsedSec,
-			Bees: stats.LaunchedByChallenge[c.ID], Tokens: tok.Tokens, Cost: tok.CostUSD,
+			Operators: stats.LaunchedByChallenge[c.ID], Tokens: tok.Tokens, Cost: tok.CostUSD,
 			HintUnlocked: c.HintUnlocked,
 		}
 		if c.FlagSubmitted != "" {
@@ -1940,33 +1800,34 @@ func (a *App) Report() *Report {
 		if dead, err := a.board.CountDeadEnds(ctx, c.ID); err == nil {
 			cr.DeadEnds = int(dead)
 		}
-		// What each bee of the challenge was asked to carry, for the bees that
-		// are on the board for it. A bee of an earlier run is not named: its
+		// What each operator of the challenge was asked to carry, for the operators that
+		// are on the board for it. A operator of an earlier run is not named: its
 		// requests are not counted in this one.
-		runs, err := a.board.BeeRunsOf(ctx, c.ID)
+		runs, err := a.board.OperatorRunsOf(ctx, c.ID)
 		if err != nil {
 			return nil
 		}
 		for _, run := range runs {
-			carried, err := a.board.BeeCarried(ctx, run.ID)
+			carried, err := a.board.OperatorCarried(ctx, run.ID)
 			if err != nil {
 				return nil
 			}
 			if carried.Requests == 0 {
 				continue
 			}
-			cr.Carried = append(cr.Carried, CarriedReport{Bee: run.ID, Role: run.Role, Requests: carried.Requests, Input: carried.Input, Largest: carried.Largest})
+			cr.Carried = append(cr.Carried, CarriedReport{Operator: run.ID, Role: run.Role, Requests: carried.Requests, Input: carried.Input, Largest: carried.Largest})
 		}
 		r.Challenges = append(r.Challenges, cr)
 		if c.Status == board.StatusSolved {
 			r.Solved++
 		}
 	}
+	if a.hintHistory != nil {
+		a.hintHistory.annotate(r, listErr)
+	}
 	r.Runner = stats
 	r.Tokens, r.ByTier, _ = a.board.TokenTotalsAfter(ctx, a.floor.Token)
 	r.AllTimeTokens, _, _ = a.board.TokenTotalsAfter(ctx, 0)
-	r.Guard, _ = a.board.GuardEventCounts(ctx, a.floor.GuardEvent)
-	r.GuardDropped = int(a.guardDrops.Load())
 	r.ObserverSteers, r.ObserverKills = a.observer.Stats()
 	r.ObserverAsks = a.observer.Asks()
 	r.Board, _ = a.board.Counts(ctx)

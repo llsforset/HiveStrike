@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // A reply in the discussion room stands under the message it answers, and it
@@ -84,13 +84,13 @@ func TestAReplyInTheRoomIsAsWideAsTheMessageItAnswers(t *testing.T) {
 	if err != nil {
 		t.Skip("node is not installed: the page was not opened")
 	}
-	b, err := board.Open(t.TempDir() + "/hive.db")
+	b, err := board.Open(t.TempDir() + "/lance.db")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer b.Close()
 	ctx := context.Background()
-	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "web-01", Title: "BookHub", Track: board.TrackWeb, Difficulty: board.DiffMedium, Status: board.StatusSwarm, BasePoints: 100}); err != nil {
+	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "web-01", Title: "BookHub", Track: board.TrackWeb, Difficulty: board.DiffMedium, Status: board.StatusSquad, BasePoints: 100}); err != nil {
 		t.Fatal(err)
 	}
 	post := func(m board.ChatMessage) string {
@@ -101,9 +101,9 @@ func TestAReplyInTheRoomIsAsWideAsTheMessageItAnswers(t *testing.T) {
 		}
 		return posted.ID
 	}
-	first := post(board.ChatMessage{Channel: "web-01", Kind: board.MsgFinding, AuthorBee: "web-01_exploit_plan0_1", AuthorRole: "exploit",
+	first := post(board.ChatMessage{Channel: "web-01", Kind: board.MsgFinding, AuthorOperator: "web-01_exploit_plan0_1", AuthorRole: "exploit",
 		Body: "The approval endpoint takes any employee's session: /api/approve answered 200 with the intern's cookie."})
-	post(board.ChatMessage{Channel: "web-01", Kind: board.MsgReply, AuthorBee: "web-01_pivot_plan2_1", AuthorRole: "pivot",
+	post(board.ChatMessage{Channel: "web-01", Kind: board.MsgReply, AuthorOperator: "web-01_pivot_plan2_1", AuthorRole: "pivot",
 		Body:    "It does not: with the intern's cookie /api/approve answers 403 nine times out of ten; the 200 came from the cache.",
 		ReplyTo: first})
 

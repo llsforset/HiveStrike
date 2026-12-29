@@ -19,7 +19,7 @@ import (
 // ChildEnvMark is the variable that carries a run's mark into every child.
 // It is set by ScopedEnv alone, which builds the whole environment of a
 // child, so a child of the engine always has it and nothing else does.
-const ChildEnvMark = "HIVESTRIKE_RUN"
+const ChildEnvMark = "BLACKLANCE_RUN"
 
 var (
 	markMu sync.RWMutex

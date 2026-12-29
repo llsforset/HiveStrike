@@ -41,7 +41,7 @@ func (c *Console) WrongPasswords() int {
 func (c *Console) askPassword(w http.ResponseWriter, r *http.Request) {
 	c.wrongPassword()
 	h := w.Header()
-	h.Set("WWW-Authenticate", `Bearer realm="HiveStrike"`)
+	h.Set("WWW-Authenticate", `Bearer realm="BlackLance"`)
 	http.Error(w, "the management page asks for its password (Authorization: Bearer)", http.StatusUnauthorized)
 }
 

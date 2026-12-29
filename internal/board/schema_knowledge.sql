@@ -1,14 +1,7 @@
 -- What the blackboard knows beyond its records: how the records are joined,
--- who ran when, what was said in the discussion rooms, and what the queen
--- planned. Every row here is written down by someone (a bee, the queen, the
--- engine on a recorded event) and none of it is inferred.
+-- which operator ran when, what was said in the tactical channels, and what
+-- the Commander planned. Every row here is written on a recorded event.
 
--- A link joins two records of one challenge.
---   based_on   the author of the destination says it built on the source
---              (based_on in a bee's final report or in a chat message; the
---              engine checks that each id exists on this challenge)
---   replies    a chat message answers another chat message
---   same_evidence  both records carry the same evidence artifact id
 CREATE TABLE IF NOT EXISTS links (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     src_kind TEXT NOT NULL,
@@ -24,10 +17,8 @@ CREATE TABLE IF NOT EXISTS links (
 CREATE INDEX IF NOT EXISTS idx_links_chal ON links(challenge_id, id);
 CREATE INDEX IF NOT EXISTS idx_links_dst ON links(dst_kind, dst_id);
 
--- One row per bee run, written when the bee leaves and closed when it ends.
--- The transcripts hold every word of it; this row is what a page needs to
--- place it, and what keeps the claim on a signal after the lease is released.
-CREATE TABLE IF NOT EXISTS bee_runs (
+-- One row per operator deployment, written on launch and closed on exit.
+CREATE TABLE IF NOT EXISTS operator_runs (
     id TEXT PRIMARY KEY,
     challenge_id TEXT NOT NULL,
     role TEXT NOT NULL,
@@ -41,14 +32,12 @@ CREATE TABLE IF NOT EXISTS bee_runs (
     outcome TEXT NOT NULL DEFAULT '',
     turns INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_bee_runs_chal ON bee_runs(challenge_id, started_ns);
+CREATE INDEX IF NOT EXISTS idx_operator_runs_chal ON operator_runs(challenge_id, started_ns);
 
--- Each look the observer took at a bee: when, how long the bee had run, by
--- which rule or by the model, what was done, and what the bee was doing. It
--- is written for the page, so that a person sees the observer at work.
-CREATE TABLE IF NOT EXISTS bee_looks (
+-- Each inspection the observer took at an active operator.
+CREATE TABLE IF NOT EXISTS operator_looks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    bee_id TEXT NOT NULL,
+    operator_id TEXT NOT NULL,
     challenge_id TEXT NOT NULL DEFAULT '',
     at INTEGER NOT NULL,
     ran TEXT NOT NULL DEFAULT '',
@@ -57,13 +46,8 @@ CREATE TABLE IF NOT EXISTS bee_looks (
     working TEXT NOT NULL DEFAULT '',
     reason TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_bee_looks_bee ON bee_looks(bee_id, id);
+CREATE INDEX IF NOT EXISTS idx_operator_looks_op ON operator_looks(operator_id, id);
 
--- What a dead end is told in beyond its method, one row each: how much of
--- the method was tried (kind scope), why it leads nowhere (kind why), and a
--- word that tells the method in a command (kind match, as many as there are
--- words). The fence reads the matches to know a command that uses a method
--- recorded as dead, when the operator asked for that.
 CREATE TABLE IF NOT EXISTS dead_way_parts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     dead_id TEXT NOT NULL,
@@ -73,18 +57,15 @@ CREATE TABLE IF NOT EXISTS dead_way_parts (
 );
 CREATE INDEX IF NOT EXISTS idx_dead_way_parts_dead ON dead_way_parts(dead_id);
 
--- What a bee had read when it left: the records the board rendered into its
--- mission message. A record written later is not in it.
-CREATE TABLE IF NOT EXISTS bee_reads (
-    bee_id TEXT NOT NULL,
+-- Records an operator had read when deployed (its causal cone baseline).
+CREATE TABLE IF NOT EXISTS operator_reads (
+    operator_id TEXT NOT NULL,
     rec_kind TEXT NOT NULL,
     rec_id TEXT NOT NULL,
-    PRIMARY KEY (bee_id, rec_kind, rec_id)
+    PRIMARY KEY (operator_id, rec_kind, rec_id)
 );
 
--- A plan is what the queen decided for one challenge at one stage: who goes,
--- and where each one is sent. The ladder still decides when to escalate and
--- how much to spend; a plan decides the roles and the directions.
+-- A tactical plan issued by the Commander for one challenge at one stage.
 CREATE TABLE IF NOT EXISTS plans (
     id TEXT PRIMARY KEY,
     challenge_id TEXT NOT NULL,
@@ -107,44 +88,37 @@ CREATE TABLE IF NOT EXISTS plan_roles (
     scope_key TEXT NOT NULL DEFAULT '',
     focus TEXT NOT NULL DEFAULT '',
     goal TEXT NOT NULL DEFAULT '',
+    accept_check TEXT NOT NULL DEFAULT '',
+    deps_json TEXT NOT NULL DEFAULT '[]',
+    read_only INTEGER NOT NULL DEFAULT 0,
     signal_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (plan_id, idx)
 );
 
--- What a bee asked its tools and what came back, one row per call, written
--- when the bee ends. The result is cut to a summary and carries the marks the
--- tools write: a refusal by a fence, a command cancelled before it finished,
--- a tool that failed. Target text sits in it, so a page shows it as text and
--- never as markup.
-CREATE TABLE IF NOT EXISTS bee_calls (
-    bee_id TEXT NOT NULL,
+-- Per-operator tool execution audit log.
+CREATE TABLE IF NOT EXISTS operator_calls (
+    operator_id TEXT NOT NULL,
     idx INTEGER NOT NULL,
     turn INTEGER NOT NULL,
     tool TEXT NOT NULL,
     arguments TEXT NOT NULL,
     result TEXT NOT NULL,
     at INTEGER NOT NULL,
-    PRIMARY KEY (bee_id, idx)
+    PRIMARY KEY (operator_id, idx)
 );
 
--- Discussion rooms. One channel per challenge (named by the challenge id)
--- and the global channel. seq counts inside a channel, so a message is
--- named "channel#seq" and that name is what a reply or a based_on refers to.
--- dedup_key is the body reduced to its letters and digits: the same message
--- is not accepted twice in one channel, whoever sends it.
+-- Tactical channels (one per challenge plus global HQ broadcast).
 CREATE TABLE IF NOT EXISTS chat_messages (
     channel TEXT NOT NULL,
     seq INTEGER NOT NULL,
     id TEXT NOT NULL,
-    author_bee TEXT NOT NULL,
+    author_operator TEXT NOT NULL,
     author_role TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL,
     body TEXT NOT NULL,
     reply_to TEXT NOT NULL DEFAULT '',
     based_on_json TEXT NOT NULL DEFAULT '[]',
     artifact_id TEXT NOT NULL DEFAULT '',
-    -- relay_of names the challenge-channel message a copy in the global
-    -- channel was published from.
     relay_of TEXT NOT NULL DEFAULT '',
     dedup_key TEXT NOT NULL,
     created_at INTEGER NOT NULL,
@@ -153,19 +127,16 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 CREATE INDEX IF NOT EXISTS idx_chat_id ON chat_messages(id);
 CREATE INDEX IF NOT EXISTS idx_chat_dedup ON chat_messages(channel, dedup_key);
 
--- Who has been handed which message, so a bee is told each one only once.
 CREATE TABLE IF NOT EXISTS chat_reads (
-    bee_id TEXT NOT NULL,
+    operator_id TEXT NOT NULL,
     message_id TEXT NOT NULL,
-    PRIMARY KEY (bee_id, message_id)
+    PRIMARY KEY (operator_id, message_id)
 );
 
--- A help request and how it stands. Open until the bee that asked says it is
--- done or leaves; answered as soon as a reply arrives.
 CREATE TABLE IF NOT EXISTS help_requests (
     message_id TEXT PRIMARY KEY,
     channel TEXT NOT NULL,
-    bee_id TEXT NOT NULL,
+    operator_id TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'open',
     reply_count INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,

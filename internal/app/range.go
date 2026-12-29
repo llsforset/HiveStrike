@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/arena/tsecbench"
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/manual"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/arena/tsecbench"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/manual"
 )
 
 // rangeFor builds the range the configuration names, and the platform the
@@ -60,6 +60,9 @@ func manualRange(cfg *config.Config, b *board.Board) (arena.Range, error) {
 	if cfg.Target != config.TargetManual {
 		return nil, ErrNotManual
 	}
+	if strings.TrimSpace(cfg.Manual.ScopeFile) == "" && cfg.Manual.Dynamic {
+		return manual.NewEmpty("Interactive Tasks", goalReader(b, cfg.Features.Verification)), nil
+	}
 	scope, err := manual.Load(cfg.Manual.ScopeFile)
 	if err != nil {
 		return nil, err
@@ -70,10 +73,10 @@ func manualRange(cfg *config.Config, b *board.Board) (arena.Range, error) {
 // goalReader answers whether a goal of a target was reached, by what the
 // board holds.
 //
-// With verification on, a goal counts as reached when a bee wrote that it
-// was and another bee checked it: that is what the engine asks of every
+// With verification on, a goal counts as reached when a operator wrote that it
+// was and another operator checked it: that is what the engine asks of every
 // conclusion, and a report should claim nothing less. A goal nobody checked
-// yet stays open until a bee checks it.
+// yet stays open until a operator checks it.
 //
 // A check counts as one whatever it found: the board knows that a
 // verification rests on a goal and by whom, and not whether it said the goal
@@ -81,7 +84,7 @@ func manualRange(cfg *config.Config, b *board.Board) (arena.Range, error) {
 // the same. That is a limit of what a verification says today, the same for
 // every conclusion of the board, and not of the goals alone.
 //
-// With verification off no bee is ever sent to check a conclusion, so a
+// With verification off no operator is ever sent to check a conclusion, so a
 // waiting goal would wait for ever: a fact that says it was reached, with
 // its evidence, is then all there is, and it counts.
 func goalReader(b *board.Board, verifiedOnly bool) manual.Reached {

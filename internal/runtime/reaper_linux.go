@@ -13,7 +13,7 @@ import (
 
 // StartZombieReaper reaps orphaned zombie descendants reparented to PID 1 on
 // Linux. When the engine runs directly as container PID 1 (without --init/tini),
-// orphaned grandchildren stay in state Z forever and consume the bee UID's
+// orphaned grandchildren stay in state Z forever and consume the operator UID's
 // RLIMIT_NPROC slots. To avoid racing with os/exec.Cmd.Wait() on direct
 // children, a zombie is only reaped after it remains in state Z with PPID 1
 // across two consecutive scans (at least ~2 seconds).

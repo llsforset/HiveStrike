@@ -1,0 +1,59 @@
+# BlackLance non-CTF scope file example
+# Run with:
+#   blacklance -mode ui -config config.yaml -target manual
+# (with manual.scope_file pointing to this file, or leave manual.dynamic: true
+#  to launch tasks interactively from the Web Console chat).
+
+title: Authorized Security Assessment & Audit
+client: Example Corp
+rules:
+  - Test only targets, URLs, and directories explicitly listed in this scope.
+  - Record reproducible proof artifacts for every confirmed vulnerability or goal.
+  - Stop and notify the operator if production instability is observed.
+forbidden:
+  - denial of service
+  - destructive data deletion
+  - rm\s+-rf
+
+targets:
+  # 1) Authorized web / infrastructure penetration test
+  - id: web-portal
+    name: Staging Customer Portal
+    kind: pentest
+    address:
+      - https://staging.example.internal:8443
+      - 10.10.20.15:8080
+    role: Customer-facing web application and REST API (staging environment).
+    credentials:
+      - "demo_user / DemoPass2026! (standard customer role)"
+    goals:
+      - id: idor-data
+        text: Confirm whether horizontal/vertical authorization bypass allows reading another tenant's records.
+      - id: rce-or-upload
+        text: Assess file upload, template rendering, and SSRF surfaces for server-side execution or internal reachability.
+
+  # 2) Local white-box source code security audit (no remote address needed)
+  - id: auth-service-audit
+    name: Auth Service Code Audit
+    kind: audit
+    workspace_dir: /path/to/auth-service-repo
+    role: Go/Java authentication microservice handling JWT issuance, OAuth callbacks, and RBAC middleware.
+    deliverables:
+      - audit-findings.md
+    goals:
+      - id: auth-bypass
+        text: Audit JWT verification, OAuth state/redirect validation, and middleware bypass paths with exact file:line evidence.
+      - id: injection-audit
+        text: Trace all SQL, command, and file-path sinks from HTTP handlers and report exploitable dataflows.
+
+  # 3) Local multi-step analysis / deliverable workflow (no remote address needed)
+  - id: incident-triage
+    name: Log & Artifact Incident Workflow
+    kind: workflow
+    workspace_dir: /path/to/incident-workspace
+    role: Correlate web access logs, auth logs, and SQLite audit state to produce a timeline report.
+    deliverables:
+      - timeline.csv
+    goals:
+      - id: timeline
+        text: Produce a verified incident timeline backed by log line citations.

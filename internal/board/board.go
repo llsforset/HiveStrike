@@ -33,17 +33,17 @@ var schemaAttemptsSQL string
 var schemaVotesSQL string
 
 type Board struct {
-	db     *sql.DB
-	mu     sync.RWMutex
-	notify map[string][]chan struct{}
+	db *sql.DB
 
 	cacheMu       sync.RWMutex
 	cache         map[string]cachedView
+	focusedCache  map[string]cachedView
 	deadWaysCache map[string]cachedDeadWays
 
 	runMu        sync.RWMutex
 	currentRunID string
 	legacySchema bool
+	noTaskCols   bool
 }
 
 type cachedDeadWays struct {
@@ -58,7 +58,7 @@ type cachedView struct {
 }
 
 func Open(dbPath string) (*Board, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-32000)&_pragma=temp_store(MEMORY)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -86,8 +86,8 @@ func Open(dbPath string) (*Board, error) {
 	_ = os.Chmod(dbPath, 0o600)
 	return &Board{
 		db:            db,
-		notify:        make(map[string][]chan struct{}),
 		cache:         make(map[string]cachedView),
+		focusedCache:  make(map[string]cachedView),
 		deadWaysCache: make(map[string]cachedDeadWays),
 	}, nil
 }
@@ -102,25 +102,8 @@ func newID(prefix string) string {
 	return prefix + "_" + hex.EncodeToString(buf[:])
 }
 
-func (b *Board) Subscribe(challengeID string) <-chan struct{} {
-	ch := make(chan struct{}, 1)
-	b.mu.Lock()
-	b.notify[challengeID] = append(b.notify[challengeID], ch)
-	b.mu.Unlock()
-	return ch
-}
-
 func (b *Board) bumpVersion(ctx context.Context, challengeID string) {
 	_, _ = b.db.ExecContext(ctx, `UPDATE challenges SET board_version = board_version + 1, updated_at = ? WHERE id = ?`, time.Now().Unix(), challengeID)
-	b.mu.RLock()
-	subs := append([]chan struct{}(nil), b.notify[challengeID]...)
-	b.mu.RUnlock()
-	for _, ch := range subs {
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-	}
 }
 
 func (b *Board) UpsertChallenge(ctx context.Context, c Challenge) error {
@@ -136,15 +119,17 @@ func (b *Board) UpsertChallenge(ctx context.Context, c Challenge) error {
 		c.Status = StatusPending
 	}
 	// Only metadata moves on conflict, and only when it actually changed: a periodic
-	// re-sync must not bump the board version and invalidate every bee's cached view.
+	// re-sync must not bump the board version and invalidate every operator's cached view.
 	_, err := b.db.ExecContext(ctx, `
-		INSERT INTO challenges (id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status, base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, flag_submitted, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO challenges (id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status, base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, flag_submitted, task_kind, workspace_dir, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			title=excluded.title, description=excluded.description,
 			target_endpoints_json=excluded.target_endpoints_json,
 			allowed_cidrs_json=excluded.allowed_cidrs_json,
 			base_points=excluded.base_points, hint_cost=excluded.hint_cost,
+			task_kind=CASE WHEN excluded.task_kind != '' THEN excluded.task_kind ELSE challenges.task_kind END,
+			workspace_dir=CASE WHEN excluded.workspace_dir != '' THEN excluded.workspace_dir ELSE challenges.workspace_dir END,
 			board_version=challenges.board_version+1, updated_at=excluded.updated_at
 		WHERE challenges.title IS NOT excluded.title
 		   OR challenges.description IS NOT excluded.description
@@ -152,26 +137,37 @@ func (b *Board) UpsertChallenge(ctx context.Context, c Challenge) error {
 		   OR challenges.allowed_cidrs_json IS NOT excluded.allowed_cidrs_json
 		   OR challenges.base_points IS NOT excluded.base_points
 		   OR challenges.hint_cost IS NOT excluded.hint_cost
+		   OR (excluded.task_kind != '' AND challenges.task_kind IS NOT excluded.task_kind)
+		   OR (excluded.workspace_dir != '' AND challenges.workspace_dir IS NOT excluded.workspace_dir)
 	`, c.ID, c.Title, c.Description, string(epJSON), string(cidrJSON), string(c.Track), string(c.Difficulty),
-		string(c.Status), c.BasePoints, c.HintCost, boolToInt(c.HintUnlocked), c.FirstStartedAt, c.ElapsedSec, c.FlagSubmitted, time.Now().Unix())
+		string(c.Status), c.BasePoints, c.HintCost, boolToInt(c.HintUnlocked), c.FirstStartedAt, c.ElapsedSec, c.FlagSubmitted, string(c.TaskKind), c.WorkspaceDir, time.Now().Unix())
 	return err
 }
 
 const challengeSelect = `
 	SELECT id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status,
 	       base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, active_elapsed_sec, budget_bonus_sec,
-	       container_starts, reset_count, park_count, flag_submitted, board_version
+	       container_starts, reset_count, park_count, flag_submitted, board_version, task_kind, workspace_dir
+	FROM challenges`
+
+const challengeSelectNoTaskCols = `
+	SELECT id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status,
+	       base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, active_elapsed_sec, budget_bonus_sec,
+	       container_starts, reset_count, park_count, flag_submitted, board_version, '', ''
 	FROM challenges`
 
 const challengeSelectLegacy = `
 	SELECT id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status,
 	       base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, active_elapsed_sec, budget_bonus_sec,
-	       0, 0, 0, flag_submitted, board_version
+	       0, 0, 0, flag_submitted, board_version, '', ''
 	FROM challenges`
 
 func (b *Board) challengeSelectSQL() string {
 	if b.legacySchema {
 		return challengeSelectLegacy
+	}
+	if b.noTaskCols {
+		return challengeSelectNoTaskCols
 	}
 	return challengeSelect
 }
@@ -182,7 +178,7 @@ func scanChallenge(scan func(dest ...any) error) (Challenge, error) {
 	var hintUnlocked int
 	err := scan(&c.ID, &c.Title, &c.Description, &epJSON, &cidrJSON, &c.Track, &c.Difficulty, &c.Status,
 		&c.BasePoints, &c.HintCost, &hintUnlocked, &c.FirstStartedAt, &c.ElapsedSec, &c.ActiveElapsedSec, &c.BudgetBonusSec,
-		&c.ContainerStarts, &c.ResetCount, &c.ParkCount, &c.FlagSubmitted, &c.BoardVersion)
+		&c.ContainerStarts, &c.ResetCount, &c.ParkCount, &c.FlagSubmitted, &c.BoardVersion, &c.TaskKind, &c.WorkspaceDir)
 	if err != nil {
 		return Challenge{}, err
 	}
@@ -234,7 +230,7 @@ func (b *Board) SetStatus(ctx context.Context, id string, status ChallengeStatus
 // range answered when it started the target, and nothing when the target
 // was closed. Only that column is written, and only when it changed, so a
 // target that stays where it was does not bump the board version under the
-// bees that read it.
+// operators that read it.
 func (b *Board) SetTargetEndpoints(ctx context.Context, id string, endpoints []string) error {
 	if endpoints == nil {
 		endpoints = []string{}
@@ -296,18 +292,18 @@ func (b *Board) SetActiveElapsed(ctx context.Context, id string, sec int64) erro
 }
 
 func (b *Board) AddBudgetBonus(ctx context.Context, id string, bonusSec int64) error {
-	_, err := b.db.ExecContext(ctx, `UPDATE challenges SET budget_bonus_sec = budget_bonus_sec + ?, status = ?, updated_at = ? WHERE id = ?`, bonusSec, string(StatusSwarm), time.Now().Unix(), id)
+	_, err := b.db.ExecContext(ctx, `UPDATE challenges SET budget_bonus_sec = budget_bonus_sec + ?, status = ?, updated_at = ? WHERE id = ?`, bonusSec, string(StatusSquad), time.Now().Unix(), id)
 	if err == nil {
 		b.bumpVersion(ctx, id)
 	}
 	return err
 }
 
-func (b *Board) DecaySignalPheromone(ctx context.Context, signalID string, factor float64) error {
+func (b *Board) DecaySignalPriority(ctx context.Context, signalID string, factor float64) error {
 	if factor <= 0 || factor >= 1 {
 		factor = 0.4
 	}
-	_, err := b.db.ExecContext(ctx, `UPDATE signals SET pheromone_base = pheromone_base * ? WHERE id = ? AND resolved = 0`, factor, signalID)
+	_, err := b.db.ExecContext(ctx, `UPDATE signals SET priority_base = priority_base * ? WHERE id = ? AND resolved = 0`, factor, signalID)
 	return err
 }
 
@@ -363,7 +359,8 @@ func (b *Board) ListArtifacts(ctx context.Context, challengeID string, limit int
 }
 
 func (b *Board) AddFact(ctx context.Context, f Fact) (string, error) {
-	if f.Kind != "origin" && strings.TrimSpace(f.EvidenceArtifactID) == "" {
+	isEngineFact := f.Kind == "origin" || (f.Kind == "hint" && (f.CreatorOperator == "commander" || f.CreatorOperator == "operator"))
+	if !isEngineFact && strings.TrimSpace(f.EvidenceArtifactID) == "" {
 		return "", errors.New("provenance violation: non-origin Fact requires non-empty EvidenceArtifactID")
 	}
 	if f.ID == "" {
@@ -374,9 +371,9 @@ func (b *Board) AddFact(ctx context.Context, f Fact) (string, error) {
 		ts = time.Now()
 	}
 	_, err := b.db.ExecContext(ctx, `
-		INSERT INTO facts (id, challenge_id, kind, title, summary, evidence_artifact_id, creator_bee, created_at)
+		INSERT INTO facts (id, challenge_id, kind, title, summary, evidence_artifact_id, creator_operator, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		f.ID, f.ChallengeID, f.Kind, f.Title, f.Summary, f.EvidenceArtifactID, f.CreatorBee, ts.Unix())
+		f.ID, f.ChallengeID, f.Kind, f.Title, f.Summary, f.EvidenceArtifactID, f.CreatorOperator, ts.Unix())
 	if err == nil {
 		b.bumpVersion(ctx, f.ChallengeID)
 	}
@@ -387,8 +384,8 @@ func (b *Board) EmitSignal(ctx context.Context, s Signal) (string, error) {
 	if s.ID == "" {
 		s.ID = newID("sig")
 	}
-	if s.PheromoneBase <= 0 {
-		s.PheromoneBase = 1.0
+	if s.PriorityBase <= 0 {
+		s.PriorityBase = 1.0
 	}
 	if s.HalfLifeSec <= 0 {
 		s.HalfLifeSec = DefaultHalfLifeSec(s.Kind)
@@ -401,10 +398,10 @@ func (b *Board) EmitSignal(ctx context.Context, s Signal) (string, error) {
 		ts = time.Now()
 	}
 	_, err := b.db.ExecContext(ctx, `
-		INSERT INTO signals (id, challenge_id, kind, title, payload_json, evidence_artifact_id, pheromone_base, half_life_sec, resolved, creator_bee, created_at)
+		INSERT INTO signals (id, challenge_id, kind, title, payload_json, evidence_artifact_id, priority_base, half_life_sec, resolved, creator_operator, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		s.ID, s.ChallengeID, string(s.Kind), s.Title, s.PayloadJSON, s.EvidenceArtifactID,
-		s.PheromoneBase, s.HalfLifeSec, boolToInt(s.Resolved), s.CreatorBee, ts.Unix())
+		s.PriorityBase, s.HalfLifeSec, boolToInt(s.Resolved), s.CreatorOperator, ts.Unix())
 	if err == nil {
 		b.bumpVersion(ctx, s.ChallengeID)
 	}
@@ -421,7 +418,7 @@ func (b *Board) ResolveSignal(ctx context.Context, signalID, challengeID string)
 
 func (b *Board) ActiveSignals(ctx context.Context, challengeID string, now time.Time, minWeight float64) ([]RankedSignal, error) {
 	rows, err := b.db.QueryContext(ctx, `
-		SELECT id, challenge_id, kind, title, payload_json, evidence_artifact_id, pheromone_base, half_life_sec, resolved, creator_bee, created_at
+		SELECT id, challenge_id, kind, title, payload_json, evidence_artifact_id, priority_base, half_life_sec, resolved, creator_operator, created_at
 		FROM signals WHERE challenge_id = ? AND resolved = 0`, challengeID)
 	if err != nil {
 		return nil, err
@@ -434,7 +431,7 @@ func (b *Board) ActiveSignals(ctx context.Context, challengeID string, now time.
 		var res int
 		var ts int64
 		if err := rows.Scan(&s.ID, &s.ChallengeID, &s.Kind, &s.Title, &s.PayloadJSON, &s.EvidenceArtifactID,
-			&s.PheromoneBase, &s.HalfLifeSec, &res, &s.CreatorBee, &ts); err != nil {
+			&s.PriorityBase, &s.HalfLifeSec, &res, &s.CreatorOperator, &ts); err != nil {
 			return nil, err
 		}
 		s.Resolved = res == 1
@@ -443,7 +440,7 @@ func (b *Board) ActiveSignals(ctx context.Context, challengeID string, now time.
 		if elapsed < 0 {
 			elapsed = 0
 		}
-		eff := s.PheromoneBase * math.Pow(2.0, -elapsed/s.HalfLifeSec)
+		eff := s.PriorityBase * math.Pow(2.0, -elapsed/s.HalfLifeSec)
 		if eff >= minWeight {
 			out = append(out, RankedSignal{Signal: s, EffectiveWeight: eff})
 		}
@@ -460,7 +457,7 @@ func (b *Board) ActiveSignals(ctx context.Context, challengeID string, now time.
 	return out, nil
 }
 
-func (b *Board) ClaimSignalLease(ctx context.Context, signalID, beeID, angle string, ttl time.Duration, now time.Time) (bool, error) {
+func (b *Board) ClaimSignalLease(ctx context.Context, signalID, operatorID, angle string, ttl time.Duration, now time.Time) (bool, error) {
 	if angle == "" {
 		angle = "primary"
 	}
@@ -474,8 +471,8 @@ func (b *Board) ClaimSignalLease(ctx context.Context, signalID, beeID, angle str
 
 	_, _ = tx.ExecContext(ctx, `DELETE FROM signal_leases WHERE signal_id = ? AND angle = ? AND expires_at <= ?`, signalID, angle, nowUnix)
 	res, err := tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO signal_leases (signal_id, angle, owner_bee, expires_at)
-		VALUES (?, ?, ?, ?)`, signalID, angle, beeID, expUnix)
+		INSERT OR IGNORE INTO signal_leases (signal_id, angle, owner_operator, expires_at)
+		VALUES (?, ?, ?, ?)`, signalID, angle, operatorID, expUnix)
 	if err != nil {
 		return false, err
 	}
@@ -503,18 +500,18 @@ func (b *Board) RecordDeadEnd(ctx context.Context, d DeadEnd) (string, error) {
 		ts = time.Now()
 	}
 	_, err := b.db.ExecContext(ctx, `
-		INSERT INTO dead_ends (id, challenge_id, fingerprint, reason, creator_bee, created_at)
+		INSERT INTO dead_ends (id, challenge_id, fingerprint, reason, creator_operator, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(challenge_id, fingerprint) DO UPDATE SET
 			reason=excluded.reason,
 			created_at=excluded.created_at,
-			creator_bee=CASE
-				WHEN dead_ends.creator_bee = '' THEN excluded.creator_bee
-				WHEN excluded.creator_bee = '' THEN dead_ends.creator_bee
-				WHEN instr(',' || dead_ends.creator_bee || ',', ',' || excluded.creator_bee || ',') > 0 THEN dead_ends.creator_bee
-				ELSE dead_ends.creator_bee || ',' || excluded.creator_bee
+			creator_operator=CASE
+				WHEN dead_ends.creator_operator = '' THEN excluded.creator_operator
+				WHEN excluded.creator_operator = '' THEN dead_ends.creator_operator
+				WHEN instr(',' || dead_ends.creator_operator || ',', ',' || excluded.creator_operator || ',') > 0 THEN dead_ends.creator_operator
+				ELSE dead_ends.creator_operator || ',' || excluded.creator_operator
 			END`,
-		d.ID, d.ChallengeID, strings.ToLower(strings.TrimSpace(d.Fingerprint)), d.Reason, d.CreatorBee, ts.Unix())
+		d.ID, d.ChallengeID, strings.ToLower(strings.TrimSpace(d.Fingerprint)), d.Reason, d.CreatorOperator, ts.Unix())
 	if err != nil {
 		return d.ID, err
 	}
@@ -533,7 +530,7 @@ func (b *Board) RecordDeadEnd(ctx context.Context, d DeadEnd) (string, error) {
 
 func (b *Board) ListDeadEnds(ctx context.Context, challengeID string) ([]DeadEnd, error) {
 	rows, err := b.db.QueryContext(ctx, `
-		SELECT id, challenge_id, fingerprint, reason, creator_bee, created_at
+		SELECT id, challenge_id, fingerprint, reason, creator_operator, created_at
 		FROM dead_ends WHERE challenge_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 64`, challengeID)
 	if err != nil {
 		return nil, err
@@ -543,7 +540,7 @@ func (b *Board) ListDeadEnds(ctx context.Context, challengeID string) ([]DeadEnd
 	for rows.Next() {
 		var d DeadEnd
 		var ts int64
-		if err := rows.Scan(&d.ID, &d.ChallengeID, &d.Fingerprint, &d.Reason, &d.CreatorBee, &ts); err != nil {
+		if err := rows.Scan(&d.ID, &d.ChallengeID, &d.Fingerprint, &d.Reason, &d.CreatorOperator, &ts); err != nil {
 			return nil, err
 		}
 		d.CreatedAt = time.Unix(ts, 0)
@@ -571,10 +568,33 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 	if ok && cv.version == ch.BoardVersion && cv.minute == minute {
 		return cv.text, nil
 	}
+	rendered, err := b.RenderCompactBoardUntrimmed(ctx, challengeID, now)
+	if err != nil {
+		return "", err
+	}
+	if r := []rune(rendered); len(r) > maxCompactRunes {
+		head := maxCompactRunes * 2 / 3
+		tail := maxCompactRunes - head
+		rendered = string(r[:head]) + "\n... [middle of board snapshot trimmed to stay within prompt budget; call board_read(section=...) for a specific section] ...\n" + string(r[len(r)-tail:])
+	}
+	b.cacheMu.Lock()
+	b.cache[challengeID] = cachedView{version: ch.BoardVersion, minute: minute, text: rendered}
+	b.cacheMu.Unlock()
+	return rendered, nil
+}
+
+// RenderCompactBoardUntrimmed renders the full compact board without slicing
+// the middle at maxCompactRunes, so section-scoped board_read queries never
+// lose ### FACTS or ### HOT SIGNALS when a challenge has a long description.
+func (b *Board) RenderCompactBoardUntrimmed(ctx context.Context, challengeID string, now time.Time) (string, error) {
+	ch, err := b.GetChallenge(ctx, challengeID)
+	if err != nil {
+		return "", err
+	}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "## CHALLENGE %s (%s | track=%s | diff=%s | active=%ds)\nTargets: %s\nDescription:\n%s\n\n",
-		ch.ID, ch.Title, ch.Track, ch.Difficulty, ch.ActiveElapsedSec, strings.Join(ch.TargetEndpoints, ", "), clipRunes(ch.Description, 2000))
+		ch.ID, ch.Title, ch.Track, ch.Difficulty, ch.ActiveElapsedSec, strings.Join(ch.TargetEndpoints, ", "), ClipDescriptionRunes(ch.Description, 4000))
 
 	if sd, err := b.GetStateDigest(ctx, challengeID); err == nil && sd.Digest != "" {
 		fmt.Fprintf(&sb, "### LIVING STATE DIGEST (synthesized at %d facts — authoritative summary; do not redo verified work)\n%s\n\n",
@@ -593,9 +613,9 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		sb.WriteString("\n")
 	}
 
-	// The facts are listed with how each stands with the swarm: whether another
-	// bee checked it and what the check found. A refuted conclusion is no basis
-	// for the next step, and the bees read that here.
+	// The facts are listed with how each stands with the squad: whether another
+	// operator checked it and what the check found. A refuted conclusion is no basis
+	// for the next step, and the operators read that here.
 	facts, err := b.factsOfView(ctx, challengeID)
 	if err != nil {
 		return "", err
@@ -604,7 +624,7 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 	if err != nil {
 		return "", err
 	}
-	// Pin captured multi-flag entries at the top so bees never waste turns or
+	// Pin captured multi-flag entries at the top so operators never waste turns or
 	// re-submit an already-captured flag after a container restart rotates its UUID.
 	var captured []Fact
 	for _, f := range facts {
@@ -644,7 +664,7 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 	}
 
 	selectedFacts, omittedFacts := selectCompactFacts(facts, states, maxCompactFacts)
-	sb.WriteString("### FACTS (Title / Summary / EvidenceID / how it stands: unchecked means no other bee checked it)\n")
+	sb.WriteString("### FACTS (Title / Summary / EvidenceID / how it stands: unchecked means no other operator checked it)\n")
 	if omittedFacts > 0 {
 		fmt.Fprintf(&sb, "- ... (%d older facts omitted to keep prompt bounded; use board_read(section=\"facts\") or workspace files for details)\n", omittedFacts)
 	}
@@ -664,13 +684,13 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		sb.WriteString("(none)\n")
 	}
 
-	sb.WriteString("\n### HOT SIGNALS (Pheromone Ranked)\n")
+	sb.WriteString("\n### HOT SIGNALS (Priority Ranked)\n")
 	sigs, err := b.ActiveSignals(ctx, challengeID, now, 0.05)
 	if err != nil {
 		return "", err
 	}
-	// The leads that grew out of a conclusion another bee refuted are marked:
-	// they are no direction for a bee.
+	// The leads that grew out of a conclusion another operator refuted are marked:
+	// they are no direction for a operator.
 	leadIDs := make([]string, len(sigs))
 	for i, s := range sigs {
 		leadIDs[i] = s.ID
@@ -683,12 +703,16 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		if i >= 10 {
 			break
 		}
+		payloadCap := 220
+		if i < 2 {
+			payloadCap = 750
+		}
 		if s.Kind == SigBounty {
-			// A bounty says what role could prove it, in words a bee reads
+			// A bounty says what role could prove it, in words a operator reads
 			// at once; the payload stays for whoever wants it.
-			fmt.Fprintf(&sb, "- [%s][w=%.2f][bounty] %s takes a %s bee payload=%s\n", s.ID, s.EffectiveWeight, clipRunes(s.Title, 110), bountyRoleName(s.PayloadJSON), clipRunes(s.PayloadJSON, 160))
+			fmt.Fprintf(&sb, "- [%s][w=%.2f][bounty] %s takes a %s operator payload=%s\n", s.ID, s.EffectiveWeight, clipRunes(s.Title, 110), bountyRoleName(s.PayloadJSON), clipRunes(s.PayloadJSON, payloadCap))
 		} else {
-			fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, clipRunes(s.Title, 110), clipRunes(s.PayloadJSON, 160))
+			fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, clipRunes(s.Title, 110), clipRunes(s.PayloadJSON, payloadCap))
 		}
 		if undermined[s.ID] {
 			sb.WriteString("  [rests on a refuted conclusion: no basis for work]\n")
@@ -697,21 +721,21 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		sb.WriteString(b.votesLine(ctx, challengeID, signalRef(s.ID)))
 	}
 
-	sb.WriteString("\n### DEAD_ENDS (DO NOT REPEAT THESE EXACT TRIED PATHS; single-bee entries are unverified outside their exact input)\n")
+	sb.WriteString("\n### DEAD_ENDS (DO NOT REPEAT THESE EXACT TRIED PATHS; single-operator entries are unverified outside their exact input)\n")
 	deads, err := b.ListDeadEnds(ctx, challengeID)
 	if err != nil {
 		return "", err
 	}
-	// Count distinct bees confirming the same fingerprint (P2-3 anti-lock-in).
-	fpBees := map[string]map[string]struct{}{}
+	// Count distinct operators confirming the same fingerprint (P2-3 anti-lock-in).
+	fpOperators := map[string]map[string]struct{}{}
 	for _, d := range deads {
 		key := strings.ToLower(strings.TrimSpace(d.Fingerprint))
-		if fpBees[key] == nil {
-			fpBees[key] = map[string]struct{}{}
+		if fpOperators[key] == nil {
+			fpOperators[key] = map[string]struct{}{}
 		}
-		for _, part := range strings.Split(d.CreatorBee, ",") {
+		for _, part := range strings.Split(d.CreatorOperator, ",") {
 			if p := strings.TrimSpace(part); p != "" {
-				fpBees[key][p] = struct{}{}
+				fpOperators[key][p] = struct{}{}
 			}
 		}
 	}
@@ -724,14 +748,14 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 	}
 	for _, d := range shownDeads {
 		tag := "unverified — scoped to exact tried input"
-		if len(fpBees[strings.ToLower(strings.TrimSpace(d.Fingerprint))]) >= 2 {
+		if len(fpOperators[strings.ToLower(strings.TrimSpace(d.Fingerprint))]) >= 2 {
 			tag = "confirmed dead"
 		}
 		fmt.Fprintf(&sb, "- [%s] %s :: %s [%s]\n", d.ID, clipRunes(d.Fingerprint, 100), clipRunes(d.Reason, 140), tag)
 	}
 
 	// Which record grew out of which. Only links the board holds are listed:
-	// a bee said "based_on" in its report, or a message in the room rests on a
+	// a operator said "based_on" in its report, or a message in the room rests on a
 	// record. The engine infers none.
 	sb.WriteString("\n### HOW THE RECORDS ARE LINKED (what grew out of what; build on these, do not redo them)\n")
 	links, err := b.ListLinks(ctx, challengeID)
@@ -785,15 +809,19 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		roots = roots[len(roots)-6:]
 	}
 	for _, m := range roots {
-		author := m.AuthorBee
+		author := m.AuthorOperator
 		if m.AuthorRole != "" {
-			author = m.AuthorRole + " " + m.AuthorBee
+			author = m.AuthorRole + " " + m.AuthorOperator
 		}
-		fmt.Fprintf(&sb, "- [%s][%s] %s: %s\n", m.Ref(), m.Kind, author, clipRunes(m.Body, 240))
+		bodyCap := 240
+		if strings.HasPrefix(m.Body, "I am stopping here, stuck:") || strings.Contains(m.Body, "What I advise as the next step:") {
+			bodyCap = 1400
+		}
+		fmt.Fprintf(&sb, "- [%s][%s] %s: %s\n", m.Ref(), m.Kind, author, clipRunes(m.Body, bodyCap))
 		for _, r := range repliesByParent[m.ID] {
-			rAuthor := r.AuthorBee
-			if r.AuthorRole != "" && r.AuthorRole != r.AuthorBee {
-				rAuthor = r.AuthorRole + " " + r.AuthorBee
+			rAuthor := r.AuthorOperator
+			if r.AuthorRole != "" && r.AuthorRole != r.AuthorOperator {
+				rAuthor = r.AuthorRole + " " + r.AuthorOperator
 			} else if r.AuthorRole != "" {
 				rAuthor = r.AuthorRole
 			}
@@ -804,24 +832,15 @@ func (b *Board) RenderCompactBoard(ctx context.Context, challengeID string, now 
 		sb.WriteString("(nothing said yet)\n")
 	}
 
-	// What the bees are working on now, by lead: a bee that chooses a lead
+	// What the operators are working on now, by lead: a operator that chooses a lead
 	// sees who is on it already and how.
 	working := b.workingOn(ctx, challengeID)
 	if working != "" {
-		sb.WriteString("\n### BEES WORKING NOW (who is on which lead)\n")
+		sb.WriteString("\n### OPERATORS WORKING NOW (who is on which lead)\n")
 		sb.WriteString(working)
 	}
 
-	rendered := sb.String()
-	if r := []rune(rendered); len(r) > maxCompactRunes {
-		head := maxCompactRunes * 2 / 3
-		tail := maxCompactRunes - head
-		rendered = string(r[:head]) + "\n... [middle of board snapshot trimmed to stay within prompt budget; call board_read(section=...) for a specific section] ...\n" + string(r[len(r)-tail:])
-	}
-	b.cacheMu.Lock()
-	b.cache[challengeID] = cachedView{version: ch.BoardVersion, minute: minute, text: rendered}
-	b.cacheMu.Unlock()
-	return rendered, nil
+	return sb.String(), nil
 }
 
 func (b *Board) SaveCampaignMemory(ctx context.Context, m CampaignMemory) error {
@@ -875,9 +894,9 @@ func (b *Board) SearchCampaignMemory(ctx context.Context, query string, limit in
 
 func (b *Board) RecordTokenUsage(ctx context.Context, e TokenUsageEntry) error {
 	_, err := b.db.ExecContext(ctx, `
-		INSERT INTO token_ledger (challenge_id, bee_id, model_id, tier, prompt_tokens, completion_tokens, cost_usd, created_at, run_id)
+		INSERT INTO token_ledger (challenge_id, operator_id, model_id, tier, prompt_tokens, completion_tokens, cost_usd, created_at, run_id)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		e.ChallengeID, e.BeeID, e.ModelID, e.Tier, e.PromptTokens, e.CompletionTokens, e.CostUSD, time.Now().Unix(), b.CurrentRunID())
+		e.ChallengeID, e.OperatorID, e.ModelID, e.Tier, e.PromptTokens, e.CompletionTokens, e.CostUSD, time.Now().Unix(), b.CurrentRunID())
 	return err
 }
 
@@ -903,7 +922,7 @@ func (b *Board) TierTokenShare(ctx context.Context, tier string) (ratio float64,
 }
 
 // ChallengeTierTokenShare returns the fraction of a single challenge's tokens
-// spent on the given tier. Used by the queen to guarantee a per-challenge floor
+// spent on the given tier. Used by the commander to guarantee a per-challenge floor
 // on the reason tier so one heavy challenge cannot starve another.
 func (b *Board) ChallengeTierTokenShare(ctx context.Context, challengeID, tier string) (float64, error) {
 	var tierSum, allSum int64
@@ -989,7 +1008,7 @@ func (b *Board) TokenTotalsAfter(ctx context.Context, afterID int64) (TierTokens
 	return total, byTier, rows.Err()
 }
 
-// ChallengeTokensAfter is TokenTotalsAfter for the bees of one challenge.
+// ChallengeTokensAfter is TokenTotalsAfter for the operators of one challenge.
 func (b *Board) ChallengeTokensAfter(ctx context.Context, challengeID string, afterID int64) (TierTokens, error) {
 	var t TierTokens
 	err := b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0), COALESCE(SUM(cost_usd), 0.0), COUNT(*)
@@ -1022,16 +1041,16 @@ func (b *Board) CountFacts(ctx context.Context, challengeID string) (int64, erro
 	return n, err
 }
 
-// MaxBeeRunSeq returns the highest numeric suffix seen in bee_runs.id (or the
-// total row count, whichever is larger) so a restarted SwarmRunner never
-// collides with persisted bee_runs primary keys.
-func (b *Board) MaxBeeRunSeq(ctx context.Context) int64 {
+// MaxOperatorRunSeq returns the highest numeric suffix seen in operator_runs.id (or the
+// total row count, whichever is larger) so a restarted SquadRunner never
+// collides with persisted operator_runs primary keys.
+func (b *Board) MaxOperatorRunSeq(ctx context.Context) int64 {
 	if b == nil || b.db == nil {
 		return 0
 	}
 	var maxSeq int64
-	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bee_runs`).Scan(&maxSeq)
-	rows, err := b.db.QueryContext(ctx, `SELECT id FROM bee_runs`)
+	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM operator_runs`).Scan(&maxSeq)
+	rows, err := b.db.QueryContext(ctx, `SELECT id FROM operator_runs`)
 	if err != nil {
 		return maxSeq
 	}
@@ -1059,10 +1078,10 @@ func (b *Board) MaxBeeRunSeq(ctx context.Context) int64 {
 	return maxSeq
 }
 
-// BeeCountsByChallenge returns per-challenge counts of active (ended_at = 0)
+// OperatorCountsByChallenge returns per-challenge counts of active (ended_at = 0)
 // and completed (ended_at > 0) operator runs so the console UI can display
 // live active worker counts on each challenge card and detail header.
-func (b *Board) BeeCountsByChallenge(ctx context.Context) (active, done map[string]int, err error) {
+func (b *Board) OperatorCountsByChallenge(ctx context.Context) (active, done map[string]int, err error) {
 	active, done = map[string]int{}, map[string]int{}
 	if b == nil || b.db == nil {
 		return active, done, nil
@@ -1070,7 +1089,7 @@ func (b *Board) BeeCountsByChallenge(ctx context.Context) (active, done map[stri
 	rows, err := b.db.QueryContext(ctx, `SELECT challenge_id,
 		COALESCE(SUM(CASE WHEN ended_at = 0 THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN ended_at > 0 THEN 1 ELSE 0 END), 0)
-		FROM bee_runs GROUP BY challenge_id`)
+		FROM operator_runs GROUP BY challenge_id`)
 	if err != nil {
 		return active, done, err
 	}
@@ -1095,15 +1114,15 @@ func (b *Board) ListRecentFacts(ctx context.Context, challengeID string, limit i
 		limit = 50
 	}
 	query := `
-		SELECT id, kind, title, summary, evidence_artifact_id, creator_bee, created_at, rowid
+		SELECT id, kind, title, summary, evidence_artifact_id, creator_operator, created_at, rowid
 		FROM (
-			SELECT id, kind, title, summary, evidence_artifact_id, creator_bee, created_at, rowid
+			SELECT id, kind, title, summary, evidence_artifact_id, creator_operator, created_at, rowid
 			FROM facts
 			WHERE challenge_id = ? AND kind = 'loot'
 			UNION
-			SELECT id, kind, title, summary, evidence_artifact_id, creator_bee, created_at, rowid
+			SELECT id, kind, title, summary, evidence_artifact_id, creator_operator, created_at, rowid
 			FROM (
-				SELECT id, kind, title, summary, evidence_artifact_id, creator_bee, created_at, rowid
+				SELECT id, kind, title, summary, evidence_artifact_id, creator_operator, created_at, rowid
 				FROM facts
 				WHERE challenge_id = ?
 				ORDER BY created_at DESC, rowid DESC
@@ -1120,7 +1139,7 @@ func (b *Board) ListRecentFacts(ctx context.Context, challengeID string, limit i
 	for rows.Next() {
 		var f Fact
 		var ts, rid int64
-		if err := rows.Scan(&f.ID, &f.Kind, &f.Title, &f.Summary, &f.EvidenceArtifactID, &f.CreatorBee, &ts, &rid); err != nil {
+		if err := rows.Scan(&f.ID, &f.Kind, &f.Title, &f.Summary, &f.EvidenceArtifactID, &f.CreatorOperator, &ts, &rid); err != nil {
 			return nil, err
 		}
 		f.ChallengeID = challengeID
@@ -1134,7 +1153,7 @@ func (b *Board) ListFacts(ctx context.Context, challengeID string, limit int) ([
 	if limit <= 0 {
 		limit = 40
 	}
-	rows, err := b.db.QueryContext(ctx, `SELECT id, kind, title, summary, evidence_artifact_id, creator_bee, created_at
+	rows, err := b.db.QueryContext(ctx, `SELECT id, kind, title, summary, evidence_artifact_id, creator_operator, created_at
 		FROM facts WHERE challenge_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?`, challengeID, limit)
 	if err != nil {
 		return nil, err
@@ -1144,7 +1163,7 @@ func (b *Board) ListFacts(ctx context.Context, challengeID string, limit int) ([
 	for rows.Next() {
 		var f Fact
 		var ts int64
-		if err := rows.Scan(&f.ID, &f.Kind, &f.Title, &f.Summary, &f.EvidenceArtifactID, &f.CreatorBee, &ts); err != nil {
+		if err := rows.Scan(&f.ID, &f.Kind, &f.Title, &f.Summary, &f.EvidenceArtifactID, &f.CreatorOperator, &ts); err != nil {
 			return nil, err
 		}
 		f.ChallengeID = challengeID
@@ -1154,15 +1173,15 @@ func (b *Board) ListFacts(ctx context.Context, challengeID string, limit int) ([
 	return out, rows.Err()
 }
 
-func (b *Board) BeeTokenTotal(ctx context.Context, beeID string) (int64, error) {
+func (b *Board) OperatorTokenTotal(ctx context.Context, operatorID string) (int64, error) {
 	var n int64
-	err := b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger WHERE bee_id = ?`, beeID).Scan(&n)
+	err := b.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger WHERE operator_id = ?`, operatorID).Scan(&n)
 	return n, err
 }
 
-// Carried is what the requests of one bee were made of.
+// Carried is what the requests of one operator were made of.
 type Carried struct {
-	// Requests is how many times the bee asked its model.
+	// Requests is how many times the operator asked its model.
 	Requests int64 `json:"requests"`
 	// Input is what the requests carried in all, tokens of history and prompt.
 	Input int64 `json:"input"`
@@ -1170,12 +1189,12 @@ type Carried struct {
 	Largest int64 `json:"largest"`
 }
 
-// BeeCarried counts the requests of one bee, what they carried in all and in
-// the largest of them. Almost all of what a bee asks for is the history its
+// OperatorCarried counts the requests of one operator, what they carried in all and in
+// the largest of them. Almost all of what a operator asks for is the history its
 // requests carry back, so this is where its tokens go.
-func (b *Board) BeeCarried(ctx context.Context, beeID string) (Carried, error) {
+func (b *Board) OperatorCarried(ctx context.Context, operatorID string) (Carried, error) {
 	var c Carried
-	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(MAX(prompt_tokens), 0) FROM token_ledger WHERE bee_id = ?`, beeID).Scan(&c.Requests, &c.Input, &c.Largest)
+	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(MAX(prompt_tokens), 0) FROM token_ledger WHERE operator_id = ?`, operatorID).Scan(&c.Requests, &c.Input, &c.Largest)
 	return c, err
 }
 
@@ -1233,20 +1252,87 @@ func (b *Board) HasDuplicateFlag(ctx context.Context, challengeID string) (bool,
 
 // selectCompactFacts keeps up to limit facts, prioritizing loot, confirmed,
 // refuted, and the newest entries while preserving original order.
-func isBreakthroughFact(f Fact) bool {
-	if f.Kind == "verification" {
-		return false
+func isNegativeFindingTitle(title string) bool {
+	t := strings.ToLower(strings.TrimSpace(title))
+	if t == "" {
+		return true
 	}
-	t := strings.ToLower(f.Title)
-	if strings.HasPrefix(t, "refuted") || strings.Contains(t, "dead handler") || strings.Contains(t, "no rce") || strings.Contains(t, "does not execute") || strings.Contains(t, "blocked") {
-		return false
+	for _, p := range []string{"refuted", "rejected_flag", "no ", "blocked", "failed"} {
+		if strings.HasPrefix(t, p) {
+			return true
+		}
 	}
-	for _, kw := range []string{"uid=0", "root shell", " rce", "rce ", "rce:", "code execution", "command execution", "arbitrary file read", "arbitrary file write", "admin session", "admin token"} {
+	for _, kw := range []string{"dead handler", "no rce", "no vuln", "not vulnerable", "does not execute", "unreachable"} {
 		if strings.Contains(t, kw) {
 			return true
 		}
 	}
 	return false
+}
+
+func isBreakthroughFact(f Fact) bool {
+	switch strings.ToLower(strings.TrimSpace(f.Kind)) {
+	case "verification", "origin", "hint", "note", "service":
+		return false
+	}
+	if isNegativeFindingTitle(f.Title) {
+		return false
+	}
+	t := strings.ToLower(f.Title)
+	for _, kw := range []string{
+		"uid=0", "root shell", " rce", "rce ", "rce:", "code execution", "command execution",
+		"arbitrary file read", "arbitrary file write", "admin session", "admin token",
+		"auth bypass", "authentication bypass", "sql injection", "confirmed ",
+		"source archive", "backup dump",
+	} {
+		if strings.Contains(t, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsSubstantiveFact reports whether f represents a verified L2 milestone output
+// (credentials, footholds, pivots, loot, confirmed vulnerabilities, or proven
+// primitives) rather than routine L0/L1 recon notes, service banners, or hints.
+func IsSubstantiveFact(f Fact) bool {
+	kind := strings.ToLower(strings.TrimSpace(f.Kind))
+	switch kind {
+	case "", "origin", "hint", "note", "service", "verification", "endpoint":
+		return false
+	case "cred", "credential", "foothold", "pivot", "loot", "flag", "goal_met":
+		return !isNegativeFindingTitle(f.Title)
+	case "vuln":
+		// Unexploited banner/version/suspected vulnerability notes are L1 leads,
+		// not L2 breakthroughs; require a proven primitive (RCE, arbitrary file
+		// read, SQLi, auth bypass, or confirmed exploit) to earn +15m.
+		return isBreakthroughFact(f)
+	default:
+		return isBreakthroughFact(f)
+	}
+}
+
+// IsSubstantiveSignal reports whether s represents a concrete unlocked asset or
+// deeper attack layer (e.g. real credential, shell session, internal subnet,
+// leaked source repo, or extracted binary) rather than a speculative lead or
+// synthetic engine helper signal (such as afterScout's "contextual wordlist").
+func IsSubstantiveSignal(s Signal) bool {
+	if isNegativeFindingTitle(s.Title) || strings.EqualFold(strings.TrimSpace(s.CreatorOperator), "commander") {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(s.Title))
+	if strings.HasPrefix(low, "contextual wordlist") ||
+		strings.HasPrefix(low, "sibling playbook") ||
+		strings.HasPrefix(low, "target_reset:") ||
+		strings.HasPrefix(low, "official_hint") {
+		return false
+	}
+	switch s.Kind {
+	case SigCredential, SigShellSession, SigInternalNet, SigSourceRepo, SigBinarySample:
+		return true
+	default:
+		return false
+	}
 }
 
 func selectCompactFacts(facts []Fact, states map[string]CheckState, limit int) ([]Fact, int) {
@@ -1321,7 +1407,7 @@ func boolToInt(v bool) int {
 // too: the line of it on the graph is what grew out of what.
 func (b *Board) SignalsOf(ctx context.Context, challengeID string, now time.Time) ([]RankedSignal, error) {
 	rows, err := b.db.QueryContext(ctx, `
-		SELECT id, challenge_id, kind, title, payload_json, evidence_artifact_id, pheromone_base, half_life_sec, resolved, creator_bee, created_at
+		SELECT id, challenge_id, kind, title, payload_json, evidence_artifact_id, priority_base, half_life_sec, resolved, creator_operator, created_at
 		FROM signals WHERE challenge_id = ? ORDER BY created_at ASC, rowid ASC`, challengeID)
 	if err != nil {
 		return nil, err
@@ -1333,7 +1419,7 @@ func (b *Board) SignalsOf(ctx context.Context, challengeID string, now time.Time
 		var res int
 		var ts int64
 		if err := rows.Scan(&s.ID, &s.ChallengeID, &s.Kind, &s.Title, &s.PayloadJSON, &s.EvidenceArtifactID,
-			&s.PheromoneBase, &s.HalfLifeSec, &res, &s.CreatorBee, &ts); err != nil {
+			&s.PriorityBase, &s.HalfLifeSec, &res, &s.CreatorOperator, &ts); err != nil {
 			return nil, err
 		}
 		s.Resolved = res == 1
@@ -1342,7 +1428,7 @@ func (b *Board) SignalsOf(ctx context.Context, challengeID string, now time.Time
 		if elapsed < 0 {
 			elapsed = 0
 		}
-		weight := s.PheromoneBase
+		weight := s.PriorityBase
 		if s.HalfLifeSec > 0 {
 			weight *= math.Pow(2, -elapsed/s.HalfLifeSec)
 		}

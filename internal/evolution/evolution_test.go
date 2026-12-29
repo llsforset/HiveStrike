@@ -8,7 +8,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 func TestDynamicYearWordlistAndSiblingReuse(t *testing.T) {
@@ -18,7 +18,7 @@ func TestDynamicYearWordlistAndSiblingReuse(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := board.Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -39,7 +39,7 @@ func TestDynamicYearWordlistAndSiblingReuse(t *testing.T) {
 // challenge description. What carries over is how the challenge was solved.
 func TestDistillSolvedKeepsTheSolvePath(t *testing.T) {
 	ctx := context.Background()
-	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := board.Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -51,9 +51,9 @@ func TestDistillSolvedKeepsTheSolvePath(t *testing.T) {
 	})
 	_, _ = b.AddFact(ctx, board.Fact{
 		ChallengeID: "c01", Kind: "vuln", Title: "SQLi on /login id param",
-		Summary: "union select reads /flag", EvidenceArtifactID: "art_x", CreatorBee: "blitz-1",
+		Summary: "union select reads /flag", EvidenceArtifactID: "art_x", CreatorOperator: "blitz-1",
 	})
-	_, _ = b.RecordDeadEnd(ctx, board.DeadEnd{ChallengeID: "c01", Fingerprint: "web:xss:/x", Reason: "no reflection", CreatorBee: "blitz-1"})
+	_, _ = b.RecordDeadEnd(ctx, board.DeadEnd{ChallengeID: "c01", Fingerprint: "web:xss:/x", Reason: "no reflection", CreatorOperator: "blitz-1"})
 	_ = b.MarkSolved(ctx, "c01", "flag{probe_real_flag}")
 	if err := DistillSolved(ctx, b, "c01"); err != nil {
 		t.Fatalf("DistillSolved: %v", err)

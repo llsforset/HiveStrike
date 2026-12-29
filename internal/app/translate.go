@@ -13,24 +13,24 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/console"
-	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/console"
+	"github.com/llsforset/blacklance/internal/llm"
 )
 
 const (
 	// EnvUITranslate enables console translation when set to a truthy value in
 	// -mode ui or -mode view. It defaults to off so competition runs never
 	// spend platform tokens on UI translation by accident.
-	EnvUITranslate = "HIVESTRIKE_UI_TRANSLATE"
+	EnvUITranslate = "BLACKLANCE_UI_TRANSLATE"
 
 	// EnvTranslateBaseURL, EnvTranslateAPIKey, and EnvTranslateModel configure
 	// a standalone OpenAI-compatible endpoint strictly for console translation.
 	// When configured, translation bypasses the primary LLM router (and any
 	// competition platform gateway) completely.
-	EnvTranslateBaseURL = "HIVESTRIKE_TRANSLATE_BASE_URL"
-	EnvTranslateAPIKey  = "HIVESTRIKE_TRANSLATE_API_KEY"
-	EnvTranslateModel   = "HIVESTRIKE_TRANSLATE_MODEL"
+	EnvTranslateBaseURL = "BLACKLANCE_TRANSLATE_BASE_URL"
+	EnvTranslateAPIKey  = "BLACKLANCE_TRANSLATE_API_KEY"
+	EnvTranslateModel   = "BLACKLANCE_TRANSLATE_MODEL"
 
 	defaultTranslateMaxTokens  = 4096
 	thinkingTranslateMaxTokens = 8192
@@ -87,7 +87,7 @@ func LoadTranslateConfigFromEnv() (StandaloneTranslateConfig, bool, error) {
 	return cfg, true, nil
 }
 
-// TranslateEnvEnabled reports whether HIVESTRIKE_UI_TRANSLATE is set to a
+// TranslateEnvEnabled reports whether BLACKLANCE_UI_TRANSLATE is set to a
 // truthy value ("1", "true", "yes", "on").
 func TranslateEnvEnabled() bool {
 	return parseTruthyEnv(os.Getenv(EnvUITranslate))
@@ -104,10 +104,10 @@ func parseTruthyEnv(raw string) bool {
 
 // buildTranslator resolves the optional console translator for ui/view modes.
 // Priority:
-//  1. Standalone endpoint (HIVESTRIKE_TRANSLATE_*) — never touches the main router.
+//  1. Standalone endpoint (BLACKLANCE_TRANSLATE_*) — never touches the main router.
 //  2. Primary router's fast tier (only when enableFast is true), with SkipLedger
 //     and SkipCircuit enabled so UI translation never alters telemetry or trips
-//     the queen's gateway health probe.
+//     the commander's gateway health probe.
 //  3. Disabled (nil translator, zero tokens).
 func buildTranslator(enableFast bool, standalone StandaloneTranslateConfig, router *llm.Router) (console.Translator, string, error) {
 	if err := standalone.Validate(); err != nil {
@@ -197,7 +197,7 @@ func (t *batchTranslator) TranslateBatch(ctx context.Context, texts map[string]s
 			"Return ONLY one valid JSON object mapping each original key to its translated string.", langName)
 	resp, err := t.complete(ctx, llm.CompletionRequest{
 		ChallengeID: "",
-		BeeID:       "console:translate",
+		OperatorID:  "console:translate",
 		Tier:        "fast",
 		MaxTokens:   defaultTranslateMaxTokens,
 		SkipLedger:  true,

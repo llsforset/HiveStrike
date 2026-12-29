@@ -9,7 +9,7 @@
 # binary, {plugin} a WordPress plugin directory name.
 #
 # versions holds exact versions or ranges such as ">=2.4.0,<2.5.0". One entry
-# stays under 600 runes: it has to be a short read in a bee's context.
+# stays under 600 runes: it has to be a short read in a operator's context.
 entries:
   - id: "NGINX-VER-001"
     product: "nginx"
@@ -1353,7 +1353,7 @@ entries:
     pitfall: "/status.php reveals exact versionstring; check installed apps, public share links (/s/...), OCS /ocs/v1.php/, and WebDAV /remote.php/dav."
   - id: "DRAWIO-VER-001"
     product: "drawio"
-    aliases: ["diagrams-net", "jgraph"]
+    aliases: ["draw.io", "diagrams-net", "jgraph"]
     versions: ["*"]
     auto_hint: true
     fingerprint: "mxGraph or draw.io"
@@ -1495,3 +1495,1274 @@ entries:
     verify_template: "curl -sS http://{target}/version"
     success_oracle: "2."
     pitfall: "/version and /healthcheck expose version/status; inspect /v1/ API token/basic auth, feed fetch rules, and media proxy settings."
+  # --- 2024-2026 Version & Advisory Fingerprints (Web, Proxy & Workflow) ---
+  - id: "TOMCAT-CVE-2024-50379"
+    product: "tomcat"
+    versions: [">=9.0.0,<9.0.98", ">=10.1.0,<10.1.34", ">=11.0.0,<11.0.2"]
+    fingerprint: "Apache Tomcat"
+    verify_template: "curl -sS http://{target}/does-not-exist | grep -o 'Apache Tomcat/[0-9.]*'"
+    success_oracle: "Apache Tomcat/"
+    pitfall: "CVE-2024-50379 affects Tomcat <9.0.98, <10.1.34, <11.0.2 on case-insensitive filesystems when DefaultServlet readonly=false. Fixed in 9.0.98/10.1.34/11.0.2."
+  - id: "TOMCAT-CVE-2025-24813"
+    product: "tomcat"
+    versions: [">=9.0.0,<9.0.99", ">=10.1.0,<10.1.35", ">=11.0.0,<11.0.3"]
+    fingerprint: "Apache Tomcat"
+    verify_template: "curl -sS http://{target}/does-not-exist | grep -o 'Apache Tomcat/[0-9.]*'"
+    success_oracle: "Apache Tomcat/"
+    pitfall: "CVE-2025-24813 affects Tomcat <9.0.99, <10.1.35, <11.0.3 when DefaultServlet writes and file-based session persistence are enabled. Fixed in 9.0.99/10.1.35/11.0.3."
+  - id: "APACHE-CVE-2024-38476"
+    product: "apache-httpd"
+    versions: [">=2.4.0,<=2.4.59"]
+    fingerprint: "Server: Apache/2.4."
+    verify_template: "curl -sSI http://{target}/ | awk 'tolower($1)==\"server:\"'"
+    success_oracle: "Apache/2.4."
+    pitfall: "CVE-2024-38476 affects Apache HTTP Server 2.4.0-2.4.59 (mod_proxy Content-Type handling). Confirm exact minor build because distros backport patches; fixed in 2.4.60."
+  - id: "INGRESS-NGINX-CVE-2025-1974"
+    product: "ingress-nginx"
+    aliases: ["nginx-ingress", "ingress-nginx-controller"]
+    versions: ["<1.11.5", ">=1.12.0,<1.12.1"]
+    fingerprint: "ingress-nginx"
+    verify_template: "curl -sS http://{target}/healthz -w '\\n%{http_code}'"
+    success_oracle: "200"
+    pitfall: "CVE-2025-1974 affects Kubernetes ingress-nginx controller <1.11.5 and 1.12.0 (ValidatingAdmissionWebhook config validation). Fixed in 1.11.5 and 1.12.1."
+  - id: "VITE-CVE-2025-30208"
+    product: "vite"
+    aliases: ["vitejs"]
+    versions: ["<4.5.10", ">=5.0.0,<5.4.15", ">=6.0.0,<6.0.12", ">=6.1.0,<6.1.2", ">=6.2.0,<6.2.3"]
+    fingerprint: "/@vite/client"
+    verify_template: "curl -sSI http://{target}/@vite/client | head -n 10"
+    success_oracle: "200"
+    pitfall: "CVE-2025-30208 affects exposed Vite dev servers (<4.5.10, <5.4.15, <6.0.12, <6.1.2, <6.2.3) in @fs path restriction handling. Check package.json or /@vite/client."
+  - id: "VITE-CVE-2026-112945"
+    product: "vite"
+    versions: [">=6.0.0,<6.4.4", ">=7.0.0,<7.3.7", ">=8.0.0,<8.1.6", ">=8.2.0,<8.2.4", ">=8.3.0,<8.3.3"]
+    fingerprint: "/@vite/client"
+    verify_template: "curl -sSI http://{target}/@vite/client | head -n 10"
+    success_oracle: "200"
+    pitfall: "CVE-2026-112945 affects Vite middleware URL normalization prior to 6.4.4, 7.3.7, 8.1.6, 8.2.4, and 8.3.3."
+  - id: "NUXT-CVE-2026-71320"
+    product: "nuxt"
+    aliases: ["nuxtjs"]
+    versions: [">=3.0.0,<3.21.10", ">=4.0.0,<4.5.1", ">=4.6.0,<4.6.4"]
+    fingerprint: "/_nuxt/"
+    verify_template: "curl -sS http://{target}/ | grep -oE '/_nuxt/[^\"<> ]+' | head -n 5"
+    success_oracle: "/_nuxt/"
+    pitfall: "CVE-2026-71320 and CVE-2026-71319 affect Nuxt <3.21.10, <4.5.1, <4.6.4 (server island rendering and DevTools RPC). Verify exact version in build manifests."
+  - id: "SVELTEKIT-CVE-2025-67647"
+    product: "sveltekit"
+    aliases: ["svelte-kit", "@sveltejs/kit"]
+    versions: [">=2.0.0,<2.49.5"]
+    fingerprint: "/_app/immutable/"
+    verify_template: "curl -sS http://{target}/ | grep -oE '/_app/[^\"<> ]+' | head -n 5"
+    success_oracle: "/_app/"
+    pitfall: "CVE-2025-67647 affects @sveltejs/kit <2.49.5 with adapter-node prerendered routes and Host header handling. Fixed in 2.49.5 and adapter-node 5.5.1."
+  - id: "N8N-CVE-2026-21858"
+    product: "n8n"
+    versions: [">=1.65.0,<1.121.0"]
+    fingerprint: "n8n"
+    verify_template: "curl -sS http://{target}/rest/settings | head -c 400"
+    success_oracle: "versionCli"
+    pitfall: "CVE-2026-21858 affects n8n 1.65.0 through 1.120.x in webhook/form workflow file handling. Confirm exact versionCli in /rest/settings; fixed in 1.121.0."
+  - id: "N8N-CVE-2026-25049"
+    product: "n8n"
+    versions: ["<1.123.17", ">=2.0.0,<2.5.2"]
+    fingerprint: "n8n"
+    verify_template: "curl -sS http://{target}/rest/settings | head -c 400"
+    success_oracle: "versionCli"
+    pitfall: "CVE-2026-25049 affects n8n <1.123.17 and 2.0.0-2.5.1 in expression evaluation isolation. Confirm versionCli; fixed in 1.123.17 and 2.5.2."
+  - id: "TRAEFIK-CVE-2026-114656"
+    product: "traefik"
+    versions: [">=2.0.0,<2.11.58", ">=3.0.0,<3.7.13"]
+    fingerprint: "Traefik"
+    verify_template: "curl -sS http://{target}/api/version"
+    success_oracle: "Version"
+    pitfall: "CVE-2026-114656 and CVE-2026-85595 affect Traefik <2.11.58 and <3.7.13 (Host matcher negation and DigestAuth middleware). Fixed in 2.11.58 and 3.7.13."
+  - id: "ENVOY-CVE-2026-73553"
+    product: "envoy"
+    aliases: ["envoy-proxy"]
+    versions: ["<1.36.10", ">=1.37.0,<1.37.6", ">=1.38.0,<1.38.4", ">=1.39.0,<1.39.1"]
+    fingerprint: "server: envoy"
+    verify_template: "curl -sSI http://{target}/ | awk 'tolower($1)==\"server:\"'"
+    success_oracle: "envoy"
+    pitfall: "CVE-2026-73553 and CVE-2026-73551 affect Envoy <1.36.10, <1.37.6, <1.38.4, <1.39.1 in RBAC path matching and URL path-parameter normalization."
+  - id: "ROUNDCUBE-CVE-2025-49113"
+    product: "roundcube"
+    aliases: ["roundcubemail"]
+    versions: ["<1.5.10", ">=1.6.0,<1.6.11"]
+    fingerprint: "Roundcube Webmail"
+    verify_template: "curl -sS http://{target}/ | grep -iE 'roundcube|rcversion' | head -n 5"
+    success_oracle: "roundcube"
+    pitfall: "CVE-2025-49113 affects Roundcube <1.5.10 and 1.6.0-1.6.10 (authenticated session upload _from parameter validation). Fixed in 1.5.10 and 1.6.11."
+  # --- 2024-2026 Version & Advisory Fingerprints (Java & Enterprise) ---
+  - id: "JENKINS-CVE-2024-23897"
+    product: "jenkins"
+    aliases: ["jenkins-ci"]
+    versions: ["<2.426.3", ">=2.427.0,<2.440.1", "2.441"]
+    fingerprint: "X-Jenkins:"
+    verify_template: "curl -sSI http://{target}/login | awk 'tolower($1)==\"x-jenkins:\"'"
+    success_oracle: "2."
+    pitfall: "CVE-2024-23897 [CISA KEV] tracks jenkins <2.426.3, >=2.427.0,<2.440.1, 2.441; fixed in 2.442 / LTS 2.426.3, 2.440.1. Confirm exact build version and distro backports."
+  - id: "JENKINS-CVE-2024-43044"
+    product: "jenkins"
+    aliases: ["jenkins-ci"]
+    versions: ["<2.452.4", ">=2.453.0,<2.462.1", ">=2.463.0,<2.471.0"]
+    fingerprint: "X-Jenkins:"
+    verify_template: "curl -sSI http://{target}/login | awk 'tolower($1)==\"x-jenkins:\"'"
+    success_oracle: "2."
+    pitfall: "CVE-2024-43044 tracks jenkins <2.452.4, >=2.453.0,<2.462.1, >=2.463.0,<2.471.0; fixed in 2.471 / LTS 2.452.4, 2.462.1. Confirm exact build version and distro backports."
+  - id: "SPRING-FRAMEWORK-CVE-2024-38816"
+    product: "spring-framework"
+    aliases: ["spring-web", "spring-webmvc", "spring-webflux"]
+    versions: [">=5.3.0,<5.3.40", ">=6.0.0,<6.0.24", ">=6.1.0,<6.1.13"]
+    fingerprint: "spring-webmvc-"
+    verify_template: "unzip -l app.jar | grep -oE '(BOOT-INF|WEB-INF)/lib/spring-(web|core|webmvc)-[0-9][0-9A-Za-z.]*jar'"
+    success_oracle: "spring-"
+    pitfall: "CVE-2024-38816 tracks spring-framework >=5.3.0,<5.3.40, >=6.0.0,<6.0.24, >=6.1.0,<6.1.13; fixed in 5.3.40, 6.0.24, 6.1.13. Confirm exact build version and distro backports."
+  - id: "SPRING-FRAMEWORK-CVE-2024-38819"
+    product: "spring-framework"
+    aliases: ["spring-web", "spring-webmvc", "spring-webflux"]
+    versions: [">=5.3.0,<=5.3.40", ">=6.0.0,<=6.0.24", ">=6.1.0,<=6.1.13"]
+    fingerprint: "spring-webmvc-"
+    verify_template: "unzip -l app.jar | grep -oE '(BOOT-INF|WEB-INF)/lib/spring-(web|core|webmvc)-[0-9][0-9A-Za-z.]*jar'"
+    success_oracle: "spring-"
+    pitfall: "CVE-2024-38819 (CWE-22: path handling) tracks spring-framework >=5.3.0,<=5.3.40, >=6.0.0,<=6.0.24, >=6.1.0,<=6.1.13; fixed in 5.3.41, 6.0.25, 6.1.14. Confirm exact build version and distro backports."
+  - id: "SPRING-FRAMEWORK-CVE-2025-41234"
+    product: "spring-framework"
+    aliases: ["spring-web", "spring-webmvc", "spring-webflux"]
+    versions: [">=6.0.5,<=6.0.28", ">=6.1.0,<=6.1.20", ">=6.2.0,<=6.2.7"]
+    fingerprint: "spring-webmvc-"
+    verify_template: "unzip -l app.jar | grep -oE '(BOOT-INF|WEB-INF)/lib/spring-(web|core|webmvc)-[0-9][0-9A-Za-z.]*jar'"
+    success_oracle: "spring-"
+    pitfall: "CVE-2025-41234 (CWE-113: HTTP header handling) tracks spring-framework >=6.0.5,<=6.0.28, >=6.1.0,<=6.1.20, >=6.2.0,<=6.2.7; fixed in 6.0.29, 6.1.21, 6.2.8. Confirm exact build version and distro backports."
+  - id: "SPRING-FRAMEWORK-CVE-2025-41249"
+    product: "spring-framework"
+    aliases: ["spring-web", "spring-webmvc", "spring-webflux"]
+    versions: [">=5.3.0,<5.3.45", ">=6.1.0,<6.1.23", ">=6.2.0,<6.2.11"]
+    fingerprint: "spring-webmvc-"
+    verify_template: "unzip -l app.jar | grep -oE '(BOOT-INF|WEB-INF)/lib/spring-(web|core|webmvc)-[0-9][0-9A-Za-z.]*jar'"
+    success_oracle: "spring-"
+    pitfall: "CVE-2025-41249 tracks spring-framework >=5.3.0,<5.3.45, >=6.1.0,<6.1.23, >=6.2.0,<6.2.11; fixed in 5.3.45, 6.1.23, 6.2.11. Confirm exact build version and distro backports."
+  - id: "SPRING-BOOT-CVE-2025-22235"
+    product: "spring-boot"
+    aliases: ["springboot"]
+    versions: [">=2.7.0,<2.7.25", ">=3.1.0,<3.1.16", ">=3.2.0,<3.2.14", ">=3.3.0,<3.3.11", ">=3.4.0,<3.4.5"]
+    fingerprint: "BOOT-INF/lib/spring-boot-"
+    verify_template: "unzip -l app.jar | grep -oE '(BOOT-INF|WEB-INF)/lib/spring-boot-[0-9][0-9A-Za-z.]*jar'"
+    success_oracle: "spring-boot-"
+    pitfall: "CVE-2025-22235 (CWE-20: input validation) tracks spring-boot >=2.7.0,<2.7.25, >=3.1.0,<3.1.16, >=3.2.0,<3.2.14, >=3.3.0,<3.3.11, ...; fixed in 2.7.25, 3.1.16, 3.2.14, 3.3.11, 3.4.5. Confirm exact build version and distro backports."
+  - id: "SPRING-SECURITY-CVE-2025-22228"
+    product: "spring-security"
+    aliases: ["spring-security-web"]
+    versions: [">=5.7.0,<5.7.16", ">=5.8.0,<5.8.18", ">=6.0.0,<6.0.16", ">=6.1.0,<6.1.14", ">=6.2.0,<6.2.10", ">=6.3.0,<6.3.8", ">=6.4.0,<6.4.4"]
+    fingerprint: "spring-security-core-"
+    verify_template: "unzip -l app.jar | grep -oE '(BOOT-INF|WEB-INF)/lib/spring-security-[a-z-]*[0-9][0-9A-Za-z.]*jar'"
+    success_oracle: "spring-security-"
+    pitfall: "CVE-2025-22228 tracks spring-security >=5.7.0,<5.7.16, >=5.8.0,<5.8.18, >=6.0.0,<6.0.16, >=6.1.0,<6.1.14, ...; fixed in 5.7.16..6.4.4. Confirm exact build version and distro backports."
+  - id: "SPRING-CLOUD-GATEWAY-CVE-2025-41243"
+    product: "spring-cloud-gateway"
+    aliases: ["cloud-gateway"]
+    versions: [">=3.1.0,<3.1.11", ">=4.0.0,<4.1.11", ">=4.2.0,<4.2.5", ">=4.3.0,<4.3.1"]
+    fingerprint: "spring-cloud-gateway-"
+    verify_template: "unzip -l app.jar | grep -oE '(BOOT-INF|WEB-INF)/lib/spring-cloud-gateway-[a-z-]*[0-9][0-9A-Za-z.]*jar'"
+    success_oracle: "spring-cloud-gateway-"
+    pitfall: "CVE-2025-41243 (CWE-917: expression language) tracks spring-cloud-gateway >=3.1.0,<3.1.11, >=4.0.0,<4.1.11, >=4.2.0,<4.2.5, >=4.3.0,<4.3.1; fixed in 3.1.11, 4.1.11, 4.2.5, 4.3.1. Confirm exact build version and distro backports."
+  - id: "STRUTS2-CVE-2024-53677"
+    product: "struts2"
+    aliases: ["apache-struts", "struts"]
+    versions: [">=2.0.0,<6.4.0"]
+    fingerprint: "struts2-core-"
+    verify_template: "unzip -l app.war | grep -oE '(BOOT-INF|WEB-INF)/lib/struts2-core-[0-9][0-9A-Za-z.]*jar'"
+    success_oracle: "struts2-core-"
+    pitfall: "CVE-2024-53677 tracks struts2 >=2.0.0,<6.4.0; fixed in 6.4.0. Confirm exact build version and distro backports."
+  - id: "GEOSERVER-CVE-2024-36401"
+    product: "geoserver"
+    aliases: ["osgeo-geoserver"]
+    versions: ["<2.22.6", ">=2.23.0,<2.23.6", ">=2.24.0,<2.24.4", ">=2.25.0,<2.25.2"]
+    fingerprint: "GeoServer"
+    verify_template: "curl -sS http://{target}/geoserver/web/ | grep -ioE 'geoserver[^<]{0,40}' | head -n 3"
+    success_oracle: "GeoServer"
+    pitfall: "CVE-2024-36401 (CWE-95: expression evaluation) [CISA KEV] tracks geoserver <2.22.6, >=2.23.0,<2.23.6, >=2.24.0,<2.24.4, >=2.25.0,<2.25.2; fixed in 2.22.6, 2.23.6, 2.24.4, 2.25.2. Confirm exact build version and distro backports."
+  - id: "GEOSERVER-CVE-2025-58360"
+    product: "geoserver"
+    aliases: ["osgeo-geoserver"]
+    versions: ["<2.25.6", ">=2.26.0,<2.26.2"]
+    fingerprint: "GeoServer"
+    verify_template: "curl -sS http://{target}/geoserver/web/ | grep -ioE 'geoserver[^<]{0,40}' | head -n 3"
+    success_oracle: "GeoServer"
+    pitfall: "CVE-2025-58360 (CWE-611: XML entity handling) [CISA KEV] tracks geoserver <2.25.6, >=2.26.0,<2.26.2; fixed in 2.25.6, 2.26.2. Confirm exact build version and distro backports."
+  - id: "GEOSERVER-CVE-2026-120705"
+    product: "geoserver"
+    aliases: ["osgeo-geoserver"]
+    versions: ["<2.27.7", ">=2.28.0,<2.28.6", ">=3.0.0,<3.0.2"]
+    fingerprint: "GeoServer"
+    verify_template: "curl -sS http://{target}/geoserver/web/ | grep -ioE 'geoserver[^<]{0,40}' | head -n 3"
+    success_oracle: "GeoServer"
+    pitfall: "CVE-2026-120705 (CWE-91: XML handling) [CISA KEV] tracks geoserver <2.27.7, >=2.28.0,<2.28.6, >=3.0.0,<3.0.2; fixed in 2.27.7, 2.28.6, 3.0.2. Confirm exact build version and distro backports."
+  - id: "GEOSERVER-CVE-2026-129243"
+    product: "geoserver"
+    aliases: ["osgeo-geoserver"]
+    versions: ["<2.27.7", ">=2.28.0,<2.28.6", ">=3.0.0,<3.0.2"]
+    fingerprint: "GeoServer"
+    verify_template: "curl -sS http://{target}/geoserver/web/ | grep -ioE 'geoserver[^<]{0,40}' | head -n 3"
+    success_oracle: "GeoServer"
+    pitfall: "CVE-2026-129243 (CWE-863: authorization check) [CISA KEV] tracks geoserver <2.27.7, >=2.28.0,<2.28.6, >=3.0.0,<3.0.2; fixed in 2.27.7, 2.28.6, 3.0.2. Confirm exact build version and distro backports."
+  - id: "NEXUS-CVE-2024-4956"
+    product: "nexus"
+    aliases: ["sonatype-nexus", "nexus-repository"]
+    versions: [">=3.0.0,<=3.68.0"]
+    fingerprint: "rapture-"
+    verify_template: "curl -sS http://{target}/ | grep -oE 'rapture-[0-9][0-9A-Za-z.-]*bundle\\.js' | head -n 1"
+    success_oracle: "rapture-"
+    pitfall: "CVE-2024-4956 (CWE-22: path handling) tracks nexus >=3.0.0,<=3.68.0; fixed in 3.68.1. Confirm exact build version and distro backports."
+  - id: "HUGEGRAPH-CVE-2024-27348"
+    product: "hugegraph"
+    aliases: ["apache-hugegraph", "hugegraph-server"]
+    versions: [">=1.0.0,<1.3.0"]
+    fingerprint: "hugegraph"
+    verify_template: "curl -sS http://{target}:8080/versions | head -c 300"
+    success_oracle: "version"
+    pitfall: "CVE-2024-27348 [CISA KEV] tracks hugegraph >=1.0.0,<1.3.0; fixed in 1.3.0. Confirm exact build version and distro backports."
+  - id: "APACHE-OFBIZ-CVE-2024-32113"
+    product: "apache-ofbiz"
+    aliases: ["ofbiz"]
+    versions: ["<18.12.13"]
+    fingerprint: "OFBiz"
+    verify_template: "curl -sk https://{host}:8443/webtools/control/main | grep -ioE 'ofbiz[^<]{0,40}' | head -n 3"
+    success_oracle: "OFBiz"
+    pitfall: "CVE-2024-32113 (CWE-22: path handling) [CISA KEV] tracks apache-ofbiz <18.12.13; fixed in 18.12.13. Confirm exact build version and distro backports."
+  - id: "APACHE-OFBIZ-CVE-2024-38856"
+    product: "apache-ofbiz"
+    aliases: ["ofbiz"]
+    versions: ["<=18.12.14"]
+    fingerprint: "OFBiz"
+    verify_template: "curl -sk https://{host}:8443/webtools/control/main | grep -ioE 'ofbiz[^<]{0,40}' | head -n 3"
+    success_oracle: "OFBiz"
+    pitfall: "CVE-2024-38856 (CWE-863: authorization check) [CISA KEV] tracks apache-ofbiz <=18.12.14; fixed in 18.12.15. Confirm exact build version and distro backports."
+  - id: "APACHE-OFBIZ-CVE-2024-45195"
+    product: "apache-ofbiz"
+    aliases: ["ofbiz"]
+    versions: ["<18.12.16"]
+    fingerprint: "OFBiz"
+    verify_template: "curl -sk https://{host}:8443/webtools/control/main | grep -ioE 'ofbiz[^<]{0,40}' | head -n 3"
+    success_oracle: "OFBiz"
+    pitfall: "CVE-2024-45195 (CWE-425: direct request check) [CISA KEV] tracks apache-ofbiz <18.12.16; fixed in 18.12.16. Confirm exact build version and distro backports."
+  - id: "SOLR-CVE-2024-45216"
+    product: "solr"
+    aliases: ["apache-solr"]
+    versions: [">=5.3.0,<8.11.4", ">=9.0.0,<9.7.0"]
+    fingerprint: "solr-spec-version"
+    verify_template: "curl -sS http://{target}/solr/admin/info/system | grep -o 'solr-spec-version[^,]*'"
+    success_oracle: "solr-spec-version"
+    pitfall: "CVE-2024-45216 (CWE-287: authentication) tracks solr >=5.3.0,<8.11.4, >=9.0.0,<9.7.0; fixed in 8.11.4, 9.7.0. Confirm exact build version and distro backports."
+  - id: "XWIKI-CVE-2025-24893"
+    product: "xwiki"
+    aliases: ["xwiki-platform"]
+    versions: [">=5.3.0,<15.10.11", ">=16.0.0,<16.4.1"]
+    fingerprint: "XWiki"
+    verify_template: "curl -sS http://{target}/bin/view/Main/ | grep -ioE 'xwiki[^<]{0,40}' | head -n 3"
+    success_oracle: "XWiki"
+    pitfall: "CVE-2025-24893 (CWE-95: expression evaluation) [CISA KEV] tracks xwiki >=5.3.0,<15.10.11, >=16.0.0,<16.4.1; fixed in 15.10.11, 16.4.1. Confirm exact build version and distro backports."
+  - id: "TEAMCITY-CVE-2024-27198"
+    product: "teamcity"
+    aliases: ["jetbrains-teamcity"]
+    versions: ["<2023.11.4"]
+    fingerprint: "TeamCity"
+    verify_template: "curl -sS http://{target}/login.html | grep -ioE 'teamcity[^<]{0,50}' | head -n 3"
+    success_oracle: "TeamCity"
+    pitfall: "CVE-2024-27198 (CWE-288: auth path check) [CISA KEV] tracks teamcity <2023.11.4; fixed in 2023.11.4. Confirm exact build version and distro backports."
+  - id: "TEAMCITY-CVE-2026-63077"
+    product: "teamcity"
+    aliases: ["jetbrains-teamcity"]
+    versions: ["<2025.11.7", ">=2026.0.0,<2026.1.3"]
+    fingerprint: "TeamCity"
+    verify_template: "curl -sS http://{target}/login.html | grep -ioE 'teamcity[^<]{0,50}' | head -n 3"
+    success_oracle: "TeamCity"
+    pitfall: "CVE-2026-63077 (CWE-502: deserialization) [CISA KEV] tracks teamcity <2025.11.7, >=2026.0.0,<2026.1.3; fixed in 2025.11.7, 2026.1.3. Confirm exact build version and distro backports."
+  - id: "TEAMCITY-CVE-2026-136858"
+    product: "teamcity"
+    aliases: ["jetbrains-teamcity"]
+    versions: ["<2026.1.7", ">=2026.2.0,<2026.2.3"]
+    fingerprint: "TeamCity"
+    verify_template: "curl -sS http://{target}/login.html | grep -ioE 'teamcity[^<]{0,50}' | head -n 3"
+    success_oracle: "TeamCity"
+    pitfall: "CVE-2026-136858 (CWE-639: object-reference authz) [CISA KEV] tracks teamcity <2026.1.7, >=2026.2.0,<2026.2.3; fixed in 2026.1.7, 2026.2.3, 2026.3. Confirm exact build version and distro backports."
+  - id: "APACHE-CAMEL-CVE-2025-27636"
+    product: "apache-camel"
+    aliases: ["camel-core"]
+    versions: [">=3.10.0,<3.22.4", ">=4.8.0,<4.8.5", ">=4.10.0,<4.10.2"]
+    fingerprint: "camel-core-"
+    verify_template: "unzip -l app.jar | grep -oE '(BOOT-INF|WEB-INF)/lib/camel-[a-z-]*[0-9][0-9A-Za-z.]*jar' | head -n 5"
+    success_oracle: "camel-"
+    pitfall: "CVE-2025-27636 tracks apache-camel >=3.10.0,<3.22.4, >=4.8.0,<4.8.5, >=4.10.0,<4.10.2; fixed in 3.22.4, 4.8.5, 4.10.2. Confirm exact build version and distro backports."
+  - id: "APACHE-PARQUET-CVE-2025-30065"
+    product: "apache-parquet"
+    aliases: ["parquet-java", "parquet-avro"]
+    versions: ["<=1.15.0"]
+    fingerprint: "parquet-avro-"
+    verify_template: "unzip -l app.jar | grep -oE '(BOOT-INF|WEB-INF)/lib/parquet-[a-z-]*[0-9][0-9A-Za-z.]*jar' | head -n 5"
+    success_oracle: "parquet-"
+    pitfall: "CVE-2025-30065 (CWE-502: deserialization) tracks apache-parquet <=1.15.0; fixed in 1.15.1. Confirm exact build version and distro backports."
+  - id: "ACTIVEMQ-CVE-2026-34197"
+    product: "activemq"
+    aliases: ["apache-activemq"]
+    versions: ["<5.19.4", ">=6.0.0,<6.2.3"]
+    fingerprint: "ActiveMQ"
+    verify_template: "curl -sSI http://{target}/admin/ | awk 'tolower($1)==\"www-authenticate:\"'"
+    success_oracle: "ActiveMQ"
+    pitfall: "CVE-2026-34197 (CWE-20: input validation) [CISA KEV] tracks activemq <5.19.4, >=6.0.0,<6.2.3; fixed in 5.19.4, 6.2.3. Confirm exact build version and distro backports."
+  - id: "TOMCAT-CVE-2025-31651"
+    product: "tomcat"
+    aliases: ["apache-tomcat"]
+    versions: [">=8.5.0,<=8.5.100", ">=9.0.0,<=9.0.102", ">=10.1.0,<=10.1.39", ">=11.0.0,<=11.0.5"]
+    fingerprint: "Apache Tomcat/"
+    verify_template: "curl -sS http://{target}/does-not-exist | grep -o 'Apache Tomcat/[0-9.]*'"
+    success_oracle: "Apache Tomcat/"
+    pitfall: "CVE-2025-31651 (CWE-116: output encoding/escaping) tracks tomcat >=8.5.0,<=8.5.100, >=9.0.0,<=9.0.102, >=10.1.0,<=10.1.39, >=11.0.0,<=11.0.5; fixed in 9.0.104, 10.1.40, 11.0.6. Confirm exact build version and distro backports."
+  - id: "TOMCAT-CVE-2025-55752"
+    product: "tomcat"
+    aliases: ["apache-tomcat"]
+    versions: [">=8.5.6,<=8.5.100", ">=9.0.0,<=9.0.108", ">=10.1.0,<=10.1.44", ">=11.0.0,<=11.0.10"]
+    fingerprint: "Apache Tomcat/"
+    verify_template: "curl -sS http://{target}/does-not-exist | grep -o 'Apache Tomcat/[0-9.]*'"
+    success_oracle: "Apache Tomcat/"
+    pitfall: "CVE-2025-55752 (CWE-23: relative path handling) tracks tomcat >=8.5.6,<=8.5.100, >=9.0.0,<=9.0.108, >=10.1.0,<=10.1.44, >=11.0.0,<=11.0.10; fixed in 9.0.109, 10.1.45, 11.0.11. Confirm exact build version and distro backports."
+  - id: "TOMCAT-CVE-2026-34486"
+    product: "tomcat"
+    aliases: ["apache-tomcat"]
+    versions: ["9.0.116", "10.1.53", "11.0.20"]
+    fingerprint: "Apache Tomcat/"
+    verify_template: "curl -sS http://{target}/does-not-exist | grep -o 'Apache Tomcat/[0-9.]*'"
+    success_oracle: "Apache Tomcat/"
+    pitfall: "CVE-2026-34486 (CWE-311: transport protection) [CISA KEV] tracks tomcat 9.0.116, 10.1.53, 11.0.20; fixed in 9.0.117, 10.1.54, 11.0.21. Confirm exact build version and distro backports."
+  - id: "WEBLOGIC-CVE-2024-21182"
+    product: "weblogic"
+    aliases: ["oracle-weblogic"]
+    versions: ["12.2.1", "14.1.1"]
+    fingerprint: "WebLogic Server Version:"
+    verify_template: "curl -sS http://{target}/console/login/LoginForm.jsp | grep -o 'WebLogic Server Version: [0-9.]*'"
+    success_oracle: "WebLogic Server Version:"
+    pitfall: "CVE-2024-21182 [CISA KEV] tracks weblogic 12.2.1, 14.1.1; fixed in Oracle Jul 2024 CPU (12.2.1.4.0 / 14.1.1.0.0). Confirm exact build version and distro backports."
+  - id: "CONFLUENCE-CVE-2024-21683"
+    product: "confluence"
+    aliases: ["atlassian-confluence"]
+    versions: [">=7.19.0,<=7.19.21", ">=7.20.0,<=7.20.3", ">=8.0.0,<=8.5.8", ">=8.6.0,<=8.8.1", "8.9.0"]
+    fingerprint: "Atlassian Confluence"
+    verify_template: "curl -sS http://{target}/login.action | grep -ioE 'confluence [0-9.]+' | head -n 2"
+    success_oracle: "Confluence"
+    pitfall: "CVE-2024-21683 tracks confluence >=7.19.0,<=7.19.21, >=7.20.0,<=7.20.3, >=8.0.0,<=8.5.8, >=8.6.0,<=8.8.1, ...; fixed in 7.19.22, 8.5.9, 8.8.2, 8.9.1. Confirm exact build version and distro backports."
+  - id: "APACHE-HTTPD-CVE-2024-38475"
+    product: "apache-httpd"
+    aliases: ["httpd", "apache2", "apache/"]
+    versions: [">=2.4.0,<=2.4.59"]
+    fingerprint: "Server: Apache/2.4."
+    verify_template: "curl -sSI http://{target}/ | awk 'tolower($1)==\"server:\"'"
+    success_oracle: "Apache/2.4."
+    pitfall: "CVE-2024-38475 (CWE-116: output encoding/escaping) [CISA KEV] tracks apache-httpd >=2.4.0,<=2.4.59; fixed in 2.4.60. Confirm exact build version and distro backports."
+  # --- 2024-2026 Version & Advisory Fingerprints (AI & MLOps) ---
+  - id: "LANGFLOW-CVE-2025-34291"
+    product: "langflow"
+    aliases: ["langflow-ai"]
+    versions: ["<=1.6.9"]
+    fingerprint: "Langflow"
+    verify_template: "curl -sS http://{target}/api/v1/version"
+    success_oracle: "version"
+    pitfall: "CVE-2025-34291 (CWE-346: origin validation) [CISA KEV] tracks langflow <=1.6.9; fixed in 1.7.0+. Confirm exact build version and distro backports."
+  - id: "LANGFLOW-CVE-2026-0770"
+    product: "langflow"
+    aliases: ["langflow-ai"]
+    versions: ["<=1.4.2"]
+    fingerprint: "Langflow"
+    verify_template: "curl -sS http://{target}/api/v1/version"
+    success_oracle: "version"
+    pitfall: "CVE-2026-0770 (CWE-829: untrusted include/path) [CISA KEV] tracks langflow <=1.4.2; fixed in post-1.4.2 patch. Confirm exact build version and distro backports."
+  - id: "LANGFLOW-CVE-2026-33017"
+    product: "langflow"
+    aliases: ["langflow-ai"]
+    versions: ["<1.9.0"]
+    fingerprint: "Langflow"
+    verify_template: "curl -sS http://{target}/api/v1/version"
+    success_oracle: "version"
+    pitfall: "CVE-2026-33017 (CWE-94: code evaluation) [CISA KEV] tracks langflow <1.9.0; fixed in 1.9.0. Confirm exact build version and distro backports."
+  - id: "LANGFLOW-CVE-2026-55255"
+    product: "langflow"
+    aliases: ["langflow-ai"]
+    versions: ["<1.9.1"]
+    fingerprint: "Langflow"
+    verify_template: "curl -sS http://{target}/api/v1/version"
+    success_oracle: "version"
+    pitfall: "CVE-2026-55255 (CWE-639: object-reference authz) [CISA KEV] tracks langflow <1.9.1; fixed in 1.9.1. Confirm exact build version and distro backports."
+  - id: "LANGFLOW-CVE-2026-9198"
+    product: "langflow"
+    aliases: ["langflow-ai"]
+    versions: [">=1.0.0,<=1.10.0"]
+    fingerprint: "Langflow"
+    verify_template: "curl -sS http://{target}/api/v1/version"
+    success_oracle: "version"
+    pitfall: "CVE-2026-9198 (CWE-94: code evaluation) [CISA KEV] tracks langflow >=1.0.0,<=1.10.0; fixed in post-1.10.0 patch. Confirm exact build version and distro backports."
+  - id: "COMFYUI-CVE-2026-92816"
+    product: "comfyui"
+    aliases: ["comfy-org"]
+    versions: ["<0.30.0"]
+    fingerprint: "comfyui_version"
+    verify_template: "curl -sS http://{target}:8188/system_stats | grep -o 'comfyui_version[^,]*'"
+    success_oracle: "comfyui_version"
+    pitfall: "CVE-2026-92816 (CWE-22: path handling) tracks comfyui <0.30.0; fixed in 0.30.0. Confirm exact build version and distro backports."
+  - id: "VLLM-CVE-2025-24357"
+    product: "vllm"
+    aliases: ["vllm-project"]
+    versions: ["<0.7.0"]
+    fingerprint: "version"
+    verify_template: "curl -sS http://{target}:8000/version"
+    success_oracle: "version"
+    pitfall: "CVE-2025-24357 (CWE-502: deserialization) tracks vllm <0.7.0; fixed in 0.7.0. Confirm exact build version and distro backports."
+  - id: "VLLM-CVE-2025-30165"
+    product: "vllm"
+    aliases: ["vllm-project"]
+    versions: [">=0.5.2,<=0.8.5"]
+    fingerprint: "version"
+    verify_template: "curl -sS http://{target}:8000/version"
+    success_oracle: "version"
+    pitfall: "CVE-2025-30165 (CWE-502: deserialization) tracks vllm >=0.5.2,<=0.8.5; fixed in 0.8.6 / 0.9.0. Confirm exact build version and distro backports."
+  - id: "VLLM-CVE-2025-46722"
+    product: "vllm"
+    aliases: ["vllm-project"]
+    versions: [">=0.7.0,<0.9.0"]
+    fingerprint: "version"
+    verify_template: "curl -sS http://{target}:8000/version"
+    success_oracle: "version"
+    pitfall: "CVE-2025-46722 (CWE-1288: input handling) tracks vllm >=0.7.0,<0.9.0; fixed in 0.9.0. Confirm exact build version and distro backports."
+  - id: "LITELLM-CVE-2024-6587"
+    product: "litellm"
+    aliases: ["berriai-litellm"]
+    versions: ["<1.44.9"]
+    fingerprint: "x-litellm-version"
+    verify_template: "curl -sSI http://{target}:4000/health/liveliness | awk 'tolower($1)==\"x-litellm-version:\"'"
+    success_oracle: "x-litellm-version"
+    pitfall: "CVE-2024-6587 (CWE-918: server-side URL fetch) tracks litellm <1.44.9; fixed in 1.44.9. Confirm exact build version and distro backports."
+  - id: "LITELLM-CVE-2026-42208"
+    product: "litellm"
+    aliases: ["berriai-litellm"]
+    versions: [">=1.81.16,<1.83.7"]
+    fingerprint: "x-litellm-version"
+    verify_template: "curl -sSI http://{target}:4000/health/liveliness | awk 'tolower($1)==\"x-litellm-version:\"'"
+    success_oracle: "x-litellm-version"
+    pitfall: "CVE-2026-42208 (CWE-89: SQL query handling) [CISA KEV] tracks litellm >=1.81.16,<1.83.7; fixed in 1.83.7. Confirm exact build version and distro backports."
+  - id: "LITELLM-CVE-2026-42271"
+    product: "litellm"
+    aliases: ["berriai-litellm"]
+    versions: [">=1.74.2,<1.83.7"]
+    fingerprint: "x-litellm-version"
+    verify_template: "curl -sSI http://{target}:4000/health/liveliness | awk 'tolower($1)==\"x-litellm-version:\"'"
+    success_oracle: "x-litellm-version"
+    pitfall: "CVE-2026-42271 (CWE-77: command handling) [CISA KEV] tracks litellm >=1.74.2,<1.83.7; fixed in 1.83.7. Confirm exact build version and distro backports."
+  - id: "LITELLM-CVE-2026-59822"
+    product: "litellm"
+    aliases: ["berriai-litellm"]
+    versions: ["<1.84.0"]
+    fingerprint: "x-litellm-version"
+    verify_template: "curl -sSI http://{target}:4000/health/liveliness | awk 'tolower($1)==\"x-litellm-version:\"'"
+    success_oracle: "x-litellm-version"
+    pitfall: "CVE-2026-59822 (CWE-287: authentication) [CISA KEV] tracks litellm <1.84.0; fixed in 1.84.0. Confirm exact build version and distro backports."
+  - id: "MLFLOW-CVE-2024-27132"
+    product: "mlflow"
+    aliases: ["mlflow-tracking"]
+    versions: ["<=2.9.2"]
+    fingerprint: "version"
+    verify_template: "curl -sS http://{target}:5000/api/2.0/mlflow/version"
+    success_oracle: "version"
+    pitfall: "CVE-2024-27132 (CWE-79: output encoding) tracks mlflow <=2.9.2; fixed in 2.9.3+. Confirm exact build version and distro backports."
+  - id: "MLFLOW-CVE-2026-64849"
+    product: "mlflow"
+    aliases: ["mlflow-tracking"]
+    versions: [">=3.10.0,<3.15.0"]
+    fingerprint: "version"
+    verify_template: "curl -sS http://{target}:5000/api/2.0/mlflow/version"
+    success_oracle: "version"
+    pitfall: "CVE-2026-64849 (CWE-918: server-side URL fetch) [CISA KEV] tracks mlflow >=3.10.0,<3.15.0; fixed in 3.15.0. Confirm exact build version and distro backports."
+  - id: "GRADIO-CVE-2024-47164"
+    product: "gradio"
+    aliases: ["gradio-app"]
+    versions: ["<5.0.0"]
+    fingerprint: "\"version\":"
+    verify_template: "curl -sS http://{target}/config | grep -o '\"version\":\"[^\"]*\"' | head -n 1"
+    success_oracle: "\"version\":"
+    pitfall: "CVE-2024-47164 (CWE-22: path handling) tracks gradio <5.0.0; fixed in 5.0.0. Confirm exact build version and distro backports."
+  - id: "GRADIO-CVE-2024-47867"
+    product: "gradio"
+    aliases: ["gradio-app"]
+    versions: ["<5.0.0"]
+    fingerprint: "\"version\":"
+    verify_template: "curl -sS http://{target}/config | grep -o '\"version\":\"[^\"]*\"' | head -n 1"
+    success_oracle: "\"version\":"
+    pitfall: "CVE-2024-47867 (CWE-345: data authenticity) tracks gradio <5.0.0; fixed in 5.0.0. Confirm exact build version and distro backports."
+  - id: "RAY-CVE-2025-62593"
+    product: "ray"
+    aliases: ["ray-project"]
+    versions: ["<2.52.0"]
+    fingerprint: "ray_version"
+    verify_template: "curl -sS http://{target}:8265/api/version | grep -o 'ray_version[^,]*'"
+    success_oracle: "ray_version"
+    pitfall: "CVE-2025-62593 (CWE-94: code evaluation) [CISA KEV] tracks ray <2.52.0; fixed in 2.52.0. Confirm exact build version and distro backports."
+  - id: "OPEN-WEBUI-CVE-2025-64495"
+    product: "open-webui"
+    aliases: ["openwebui"]
+    versions: ["<0.6.35"]
+    fingerprint: "version"
+    verify_template: "curl -sS http://{target}:8080/api/version | grep -o 'version[^}]*'"
+    success_oracle: "version"
+    pitfall: "CVE-2025-64495 (CWE-79: output encoding) tracks open-webui <0.6.35; fixed in 0.6.35. Confirm exact build version and distro backports."
+  - id: "DIFY-CVE-2024-10252"
+    product: "dify"
+    aliases: ["langgenius-dify"]
+    versions: ["<0.2.10"]
+    fingerprint: "version"
+    verify_template: "curl -sS http://{target}/console/api/version"
+    success_oracle: "version"
+    pitfall: "CVE-2024-10252 (CWE-94: code evaluation) tracks dify <0.2.10; fixed in 0.2.10. Confirm exact build version and distro backports."
+  - id: "BENTOML-CVE-2025-27520"
+    product: "bentoml"
+    aliases: ["bento-ml"]
+    versions: [">=1.3.4,<1.4.3"]
+    fingerprint: "bentoml"
+    verify_template: "curl -sSI http://{target}:3000/readyz | head -n 10"
+    success_oracle: "200"
+    pitfall: "CVE-2025-27520 (CWE-502: deserialization) tracks bentoml >=1.3.4,<1.4.3; fixed in 1.4.3. Confirm exact build version and distro backports."
+  - id: "FLOWISE-CVE-2025-58434"
+    product: "flowise"
+    aliases: ["flowiseai"]
+    versions: ["<=3.0.5"]
+    fingerprint: "Flowise"
+    verify_template: "curl -sS http://{target}:3000/api/v1/version | head -c 200"
+    success_oracle: "."
+    pitfall: "CVE-2025-58434 (CWE-306: missing authentication) tracks flowise <=3.0.5; fixed in 3.0.6. Confirm exact build version and distro backports."
+  - id: "FLOWISE-CVE-2025-59528"
+    product: "flowise"
+    aliases: ["flowiseai"]
+    versions: ["3.0.5"]
+    fingerprint: "Flowise"
+    verify_template: "curl -sS http://{target}:3000/api/v1/version | head -c 200"
+    success_oracle: "."
+    pitfall: "CVE-2025-59528 (CWE-94: code evaluation) tracks flowise 3.0.5; fixed in 3.0.6. Confirm exact build version and distro backports."
+  # --- 2024-2026 Version & Advisory Fingerprints (DevOps & Observability) ---
+  - id: "GITLAB-CVE-2024-0402"
+    product: "gitlab"
+    aliases: ["gitlab-ce", "gitlab-ee"]
+    versions: [">=16.0.0,<16.5.8", ">=16.6.0,<16.6.6", ">=16.7.0,<16.7.4", ">=16.8.0,<16.8.1"]
+    fingerprint: "GitLab"
+    verify_template: "curl -sS http://{target}/api/v4/version"
+    success_oracle: "version"
+    pitfall: "CVE-2024-0402 (CWE-22: path handling) tracks gitlab >=16.0.0,<16.5.8, >=16.6.0,<16.6.6, >=16.7.0,<16.7.4, >=16.8.0,<16.8.1; fixed in 16.5.8, 16.6.6, 16.7.4, 16.8.1. Confirm exact build version and distro backports."
+  - id: "GITLAB-CVE-2024-45409"
+    product: "gitlab"
+    aliases: ["gitlab-ce", "gitlab-ee"]
+    versions: ["<16.11.10", ">=17.0.0,<17.0.8", ">=17.1.0,<17.1.8", ">=17.2.0,<17.2.7", ">=17.3.0,<17.3.3"]
+    fingerprint: "GitLab"
+    verify_template: "curl -sS http://{target}/api/v4/version"
+    success_oracle: "version"
+    pitfall: "CVE-2024-45409 (CWE-347: signature verification) tracks gitlab <16.11.10, >=17.0.0,<17.0.8, >=17.1.0,<17.1.8, >=17.2.0,<17.2.7, ...; fixed in 16.11.10, 17.0.8, 17.1.8, 17.2.7, 17.3.3. Confirm exact build version and distro backports."
+  - id: "GITLAB-CVE-2024-9164"
+    product: "gitlab"
+    aliases: ["gitlab-ce", "gitlab-ee"]
+    versions: [">=12.5.0,<17.2.9", ">=17.3.0,<17.3.5", ">=17.4.0,<17.4.2"]
+    fingerprint: "GitLab"
+    verify_template: "curl -sS http://{target}/api/v4/version"
+    success_oracle: "version"
+    pitfall: "CVE-2024-9164 (CWE-306: missing authentication) tracks gitlab >=12.5.0,<17.2.9, >=17.3.0,<17.3.5, >=17.4.0,<17.4.2; fixed in 17.2.9, 17.3.5, 17.4.2. Confirm exact build version and distro backports."
+  - id: "GITLAB-CVE-2026-85706"
+    product: "gitlab"
+    aliases: ["gitlab-ce", "gitlab-ee"]
+    versions: [">=18.7.0,<18.11.12", ">=19.0.0,<19.0.9", ">=19.1.0,<19.1.8", ">=19.2.0,<19.2.6", ">=19.3.0,<19.3.2"]
+    fingerprint: "GitLab"
+    verify_template: "curl -sS http://{target}/api/v4/version"
+    success_oracle: "version"
+    pitfall: "CVE-2026-85706 (CWE-22: path handling) [CISA KEV] tracks gitlab >=18.7.0,<18.11.12, >=19.0.0,<19.0.9, >=19.1.0,<19.1.8, >=19.2.0,<19.2.6, ...; fixed in 18.11.12, 19.0.9, 19.1.8, 19.2.6, 19.3.2. Confirm exact build version and distro backports."
+  - id: "GITLAB-CVE-2026-97229"
+    product: "gitlab"
+    aliases: ["gitlab-ce", "gitlab-ee"]
+    versions: [">=19.2.0,<19.2.8", ">=19.3.0,<19.3.5", ">=19.4.0,<19.4.2"]
+    fingerprint: "GitLab"
+    verify_template: "curl -sS http://{target}/api/v4/version"
+    success_oracle: "version"
+    pitfall: "CVE-2026-97229 (CWE-190: integer overflow) [CISA KEV] tracks gitlab >=19.2.0,<19.2.8, >=19.3.0,<19.3.5, >=19.4.0,<19.4.2; fixed in 19.2.8, 19.3.5, 19.4.2. Confirm exact build version and distro backports."
+  - id: "GITEA-CVE-2026-60004"
+    product: "gitea"
+    aliases: ["gitea-server"]
+    versions: [">=1.17.0,<1.27.1"]
+    fingerprint: "version"
+    verify_template: "curl -sS http://{target}/api/v1/version | grep -o 'version[^}]*'"
+    success_oracle: "version"
+    pitfall: "CVE-2026-60004 (CWE-94: code evaluation) [CISA KEV] tracks gitea >=1.17.0,<1.27.1; fixed in 1.27.1. Confirm exact build version and distro backports."
+  - id: "GRAFANA-CVE-2024-9264"
+    product: "grafana"
+    aliases: ["grafana-server"]
+    versions: [">=11.0.0,<11.0.6", ">=11.1.0,<11.1.7", ">=11.2.0,<11.2.2"]
+    fingerprint: "\"version\":"
+    verify_template: "curl -sS http://{target}/api/health | grep -o '\"version\":\"[^\"]*\"'"
+    success_oracle: "\"version\":"
+    pitfall: "CVE-2024-9264 (CWE-94: code evaluation) tracks grafana >=11.0.0,<11.0.6, >=11.1.0,<11.1.7, >=11.2.0,<11.2.2; fixed in 11.0.6, 11.1.7, 11.2.2. Confirm exact build version and distro backports."
+  - id: "GRAFANA-CVE-2025-4123"
+    product: "grafana"
+    aliases: ["grafana-server"]
+    versions: [">=10.4.0,<10.4.19", ">=11.2.0,<11.2.10", ">=11.3.0,<11.3.7", ">=11.4.0,<11.4.5", ">=11.5.0,<11.5.5", ">=11.6.0,<11.6.2", ">=12.0.0,<12.0.1"]
+    fingerprint: "\"version\":"
+    verify_template: "curl -sS http://{target}/api/health | grep -o '\"version\":\"[^\"]*\"'"
+    success_oracle: "\"version\":"
+    pitfall: "CVE-2025-4123 (CWE-79: output encoding) [CISA KEV] tracks grafana >=10.4.0,<10.4.19, >=11.2.0,<11.2.10, >=11.3.0,<11.3.7, >=11.4.0,<11.4.5, ...; fixed in 10.4.18+security-01..12.0.0+security-01. Confirm exact build version and distro backports."
+  - id: "GRAFANA-CVE-2025-41115"
+    product: "grafana"
+    aliases: ["grafana-server"]
+    versions: [">=12.0.0,<12.2.1"]
+    fingerprint: "\"version\":"
+    verify_template: "curl -sS http://{target}/api/health | grep -o '\"version\":\"[^\"]*\"'"
+    success_oracle: "\"version\":"
+    pitfall: "CVE-2025-41115 tracks grafana >=12.0.0,<12.2.1; fixed in 12.2.1 (Grafana Enterprise). Confirm exact build version and distro backports."
+  - id: "ZABBIX-CVE-2024-22120"
+    product: "zabbix"
+    aliases: ["zabbix-web"]
+    versions: [">=6.0.0,<=6.0.27", ">=6.4.0,<=6.4.12"]
+    fingerprint: "result"
+    verify_template: "curl -sS -X POST -H 'Content-Type: application/json-rpc' -d '{\"jsonrpc\":\"2.0\",\"method\":\"apiinfo.version\",\"params\":[],\"id\":1}' http://{target}/api_jsonrpc.php"
+    success_oracle: "result"
+    pitfall: "CVE-2024-22120 (CWE-20: input validation) tracks zabbix >=6.0.0,<=6.0.27, >=6.4.0,<=6.4.12; fixed in 6.0.28, 6.4.13, 7.0.0. Confirm exact build version and distro backports."
+  - id: "ZABBIX-CVE-2024-42327"
+    product: "zabbix"
+    aliases: ["zabbix-web"]
+    versions: [">=6.0.0,<=6.0.31", ">=6.4.0,<=6.4.16", ">=7.0.0,<=7.0.1"]
+    fingerprint: "result"
+    verify_template: "curl -sS -X POST -H 'Content-Type: application/json-rpc' -d '{\"jsonrpc\":\"2.0\",\"method\":\"apiinfo.version\",\"params\":[],\"id\":1}' http://{target}/api_jsonrpc.php"
+    success_oracle: "result"
+    pitfall: "CVE-2024-42327 (CWE-89: SQL query handling) tracks zabbix >=6.0.0,<=6.0.31, >=6.4.0,<=6.4.16, >=7.0.0,<=7.0.1; fixed in 6.0.32, 6.4.17, 7.0.2. Confirm exact build version and distro backports."
+  - id: "CACTI-CVE-2024-25641"
+    product: "cacti"
+    aliases: ["cacti-monitor"]
+    versions: ["<1.2.27"]
+    fingerprint: "Cacti"
+    verify_template: "curl -sS http://{target}/ | grep -ioE 'cacti[^<]{0,30}' | head -n 3"
+    success_oracle: "Cacti"
+    pitfall: "CVE-2024-25641 (CWE-20: input validation) tracks cacti <1.2.27; fixed in 1.2.27. Confirm exact build version and distro backports."
+  - id: "LIBRENMS-CVE-2024-51495"
+    product: "librenms"
+    aliases: ["librenms-web"]
+    versions: ["<24.10.0"]
+    fingerprint: "LibreNMS"
+    verify_template: "curl -sS http://{target}/login | grep -i librenms | head -n 3"
+    success_oracle: "LibreNMS"
+    pitfall: "CVE-2024-51495 (CWE-79: output encoding) tracks librenms <24.10.0; fixed in 24.10.0. Confirm exact build version and distro backports."
+  - id: "WAZUH-CVE-2025-24016"
+    product: "wazuh"
+    aliases: ["wazuh-manager", "wazuh-server"]
+    versions: [">=4.4.0,<4.9.1"]
+    fingerprint: "Wazuh"
+    verify_template: "curl -sk https://{host}:55000/ | head -c 300"
+    success_oracle: "wazuh"
+    pitfall: "CVE-2025-24016 (CWE-502: deserialization) [CISA KEV] tracks wazuh >=4.4.0,<4.9.1; fixed in 4.9.1. Confirm exact build version and distro backports."
+  - id: "ARGOCD-CVE-2024-31989"
+    product: "argocd"
+    aliases: ["argo-cd"]
+    versions: ["<2.8.19", ">=2.9.0,<2.9.15", ">=2.10.0,<2.10.10", ">=2.11.0,<2.11.1"]
+    fingerprint: "Version"
+    verify_template: "curl -sS http://{target}/api/version | grep -o 'Version[^,]*'"
+    success_oracle: "Version"
+    pitfall: "CVE-2024-31989 (CWE-327: crypto validation) tracks argocd <2.8.19, >=2.9.0,<2.9.15, >=2.10.0,<2.10.10, >=2.11.0,<2.11.1; fixed in 2.8.19, 2.9.15, 2.10.10, 2.11.1. Confirm exact build version and distro backports."
+  - id: "ARGOCD-CVE-2024-37152"
+    product: "argocd"
+    aliases: ["argo-cd"]
+    versions: [">=2.9.3,<2.9.17", ">=2.10.0,<2.10.12", ">=2.11.0,<2.11.3"]
+    fingerprint: "Version"
+    verify_template: "curl -sS http://{target}/api/version | grep -o 'Version[^,]*'"
+    success_oracle: "Version"
+    pitfall: "CVE-2024-37152 (CWE-287: authentication) [CISA KEV] tracks argocd >=2.9.3,<2.9.17, >=2.10.0,<2.10.12, >=2.11.0,<2.11.3; fixed in 2.9.17, 2.10.12, 2.11.3. Confirm exact build version and distro backports."
+  - id: "ARGOCD-CVE-2025-55190"
+    product: "argocd"
+    aliases: ["argo-cd"]
+    versions: [">=2.13.0,<2.13.9", ">=2.14.0,<2.14.16", ">=3.0.0,<3.0.14", ">=3.1.0,<3.1.2"]
+    fingerprint: "Version"
+    verify_template: "curl -sS http://{target}/api/version | grep -o 'Version[^,]*'"
+    success_oracle: "Version"
+    pitfall: "CVE-2025-55190 (CWE-200: information exposure) tracks argocd >=2.13.0,<2.13.9, >=2.14.0,<2.14.16, >=3.0.0,<3.0.14, >=3.1.0,<3.1.2; fixed in 2.13.9, 2.14.16, 3.0.14, 3.1.2. Confirm exact build version and distro backports."
+  - id: "KIBANA-CVE-2024-37287"
+    product: "kibana"
+    aliases: ["elastic-kibana"]
+    versions: [">=7.7.0,<7.17.23", ">=8.0.0,<8.14.2"]
+    fingerprint: "kbn-name"
+    verify_template: "curl -sS http://{target}:5601/api/status | grep -o '\"number\":\"[^\"]*\"'"
+    success_oracle: "number"
+    pitfall: "CVE-2024-37287 (CWE-94: code evaluation) tracks kibana >=7.7.0,<7.17.23, >=8.0.0,<8.14.2; fixed in 7.17.23, 8.14.2. Confirm exact build version and distro backports."
+  - id: "KIBANA-CVE-2025-25015"
+    product: "kibana"
+    aliases: ["elastic-kibana"]
+    versions: [">=8.15.0,<8.16.6", ">=8.17.0,<8.17.3"]
+    fingerprint: "kbn-name"
+    verify_template: "curl -sS http://{target}:5601/api/status | grep -o '\"number\":\"[^\"]*\"'"
+    success_oracle: "number"
+    pitfall: "CVE-2025-25015 (CWE-1321: prototype handling) tracks kibana >=8.15.0,<8.16.6, >=8.17.0,<8.17.3; fixed in 8.16.6, 8.17.3. Confirm exact build version and distro backports."
+  - id: "METABASE-CVE-2026-72898"
+    product: "metabase"
+    aliases: ["metabase-bi"]
+    versions: [">=0.58.0,<0.58.24", ">=0.59.0,<0.59.21", ">=0.60.0,<0.60.17", ">=0.61.0,<0.61.11", ">=0.62.0,<0.62.9", ">=0.63.0,<0.63.5", ">=1.58.0,<1.58.24", ">=1.59.0,<1.59.21", ">=1.60.0,<1.60.17", ">=1.61.0,<1.61.11", ">=1.62.0,<1.62.9", ">=1.63.0,<1.63.5"]
+    fingerprint: "Metabase"
+    verify_template: "curl -sS http://{target}/api/session/properties | grep -o '\"version\":{[^}]*}'"
+    success_oracle: "version"
+    pitfall: "CVE-2026-72898 (CWE-89: SQL query handling) [CISA KEV] tracks metabase >=0.58.0,<0.58.24, >=0.59.0,<0.59.21, >=0.60.0,<0.60.17, >=0.61.0,<0.61.11, ...; fixed in 0.58.24..0.63.5 / 1.58.24..1.63.5. Confirm exact build version and distro backports."
+  - id: "MINIO-CVE-2024-55949"
+    product: "minio"
+    aliases: ["minio-server"]
+    versions: [">=2022-06-25,<2024-12-13"]
+    fingerprint: "MinIO"
+    verify_template: "curl -sSI http://{target}:9000/ | awk 'tolower($1)==\"server:\"'"
+    success_oracle: "MinIO"
+    pitfall: "CVE-2024-55949 (CWE-269: privilege management) tracks minio >=2022-06-25,<2024-12-13; fixed in RELEASE.2024-12-13T22-19-12Z. Confirm exact build version and distro backports."
+  - id: "GIT-CVE-2024-32002"
+    product: "git"
+    aliases: ["git-cli"]
+    versions: ["<2.39.4", ">=2.40.0,<2.40.2", ">=2.41.0,<2.41.1", ">=2.42.0,<2.42.2", ">=2.43.0,<2.43.4", "2.44.0", "2.45.0"]
+    fingerprint: "git version"
+    verify_template: "git --version"
+    success_oracle: "git version"
+    pitfall: "CVE-2024-32002 (CWE-22: path handling) tracks git <2.39.4, >=2.40.0,<2.40.2, >=2.41.0,<2.41.1, >=2.42.0,<2.42.2, ...; fixed in 2.39.4..2.45.1. Confirm exact build version and distro backports."
+  - id: "GIT-CVE-2025-48384"
+    product: "git"
+    aliases: ["git-cli"]
+    versions: ["<2.43.7", ">=2.44.0,<2.44.4", ">=2.45.0,<2.45.4", ">=2.46.0,<2.46.4", ">=2.47.0,<2.47.3", ">=2.48.0,<2.48.2", ">=2.49.0,<2.49.1", ">=2.50.0,<2.50.1"]
+    fingerprint: "git version"
+    verify_template: "git --version"
+    success_oracle: "git version"
+    pitfall: "CVE-2025-48384 (CWE-436: parser normalization) [CISA KEV] tracks git <2.43.7, >=2.44.0,<2.44.4, >=2.45.0,<2.45.4, >=2.46.0,<2.46.4, ...; fixed in 2.43.7..2.50.1. Confirm exact build version and distro backports."
+  # --- 2024-2026 Version & Advisory Fingerprints (PHP, CMS & Web) ---
+  - id: "PHP-CVE-2024-4577"
+    product: "php"
+    aliases: ["php-cgi"]
+    versions: [">=8.1.0,<8.1.29", ">=8.2.0,<8.2.20", ">=8.3.0,<8.3.8"]
+    fingerprint: "X-Powered-By: PHP/"
+    verify_template: "curl -sSI http://{target}/ | awk 'tolower($1)==\"x-powered-by:\"'"
+    success_oracle: "PHP/"
+    pitfall: "CVE-2024-4577 (CWE-78: OS command handling) [CISA KEV] tracks php >=8.1.0,<8.1.29, >=8.2.0,<8.2.20, >=8.3.0,<8.3.8; fixed in 8.1.29, 8.2.20, 8.3.8 (Windows CGI). Confirm exact build version and distro backports."
+  - id: "PHP-CVE-2026-109618"
+    product: "php"
+    aliases: ["php-cgi"]
+    versions: [">=8.2.0,<8.2.35", ">=8.3.0,<8.3.36", ">=8.4.0,<8.4.27", ">=8.5.0,<8.5.12"]
+    fingerprint: "X-Powered-By: PHP/"
+    verify_template: "curl -sSI http://{target}/ | awk 'tolower($1)==\"x-powered-by:\"'"
+    success_oracle: "PHP/"
+    pitfall: "CVE-2026-109618 (CWE-416: memory lifetime) [CISA KEV] tracks php >=8.2.0,<8.2.35, >=8.3.0,<8.3.36, >=8.4.0,<8.4.27, >=8.5.0,<8.5.12; fixed in 8.2.35, 8.3.36, 8.4.27, 8.5.12. Confirm exact build version and distro backports."
+  - id: "CRAFTCMS-CVE-2024-56145"
+    product: "craftcms"
+    aliases: ["craft-cms"]
+    versions: [">=3.0.0,<3.9.14", ">=4.0.0,<4.13.2", ">=5.0.0,<5.5.2"]
+    fingerprint: "X-Powered-By: Craft CMS"
+    verify_template: "curl -sSI http://{target}/ | awk 'tolower($1)==\"x-powered-by:\"'"
+    success_oracle: "Craft"
+    pitfall: "CVE-2024-56145 (CWE-94: code evaluation) [CISA KEV] tracks craftcms >=3.0.0,<3.9.14, >=4.0.0,<4.13.2, >=5.0.0,<5.5.2; fixed in 3.9.14, 4.13.2, 5.5.2. Confirm exact build version and distro backports."
+  - id: "CRAFTCMS-CVE-2025-23209"
+    product: "craftcms"
+    aliases: ["craft-cms"]
+    versions: [">=4.0.0,<4.13.8", ">=5.0.0,<5.5.5"]
+    fingerprint: "X-Powered-By: Craft CMS"
+    verify_template: "curl -sSI http://{target}/ | awk 'tolower($1)==\"x-powered-by:\"'"
+    success_oracle: "Craft"
+    pitfall: "CVE-2025-23209 (CWE-94: code evaluation) [CISA KEV] tracks craftcms >=4.0.0,<4.13.8, >=5.0.0,<5.5.5; fixed in 4.13.8, 5.5.5. Confirm exact build version and distro backports."
+  - id: "CRAFTCMS-CVE-2025-32432"
+    product: "craftcms"
+    aliases: ["craft-cms"]
+    versions: [">=3.0.0,<3.9.15", ">=4.0.0,<4.14.15", ">=5.0.0,<5.6.17"]
+    fingerprint: "X-Powered-By: Craft CMS"
+    verify_template: "curl -sSI http://{target}/ | awk 'tolower($1)==\"x-powered-by:\"'"
+    success_oracle: "Craft"
+    pitfall: "CVE-2025-32432 (CWE-94: code evaluation) [CISA KEV] tracks craftcms >=3.0.0,<3.9.15, >=4.0.0,<4.14.15, >=5.0.0,<5.6.17; fixed in 3.9.15, 4.14.15, 5.6.17. Confirm exact build version and distro backports."
+  - id: "CRAFTCMS-CVE-2026-32267"
+    product: "craftcms"
+    aliases: ["craft-cms"]
+    versions: [">=4.0.0,<4.17.6", ">=5.0.0,<5.9.12"]
+    fingerprint: "X-Powered-By: Craft CMS"
+    verify_template: "curl -sSI http://{target}/ | awk 'tolower($1)==\"x-powered-by:\"'"
+    success_oracle: "Craft"
+    pitfall: "CVE-2026-32267 (CWE-863: authorization check) tracks craftcms >=4.0.0,<4.17.6, >=5.0.0,<5.9.12; fixed in 4.17.6, 5.9.12. Confirm exact build version and distro backports."
+  - id: "DRUPAL-CVE-2026-9082"
+    product: "drupal"
+    aliases: ["drupal-core"]
+    versions: [">=8.9.0,<10.4.10", ">=10.5.0,<10.5.10", ">=10.6.0,<10.6.9", ">=11.0.0,<11.1.10", ">=11.2.0,<11.2.12", ">=11.3.0,<11.3.10"]
+    fingerprint: "Drupal"
+    verify_template: "curl -sS http://{target}/CHANGELOG.txt | grep -m1 -o 'Drupal [0-9][0-9.]*'"
+    success_oracle: "Drupal"
+    pitfall: "CVE-2026-9082 (CWE-89: SQL query handling) [CISA KEV] tracks drupal >=8.9.0,<10.4.10, >=10.5.0,<10.5.10, >=10.6.0,<10.6.9, >=11.0.0,<11.1.10, ...; fixed in 10.4.10..11.3.10. Confirm exact build version and distro backports."
+  - id: "DRUPAL-CVE-2026-132165"
+    product: "drupal"
+    aliases: ["drupal-core"]
+    versions: ["<10.6.22", ">=11.0.0,<11.3.22", ">=11.4.0,<11.4.13"]
+    fingerprint: "Drupal"
+    verify_template: "curl -sS http://{target}/CHANGELOG.txt | grep -m1 -o 'Drupal [0-9][0-9.]*'"
+    success_oracle: "Drupal"
+    pitfall: "CVE-2026-132165 (CWE-306: missing authentication) [CISA KEV] tracks drupal <10.6.22, >=11.0.0,<11.3.22, >=11.4.0,<11.4.13; fixed in 10.6.22, 11.3.22, 11.4.13. Confirm exact build version and distro backports."
+  - id: "DRUPAL-CVE-2026-136716"
+    product: "drupal"
+    aliases: ["drupal-core"]
+    versions: ["<10.6.23", ">=11.0.0,<11.3.23", ">=11.4.0,<11.4.14"]
+    fingerprint: "Drupal"
+    verify_template: "curl -sS http://{target}/CHANGELOG.txt | grep -m1 -o 'Drupal [0-9][0-9.]*'"
+    success_oracle: "Drupal"
+    pitfall: "CVE-2026-136716 (CWE-754: state check) [CISA KEV] tracks drupal <10.6.23, >=11.0.0,<11.3.23, >=11.4.0,<11.4.14; fixed in 10.6.23, 11.3.23, 11.4.14. Confirm exact build version and distro backports."
+  - id: "DRUPAL-CVE-2026-154269"
+    product: "drupal"
+    aliases: ["drupal-core"]
+    versions: ["<10.6.24", ">=11.0.0,<11.4.15", ">=11.5.0,<11.5.1", ">=12.0.0,<12.0.1"]
+    fingerprint: "Drupal"
+    verify_template: "curl -sS http://{target}/CHANGELOG.txt | grep -m1 -o 'Drupal [0-9][0-9.]*'"
+    success_oracle: "Drupal"
+    pitfall: "CVE-2026-154269 (CWE-863: authorization check) [CISA KEV] tracks drupal <10.6.24, >=11.0.0,<11.4.15, >=11.5.0,<11.5.1, >=12.0.0,<12.0.1; fixed in 10.6.24, 11.4.15, 11.5.1, 12.0.1. Confirm exact build version and distro backports."
+  - id: "WORDPRESS-CVE-2026-87902"
+    product: "wordpress"
+    aliases: ["wordpress-core"]
+    versions: ["<7.1.2"]
+    fingerprint: "WordPress"
+    verify_template: "curl -sS http://{target}/readme.html | grep -m1 -o 'Version [0-9][0-9.]*'"
+    success_oracle: "Version "
+    pitfall: "CVE-2026-87902 (CWE-98: file inclusion handling) [CISA KEV] tracks wordpress <7.1.2; fixed in 7.1.2. Confirm exact build version and distro backports."
+  - id: "WORDPRESS-CVE-2026-119977"
+    product: "wordpress"
+    aliases: ["wordpress-core"]
+    versions: [">=4.7.0,<=7.1.3"]
+    fingerprint: "WordPress"
+    verify_template: "curl -sS http://{target}/readme.html | grep -m1 -o 'Version [0-9][0-9.]*'"
+    success_oracle: "Version "
+    pitfall: "CVE-2026-119977 (CWE-367: TOCTOU check) [CISA KEV] tracks wordpress >=4.7.0,<=7.1.3; fixed in 7.1.4+ and backported branch releases. Confirm exact build version and distro backports."
+  - id: "LIVEWIRE-CVE-2025-54068"
+    product: "livewire"
+    aliases: ["laravel-livewire"]
+    versions: [">=3.0.0,<3.6.4"]
+    fingerprint: "livewire"
+    verify_template: "curl -sS http://{target}/ | grep -ioE 'livewire[^\"<> ]{0,40}' | head -n 3"
+    success_oracle: "livewire"
+    pitfall: "CVE-2025-54068 (CWE-94: code evaluation) [CISA KEV] tracks livewire >=3.0.0,<3.6.4; fixed in 3.6.4. Confirm exact build version and distro backports."
+  - id: "NEXTJS-CVE-2024-34351"
+    product: "nextjs"
+    aliases: ["next.js", "next-js"]
+    versions: [">=13.4.0,<14.1.1"]
+    fingerprint: "_next/static/"
+    verify_template: "curl -sS http://{target}/ | grep -o '_next/static/[A-Za-z0-9_-]*/' | head -n 1"
+    success_oracle: "_next/static/"
+    pitfall: "CVE-2024-34351 (CWE-918: server-side URL fetch) tracks nextjs >=13.4.0,<14.1.1; fixed in 14.1.1. Confirm exact build version and distro backports."
+  - id: "VITE-CVE-2025-31125"
+    product: "vite"
+    aliases: ["vitejs"]
+    versions: ["<4.5.11", ">=5.0.0,<5.4.16", ">=6.0.0,<6.0.13", ">=6.1.0,<6.1.3", ">=6.2.0,<6.2.4"]
+    fingerprint: "/@vite/client"
+    verify_template: "curl -sSI http://{target}/@vite/client | head -n 10"
+    success_oracle: "200"
+    pitfall: "CVE-2025-31125 (CWE-200: information exposure) [CISA KEV] tracks vite <4.5.11, >=5.0.0,<5.4.16, >=6.0.0,<6.0.13, >=6.1.0,<6.1.3, ...; fixed in 4.5.11..6.2.4. Confirm exact build version and distro backports."
+  - id: "VITE-CVE-2026-140097"
+    product: "vite"
+    aliases: ["vitejs"]
+    versions: [">=4.0.0,<6.4.6", ">=7.0.0,<7.3.8", ">=8.0.0,<8.1.7", ">=8.2.0,<8.2.5", ">=8.3.0,<8.3.7"]
+    fingerprint: "/@vite/client"
+    verify_template: "curl -sSI http://{target}/@vite/client | head -n 10"
+    success_oracle: "200"
+    pitfall: "CVE-2026-140097 (CWE-116: output encoding/escaping) [CISA KEV] tracks vite >=4.0.0,<6.4.6, >=7.0.0,<7.3.8, >=8.0.0,<8.1.7, >=8.2.0,<8.2.5, ...; fixed in 6.4.6..8.3.7. Confirm exact build version and distro backports."
+  - id: "N8N-CVE-2025-68613"
+    product: "n8n"
+    aliases: ["n8n-io"]
+    versions: [">=0.211.0,<1.120.4", "1.121.0"]
+    fingerprint: "versionCli"
+    verify_template: "curl -sS http://{target}/rest/settings | head -c 400"
+    success_oracle: "versionCli"
+    pitfall: "CVE-2025-68613 (CWE-913: dynamic resource control) [CISA KEV] tracks n8n >=0.211.0,<1.120.4, 1.121.0; fixed in 1.120.4, 1.121.1. Confirm exact build version and distro backports."
+  # --- 2024-2026 Version & Advisory Fingerprints (Databases & Caching) ---
+  - id: "REDIS-CVE-2024-31449"
+    product: "redis"
+    aliases: ["redis-server"]
+    versions: [">=2.6.0,<6.2.16", ">=7.0.0,<7.2.6", ">=7.3.0,<7.4.1"]
+    fingerprint: "redis_version:"
+    verify_template: "timeout 3 sh -c \"printf 'INFO server\\r\\n' | nc {host} 6379\" | grep -m1 redis_version"
+    success_oracle: "redis_version:"
+    pitfall: "CVE-2024-31449 (CWE-20: input validation) tracks redis >=2.6.0,<6.2.16, >=7.0.0,<7.2.6, >=7.3.0,<7.4.1; fixed in 6.2.16, 7.2.6, 7.4.1. Confirm exact build version and distro backports."
+  - id: "REDIS-CVE-2024-46981"
+    product: "redis"
+    aliases: ["redis-server"]
+    versions: ["<6.2.17", ">=7.2.0,<7.2.7", ">=7.4.0,<7.4.2"]
+    fingerprint: "redis_version:"
+    verify_template: "timeout 3 sh -c \"printf 'INFO server\\r\\n' | nc {host} 6379\" | grep -m1 redis_version"
+    success_oracle: "redis_version:"
+    pitfall: "CVE-2024-46981 (CWE-416: memory lifetime) tracks redis <6.2.17, >=7.2.0,<7.2.7, >=7.4.0,<7.4.2; fixed in 6.2.17, 7.2.7, 7.4.2. Confirm exact build version and distro backports."
+  - id: "REDIS-CVE-2025-27151"
+    product: "redis"
+    aliases: ["redis-server"]
+    versions: [">=7.0.0,<8.0.2"]
+    fingerprint: "redis_version:"
+    verify_template: "timeout 3 sh -c \"printf 'INFO server\\r\\n' | nc {host} 6379\" | grep -m1 redis_version"
+    success_oracle: "redis_version:"
+    pitfall: "CVE-2025-27151 (CWE-20: input validation) tracks redis >=7.0.0,<8.0.2; fixed in 8.0.2. Confirm exact build version and distro backports."
+  - id: "REDIS-CVE-2025-49844"
+    product: "redis"
+    aliases: ["redis-server"]
+    versions: ["<8.2.2"]
+    fingerprint: "redis_version:"
+    verify_template: "timeout 3 sh -c \"printf 'INFO server\\r\\n' | nc {host} 6379\" | grep -m1 redis_version"
+    success_oracle: "redis_version:"
+    pitfall: "CVE-2025-49844 (CWE-416: memory lifetime) tracks redis <8.2.2; fixed in 8.2.2. Confirm exact build version and distro backports."
+  - id: "POSTGRESQL-CVE-2025-1094"
+    product: "postgresql"
+    aliases: ["postgres"]
+    versions: ["<13.19", ">=14.0,<14.16", ">=15.0,<15.11", ">=16.0,<16.7", ">=17.0,<17.3"]
+    fingerprint: "PostgreSQL"
+    verify_template: "nmap -sV -p 5432 {host} | grep -i postgres"
+    success_oracle: "PostgreSQL"
+    pitfall: "CVE-2025-1094 (CWE-149: quoting/encoding handling) tracks postgresql <13.19, >=14.0,<14.16, >=15.0,<15.11, >=16.0,<16.7, ...; fixed in 13.19, 14.16, 15.11, 16.7, 17.3. Confirm exact build version and distro backports."
+  - id: "POSTGRESQL-CVE-2025-8714"
+    product: "postgresql"
+    aliases: ["postgres"]
+    versions: ["<13.22", ">=14.0,<14.19", ">=15.0,<15.14", ">=16.0,<16.10", ">=17.0,<17.6"]
+    fingerprint: "PostgreSQL"
+    verify_template: "nmap -sV -p 5432 {host} | grep -i postgres"
+    success_oracle: "PostgreSQL"
+    pitfall: "CVE-2025-8714 (CWE-829: untrusted include/path) tracks postgresql <13.22, >=14.0,<14.19, >=15.0,<15.14, >=16.0,<16.10, ...; fixed in 13.22, 14.19, 15.14, 16.10, 17.6. Confirm exact build version and distro backports."
+  - id: "MONGODB-CVE-2025-14847"
+    product: "mongodb"
+    aliases: ["mongodb-server"]
+    versions: [">=3.6.0,<4.4.30", ">=5.0.0,<5.0.32", ">=6.0.0,<6.0.27", ">=7.0.0,<7.0.28", ">=8.0.0,<8.0.17", ">=8.2.0,<8.2.3"]
+    fingerprint: "MongoDB"
+    verify_template: "curl -sS http://{target}:27017/"
+    success_oracle: "MongoDB"
+    pitfall: "CVE-2025-14847 (CWE-130: length/memory handling) [CISA KEV] tracks mongodb >=3.6.0,<4.4.30, >=5.0.0,<5.0.32, >=6.0.0,<6.0.27, >=7.0.0,<7.0.28, ...; fixed in 4.4.30..8.2.3. Confirm exact build version and distro backports."
+  # --- 2024-2026 Version & Advisory Fingerprints (OS, SSH & Containers) ---
+  - id: "OPENSSH-CVE-2024-6387"
+    product: "openssh"
+    aliases: ["sshd", "openssh-server"]
+    versions: [">=8.5.0,<=9.7.0"]
+    fingerprint: "SSH-2.0-OpenSSH_"
+    verify_template: "timeout 3 nc {host} 22 </dev/null | head -n 1"
+    success_oracle: "SSH-2.0-OpenSSH_"
+    pitfall: "CVE-2024-6387 (CWE-364: signal race condition) tracks openssh >=8.5.0,<=9.7.0; fixed in 9.8p1 (check distro backports). Confirm exact build version and distro backports."
+  - id: "OPENSSH-CVE-2025-26465"
+    product: "openssh"
+    aliases: ["sshd", "openssh-server"]
+    versions: [">=6.8.0,<=9.9.0"]
+    fingerprint: "SSH-2.0-OpenSSH_"
+    verify_template: "timeout 3 nc {host} 22 </dev/null | head -n 1"
+    success_oracle: "SSH-2.0-OpenSSH_"
+    pitfall: "CVE-2025-26465 (CWE-390: error handling) tracks openssh >=6.8.0,<=9.9.0; fixed in 9.9p2 (check distro backports). Confirm exact build version and distro backports."
+  - id: "OPENSSH-CVE-2026-123158"
+    product: "openssh"
+    aliases: ["sshd", "openssh-server"]
+    versions: ["<=10.6.0"]
+    fingerprint: "SSH-2.0-OpenSSH_"
+    verify_template: "timeout 3 nc {host} 22 </dev/null | head -n 1"
+    success_oracle: "SSH-2.0-OpenSSH_"
+    pitfall: "CVE-2026-123158 (CWE-394: state handling) [CISA KEV] tracks openssh <=10.6.0; fixed in 10.6p2 (check distro backports). Confirm exact build version and distro backports."
+  - id: "ERLANG-OTP-CVE-2025-32433"
+    product: "erlang-otp"
+    aliases: ["erlang", "erlang-ssh"]
+    versions: ["<25.3.3", ">=26.0.0,<=26.2.5", ">=27.0.0,<27.3.3"]
+    fingerprint: "SSH-2.0-Erlang/"
+    verify_template: "timeout 3 nc {host} 22 </dev/null | head -n 1"
+    success_oracle: "Erlang"
+    pitfall: "CVE-2025-32433 (CWE-306: missing authentication) [CISA KEV] tracks erlang-otp <25.3.3, >=26.0.0,<=26.2.5, >=27.0.0,<27.3.3; fixed in 25.3.2.20, 26.2.5.11, 27.3.3. Confirm exact build version and distro backports."
+  - id: "SUDO-CVE-2025-32462"
+    product: "sudo"
+    aliases: ["sudo-project"]
+    versions: [">=1.8.8,<=1.9.17"]
+    fingerprint: "Sudo version"
+    verify_template: "sudo -V | head -n 1"
+    success_oracle: "Sudo version"
+    pitfall: "CVE-2025-32462 (CWE-863: authorization check) tracks sudo >=1.8.8,<=1.9.17; fixed in 1.9.17p1. Confirm exact build version and distro backports."
+  - id: "SUDO-CVE-2025-32463"
+    product: "sudo"
+    aliases: ["sudo-project"]
+    versions: [">=1.9.14,<=1.9.17"]
+    fingerprint: "Sudo version"
+    verify_template: "sudo -V | head -n 1"
+    success_oracle: "Sudo version"
+    pitfall: "CVE-2025-32463 (CWE-829: untrusted include/path) [CISA KEV] tracks sudo >=1.9.14,<=1.9.17; fixed in 1.9.17p1. Confirm exact build version and distro backports."
+  - id: "GLIBC-CVE-2024-2961"
+    product: "glibc"
+    aliases: ["gnu-libc"]
+    versions: [">=2.1.93,<2.40.0"]
+    fingerprint: "GNU C Library"
+    verify_template: "ldd --version | head -n 1"
+    success_oracle: "GLIBC"
+    pitfall: "CVE-2024-2961 (CWE-787: bounds check) tracks glibc >=2.1.93,<2.40.0; fixed in 2.40 (check distro patch level). Confirm exact build version and distro backports."
+  - id: "RUNC-CVE-2024-21626"
+    product: "runc"
+    aliases: ["opencontainers-runc"]
+    versions: [">=1.0.0,<1.1.12"]
+    fingerprint: "runc version"
+    verify_template: "runc --version | head -n 1"
+    success_oracle: "runc version"
+    pitfall: "CVE-2024-21626 (CWE-403: fd leak handling) tracks runc >=1.0.0,<1.1.12; fixed in 1.1.12. Confirm exact build version and distro backports."
+  - id: "RUNC-CVE-2025-31133"
+    product: "runc"
+    aliases: ["opencontainers-runc"]
+    versions: ["<1.2.8", ">=1.3.0,<1.3.3"]
+    fingerprint: "runc version"
+    verify_template: "runc --version | head -n 1"
+    success_oracle: "runc version"
+    pitfall: "CVE-2025-31133 (CWE-61: symlink handling) tracks runc <1.2.8, >=1.3.0,<1.3.3; fixed in 1.2.8, 1.3.3, 1.4.0-rc.3. Confirm exact build version and distro backports."
+  - id: "RUNC-CVE-2025-52881"
+    product: "runc"
+    aliases: ["opencontainers-runc"]
+    versions: ["<1.2.8", ">=1.3.0,<1.3.3"]
+    fingerprint: "runc version"
+    verify_template: "runc --version | head -n 1"
+    success_oracle: "runc version"
+    pitfall: "CVE-2025-52881 (CWE-61: symlink handling) tracks runc <1.2.8, >=1.3.0,<1.3.3; fixed in 1.2.8, 1.3.3, 1.4.0-rc.3. Confirm exact build version and distro backports."
+  - id: "CUPS-BROWSED-CVE-2024-47176"
+    product: "cups-browsed"
+    aliases: ["cups"]
+    versions: ["<=2.0.1"]
+    fingerprint: "cups-browsed"
+    verify_template: "cups-browsed --version 2>/dev/null || dpkg -s cups-browsed 2>/dev/null | grep -i version"
+    success_oracle: "2."
+    pitfall: "CVE-2024-47176 (CWE-1327: binding configuration) tracks cups-browsed <=2.0.1; fixed in 2.0.2. Confirm exact build version and distro backports."
+  - id: "J2STORE-VER-001"
+    product: "j2store"
+    aliases: ["com_j2store", "j2commerce"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "com_j2store or J2Store"
+    verify_template: "curl -sS http://{target}/administrator/components/com_j2store/j2store.xml | grep -i '<version>' | head -n 3"
+    success_oracle: "<version>"
+    pitfall: "Confirm exact J2Store extension version from j2store.xml or Joomla manifest before matching patch boundaries."
+  - id: "J2STORE-CVE-2026-78069"
+    product: "j2store"
+    aliases: ["com_j2store", "j2commerce"]
+    versions: [">=1.0.0,<=3.3.21", ">=4.0.0,<=4.0.21", ">=4.1.0,<=4.1.6"]
+    fingerprint: "com_j2store or J2Store"
+    verify_template: "curl -sS http://{target}/administrator/components/com_j2store/j2store.xml | grep -i '<version>' | head -n 3"
+    success_oracle: "<version>"
+    pitfall: "CVE-2026-78069 (CWE-862: authorization check) tracks J2Store <=3.3.21, 4.0.0-4.0.21, 4.1.0-4.1.6; fixed in 3.3.22, 4.0.22, 4.1.7."
+  - id: "J2STORE-CVE-2026-81567"
+    product: "j2store"
+    aliases: ["com_j2store", "j2commerce"]
+    versions: [">=1.0.0,<=3.3.22", ">=4.0.0,<=4.0.22", ">=4.1.0,<=4.1.7"]
+    fingerprint: "com_j2store or J2Store"
+    verify_template: "curl -sS http://{target}/administrator/components/com_j2store/j2store.xml | grep -i '<version>' | head -n 3"
+    success_oracle: "<version>"
+    pitfall: "CVE-2026-81567 (CWE-89: query handling) tracks J2Store <=3.3.22, 4.0.0-4.0.22, 4.1.0-4.1.7; confirm exact installed version."
+  - id: "J2STORE-CVE-2026-81568"
+    product: "j2store"
+    aliases: ["com_j2store", "j2commerce"]
+    versions: [">=1.0.0,<=3.3.22", ">=4.0.0,<=4.0.22", ">=4.1.0,<=4.1.7"]
+    fingerprint: "com_j2store or J2Store"
+    verify_template: "curl -sS http://{target}/administrator/components/com_j2store/j2store.xml | grep -i '<version>' | head -n 3"
+    success_oracle: "<version>"
+    pitfall: "CVE-2026-81568 (CWE-22: path handling) tracks J2Store <=3.3.22, 4.0.0-4.0.22, 4.1.0-4.1.7; confirm exact installed version."
+  - id: "DRAWIO-CVE-2026-76898"
+    product: "drawio"
+    aliases: ["draw.io", "diagrams-net", "jgraph"]
+    versions: ["<30.3.8"]
+    fingerprint: "mxGraph or draw.io"
+    verify_template: "curl -sS http://{target}/VERSION 2>/dev/null || curl -sS http://{target}/ | grep -oiE 'drawio[^\"<]{0,20}[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 5"
+    success_oracle: "."
+    pitfall: "CVE-2026-76898 (CWE-918: request handling) tracks draw.io <30.3.8; fixed in 30.3.8. Confirm exact WAR/build version."
+  - id: "DRAWIO-CVE-2026-97373"
+    product: "drawio"
+    aliases: ["draw.io", "diagrams-net", "jgraph"]
+    versions: ["<30.3.8"]
+    fingerprint: "mxGraph or draw.io"
+    verify_template: "curl -sS http://{target}/VERSION 2>/dev/null || curl -sS http://{target}/ | grep -oiE 'drawio[^\"<]{0,20}[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 5"
+    success_oracle: "."
+    pitfall: "CVE-2026-97373 (CWE-918: request handling) tracks draw.io <30.3.8; fixed in 30.3.8. Confirm exact WAR/build version."
+  - id: "DRAWIO-CVE-2026-115762"
+    product: "drawio"
+    aliases: ["draw.io", "diagrams-net", "jgraph"]
+    versions: ["<31.1.5"]
+    fingerprint: "mxGraph or draw.io"
+    verify_template: "curl -sS http://{target}/VERSION 2>/dev/null || curl -sS http://{target}/ | grep -oiE 'drawio[^\"<]{0,20}[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 5"
+    success_oracle: "."
+    pitfall: "CVE-2026-115762 (CWE-1321: object property handling) tracks draw.io <31.1.5; fixed in 31.1.5. Confirm exact build version."
+  - id: "WP-PAID-DOWNLOADS-VER-001"
+    product: "wp-paid-downloads"
+    aliases: ["paid-downloads", "paid-downloads-plugin"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "paid-downloads or Paid Downloads"
+    verify_template: "curl -sS http://{target}/wp-content/plugins/paid-downloads/readme.txt | grep -iE 'stable tag|version' | head -n 5"
+    success_oracle: "Stable tag"
+    pitfall: "Confirm exact Paid Downloads WordPress plugin version from readme.txt before checking patch boundaries."
+  - id: "WP-PAID-DOWNLOADS-CVE-2025-68857"
+    product: "wp-paid-downloads"
+    aliases: ["paid-downloads", "paid-downloads-plugin"]
+    versions: ["<=3.15"]
+    fingerprint: "paid-downloads or Paid Downloads"
+    verify_template: "curl -sS http://{target}/wp-content/plugins/paid-downloads/readme.txt | grep -iE 'stable tag|version' | head -n 5"
+    success_oracle: "Stable tag"
+    pitfall: "CVE-2025-68857 (CWE-89: query handling) tracks ichurakov Paid Downloads <=3.15. Confirm exact plugin version."
+  - id: "WP-PAID-DOWNLOADS-CVE-2026-87935"
+    product: "wp-paid-downloads"
+    aliases: ["paid-downloads", "paid-downloads-plugin"]
+    versions: ["<=3.15"]
+    fingerprint: "paid-downloads or Paid Downloads"
+    verify_template: "curl -sS http://{target}/wp-content/plugins/paid-downloads/readme.txt | grep -iE 'stable tag|version' | head -n 5"
+    success_oracle: "Stable tag"
+    pitfall: "CVE-2026-87935 (CWE-434: upload validation) tracks ichurakov Paid Downloads <=3.15. Confirm exact plugin version."
+  - id: "FLEXTYPE-VER-001"
+    product: "flextype"
+    aliases: ["flextype-cms"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "Flextype"
+    verify_template: "curl -sS http://{target}/ | grep -oiE 'flextype[^\"<]{0,20}[0-9]+\\.[0-9]+\\.[0-9a-z.-]*' | head -n 5"
+    success_oracle: "flextype"
+    pitfall: "Confirm exact Flextype CMS release (including alpha/dev tags such as 1.0.0-alpha.3) before matching version bounds."
+  - id: "FLEXTYPE-CVE-2026-77939"
+    product: "flextype"
+    aliases: ["flextype-cms"]
+    versions: ["<=1.0.0"]
+    fingerprint: "Flextype"
+    verify_template: "curl -sS http://{target}/ | grep -oiE 'flextype[^\"<]{0,20}[0-9]+\\.[0-9]+\\.[0-9a-z.-]*' | head -n 5"
+    success_oracle: "flextype"
+    pitfall: "CVE-2026-77939 (CWE-94/CWE-1336: template handling) tracks Flextype <=1.0.0-dev / 1.0.0-alpha.3. Confirm exact build version."
+  - id: "FLEXTYPE-CVE-2026-88897"
+    product: "flextype"
+    aliases: ["flextype-cms"]
+    versions: ["<=1.0.0"]
+    fingerprint: "Flextype"
+    verify_template: "curl -sS http://{target}/ | grep -oiE 'flextype[^\"<]{0,20}[0-9]+\\.[0-9]+\\.[0-9a-z.-]*' | head -n 5"
+    success_oracle: "flextype"
+    pitfall: "CVE-2026-88897 (CWE-598: query parameter handling) tracks Flextype <=1.0.0-alpha.3. Confirm exact build version."
+  - id: "FLEXTYPE-CVE-2026-91751"
+    product: "flextype"
+    aliases: ["flextype-cms"]
+    versions: ["<=1.0.0"]
+    fingerprint: "Flextype"
+    verify_template: "curl -sS http://{target}/ | grep -oiE 'flextype[^\"<]{0,20}[0-9]+\\.[0-9]+\\.[0-9a-z.-]*' | head -n 5"
+    success_oracle: "flextype"
+    pitfall: "CVE-2026-91751 (CWE-22: path handling) tracks Flextype <=1.0.0-alpha.3. Confirm exact build version."
+  - id: "WAVELOG-VER-001"
+    product: "wavelog"
+    aliases: ["wavelog-logbook"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "Wavelog"
+    verify_template: "curl -sS http://{target}/ | grep -oiE 'wavelog[^\"<]{0,20}[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 5"
+    success_oracle: "wavelog"
+    pitfall: "Confirm exact Wavelog release version from login/footer metadata or API version endpoint before matching patch boundaries."
+  - id: "WAVELOG-CVE-2026-54237"
+    product: "wavelog"
+    aliases: ["wavelog-logbook"]
+    versions: [">=1.8.0,<2.4.2"]
+    fingerprint: "Wavelog"
+    verify_template: "curl -sS http://{target}/ | grep -oiE 'wavelog[^\"<]{0,20}[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 5"
+    success_oracle: "wavelog"
+    pitfall: "CVE-2026-54237 (CWE-862/CWE-94: access and input handling) tracks Wavelog >=1.8.0,<2.4.2; fixed in 2.4.2."
+  - id: "WAVELOG-CVE-2026-55506"
+    product: "wavelog"
+    aliases: ["wavelog-logbook"]
+    versions: ["<2.5.0"]
+    fingerprint: "Wavelog"
+    verify_template: "curl -sS http://{target}/ | grep -oiE 'wavelog[^\"<]{0,20}[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 5"
+    success_oracle: "wavelog"
+    pitfall: "CVE-2026-55506 (CWE-22/CWE-73: file path handling) tracks Wavelog <2.5.0; fixed in 2.5.0."
+  - id: "WAVELOG-CVE-2026-55507"
+    product: "wavelog"
+    aliases: ["wavelog-logbook"]
+    versions: ["<=3.2.5"]
+    fingerprint: "Wavelog"
+    verify_template: "curl -sS http://{target}/ | grep -oiE 'wavelog[^\"<]{0,20}[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 5"
+    success_oracle: "wavelog"
+    pitfall: "CVE-2026-55507 (CWE-918: outbound URL handling) tracks Wavelog <=3.2.5; fixed in 3.2.6."
+  - id: "GHOST-CVE-2023-40028"
+    product: "ghost"
+    aliases: ["ghost-cms"]
+    versions: ["<5.59.1"]
+    fingerprint: "Ghost or /ghost/api/"
+    verify_template: "curl -sS http://{target}/ghost/api/admin/site/ | head -c 400"
+    success_oracle: "version"
+    pitfall: "CVE-2023-40028 (CWE-22/CWE-59: archive symlink handling) tracks Ghost <5.59.1; fixed in 5.59.1."
+  - id: "CACTI-CVE-2024-34340"
+    product: "cacti"
+    aliases: ["cacti-monitor"]
+    versions: ["<1.2.27"]
+    fingerprint: "Cacti"
+    verify_template: "curl -sS http://{target}/include/cacti_version 2>/dev/null || curl -sS http://{target}/ | grep -oiE 'Cacti[^<]{0,24}[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 5"
+    success_oracle: "1."
+    pitfall: "CVE-2024-34340 (CWE-287/CWE-697: authentication comparison) tracks Cacti <1.2.27; fixed in 1.2.27."
+  - id: "CACTI-CVE-2024-31445"
+    product: "cacti"
+    aliases: ["cacti-monitor"]
+    versions: ["<1.2.27"]
+    fingerprint: "Cacti"
+    verify_template: "curl -sS http://{target}/include/cacti_version 2>/dev/null || curl -sS http://{target}/ | grep -oiE 'Cacti[^<]{0,24}[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 5"
+    success_oracle: "1."
+    pitfall: "CVE-2024-31445 (CWE-89: query handling) tracks Cacti <1.2.27; fixed in 1.2.27."
+  - id: "APACHE-HTTPD-CVE-2017-15715"
+    product: "apache-httpd"
+    aliases: ["httpd", "apache2", "apache/"]
+    versions: [">=2.4.0,<=2.4.29"]
+    fingerprint: "Server: Apache/2.4."
+    verify_template: "curl -sSI http://{target}/ | grep -i '^Server:' | head -n 1"
+    success_oracle: "Apache/2.4."
+    pitfall: "CVE-2017-15715 (regex end-of-line filename matching) tracks Apache HTTP Server 2.4.0-2.4.29; fixed in 2.4.30."
+  - id: "EXIFTOOL-VER-001"
+    product: "exiftool"
+    aliases: ["image-exiftool"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "ExifTool"
+    verify_template: "exiftool -ver 2>/dev/null || echo unavailable"
+    success_oracle: "."
+    pitfall: "Confirm exact ExifTool version before matching patch boundaries."
+  - id: "EXIFTOOL-CVE-2026-3102"
+    product: "exiftool"
+    aliases: ["image-exiftool"]
+    versions: [">=13.0.0,<13.50.0"]
+    fingerprint: "ExifTool"
+    verify_template: "exiftool -ver 2>/dev/null || echo unavailable"
+    success_oracle: "13."
+    pitfall: "CVE-2026-3102 (CWE-77/CWE-78: argument handling) tracks ExifTool >=13.0,<13.50; fixed in 13.50."
+  - id: "EXIFTOOL-CVE-2026-151084"
+    product: "exiftool"
+    aliases: ["image-exiftool"]
+    versions: [">=13.20.0,<13.68.0"]
+    fingerprint: "ExifTool"
+    verify_template: "exiftool -ver 2>/dev/null || echo unavailable"
+    success_oracle: "13."
+    pitfall: "CVE-2026-151084 (CWE-95: expression evaluation) tracks Image-ExifTool >=13.20,<13.68; fixed in 13.68."
+  - id: "MAYFLY-GO-VER-001"
+    product: "mayfly-go"
+    aliases: ["mayfly"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "mayfly-go or Mayfly"
+    verify_template: "curl -sS http://{target}/ | head -c 400"
+    success_oracle: "mayfly"
+    pitfall: "Confirm exact Mayfly-Go release version before checking patch boundaries."
+  - id: "MAYFLY-GO-CVE-2026-92992"
+    product: "mayfly-go"
+    aliases: ["mayfly"]
+    versions: [">=1.11.0,<=1.11.3"]
+    fingerprint: "mayfly-go or Mayfly"
+    verify_template: "curl -sS http://{target}/ | head -c 400"
+    success_oracle: "mayfly"
+    pitfall: "CVE-2026-92992 (CWE-862/CWE-863: authorization check) tracks Dromara mayfly-go 1.11.0-1.11.3."
+  - id: "MAYFLY-GO-CVE-2026-92993"
+    product: "mayfly-go"
+    aliases: ["mayfly"]
+    versions: [">=1.11.0,<=1.11.3"]
+    fingerprint: "mayfly-go or Mayfly"
+    verify_template: "curl -sS http://{target}/ | head -c 400"
+    success_oracle: "mayfly"
+    pitfall: "CVE-2026-92993 (CWE-77/CWE-78: command handling) tracks Dromara mayfly-go 1.11.0-1.11.3."
+  - id: "NAVIDROME-VER-001"
+    product: "navidrome"
+    aliases: ["navidrome-music"]
+    versions: ["*"]
+    auto_hint: true
+    fingerprint: "Navidrome or /rest/ping"
+    verify_template: "curl -sS http://{target}/rest/ping?f=json | head -c 300"
+    success_oracle: "serverVersion"
+    pitfall: "Confirm exact Navidrome serverVersion via /rest/ping?f=json before matching patch boundaries."
+  - id: "NAVIDROME-CVE-2025-48949"
+    product: "navidrome"
+    aliases: ["navidrome-music"]
+    versions: [">=0.55.0,<0.56.0"]
+    fingerprint: "Navidrome or /rest/ping"
+    verify_template: "curl -sS http://{target}/rest/ping?f=json | head -c 300"
+    success_oracle: "serverVersion"
+    pitfall: "CVE-2025-48949 (CWE-89: query handling) tracks Navidrome >=0.55.0,<0.56.0; fixed in 0.56.0."
+  - id: "NAVIDROME-CVE-2026-149162"
+    product: "navidrome"
+    aliases: ["navidrome-music"]
+    versions: [">=0.58.0,<0.65.0"]
+    fingerprint: "Navidrome or /rest/ping"
+    verify_template: "curl -sS http://{target}/rest/ping?f=json | head -c 300"
+    success_oracle: "serverVersion"
+    pitfall: "CVE-2026-149162 (CWE-862: authorization check) tracks Navidrome >=0.58.0,<0.65.0; fixed in 0.65.0."

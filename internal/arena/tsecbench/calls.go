@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
+	"github.com/llsforset/blacklance/internal/arena"
 )
 
 const challenges = "/openapi/v1/challenges"
@@ -73,7 +73,7 @@ func stateOf(status string) arena.ChallengeState {
 
 // titleOf is what a challenge is called where the engine shows one. The
 // platform gives a code and a description; the code is what the list, the
-// log and the page are keyed by, and the description is what a bee reads.
+// log and the page are keyed by, and the description is what a operator reads.
 func titleOf(info arena.ChallengeInfo) string {
 	clean := strings.Join(strings.Fields(info.Description), " ")
 	runes := []rune(clean)

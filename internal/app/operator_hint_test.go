@@ -26,13 +26,13 @@ func hintFile(t *testing.T, dir, challengeID, text string) string {
 	return path
 }
 
-// An operator who knows something about a challenge gives it to the bees
-// before the run starts. The hint is on the board by the time the first bee
-// leaves, and so in the first request of every bee, the scout included. In
+// An operator who knows something about a challenge gives it to the operators
+// before the run starts. The hint is on the board by the time the first operator
+// leaves, and so in the first request of every operator, the scout included. In
 // the second real run the hint was written from the management page, one
-// minute after the start: the scout had already left, and it was the only bee
+// minute after the start: the scout had already left, and it was the only operator
 // that did not read it.
-func TestAnOperatorsHintGivenBeforeTheRunIsOnTheBoardBeforeTheFirstBeeLeaves(t *testing.T) {
+func TestAnOperatorsHintGivenBeforeTheRunIsOnTheBoardBeforeTheFirstOperatorLeaves(t *testing.T) {
 	cfg := testConfig(t)
 	dir := t.TempDir()
 	words := "操作员提示：先读 dashboard.php 的源码，找到审批接口的名字，再以员工的身份调用它。"
@@ -57,20 +57,20 @@ func TestAnOperatorsHintGivenBeforeTheRunIsOnTheBoardBeforeTheFirstBeeLeaves(t *
 	if err := app.giveOperatorHints(ctx); err != nil {
 		t.Fatalf("hints: %v", err)
 	}
-	// What a bee is shown in its first request is the board's compact view.
+	// What a operator is shown in its first request is the board's compact view.
 	view, err := app.board.RenderCompactBoard(ctx, "social-01", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(view, words) {
-		t.Fatalf("the first bee of social-01 leaves without the operator's hint:\n%s", view)
+		t.Fatalf("the first operator of social-01 leaves without the operator's hint:\n%s", view)
 	}
 	view, err = app.board.RenderCompactBoard(ctx, "pwn-01", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(view, "一句话的提示") {
-		t.Fatalf("the first bee of pwn-01 leaves without the plain hint:\n%s", view)
+		t.Fatalf("the first operator of pwn-01 leaves without the plain hint:\n%s", view)
 	}
 	// A challenge the operator said nothing of has no hint, and a hint is
 	// given once: the second call adds nothing and is refused by nothing.
@@ -97,12 +97,12 @@ func countSignals(t *testing.T, app *App, challengeID string) int {
 
 // The run gives the hints before its first tick. Proven on the whole engine:
 // in the engine's own log the line that says the hint was written comes
-// before the first line that says a bee left.
-func TestTheRunPutsTheHintsOnTheBoardBeforeTheFirstBeeLeaves(t *testing.T) {
+// before the first line that says a operator left.
+func TestTheRunPutsTheHintsOnTheBoardBeforeTheFirstOperatorLeaves(t *testing.T) {
 	cfg := testConfig(t)
 	words := "操作员提示：先读 dashboard.php 的源码，找到审批接口的名字，再以员工的身份调用它。"
 	cfg.OperatorHints = map[string]string{"social-01": hintFile(t, t.TempDir(), "social-01", words)}
-	// The engine logs from the goroutines of its bees while this test reads
+	// The engine logs from the goroutines of its operators while this test reads
 	// the log from its own; the log is kept behind a lock (logLines).
 	logged := newLogLines()
 	app, err := Wire(Options{Config: cfg, Scripted: true, Local: true, TickInterval: 250 * time.Millisecond,
@@ -115,8 +115,8 @@ func TestTheRunPutsTheHintsOnTheBoardBeforeTheFirstBeeLeaves(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- app.Run(ctx) }()
-	waitFor(t, 60*time.Second, "a bee to leave", func() bool {
-		return logged.has("[bee] start")
+	waitFor(t, 60*time.Second, "a operator to leave", func() bool {
+		return logged.has("[operator] start")
 	})
 	cancel()
 	select {
@@ -126,11 +126,11 @@ func TestTheRunPutsTheHintsOnTheBoardBeforeTheFirstBeeLeaves(t *testing.T) {
 	}
 	// Where each was said, counted from the first line of the log.
 	at := logged.at("a hint for social-01 was written")
-	first := logged.at("[bee] start")
+	first := logged.at("[operator] start")
 	if at < 0 {
 		t.Fatalf("the run never wrote the hint to the board:\n%s", logged.text())
 	}
 	if first < 0 || at > first {
-		t.Fatalf("the hint was written after the first bee left (hint at line %d, first bee at line %d):\n%s", at, first, logged.text())
+		t.Fatalf("the hint was written after the first operator left (hint at line %d, first operator at line %d):\n%s", at, first, logged.text())
 	}
 }

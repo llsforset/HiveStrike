@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
 // A run that nobody watches must not hang silently. The main loop is
@@ -86,9 +86,9 @@ func (a *App) watchTicks(ctx context.Context, w *tickWatch, limit time.Duration)
 			if !hung {
 				continue
 			}
-			a.logf("[hivestrike] the engine hung: a tick that began %s ago has not returned; ending the process with exit code %d so that it is restarted",
+			a.logf("[blacklance] the engine hung: a tick that began %s ago has not returned; ending the process with exit code %d so that it is restarted",
 				ran.Round(time.Second), ExitCodeStuck)
-			a.logf("[hivestrike] goroutines at the hang:\n%s", stackTrace())
+			a.logf("[blacklance] goroutines at the hang:\n%s", stackTrace())
 			if a.opts.Exit != nil {
 				a.opts.Exit(ExitCodeStuck)
 				return

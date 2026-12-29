@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // ErrNotSelected is what a selection answers for a challenge that was not

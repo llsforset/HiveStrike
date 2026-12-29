@@ -70,7 +70,7 @@ type RangeView struct {
 	// such a range.
 	Goals bool `json:"goals"`
 	// Forbidden is what the operator forbade on this test, as written in the
-	// scope file. A bee that uses one is ended.
+	// scope file. A operator that uses one is ended.
 	Forbidden []string `json:"forbidden"`
 }
 

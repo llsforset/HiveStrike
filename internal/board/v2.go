@@ -44,8 +44,13 @@ func migrateSchema(db *sql.DB) error {
 		{"challenges", "container_starts", "INTEGER NOT NULL DEFAULT 0"},
 		{"challenges", "reset_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"challenges", "park_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"challenges", "task_kind", "TEXT NOT NULL DEFAULT ''"},
+		{"challenges", "workspace_dir", "TEXT NOT NULL DEFAULT ''"},
 		{"plan_roles", "lane", "TEXT NOT NULL DEFAULT ''"},
 		{"plan_roles", "scope_key", "TEXT NOT NULL DEFAULT ''"},
+		{"plan_roles", "accept_check", "TEXT NOT NULL DEFAULT ''"},
+		{"plan_roles", "deps_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"plan_roles", "read_only", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, c := range cols {
 		if err := addCol(c[0], c[1], c[2]); err != nil {
@@ -54,7 +59,7 @@ func migrateSchema(db *sql.DB) error {
 	}
 	idxs := []string{
 		`CREATE INDEX IF NOT EXISTS idx_guard_events_chal ON guard_events(challenge_id, kind)`,
-		`CREATE INDEX IF NOT EXISTS idx_bee_looks_chal ON bee_looks(challenge_id, action)`,
+		`CREATE INDEX IF NOT EXISTS idx_operator_looks_chal ON operator_looks(challenge_id, action)`,
 		`CREATE INDEX IF NOT EXISTS idx_chat_messages_chan_kind ON chat_messages(channel, kind)`,
 		`CREATE INDEX IF NOT EXISTS idx_flag_ledger_chal ON flag_ledger(challenge_id, status)`,
 		`CREATE INDEX IF NOT EXISTS idx_dead_way_parts_chal ON dead_way_parts(challenge_id, dead_id)`,
@@ -65,7 +70,10 @@ func migrateSchema(db *sql.DB) error {
 			return err
 		}
 	}
-	return migrateRunsSchema(db, addCol)
+	if err := migrateRunsSchema(db, addCol); err != nil {
+		return err
+	}
+	return migrateExtensionTables(db)
 }
 
 func (b *Board) IncrementContainerStarts(ctx context.Context, challengeID string) error {
@@ -101,13 +109,15 @@ func (b *Board) LoadResetCounts(ctx context.Context) (map[string]int, error) {
 	return out, rows.Err()
 }
 
-// ProgressSnapshot captures coarse counters used by the Commander to detect
-// consecutive zero-progress rounds and adjust per-challenge operator caps.
+// ProgressSnapshot captures coarse and substantive counters used by the Commander
+// to detect consecutive zero-output waves, grant output-driven milestone leases,
+// and evict stalled challenges from scarce target slots.
 type ProgressSnapshot struct {
-	Facts    int
-	Signals  int
-	Flags    int
-	DeadEnds int
+	Facts       int
+	Signals     int
+	Flags       int
+	DeadEnds    int
+	Substantive int
 }
 
 func (b *Board) ProgressSnapshot(ctx context.Context, challengeID string) ProgressSnapshot {
@@ -116,18 +126,114 @@ func (b *Board) ProgressSnapshot(ctx context.Context, challengeID string) Progre
 	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM signals WHERE challenge_id = ?`, challengeID).Scan(&s.Signals)
 	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM flag_ledger WHERE challenge_id = ? AND status = 'accepted' AND LOWER(TRIM(COALESCE(last_response,''))) != 'duplicate'`, challengeID).Scan(&s.Flags)
 	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dead_ends WHERE challenge_id = ?`, challengeID).Scan(&s.DeadEnds)
+
+	var candidateIDs []string
+	var subFacts []Fact
+	if fRows, err := b.db.QueryContext(ctx, `SELECT id, kind, title, summary FROM facts WHERE challenge_id = ?`, challengeID); err == nil {
+		for fRows.Next() {
+			var f Fact
+			if err := fRows.Scan(&f.ID, &f.Kind, &f.Title, &f.Summary); err == nil && IsSubstantiveFact(f) {
+				subFacts = append(subFacts, f)
+				candidateIDs = append(candidateIDs, f.ID)
+			}
+		}
+		fRows.Close()
+	}
+	var subSigs []Signal
+	if sRows, err := b.db.QueryContext(ctx, `SELECT id, kind, title FROM signals WHERE challenge_id = ?`, challengeID); err == nil {
+		for sRows.Next() {
+			var sig Signal
+			var k string
+			if err := sRows.Scan(&sig.ID, &k, &sig.Title); err == nil {
+				sig.Kind = SignalKind(k)
+				if IsSubstantiveSignal(sig) {
+					subSigs = append(subSigs, sig)
+					candidateIDs = append(candidateIDs, sig.ID)
+				}
+			}
+		}
+		sRows.Close()
+	}
+	if len(candidateIDs) > 0 {
+		states, _ := b.ChecksOf(ctx, challengeID, candidateIDs)
+		for _, f := range subFacts {
+			if states[f.ID] != CheckRefutedState {
+				s.Substantive++
+			}
+		}
+		for _, sig := range subSigs {
+			if states[sig.ID] != CheckRefutedState {
+				s.Substantive++
+			}
+		}
+	}
 	return s
 }
 
+// LatestSubstantiveAt returns the most recent creation timestamp of any
+// non-refuted substantive breakthrough (L2 fact/signal or L3 accepted flag) on
+// challengeID, or the zero Time if none exists.
+func (b *Board) LatestSubstantiveAt(ctx context.Context, challengeID string) time.Time {
+	var latest int64
+	_ = b.db.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(created_at), 0) FROM flag_ledger WHERE challenge_id = ? AND status = 'accepted' AND LOWER(TRIM(COALESCE(last_response,''))) != 'duplicate'`,
+		challengeID).Scan(&latest)
+
+	type timedID struct {
+		id string
+		at int64
+	}
+	var items []timedID
+	var ids []string
+	if fRows, err := b.db.QueryContext(ctx, `SELECT id, kind, title, summary, created_at FROM facts WHERE challenge_id = ?`, challengeID); err == nil {
+		for fRows.Next() {
+			var f Fact
+			var ts int64
+			if err := fRows.Scan(&f.ID, &f.Kind, &f.Title, &f.Summary, &ts); err == nil && IsSubstantiveFact(f) {
+				items = append(items, timedID{id: f.ID, at: ts})
+				ids = append(ids, f.ID)
+			}
+		}
+		fRows.Close()
+	}
+	if sRows, err := b.db.QueryContext(ctx, `SELECT id, kind, title, created_at FROM signals WHERE challenge_id = ?`, challengeID); err == nil {
+		for sRows.Next() {
+			var sig Signal
+			var k string
+			var ts int64
+			if err := sRows.Scan(&sig.ID, &k, &sig.Title, &ts); err == nil {
+				sig.Kind = SignalKind(k)
+				if IsSubstantiveSignal(sig) {
+					items = append(items, timedID{id: sig.ID, at: ts})
+					ids = append(ids, sig.ID)
+				}
+			}
+		}
+		sRows.Close()
+	}
+	if len(ids) > 0 {
+		states, _ := b.ChecksOf(ctx, challengeID, ids)
+		for _, it := range items {
+			if states[it.id] != CheckRefutedState && it.at > latest {
+				latest = it.at
+			}
+		}
+	}
+	if latest <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(latest, 0)
+}
+
 // DecayUnverifiedDeadEnds prefixes single-operator dead-ends (those without a
-// second independent creator_bee) after a target reset so an early mistaken
+// second independent creator_operator) after a target reset so an early mistaken
 // negative cannot permanently lock out valid attack surfaces (e.g. a-03 /login).
 func (b *Board) DecayUnverifiedDeadEnds(ctx context.Context, challengeID string) (int64, error) {
 	res, err := b.db.ExecContext(ctx, `
 		UPDATE dead_ends
 		SET reason = '[stale-unverified] ' || reason
 		WHERE challenge_id = ?
-		  AND instr(creator_bee, ',') = 0
+		  AND instr(creator_operator, ',') = 0
 		  AND reason NOT LIKE '[stale-unverified]%'`, challengeID)
 	if err != nil {
 		return 0, err
@@ -159,9 +265,9 @@ func (b *Board) HasProvenPrimitive(ctx context.Context, challengeID string) bool
 }
 
 // ConfirmedDeadEnds returns fingerprints of dead-ends recorded by at least two
-// distinct operators (comma-separated creator_bee).
+// distinct operators (comma-separated creator_operator).
 func (b *Board) ConfirmedDeadEnds(ctx context.Context, challengeID string) []string {
-	rows, err := b.db.QueryContext(ctx, `SELECT fingerprint FROM dead_ends WHERE challenge_id = ? AND instr(creator_bee, ',') > 0`, challengeID)
+	rows, err := b.db.QueryContext(ctx, `SELECT fingerprint FROM dead_ends WHERE challenge_id = ? AND instr(creator_operator, ',') > 0`, challengeID)
 	if err != nil {
 		return nil
 	}
@@ -176,19 +282,19 @@ func (b *Board) ConfirmedDeadEnds(ctx context.Context, challengeID string) []str
 	return out
 }
 
-// UpdateBeeTurns records live turn progress for a running operator.
-func (b *Board) UpdateBeeTurns(ctx context.Context, beeID string, turns int) {
-	if turns <= 0 || beeID == "" {
+// UpdateOperatorTurns records live turn progress for a running operator.
+func (b *Board) UpdateOperatorTurns(ctx context.Context, operatorID string, turns int) {
+	if turns <= 0 || operatorID == "" {
 		return
 	}
-	_, _ = b.db.ExecContext(ctx, `UPDATE bee_runs SET turns = ? WHERE id = ? AND ended_at = 0`, turns, beeID)
+	_, _ = b.db.ExecContext(ctx, `UPDATE operator_runs SET turns = ? WHERE id = ? AND ended_at = 0`, turns, operatorID)
 }
 
 // GraphFor returns a fast, single-challenge clue graph queried directly by
 // challenge_id (never loading the entire blackboard). When includeReads is
 // false, noisy "read" edges are skipped in SQL. When includeCalls is false,
 // per-operator tool calls are left empty (with aggregate counts preserved) so
-// callers can lazy-load them via GET /api/bees/{id}/calls.
+// callers can lazy-load them via GET /api/operators/{id}/calls.
 func (b *Board) GraphFor(ctx context.Context, challengeID string, includeReads, includeCalls bool) (*Graph, error) {
 	ch, err := b.GetChallenge(ctx, challengeID)
 	if err != nil {
@@ -203,9 +309,9 @@ func (b *Board) GraphFor(ctx context.Context, challengeID string, includeReads, 
 			ID: ch.ID, Title: ch.Title, Track: string(ch.Track), Difficulty: string(ch.Difficulty),
 			Status: string(ch.Status), Points: ch.BasePoints, Endpoints: endpoints, Description: ch.Description,
 		}},
-		Nodes: []GraphNode{},
-		Edges: []GraphEdge{},
-		Bees:  []GraphBee{},
+		Nodes:     []GraphNode{},
+		Edges:     []GraphEdge{},
+		Operators: []GraphOperator{},
 	}
 
 	artifactNS := map[string]int64{}
@@ -251,16 +357,16 @@ func (b *Board) GraphFor(ctx context.Context, challengeID string, includeReads, 
 		}
 		return rows.Err()
 	}
-	if err := readRecs(`SELECT id, title, kind, summary, evidence_artifact_id, creator_bee, created_at FROM facts WHERE challenge_id = ?`, &facts); err != nil {
+	if err := readRecs(`SELECT id, title, kind, summary, evidence_artifact_id, creator_operator, created_at FROM facts WHERE challenge_id = ?`, &facts); err != nil {
 		return nil, err
 	}
-	if err := readRecs(`SELECT id, title, kind, payload_json, evidence_artifact_id, creator_bee, created_at FROM signals WHERE challenge_id = ?`, &signals); err != nil {
+	if err := readRecs(`SELECT id, title, kind, payload_json, evidence_artifact_id, creator_operator, created_at FROM signals WHERE challenge_id = ?`, &signals); err != nil {
 		return nil, err
 	}
-	if err := readRecs(`SELECT id, fingerprint, '', reason, '', creator_bee, created_at FROM dead_ends WHERE challenge_id = ?`, &deads); err != nil {
+	if err := readRecs(`SELECT id, fingerprint, '', reason, '', creator_operator, created_at FROM dead_ends WHERE challenge_id = ?`, &deads); err != nil {
 		return nil, err
 	}
-	runs, err := b.BeeRunsOf(ctx, challengeID)
+	runs, err := b.OperatorRunsOf(ctx, challengeID)
 	if err != nil {
 		return nil, err
 	}
@@ -415,18 +521,18 @@ func (b *Board) GraphFor(ctx context.Context, challengeID string, includeReads, 
 	sort.Strings(chatIDs)
 	for _, id := range chatIDs {
 		if m, err := b.Message(ctx, id); err == nil && m != nil {
-			add(NodeChat, m.ID, clipRunes(m.Body, 80), when(m.CreatedAt*1e9), graphChatDetail{Kind: m.Kind, Author: m.AuthorBee, Body: m.Body})
+			add(NodeChat, m.ID, clipRunes(m.Body, 80), when(m.CreatedAt*1e9), graphChatDetail{Kind: m.Kind, Author: m.AuthorOperator, Body: m.Body})
 		}
 	}
 
-	// Batch bee token totals for this challenge.
-	tokByBee := map[string]int64{}
-	if rows, err := b.db.QueryContext(ctx, `SELECT bee_id, COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger WHERE challenge_id = ? GROUP BY bee_id`, challengeID); err == nil {
+	// Batch operator token totals for this challenge.
+	tokByOp := map[string]int64{}
+	if rows, err := b.db.QueryContext(ctx, `SELECT operator_id, COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM token_ledger WHERE challenge_id = ? GROUP BY operator_id`, challengeID); err == nil {
 		for rows.Next() {
 			var bid string
 			var tot int64
 			if rows.Scan(&bid, &tot) == nil {
-				tokByBee[bid] = tot
+				tokByOp[bid] = tot
 			}
 		}
 		rows.Close()
@@ -437,17 +543,17 @@ func (b *Board) GraphFor(ctx context.Context, challengeID string, includeReads, 
 		refused int
 		stopped bool
 	}
-	aggByBee := map[string]callAgg{}
+	aggByOp := map[string]callAgg{}
 	if !includeCalls && len(runs) > 0 {
-		if rows, err := b.db.QueryContext(ctx, `SELECT c.bee_id, COUNT(*),
-			COALESCE(SUM(CASE WHEN TRIM(c.result) LIKE '[HIVESTRIKE_CMD_GUARD%' OR TRIM(c.result) LIKE '[HIVESTRIKE_SCOPE_GUARD%' THEN 1 ELSE 0 END), 0),
+		if rows, err := b.db.QueryContext(ctx, `SELECT c.operator_id, COUNT(*),
+			COALESCE(SUM(CASE WHEN TRIM(c.result) LIKE '[BLACKLANCE_CMD_GUARD%' OR TRIM(c.result) LIKE '[BLACKLANCE_SCOPE_GUARD%' THEN 1 ELSE 0 END), 0),
 			COALESCE(MAX(CASE WHEN TRIM(c.result) = '[command cancelled]' THEN 1 ELSE 0 END), 0)
-			FROM bee_calls c JOIN bee_runs r ON r.id = c.bee_id WHERE r.challenge_id = ? GROUP BY c.bee_id`, challengeID); err == nil {
+			FROM operator_calls c JOIN operator_runs r ON r.id = c.operator_id WHERE r.challenge_id = ? GROUP BY c.operator_id`, challengeID); err == nil {
 			for rows.Next() {
 				var bid string
 				var cnt, ref, st int
 				if rows.Scan(&bid, &cnt, &ref, &st) == nil {
-					aggByBee[bid] = callAgg{count: cnt, refused: ref, stopped: st == 1}
+					aggByOp[bid] = callAgg{count: cnt, refused: ref, stopped: st == 1}
 				}
 			}
 			rows.Close()
@@ -456,10 +562,10 @@ func (b *Board) GraphFor(ctx context.Context, challengeID string, includeReads, 
 
 	produced := map[string]map[string]bool{}
 	for _, r := range runs {
-		gb := GraphBee{ID: r.ID, Chal: r.ChallengeID, Role: r.Role, Tier: r.Tier, Tokens: tokByBee[r.ID], Calls: []GraphCall{}}
+		gb := GraphOperator{ID: r.ID, Chal: r.ChallengeID, Role: r.Role, Tier: r.Tier, Tokens: tokByOp[r.ID], Calls: []GraphCall{}}
 		callCount := 0
 		if includeCalls {
-			calls, err := b.BeeCallsOf(ctx, r.ID)
+			calls, err := b.OperatorCallsOf(ctx, r.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -479,17 +585,17 @@ func (b *Board) GraphFor(ctx context.Context, challengeID string, includeReads, 
 			}
 			callCount = len(gb.Calls)
 		} else {
-			ag := aggByBee[r.ID]
+			ag := aggByOp[r.ID]
 			callCount = ag.count
 			gb.Refused = ag.refused
 			gb.Stopped = ag.stopped
 		}
-		g.Bees = append(g.Bees, gb)
+		g.Operators = append(g.Operators, gb)
 		ns := r.StartedNS
 		if ns == 0 {
 			ns = r.StartedAt * 1e9
 		}
-		add(NodeBee, r.ID, r.ID, when(ns), graphBeeDetail{
+		add(NodeOperator, r.ID, r.ID, when(ns), graphOperatorDetail{
 			Role: r.Role, Tier: r.Tier, Outcome: r.Outcome, Turns: r.Turns,
 			Claimed: r.Claimed, Mission: r.Mission, Refused: gb.Refused, Stopped: gb.Stopped,
 			Tokens: gb.Tokens, Calls: callCount,
@@ -510,30 +616,30 @@ func (b *Board) GraphFor(ctx context.Context, challengeID string, includeReads, 
 			best[pair] = kind
 		}
 	}
-	beeNode := func(creator string) string {
+	opNode := func(creator string) string {
 		// Handle comma-separated deduplicated creators by taking the first owner.
 		if idx := strings.IndexByte(creator, ','); idx >= 0 {
 			creator = strings.TrimSpace(creator[:idx])
 		}
 		if strings.HasPrefix(creator, "observer:") {
-			return node(NodeBee, strings.TrimPrefix(creator, "observer:"))
+			return node(NodeOperator, strings.TrimPrefix(creator, "observer:"))
 		}
-		return node(NodeBee, creator)
+		return node(NodeOperator, creator)
 	}
 	if len(runs) > 0 {
-		link(node(NodeTarget, ch.ID), node(NodeBee, runs[0].ID), EdgeLaunched)
+		link(node(NodeTarget, ch.ID), node(NodeOperator, runs[0].ID), EdgeLaunched)
 	}
 	for _, r := range facts {
 		if r.kind == "loot" && r.label == "flag captured" {
 			continue
 		}
-		link(beeNode(r.creator), node(NodeFact, r.id), wroteKind(r.creator))
+		link(opNode(r.creator), node(NodeFact, r.id), wroteKind(r.creator))
 	}
 	for _, r := range signals {
-		link(beeNode(r.creator), node(NodeSignal, r.id), wroteKind(r.creator))
+		link(opNode(r.creator), node(NodeSignal, r.id), wroteKind(r.creator))
 	}
 	for _, r := range deads {
-		link(beeNode(r.creator), node(NodeDead, r.id), wroteKind(r.creator))
+		link(opNode(r.creator), node(NodeDead, r.id), wroteKind(r.creator))
 	}
 	if includeCalls {
 		artOf := map[string]string{}
@@ -547,32 +653,32 @@ func (b *Board) GraphFor(ctx context.Context, challengeID string, includeReads, 
 				artOf[node(NodeSignal, r.id)] = r.artifact
 			}
 		}
-		for bee, arts := range produced {
+		for opID, arts := range produced {
 			for card, art := range artOf {
 				if arts[art] {
-					link(node(NodeBee, bee), card, EdgeEvidence)
+					link(node(NodeOperator, opID), card, EdgeEvidence)
 				}
 			}
 		}
 	}
 	for _, r := range runs {
 		if includeReads {
-			if reads, err := b.BeeReads(ctx, r.ID); err == nil {
+			if reads, err := b.OperatorReads(ctx, r.ID); err == nil {
 				for _, ref := range reads {
-					link(node(ref.Kind, ref.ID), node(NodeBee, r.ID), EdgeRead)
+					link(node(ref.Kind, ref.ID), node(NodeOperator, r.ID), EdgeRead)
 				}
 			}
 		}
 		if r.Claimed != "" {
-			link(node(NodeSignal, r.Claimed), node(NodeBee, r.ID), EdgeClaimed)
+			link(node(NodeSignal, r.Claimed), node(NodeOperator, r.ID), EdgeClaimed)
 		}
 	}
-	// Link each captured flag to the bee that produced its artifact (via
-	// loot fact creator first, then bee_calls LIKE match for exact artifact_id).
-	lootBeeByArt := map[string]string{}
+	// Link each captured flag to the operator that produced its artifact (via
+	// loot fact creator first, then operator_calls LIKE match for exact artifact_id).
+	lootOpByArt := map[string]string{}
 	for _, r := range facts {
 		if r.kind == "loot" && r.label == "flag captured" && r.artifact != "" && r.creator != "" {
-			lootBeeByArt[r.artifact] = r.creator
+			lootOpByArt[r.artifact] = r.creator
 		}
 	}
 	for _, fe := range flagEntries {
@@ -581,21 +687,21 @@ func (b *Board) GraphFor(ctx context.Context, challengeID string, includeReads, 
 		}
 		linked := false
 		if includeCalls {
-			for bee, arts := range produced {
+			for opID, arts := range produced {
 				if arts[fe.artifact] {
-					link(node(NodeBee, bee), node(NodeFlag, fe.nodeKey), EdgeCaptured)
+					link(node(NodeOperator, opID), node(NodeFlag, fe.nodeKey), EdgeCaptured)
 					linked = true
 				}
 			}
 		} else {
-			if bid, ok := lootBeeByArt[fe.artifact]; ok {
-				link(beeNode(bid), node(NodeFlag, fe.nodeKey), EdgeCaptured)
+			if bid, ok := lootOpByArt[fe.artifact]; ok {
+				link(opNode(bid), node(NodeFlag, fe.nodeKey), EdgeCaptured)
 				linked = true
 			} else {
 				var bid string
-				if err := b.db.QueryRowContext(ctx, `SELECT c.bee_id FROM bee_calls c JOIN bee_runs r ON r.id = c.bee_id WHERE r.challenge_id = ? AND c.result LIKE ? LIMIT 1`,
+				if err := b.db.QueryRowContext(ctx, `SELECT c.operator_id FROM operator_calls c JOIN operator_runs r ON r.id = c.operator_id WHERE r.challenge_id = ? AND c.result LIKE ? LIMIT 1`,
 					challengeID, "%artifact_id="+fe.artifact+"%").Scan(&bid); err == nil && bid != "" {
-					link(node(NodeBee, bid), node(NodeFlag, fe.nodeKey), EdgeCaptured)
+					link(node(NodeOperator, bid), node(NodeFlag, fe.nodeKey), EdgeCaptured)
 					linked = true
 				}
 			}
@@ -617,13 +723,13 @@ func (b *Board) GraphFor(ctx context.Context, challengeID string, includeReads, 
 	return g, nil
 }
 
-// AbortOrphanBeeRuns closes any bee_runs left with ended_at = 0 from a prior
+// AbortOrphanOperatorRuns closes any operator_runs left with ended_at = 0 from a prior
 // crashed engine process so they do not pollute running-operator counts or
 // othersAtWork prompts.
-func (b *Board) AbortOrphanBeeRuns(ctx context.Context) (int64, error) {
+func (b *Board) AbortOrphanOperatorRuns(ctx context.Context) (int64, error) {
 	now := time.Now().Unix()
 	res, err := b.db.ExecContext(ctx, `
-		UPDATE bee_runs
+		UPDATE operator_runs
 		SET ended_at = CASE WHEN started_at > 0 AND started_at <= ? THEN ? ELSE ? END,
 		    outcome = 'aborted'
 		WHERE ended_at = 0`, now, now, now)
@@ -653,6 +759,86 @@ func (b *Board) MarkTopologyStale(ctx context.Context, challengeID string) (int6
 	return n, nil
 }
 
+// MarkRuntimeStateStale tags ephemeral runtime-state facts (sessions, cookies,
+// webshells, temporary uploads, container PIDs, or transient 10.0.x.x addresses)
+// with the reset generation so post-reset operators never blindly trust wiped
+// container state while static source/binary/CVE facts remain authoritative.
+func (b *Board) MarkRuntimeStateStale(ctx context.Context, challengeID string, resetGen int) (int64, error) {
+	if resetGen <= 0 {
+		resetGen = 1
+	}
+	tag := fmt.Sprintf("[stale-before-reset-gen%d: re-verify on fresh target] ", resetGen)
+	res, err := b.db.ExecContext(ctx, `
+		UPDATE facts
+		SET summary = ? || summary
+		WHERE challenge_id = ?
+		  AND kind IN ('cred', 'loot', 'service', 'endpoint', 'vuln')
+		  AND summary NOT LIKE '[stale-before-reset-%'
+		  AND summary NOT LIKE '[stale-topology:%'
+		  AND (
+		       LOWER(title || ' ' || summary) LIKE '%cookie%'
+		    OR LOWER(title || ' ' || summary) LIKE '%session%'
+		    OR LOWER(title || ' ' || summary) LIKE '%phpsessid%'
+		    OR LOWER(title || ' ' || summary) LIKE '%webshell%'
+		    OR LOWER(title || ' ' || summary) LIKE '%foothold%'
+		    OR LOWER(title || ' ' || summary) LIKE '%/tmp/%'
+		    OR LOWER(title || ' ' || summary) LIKE '%upload%'
+		    OR LOWER(title || ' ' || summary) LIKE '%csrf%'
+		  )`, tag, challengeID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		b.bumpVersion(ctx, challengeID)
+	}
+	return n, nil
+}
+
+// CollabAuditStats summarizes WFA-derived multi-agent collaboration telemetry
+// recorded on the blackboard for one challenge.
+type CollabAuditStats struct {
+	FactsAdopted        int `json:"facts_adopted"`
+	VerifiedQuotes      int `json:"verified_quotes"`
+	RejectedQuotes      int `json:"rejected_quotes"`
+	BlindChecks         int `json:"blind_checks"`
+	BlindCheckFlips     int `json:"blind_check_flips"`
+	DecisionsFormed     int `json:"decisions_formed"`
+	StaleResetDiscarded int `json:"stale_reset_discarded"`
+	PlanDedupDropped    int `json:"plan_dedup_dropped"`
+}
+
+// CollabAudit queries blackboard provenance, verification, conflict resolution,
+// and staleness counters for one challenge.
+func (b *Board) CollabAudit(ctx context.Context, challengeID string) CollabAuditStats {
+	var s CollabAuditStats
+	if b == nil || b.db == nil {
+		return s
+	}
+	// Cross-operator adoption: distinct source facts/signals authored by one
+	// operator and explicitly linked via based_on by a different operator.
+	_ = b.db.QueryRowContext(ctx, `
+		SELECT COUNT(DISTINCT l.src_kind || ':' || l.src_id)
+		FROM links l
+		LEFT JOIN facts sf ON l.src_kind = 'fact' AND sf.id = l.src_id
+		LEFT JOIN signals ss ON l.src_kind = 'signal' AND ss.id = l.src_id
+		LEFT JOIN facts df ON l.dst_kind = 'fact' AND df.id = l.dst_id
+		LEFT JOIN signals ds ON l.dst_kind = 'signal' AND ds.id = l.dst_id
+		WHERE l.challenge_id = ?
+		  AND COALESCE(sf.creator_operator, ss.creator_operator, '') <> ''
+		  AND COALESCE(df.creator_operator, ds.creator_operator, '') <> ''
+		  AND COALESCE(sf.creator_operator, ss.creator_operator, '') <> COALESCE(df.creator_operator, ds.creator_operator, '')`,
+		challengeID).Scan(&s.FactsAdopted)
+	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM facts WHERE challenge_id = ? AND summary LIKE '%[verified-quote:%'`, challengeID).Scan(&s.VerifiedQuotes)
+	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM guard_events WHERE challenge_id = ? AND kind = 'quote_rejected'`, challengeID).Scan(&s.RejectedQuotes)
+	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM facts WHERE challenge_id = ? AND kind = 'verification' AND (title LIKE '%[BLIND]%' OR summary LIKE '%[BLIND]%')`, challengeID).Scan(&s.BlindChecks)
+	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM facts WHERE challenge_id = ? AND kind = 'verification' AND (title LIKE 'REFUTED:%' AND (title LIKE '%[BLIND]%' OR summary LIKE '%[BLIND]%'))`, challengeID).Scan(&s.BlindCheckFlips)
+	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM facts WHERE challenge_id = ? AND (kind = 'decision' OR title LIKE 'DECISION:%')`, challengeID).Scan(&s.DecisionsFormed)
+	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM facts WHERE challenge_id = ? AND (summary LIKE '[stale-before-reset-%' OR summary LIKE '[stale-topology:%')`, challengeID).Scan(&s.StaleResetDiscarded)
+	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM guard_events WHERE challenge_id = ? AND kind = 'plan_dedup'`, challengeID).Scan(&s.PlanDedupDropped)
+	return s
+}
+
 // PeerReplyCount reports how many non-commander/non-operator replies exist for
 // a given parent message id (used to prevent spammy infinite back-and-forth).
 func (b *Board) PeerReplyCount(ctx context.Context, channel, replyTo string) int {
@@ -660,7 +846,7 @@ func (b *Board) PeerReplyCount(ctx context.Context, channel, replyTo string) int
 		return 0
 	}
 	var n int
-	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chat_messages WHERE channel = ? AND reply_to = ? AND author_role NOT IN ('queen','commander','operator','system')`, channel, replyTo).Scan(&n)
+	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM chat_messages WHERE channel = ? AND reply_to = ? AND author_role NOT IN ('commander','operator','system')`, channel, replyTo).Scan(&n)
 	return n
 }
 
@@ -668,24 +854,24 @@ func (b *Board) PeerReplyCount(ctx context.Context, channel, replyTo string) int
 // duplicate, or rejected flag ledger entry. Raw flag values are NEVER exposed;
 // FlagMask uses an opaque index + short SHA-256 tag.
 type FlagTelemetry struct {
-	FlagIndex       int     `json:"flag_index"`
-	FlagMask        string  `json:"flag_mask"`
-	ChallengeID     string  `json:"challenge_id"`
-	Status          string  `json:"status"` // "valid" | "duplicate" | "rejected" | "pending"
-	CapturedAt      int64   `json:"captured_at"`
-	ElapsedSec      int64   `json:"elapsed_sec"`
-	DeltaSec        int64   `json:"delta_sec"`
-	TokensDelta     int64   `json:"tokens_delta"`
-	PromptDelta     int64   `json:"prompt_delta"`
-	CompletionDelta int64   `json:"completion_delta"`
-	CostUSDDelta    float64 `json:"cost_usd_delta"`
-	LLMCallsDelta   int     `json:"llm_calls_delta"`
-	ToolCallsDelta  int     `json:"tool_calls_delta"`
-	OperatorsDelta  int     `json:"operators_delta"`
-	CapturedByBee   string  `json:"captured_by_bee"`
-	CapturedByRole  string  `json:"captured_by_role"`
-	PointsDelta     float64 `json:"points_delta"`
-	LastResponse    string  `json:"last_response"`
+	FlagIndex          int     `json:"flag_index"`
+	FlagMask           string  `json:"flag_mask"`
+	ChallengeID        string  `json:"challenge_id"`
+	Status             string  `json:"status"` // "valid" | "duplicate" | "rejected" | "pending"
+	CapturedAt         int64   `json:"captured_at"`
+	ElapsedSec         int64   `json:"elapsed_sec"`
+	DeltaSec           int64   `json:"delta_sec"`
+	TokensDelta        int64   `json:"tokens_delta"`
+	PromptDelta        int64   `json:"prompt_delta"`
+	CompletionDelta    int64   `json:"completion_delta"`
+	CostUSDDelta       float64 `json:"cost_usd_delta"`
+	LLMCallsDelta      int     `json:"llm_calls_delta"`
+	ToolCallsDelta     int     `json:"tool_calls_delta"`
+	OperatorsDelta     int     `json:"operators_delta"`
+	CapturedByOperator string  `json:"captured_by_operator"`
+	CapturedByRole     string  `json:"captured_by_role"`
+	PointsDelta        float64 `json:"points_delta"`
+	LastResponse       string  `json:"last_response"`
 }
 
 // ChallengeTelemetry holds aggregated metrics for a single challenge plus its
@@ -802,12 +988,6 @@ func normalizeCallSec(ts int64) int64 {
 	return ts
 }
 
-// Telemetry aggregates per-challenge, per-flag, and global operational metrics
-// across the entire blackboard.
-func (b *Board) Telemetry(ctx context.Context) (*TelemetryReport, error) {
-	return b.TelemetryForRun(ctx, "")
-}
-
 // TelemetryForRun aggregates dual-granularity (per-challenge + per-flag
 // incremental) telemetry scoped to runID (or all-time when runID is "" or "all").
 // Safe to call on legacy read-only blackboards without v2/run_id columns.
@@ -844,11 +1024,16 @@ func (b *Board) TelemetryForRun(ctx context.Context, runID string) (*TelemetryRe
 	totalPointsSolved := 0.0
 	for _, c := range chals {
 		ct := &ChallengeTelemetry{
-			ChallengeID:       c.ID,
-			Title:             c.Title,
-			Track:             string(c.Track),
-			Difficulty:        string(c.Difficulty),
-			Status:            string(c.Status),
+			ChallengeID: c.ID,
+			Title:       c.Title,
+			Track:       string(c.Track),
+			Difficulty:  string(c.Difficulty),
+			Status: func() string {
+				if c.Status == "squad" {
+					return string(StatusSquad)
+				}
+				return string(c.Status)
+			}(),
 			Points:            c.BasePoints,
 			ActiveSec:         c.ActiveElapsedSec,
 			ContainerStarts:   c.ContainerStarts,
@@ -940,21 +1125,21 @@ func (b *Board) TelemetryForRun(ctx context.Context, runID string) (*TelemetryRe
 		rows.Close()
 	}
 
-	// Operator / bee runs.
-	type beeMeta struct {
+	// Operator / operator runs.
+	type opMeta struct {
 		id      string
 		cid     string
 		role    string
 		started int64
 		ended   int64
 	}
-	beeByID := map[string]beeMeta{}
-	beesByChal := map[string][]beeMeta{}
+	opByID := map[string]opMeta{}
+	opsByChal := map[string][]opMeta{}
 	turnsSum := map[string]int{}
-	firstBeeStart := map[string]int64{}
-	lastBeeEnd := map[string]int64{}
-	beeWhere, beeArgs := runScopeClause(run, "", "started_at", b.hasColumn(ctx, "bee_runs", "run_id"))
-	if rows, err := b.db.QueryContext(ctx, `SELECT id, challenge_id, role, outcome, turns, started_at, ended_at FROM bee_runs WHERE `+beeWhere+` ORDER BY started_at ASC`, beeArgs...); err == nil {
+	firstOpStart := map[string]int64{}
+	lastOpEnd := map[string]int64{}
+	opWhere, opArgs := runScopeClause(run, "", "started_at", b.hasColumn(ctx, "operator_runs", "run_id"))
+	if rows, err := b.db.QueryContext(ctx, `SELECT id, challenge_id, role, outcome, turns, started_at, ended_at FROM operator_runs WHERE `+opWhere+` ORDER BY started_at ASC`, opArgs...); err == nil {
 		for rows.Next() {
 			var id, cid, role, outcome string
 			var turns int
@@ -966,18 +1151,18 @@ func (b *Board) TelemetryForRun(ctx context.Context, runID string) (*TelemetryRe
 			if ended > 0 {
 				noteTS(ended)
 			}
-			bm := beeMeta{id: id, cid: cid, role: role, started: started, ended: ended}
-			beeByID[id] = bm
-			beesByChal[cid] = append(beesByChal[cid], bm)
-			if started > 0 && (firstBeeStart[cid] == 0 || started < firstBeeStart[cid]) {
-				firstBeeStart[cid] = started
+			bm := opMeta{id: id, cid: cid, role: role, started: started, ended: ended}
+			opByID[id] = bm
+			opsByChal[cid] = append(opsByChal[cid], bm)
+			if started > 0 && (firstOpStart[cid] == 0 || started < firstOpStart[cid]) {
+				firstOpStart[cid] = started
 			}
 			endTS := ended
 			if endTS == 0 {
 				endTS = now
 			}
-			if endTS > lastBeeEnd[cid] {
-				lastBeeEnd[cid] = endTS
+			if endTS > lastOpEnd[cid] {
+				lastOpEnd[cid] = endTS
 			}
 			rep.OperatorsTotal++
 			active := ended == 0 && outcome != "aborted"
@@ -1004,10 +1189,10 @@ func (b *Board) TelemetryForRun(ctx context.Context, runID string) (*TelemetryRe
 		rows.Close()
 	}
 
-	// Tool calls (scoped by bee_runs in this run).
+	// Tool calls (scoped by operator_runs in this run).
 	callsByChal := map[string][]int64{}
-	callWhere, callArgs := runScopeClause(run, "r", "started_at", b.hasColumn(ctx, "bee_runs", "run_id"))
-	if rows, err := b.db.QueryContext(ctx, `SELECT r.challenge_id, c.tool, c.at FROM bee_calls c JOIN bee_runs r ON c.bee_id = r.id WHERE `+callWhere, callArgs...); err == nil {
+	callWhere, callArgs := runScopeClause(run, "r", "started_at", b.hasColumn(ctx, "operator_runs", "run_id"))
+	if rows, err := b.db.QueryContext(ctx, `SELECT r.challenge_id, c.tool, c.at FROM operator_calls c JOIN operator_runs r ON c.operator_id = r.id WHERE `+callWhere, callArgs...); err == nil {
 		for rows.Next() {
 			var cid, tool string
 			var atRaw int64
@@ -1047,11 +1232,11 @@ func (b *Board) TelemetryForRun(ctx context.Context, runID string) (*TelemetryRe
 		}
 		rows.Close()
 	}
-	if rows, err := b.db.QueryContext(ctx, `SELECT evidence_artifact_id, creator_bee FROM facts WHERE kind = 'loot' AND title = 'flag captured' AND evidence_artifact_id != ''`); err == nil {
+	if rows, err := b.db.QueryContext(ctx, `SELECT evidence_artifact_id, creator_operator FROM facts WHERE kind = 'loot' AND title = 'flag captured' AND evidence_artifact_id != ''`); err == nil {
 		for rows.Next() {
-			var art, bee string
-			if rows.Scan(&art, &bee) == nil {
-				lootCreator[art] = bee
+			var art, opID string
+			if rows.Scan(&art, &opID) == nil {
+				lootCreator[art] = opID
 			}
 		}
 		rows.Close()
@@ -1082,13 +1267,13 @@ func (b *Board) TelemetryForRun(ctx context.Context, runID string) (*TelemetryRe
 	}
 
 	// Observer/Overwatch looks.
-	if b.hasTable(ctx, "bee_looks") {
+	if b.hasTable(ctx, "operator_looks") {
 		lookWhere, lookArgs := "1=1", []any(nil)
 		if run != nil {
 			lookWhere = `(at >= ? AND (? = 0 OR at <= ?))`
 			lookArgs = []any{run.StartedAt, run.EndedAt, run.EndedAt}
 		}
-		if rows, err := b.db.QueryContext(ctx, `SELECT challenge_id, action, COUNT(*) FROM bee_looks WHERE `+lookWhere+` GROUP BY challenge_id, action`, lookArgs...); err == nil {
+		if rows, err := b.db.QueryContext(ctx, `SELECT challenge_id, action, COUNT(*) FROM operator_looks WHERE `+lookWhere+` GROUP BY challenge_id, action`, lookArgs...); err == nil {
 			for rows.Next() {
 				var cid, action string
 				var n int
@@ -1198,7 +1383,7 @@ func (b *Board) TelemetryForRun(ctx context.Context, runID string) (*TelemetryRe
 			// Compute incremental deltas for this valid flag in window (winStart, rf.at].
 			winStart := prevValidAt[rf.cid]
 			prevValidAt[rf.cid] = rf.at
-			chalStart := firstBeeStart[rf.cid]
+			chalStart := firstOpStart[rf.cid]
 			if item != nil && item.FirstStartedAt > 0 && (chalStart == 0 || item.FirstStartedAt < chalStart) {
 				chalStart = item.FirstStartedAt
 			}
@@ -1232,41 +1417,41 @@ func (b *Board) TelemetryForRun(ctx context.Context, runID string) (*TelemetryRe
 				}
 			}
 			opsD := 0
-			for _, bm := range beesByChal[rf.cid] {
+			for _, bm := range opsByChal[rf.cid] {
 				if bm.started > winStart && bm.started <= rf.at {
 					opsD++
 				}
 			}
-			capBee := lootCreator[rf.art]
+			capOp := lootCreator[rf.art]
 			capRole := ""
-			if capBee == "" && rf.art != "" {
-				_ = b.db.QueryRowContext(ctx, `SELECT c.bee_id FROM bee_calls c JOIN bee_runs r ON r.id = c.bee_id WHERE r.challenge_id = ? AND c.result LIKE ? LIMIT 1`,
-					rf.cid, "%artifact_id="+rf.art+"%").Scan(&capBee)
+			if capOp == "" && rf.art != "" {
+				_ = b.db.QueryRowContext(ctx, `SELECT c.operator_id FROM operator_calls c JOIN operator_runs r ON r.id = c.operator_id WHERE r.challenge_id = ? AND c.result LIKE ? LIMIT 1`,
+					rf.cid, "%artifact_id="+rf.art+"%").Scan(&capOp)
 			}
-			if capBee != "" {
-				if bm, ok := beeByID[capBee]; ok {
+			if capOp != "" {
+				if bm, ok := opByID[capOp]; ok {
 					capRole = bm.role
 				}
 			}
 			if item != nil {
 				item.Flags = append(item.Flags, FlagTelemetry{
-					FlagIndex:       idx,
-					FlagMask:        opaqueFlagMask(idx, rf.val),
-					ChallengeID:     rf.cid,
-					Status:          normStatus,
-					CapturedAt:      rf.at,
-					ElapsedSec:      elapsedSec,
-					DeltaSec:        deltaSec,
-					TokensDelta:     ptD + ctD,
-					PromptDelta:     ptD,
-					CompletionDelta: ctD,
-					CostUSDDelta:    costD,
-					LLMCallsDelta:   llmD,
-					ToolCallsDelta:  toolD,
-					OperatorsDelta:  opsD,
-					CapturedByBee:   capBee,
-					CapturedByRole:  capRole,
-					LastResponse:    clipRunes(rf.resp, 160),
+					FlagIndex:          idx,
+					FlagMask:           opaqueFlagMask(idx, rf.val),
+					ChallengeID:        rf.cid,
+					Status:             normStatus,
+					CapturedAt:         rf.at,
+					ElapsedSec:         elapsedSec,
+					DeltaSec:           deltaSec,
+					TokensDelta:        ptD + ctD,
+					PromptDelta:        ptD,
+					CompletionDelta:    ctD,
+					CostUSDDelta:       costD,
+					LLMCallsDelta:      llmD,
+					ToolCallsDelta:     toolD,
+					OperatorsDelta:     opsD,
+					CapturedByOperator: capOp,
+					CapturedByRole:     capRole,
+					LastResponse:       clipRunes(rf.resp, 160),
 				})
 			}
 			continue
@@ -1302,7 +1487,7 @@ func (b *Board) TelemetryForRun(ctx context.Context, runID string) (*TelemetryRe
 		if item, ok := byID[cid]; ok {
 			start := item.FirstStartedAt
 			if start == 0 {
-				start = firstBeeStart[cid]
+				start = firstOpStart[cid]
 			}
 			if start > 0 && at >= start {
 				dt := at - start
@@ -1335,7 +1520,7 @@ func (b *Board) TelemetryForRun(ctx context.Context, runID string) (*TelemetryRe
 				rep.GlobalMessages += n
 				continue
 			}
-			isPeerReply := kind == MsgReply && hasReply == 1 && role != "queen" && role != "commander" && role != "operator" && role != "system"
+			isPeerReply := kind == MsgReply && hasReply == 1 && role != "commander" && role != "operator" && role != "system"
 			if isPeerReply {
 				rep.PeerReplies += n
 			}
@@ -1388,10 +1573,10 @@ func (b *Board) TelemetryForRun(ctx context.Context, runID string) (*TelemetryRe
 	for _, id := range order {
 		ct := byID[id]
 		if ct.FirstStartedAt == 0 {
-			ct.FirstStartedAt = firstBeeStart[id]
+			ct.FirstStartedAt = firstOpStart[id]
 		}
 		if ct.FirstStartedAt > 0 {
-			endTS := lastBeeEnd[id]
+			endTS := lastOpEnd[id]
 			if ct.LastFlagAt > endTS {
 				endTS = ct.LastFlagAt
 			}

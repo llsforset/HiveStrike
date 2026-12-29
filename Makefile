@@ -1,14 +1,14 @@
 .PHONY: test test-race test-short vet fmt py-test build linux-amd64 image image-amd64 hosted-image hosted-export local-run rehearsal check requirements clean
 
 GO ?= go
-IMAGE ?= hivestrike
+IMAGE ?= blacklance
 TAG ?= dev
-HOSTED_TAG ?= tsecbench-v8.5-amd64
+HOSTED_TAG ?= tsecbench-v11-amd64
 HOSTED_ARCHIVE ?= dist/$(IMAGE)-$(HOSTED_TAG).tar.gz
 MIRROR ?= https://mirrors.tuna.tsinghua.edu.cn/debian
 ENV_FILE ?= .env
 VPN ?=
-DATA_VOL ?= hivestrike-local-data
+DATA_VOL ?= blacklance-local-data
 UI_PORT ?= 8765
 LOCAL_GATEWAY ?= https://modelservice.jdcloud.com/v1
 LOCAL_MODE ?= ui
@@ -20,7 +20,7 @@ LOCAL_BUDGET ?= 45m
 test:
 	$(GO) test ./...
 
-# The same with the race detector: the engine is a swarm of goroutines.
+# The same with the race detector: the engine is a squad of goroutines.
 test-race:
 	$(GO) test -race -count=1 ./...
 
@@ -40,10 +40,10 @@ py-test:
 	python3 mcp/run_tests.py
 
 build:
-	CGO_ENABLED=0 $(GO) build -o bin/hivestrike ./cmd/hivestrike
+	CGO_ENABLED=0 $(GO) build -o bin/blacklance ./cmd/blacklance
 
 linux-amd64:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -ldflags="-s -w" -o bin/hivestrike-linux-amd64 ./cmd/hivestrike
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build -ldflags="-s -w" -o bin/blacklance-linux-amd64 ./cmd/blacklance
 
 # The image ends its build with a rehearsal against the built-in testbed.
 image:
@@ -71,14 +71,14 @@ local-run:
 	  --pids-limit=16384 \
 	  --env-file $(ENV_FILE) \
 	  -e LLM_GATEWAY_URL=$(LOCAL_GATEWAY) \
-	  -e HIVESTRIKE_MODE=$(LOCAL_MODE) \
-	  -e HIVESTRIKE_UI_TRANSLATE=$(LOCAL_TRANSLATE) \
-	  -e HIVESTRIKE_UI_LISTEN=127.0.0.1:8766 \
-	  -e HIVESTRIKE_UI_FORWARD_PORT=$(UI_PORT) \
-	  -e HIVESTRIKE_CHALLENGES=$(LOCAL_CHALLENGES) \
-	  -e HIVESTRIKE_CHALLENGE_BUDGET=$(LOCAL_BUDGET) \
+	  -e BLACKLANCE_MODE=$(LOCAL_MODE) \
+	  -e BLACKLANCE_UI_TRANSLATE=$(LOCAL_TRANSLATE) \
+	  -e BLACKLANCE_UI_LISTEN=127.0.0.1:8766 \
+	  -e BLACKLANCE_UI_FORWARD_PORT=$(UI_PORT) \
+	  -e BLACKLANCE_CHALLENGES=$(LOCAL_CHALLENGES) \
+	  -e BLACKLANCE_CHALLENGE_BUDGET=$(LOCAL_BUDGET) \
 	  -p 127.0.0.1:$(UI_PORT):$(UI_PORT) \
-	  -v $(DATA_VOL):/var/lib/hivestrike \
+	  -v $(DATA_VOL):/var/lib/blacklance \
 	  $(if $(VPN),--cap-add=NET_ADMIN --device=/dev/net/tun -v $(VPN):/run/vpn-src/task.ovpn:ro,) \
 	  $(IMAGE):$(TAG)
 

@@ -7,7 +7,7 @@ import (
 
 // A scoring task ends at its deadline, whichever of its calls is made after
 // it. A run must not outlast the task it scores on: the last part of such a
-// run would spend bees and tokens on a task that no longer takes answers.
+// run would spend operators and tokens on a task that no longer takes answers.
 // The engine counts from its own start, since the document says nothing
 // about when the platform created the task, and stops a little before the
 // deadline, to close the targets it still holds and send what was found.

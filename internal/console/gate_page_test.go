@@ -41,7 +41,7 @@ function node(id) {
 }
 const ids = ["gate", "gate-form", "gate-password", "gate-error", "poll-note", "engine-dot", "engine-chip", "engine-word",
   "crumb", "pause-btn", "toast", "theme-word", "theme-btn", "menu-btn", "sidebar", "nav-active", "nav-unsolved", "nav-help",
-  "view-overview", "view-challenges", "view-graph", "view-rooms", "view-telemetry", "view-logs", "view-models", "view-settings"];
+  "view-chat", "view-overview", "view-challenges", "view-graph", "view-rooms", "view-telemetry", "view-logs", "view-models", "view-egress", "view-mask", "view-settings"];
 const byId = {}; for (const id of ids) byId[id] = node(id);
 global.document = {
   createElement: () => node(""), createElementNS: () => node("svg"), createTextNode: () => node("#text"),
@@ -58,14 +58,14 @@ global.matchMedia = () => ({ matches: false, addEventListener() {} });
 global.clearTimeout = () => {};
 const timers = [];
 global.setTimeout = (fn) => { timers.push(fn); return timers.length; };
-const overview = { mode: "local", now: 0, started: 0, challenges: 0, challenges_solved: 0, bees_active: 0, bees_done: 0, tokens: 0,
-  tokens_by_tier: { reason: 0, code: 0, fast: 0 }, queen: "running", help_open: 0, rooms: {}, by_status: {}, by_track: {}, can_control: false };
+const overview = { mode: "local", now: 0, started: 0, challenges: 0, challenges_solved: 0, operators_active: 0, operators_done: 0, tokens: 0,
+  tokens_by_tier: { reason: 0, code: 0, fast: 0 }, commander: "running", help_open: 0, rooms: {}, by_status: {}, by_track: {}, can_control: false };
 const bodies = { "/api/overview": overview, "/api/challenges": [], "/api/range": {} };
 global.fetch = async (path, opts) => {
   calls.push({ path, auth: (opts.headers || {}).Authorization || "" });
   return { ok: status === 200, status, json: async () => bodies[path] || {} };
 };
-for (const f of ["pages.js", "graph.js", "detail.js", "range.js", "telemetry.js", "models.js", "gate.js", "app.js"]) {
+for (const f of ["pages.js", "graph.js", "detail.js", "range.js", "telemetry.js", "models.js", "chat.js", "mask.js", "egress.js", "gate.js", "app.js"]) {
   new Function(fs.readFileSync(f, "utf8") + "\n//# sourceURL=" + f)();
 }
 const settle = () => new Promise((r) => setImmediate(r));

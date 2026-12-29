@@ -65,7 +65,7 @@ func isPageFile(method, path string) bool {
 func everyRoute() [][2]string {
 	return append(pageFiles(), [][2]string{
 		{"GET", "/api/overview"}, {"GET", "/api/range"}, {"GET", "/api/challenges"}, {"GET", "/api/challenges/c1"},
-		{"GET", "/api/challenges/c1/graph"}, {"GET", "/api/bees/b1/calls"},
+		{"GET", "/api/challenges/c1/graph"}, {"GET", "/api/operators/b1/calls"},
 		{"GET", "/api/graph"}, {"GET", "/api/rooms"}, {"GET", "/api/rooms/global"},
 		{"GET", "/api/runs"}, {"GET", "/api/runs/all/telemetry"}, {"GET", "/api/runs/all/rooms"}, {"GET", "/api/runs/all/rooms/global"},
 		{"GET", "/api/telemetry"}, {"GET", "/api/allowlist"}, {"GET", "/api/models"},
@@ -225,7 +225,7 @@ func TestARefusalSaysWhatThePageWants(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
-	if want := `Bearer realm="HiveStrike"`; resp.Header.Get("WWW-Authenticate") != want {
+	if want := `Bearer realm="BlackLance"`; resp.Header.Get("WWW-Authenticate") != want {
 		t.Fatalf("the refusal names the scheme: %q, want %q", resp.Header.Get("WWW-Authenticate"), want)
 	}
 }

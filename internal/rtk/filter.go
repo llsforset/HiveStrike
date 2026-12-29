@@ -10,8 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/firewall"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 type FilteredResult struct {
@@ -83,7 +82,7 @@ func (f *Filter) Process(ctx context.Context, challengeID, toolName, command, ra
 			head, len(rawOutput), artID, fullPath, tail)
 	}
 	bodyWithRef := fmt.Sprintf("artifact_id=%s\n%s", artID, compressed)
-	wrapped, _ := firewall.WrapUntrusted(toolName, bodyWithRef)
+	wrapped, _ := WrapUntrusted(toolName, bodyWithRef)
 	detected, echoed := splitEchoedFlags(ExtractCandidateFlags(rawOutput), command)
 	if len(echoed) > 0 {
 		_ = os.WriteFile(fullPath+".echoed", []byte(strings.Join(echoed, "\n")+"\n"), 0o644)

@@ -8,13 +8,13 @@ import (
 	"time"
 )
 
-// A bounty is a lead a bee offers to the swarm: something it suspects and
+// A bounty is a lead a operator offers to the squad: something it suspects and
 // could not prove, the role it takes to prove it, and the evidence it rests
-// on. A bee takes a bounty by working its lead; until one does, the bounty
-// is unclaimed, and the unclaimed ones are directions the queen may send a
-// bee in.
+// on. A operator takes a bounty by working its lead; until one does, the bounty
+// is unclaimed, and the unclaimed ones are directions the commander may send a
+// operator in.
 
-func TestUnclaimedBountiesAreThoseNoBeeWorksOn(t *testing.T) {
+func TestUnclaimedBountiesAreThoseNoOperatorWorksOn(t *testing.T) {
 	b, _, _ := openKnowledgeBoard(t)
 	ctx := context.Background()
 	art, err := b.AddArtifact(ctx, Artifact{ChallengeID: "k1", Kind: "command_output", FilePath: filepath.Join(t.TempDir(), "b.log"), SHA256: "00", SizeBytes: 1})
@@ -22,24 +22,24 @@ func TestUnclaimedBountiesAreThoseNoBeeWorksOn(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Two bounties, and a lead that is no bounty.
-	first, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigBounty, Title: "the reset token looks predictable", PayloadJSON: `{"role":"neuro_sym"}`, PheromoneBase: 3, CreatorBee: "bee_a", EvidenceArtifactID: art})
+	first, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigBounty, Title: "the reset token looks predictable", PayloadJSON: `{"role":"neuro_sym"}`, PriorityBase: 3, CreatorOperator: "op_a", EvidenceArtifactID: art})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigBounty, Title: "the admin page may be reachable from the internal network", PayloadJSON: `{"role":"pivot"}`, PheromoneBase: 2, CreatedAt: time.Now().Add(time.Second), CreatorBee: "bee_a"})
+	second, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigBounty, Title: "the admin page may be reachable from the internal network", PayloadJSON: `{"role":"pivot"}`, PriorityBase: 2, CreatedAt: time.Now().Add(time.Second), CreatorOperator: "op_a"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigVulnLead, Title: "an ordinary lead", PheromoneBase: 9, CreatorBee: "bee_a"}); err != nil {
+	if _, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigVulnLead, Title: "an ordinary lead", PriorityBase: 9, CreatorOperator: "op_a"}); err != nil {
 		t.Fatal(err)
 	}
 	open, err := b.OpenBounties(ctx, "k1")
 	if err != nil || len(open) != 2 || open[0].ID != first || open[1].ID != second {
 		t.Fatalf("the two bounties of the challenge, strongest first: %v %+v", err, open)
 	}
-	// A bee takes the first: its try at the lead is written down, and the
+	// A operator takes the first: its try at the lead is written down, and the
 	// bounty is claimed from then on, also after that try came to nothing.
-	id, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: first, BeeID: "bee_b", Role: "neuro_sym", Approach: "read the generator", StartedAt: time.Now()})
+	id, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: first, OperatorID: "op_b", Role: "neuro_sym", Approach: "read the generator", StartedAt: time.Now()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestUnclaimedBountiesAreThoseNoBeeWorksOn(t *testing.T) {
 	}
 	open, err = b.OpenBounties(ctx, "k1")
 	if err != nil || len(open) != 1 || open[0].ID != second {
-		t.Fatalf("a bounty a bee worked on is claimed, also when nothing came of it: %v %+v", err, open)
+		t.Fatalf("a bounty a operator worked on is claimed, also when nothing came of it: %v %+v", err, open)
 	}
 	// A bounty that was given up on is no direction any more.
 	if err := b.ResolveSignal(ctx, second, "k1"); err != nil {
@@ -60,7 +60,7 @@ func TestUnclaimedBountiesAreThoseNoBeeWorksOn(t *testing.T) {
 }
 
 // On the graph a bounty's card says which role it takes. The name is one of
-// the swarm's roles, read by the engine out of what a bee wrote; a bounty
+// the squad's roles, read by the engine out of what a operator wrote; a bounty
 // that names any other role takes none on the card.
 func TestTheGraphSaysWhichRoleABountyTakes(t *testing.T) {
 	b, _, _ := openKnowledgeBoard(t)
@@ -70,7 +70,7 @@ func TestTheGraphSaysWhichRoleABountyTakes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for id, role := range map[string]string{"takes_pivot": "pivot", "takes_none": "wizard"} {
-		if _, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigBounty, Title: "suspicion " + id, PayloadJSON: `{"role":"` + role + `"}`, PheromoneBase: 1, CreatorBee: "bee_a", EvidenceArtifactID: art}); err != nil {
+		if _, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigBounty, Title: "suspicion " + id, PayloadJSON: `{"role":"` + role + `"}`, PriorityBase: 1, CreatorOperator: "op_a", EvidenceArtifactID: art}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -100,6 +100,6 @@ func TestTheGraphSaysWhichRoleABountyTakes(t *testing.T) {
 		}
 	}
 	if seen["pivot"] != "pivot" || seen["none"] != "" || seen["plain"] != "" {
-		t.Fatalf("only a bounty says which role it takes, and only when it is one of the swarm: %q", seen)
+		t.Fatalf("only a bounty says which role it takes, and only when it is one of the squad: %q", seen)
 	}
 }

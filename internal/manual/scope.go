@@ -22,27 +22,51 @@ type Scope struct {
 	Title  string
 	Client string
 	// Rules are the rules of the test, in the operator's words. They are
-	// told to every bee and printed on the report.
+	// told to every operator and printed on the report.
 	Rules []string
-	// Forbidden names techniques the bees may not use. Each is told to
-	// every bee, and a command that matches it is refused.
+	// Forbidden names techniques the operators may not use. Each is told to
+	// every operator, and a command that matches it is refused.
 	Forbidden []string
 	Targets   []Target
 }
 
-// Target is one system under test.
+// Target is one system, repository, or local workspace under test.
 type Target struct {
 	ID   string
 	Name string
-	// Addresses are where the target is reached. The bees may reach these
-	// and nothing else.
+	// Kind optionally selects the task mode: "pentest", "audit", or "workflow".
+	// Empty defaults to "pentest" when Addresses are set, or "audit" when only
+	// WorkspaceDir is provided.
+	Kind string
+	// Addresses are where the target is reached. The operators may reach these
+	// and nothing else. Optional when WorkspaceDir is set.
 	Addresses []string
+	// WorkspaceDir points at a local codebase or task workspace directory for
+	// source-audit or workflow tasks.
+	WorkspaceDir string
 	// Role is what the target is, as the operator described it.
 	Role string
+	// Credentials holds optional pre-authorized test accounts/tokens supplied
+	// by the operator.
+	Credentials []string
+	// Deliverables lists optional expected output files/reports.
+	Deliverables []string
 	// Goals are what is to be reached on the target. With goals, the target
 	// is done when every goal is reached; without, it is worked for as long
 	// as there is something new.
 	Goals []Goal
+}
+
+// EffectiveKind returns the target's normalized task kind.
+func (t Target) EffectiveKind() string {
+	switch strings.ToLower(strings.TrimSpace(t.Kind)) {
+	case "pentest", "audit", "workflow", "ctf":
+		return strings.ToLower(strings.TrimSpace(t.Kind))
+	}
+	if len(t.Addresses) == 0 && strings.TrimSpace(t.WorkspaceDir) != "" {
+		return "audit"
+	}
+	return "pentest"
 }
 
 // Goal is one thing to reach on a target.
@@ -103,11 +127,15 @@ type fileScope struct {
 }
 
 type fileTarget struct {
-	ID      string     `yaml:"id"`
-	Name    string     `yaml:"name"`
-	Address []string   `yaml:"address"`
-	Role    string     `yaml:"role"`
-	Goals   []fileGoal `yaml:"goals"`
+	ID           string     `yaml:"id"`
+	Name         string     `yaml:"name"`
+	Kind         string     `yaml:"kind"`
+	Address      []string   `yaml:"address"`
+	WorkspaceDir string     `yaml:"workspace_dir"`
+	Role         string     `yaml:"role"`
+	Credentials  []string   `yaml:"credentials"`
+	Deliverables []string   `yaml:"deliverables"`
+	Goals        []fileGoal `yaml:"goals"`
 }
 
 type fileGoal struct {
@@ -137,11 +165,24 @@ func (f fileScope) scope() (*Scope, error) {
 			return nil, fmt.Errorf("%s is the id of two targets", id)
 		}
 		seenTarget[id] = true
-		t := Target{ID: id, Name: strings.TrimSpace(ft.Name), Role: strings.TrimSpace(ft.Role), Addresses: trimAll(ft.Address)}
+		kind := strings.ToLower(strings.TrimSpace(ft.Kind))
+		if kind != "" && kind != "pentest" && kind != "audit" && kind != "workflow" && kind != "ctf" {
+			return nil, fmt.Errorf("%s has unknown kind %q (must be pentest, audit, or workflow)", id, ft.Kind)
+		}
+		t := Target{
+			ID:           id,
+			Name:         strings.TrimSpace(ft.Name),
+			Kind:         kind,
+			Role:         strings.TrimSpace(ft.Role),
+			Addresses:    trimAll(ft.Address),
+			WorkspaceDir: strings.TrimSpace(ft.WorkspaceDir),
+			Credentials:  trimAll(ft.Credentials),
+			Deliverables: trimAll(ft.Deliverables),
+		}
 		if t.Name == "" {
 			t.Name = id
 		}
-		if len(t.Addresses) == 0 {
+		if len(t.Addresses) == 0 && t.WorkspaceDir == "" {
 			return nil, fmt.Errorf("%s names no address", id)
 		}
 		seenGoal := map[string]bool{}

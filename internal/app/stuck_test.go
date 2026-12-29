@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/runtime"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/runtime"
 )
 
 // A run that nobody watches must not hang silently. The main loop is
@@ -315,11 +315,11 @@ func TestAStartingEngineEndsTheChildrenOfAnEarlierRun(t *testing.T) {
 	}
 }
 
-// What a command of the bees may take is written at the start, so that an
-// operator reading the log knows. Where the bees share the engine's user the
+// What a command of the operators may take is written at the start, so that an
+// operator reading the log knows. Where the operators share the engine's user the
 // count of processes is not limited: the count is a limit on a user, and it
 // would take in the engine's own processes, so that no command could start.
-func TestTheLimitsOfACommandAreWrittenAndTheCountOfProcessesOnlyWhereTheBeesHaveTheirOwnUser(t *testing.T) {
+func TestTheLimitsOfACommandAreWrittenAndTheCountOfProcessesOnlyWhereTheOperatorsHaveTheirOwnUser(t *testing.T) {
 	cfg := testConfig(t)
 	lines := newLogLines()
 	app, err := Wire(Options{
@@ -331,7 +331,7 @@ func TestTheLimitsOfACommandAreWrittenAndTheCountOfProcessesOnlyWhereTheBeesHave
 		t.Fatalf("wire: %v", err)
 	}
 	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
-	said := lines.last("a command of the bees may take")
+	said := lines.last("a command of the operators may take")
 	if said == "" {
 		t.Fatalf("the log says what a command may take, got:\n%s", lines.text())
 	}
@@ -341,9 +341,9 @@ func TestTheLimitsOfACommandAreWrittenAndTheCountOfProcessesOnlyWhereTheBeesHave
 	}
 	if runtime.DropActive() {
 		if limits.Processes != 2048 {
-			t.Fatalf("where the bees have their own user the count of processes is limited: %s", limits)
+			t.Fatalf("where the operators have their own user the count of processes is limited: %s", limits)
 		}
 	} else if limits.Processes != 0 {
-		t.Fatalf("where the bees share the engine's user the count of processes is not limited: %s", limits)
+		t.Fatalf("where the operators share the engine's user the count of processes is not limited: %s", limits)
 	}
 }

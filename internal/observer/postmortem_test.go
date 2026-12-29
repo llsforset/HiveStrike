@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/runtime"
+	"github.com/llsforset/blacklance/internal/runtime"
 )
 
 func TestDistinctNumberedScriptsAreNotManualEnumeration(t *testing.T) {

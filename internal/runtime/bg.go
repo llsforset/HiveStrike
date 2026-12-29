@@ -12,20 +12,18 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/firewall"
-	"github.com/llsforset/HiveStrike/internal/llm"
-	"github.com/llsforset/HiveStrike/internal/rtk"
+	"github.com/llsforset/blacklance/internal/llm"
+	"github.com/llsforset/blacklance/internal/rtk"
 )
 
 // BackgroundRegistry owns the long-lived processes of one challenge. They are
-// shared by every bee working on it and die with the challenge context.
+// shared by every operator working on it and die with the challenge context.
 type BackgroundRegistry struct {
 	ctx         context.Context
 	challengeID string
 	dir         string
 	proxy       string
 	socks       string
-	scope       *firewall.Scope
 	filter      *rtk.Filter
 	onFlags     FlagsFunc
 
@@ -62,22 +60,16 @@ func (p *bgProc) exited() bool {
 
 const bgLogTailRunes = 6000
 
-func NewBackgroundRegistry(ctx context.Context, challengeID, workDir, proxyURL, socksURL string, scope *firewall.Scope, filter *rtk.Filter, onFlags FlagsFunc) *BackgroundRegistry {
+func NewBackgroundRegistry(ctx context.Context, challengeID, workDir, proxyURL, socksURL string, filter *rtk.Filter, onFlags FlagsFunc) *BackgroundRegistry {
 	r := &BackgroundRegistry{
 		ctx: ctx, challengeID: challengeID, dir: workDir, proxy: proxyURL, socks: socksURL,
-		scope: scope, filter: filter, onFlags: onFlags, procs: map[string]*bgProc{},
+		filter: filter, onFlags: onFlags, procs: map[string]*bgProc{},
 	}
 	go func() {
 		<-ctx.Done()
 		r.killAll()
 	}()
 	return r
-}
-
-// NewBackgroundTools returns the three tools backed by a registry that lives
-// for the lifetime of the caller's process.
-func NewBackgroundTools(challengeID, workDir, proxyURL, socksURL string, scope *firewall.Scope) []Tool {
-	return NewBackgroundRegistry(context.Background(), challengeID, workDir, proxyURL, socksURL, scope, nil, nil).Tools()
 }
 
 func (r *BackgroundRegistry) Tools() []Tool {
@@ -157,9 +149,6 @@ func (b *bgStart) Execute(ctx context.Context, args string) (string, error) {
 		}
 	}
 	b.r.mu.Unlock()
-	if err := firewall.CheckCommandForChallenge(in.Command, b.r.scope, b.r.challengeID); err != nil {
-		return err.Error(), nil
-	}
 	argv := ExecWrapCommand([]string{"/bin/bash", "-c", in.Command})
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = b.r.dir
@@ -267,7 +256,7 @@ func (b *bgLogs) Execute(ctx context.Context, args string) (string, error) {
 			note = fmt.Sprintf("[showing the last %d runes]\n", bgLogTailRunes)
 		}
 	}
-	wrapped, _ := firewall.WrapUntrusted("bg_logs:"+in.Name, note+body)
+	wrapped, _ := rtk.WrapUntrusted("bg_logs:"+in.Name, note+body)
 	return wrapped, nil
 }
 

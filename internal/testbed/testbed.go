@@ -21,10 +21,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/llsforset/HiveStrike/bench/targets"
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/runtime"
+	"github.com/llsforset/blacklance/bench/targets"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/runtime"
 )
 
 // Target is one local challenge and its expected flag.
@@ -80,7 +80,7 @@ var specs = []spec{
 }
 
 // targetUser is the unprivileged account the targets run under when the engine
-// is root. It is not the bee user: a shell on one target must not be able to
+// is root. It is not the operator user: a shell on one target must not be able to
 // read the environment of another one.
 const targetUser = "target"
 
@@ -154,7 +154,7 @@ func (i isolation) wrap(argv []string) []string {
 	if i.target {
 		return append(append([]string(nil), i.prefix...), argv...)
 	}
-	// Without a user of their own the targets run like any bee subprocess.
+	// Without a user of their own the targets run like any operator subprocess.
 	return runtime.ExecWrap(argv)
 }
 
@@ -185,7 +185,7 @@ func (i isolation) fileMode() os.FileMode {
 // launches every target on loopback ports. The flag of a target reaches it
 // through stdin, so it is in no process list.
 func (t *Testbed) Start(ctx context.Context) error {
-	root, err := os.MkdirTemp("", "hivestrike-testbed-")
+	root, err := os.MkdirTemp("", "blacklance-testbed-")
 	if err != nil {
 		return err
 	}
@@ -263,7 +263,7 @@ func (t *Testbed) Start(ctx context.Context) error {
 		argv := iso.wrap([]string{python, script, "--port", strconv.Itoa(ports[0]), "--state", state})
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Dir = dir
-		// The target gets the same scrubbed environment a bee gets. Its flag
+		// The target gets the same scrubbed environment a operator gets. Its flag
 		// arrives on stdin and stays out of argv and of the launcher's environment.
 		cmd.Env = runtime.ScopedEnv(state, "", "")
 		cmd.Stdin = strings.NewReader(flag + "\n")

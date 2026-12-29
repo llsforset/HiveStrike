@@ -6,15 +6,15 @@ import (
 	"testing"
 )
 
-// A penetration test ends a target by its goals. A bee says a goal was
+// A penetration test ends a target by its goals. A operator says a goal was
 // reached with a fact of kind goal_met whose title is "goal <id>", resting
 // on the artifact that proves it; the board says which goals hold such a
-// fact, and which of them another bee checked.
+// fact, and which of them another operator checked.
 
 // goalsBoard is a board with one challenge.
 func goalsBoard(t *testing.T) *Board {
 	t.Helper()
-	b, err := Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,12 +25,12 @@ func goalsBoard(t *testing.T) *Board {
 	return b
 }
 
-// goalFact writes a fact that says goal id was reached, by bee.
-func goalFact(t *testing.T, b *Board, bee, id string) string {
+// goalFact writes a fact that says goal id was reached, by operator.
+func goalFact(t *testing.T, b *Board, operator, id string) string {
 	t.Helper()
 	factID, err := b.AddFact(context.Background(), Fact{
 		ChallengeID: "web-01", Kind: FactKindGoalMet, Title: GoalFactTitle(id), Summary: "how it was reached",
-		EvidenceArtifactID: "art_" + id, CreatorBee: bee,
+		EvidenceArtifactID: "art_" + id, CreatorOperator: operator,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -38,12 +38,12 @@ func goalFact(t *testing.T, b *Board, bee, id string) string {
 	return factID
 }
 
-// checked writes a verification by bee that rests on fact.
-func checked(t *testing.T, b *Board, bee, fact string) {
+// checked writes a verification by operator that rests on fact.
+func checked(t *testing.T, b *Board, operator, fact string) {
 	t.Helper()
 	id, err := b.AddFact(context.Background(), Fact{
 		ChallengeID: "web-01", Kind: FactKindVerification, Title: "holds", Summary: "done again from its evidence",
-		EvidenceArtifactID: "art_check", CreatorBee: bee,
+		EvidenceArtifactID: "art_check", CreatorOperator: operator,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +54,7 @@ func checked(t *testing.T, b *Board, bee, fact string) {
 }
 
 // Every goal a fact was written for is listed, each once, whatever how many
-// bees wrote one; and each says whether another bee checked it.
+// operators wrote one; and each says whether another operator checked it.
 func TestTheGoalsReachedOnAChallengeAreListedWithWhetherTheyWereChecked(t *testing.T) {
 	b := goalsBoard(t)
 	ctx := context.Background()
@@ -69,12 +69,12 @@ func TestTheGoalsReachedOnAChallengeAreListedWithWhetherTheyWereChecked(t *testi
 	if _, err := b.AddFact(ctx, Fact{ChallengeID: "other", Kind: FactKindGoalMet, Title: GoalFactTitle("elsewhere"), EvidenceArtifactID: "art_o"}); err != nil {
 		t.Fatal(err)
 	}
-	goalFact(t, b, "bee_a", "shell")
-	goalFact(t, b, "bee_b", "shell")
-	data := goalFact(t, b, "bee_a", "data")
-	goalFact(t, b, "bee_a", "access")
-	goalFact(t, b, "bee_a", "shell.host") // an id with a dot in it
-	checked(t, b, "bee_b", data)
+	goalFact(t, b, "op_a", "shell")
+	goalFact(t, b, "op_b", "shell")
+	data := goalFact(t, b, "op_a", "data")
+	goalFact(t, b, "op_a", "access")
+	goalFact(t, b, "op_a", "shell.host") // an id with a dot in it
+	checked(t, b, "op_b", data)
 
 	goals, err := b.GoalsReached(ctx, "web-01")
 	if err != nil {
@@ -101,36 +101,36 @@ func TestTheGoalsReachedOnAChallengeAreListedWithWhetherTheyWereChecked(t *testi
 	}
 }
 
-// A check by the bee that wrote the goal fact is no check.
+// A check by the operator that wrote the goal fact is no check.
 func TestAGoalCheckedByItsOwnAuthorIsNotChecked(t *testing.T) {
 	b := goalsBoard(t)
 	ctx := context.Background()
-	fact := goalFact(t, b, "bee_a", "shell")
-	checked(t, b, "bee_a", fact)
+	fact := goalFact(t, b, "op_a", "shell")
+	checked(t, b, "op_a", fact)
 	goals, err := b.GoalsReached(ctx, "web-01")
 	if err != nil || len(goals) != 1 || goals[0].Checked {
 		t.Fatalf("a goal checked by its own author is not checked: %+v %v", goals, err)
 	}
-	checked(t, b, "bee_b", fact)
+	checked(t, b, "op_b", fact)
 	if goals, _ := b.GoalsReached(ctx, "web-01"); !goals[0].Checked {
-		t.Fatalf("checked by another bee: %+v", goals)
+		t.Fatalf("checked by another operator: %+v", goals)
 	}
 }
 
 // A goal that holds several facts is checked when a fact of it is checked by
-// another bee than its author, whichever fact that is.
+// another operator than its author, whichever fact that is.
 func TestAGoalIsCheckedWhenAnyFactOfItIsChecked(t *testing.T) {
 	b := goalsBoard(t)
 	ctx := context.Background()
-	goalFact(t, b, "bee_a", "shell")
-	second := goalFact(t, b, "bee_b", "shell")
-	checked(t, b, "bee_c", second)
-	goalFact(t, b, "bee_a", "data")
-	goalFact(t, b, "bee_b", "data")
-	checked(t, b, "bee_b", second) // the author of the fact checking it: no check
+	goalFact(t, b, "op_a", "shell")
+	second := goalFact(t, b, "op_b", "shell")
+	checked(t, b, "op_c", second)
+	goalFact(t, b, "op_a", "data")
+	goalFact(t, b, "op_b", "data")
+	checked(t, b, "op_b", second) // the author of the fact checking it: no check
 	goals, err := b.GoalsReached(ctx, "web-01")
 	if err != nil || len(goals) != 2 || !goals[0].Checked || goals[1].Checked {
-		t.Fatalf("a goal is checked when a fact of it is checked by another bee, and only then: %+v %v", goals, err)
+		t.Fatalf("a goal is checked when a fact of it is checked by another operator, and only then: %+v %v", goals, err)
 	}
 }
 
@@ -139,8 +139,8 @@ func TestAGoalIsCheckedWhenAnyFactOfItIsChecked(t *testing.T) {
 func TestOnlyAVerificationChecksAGoal(t *testing.T) {
 	b := goalsBoard(t)
 	ctx := context.Background()
-	fact := goalFact(t, b, "bee_a", "shell")
-	other, err := b.AddFact(ctx, Fact{ChallengeID: "web-01", Kind: "vuln", Title: "built on it", EvidenceArtifactID: "art_v", CreatorBee: "bee_b"})
+	fact := goalFact(t, b, "op_a", "shell")
+	other, err := b.AddFact(ctx, Fact{ChallengeID: "web-01", Kind: "vuln", Title: "built on it", EvidenceArtifactID: "art_v", CreatorOperator: "op_b"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestOnlyAVerificationChecksAGoal(t *testing.T) {
 	// A verification that rests on nothing of the goal checks it not, even
 	// when the board joins the two by another kind of link: here the two
 	// carry the same evidence.
-	verification, err := b.AddFact(ctx, Fact{ChallengeID: "web-01", Kind: FactKindVerification, Title: "holds", EvidenceArtifactID: "art_" + "shell", CreatorBee: "bee_b"})
+	verification, err := b.AddFact(ctx, Fact{ChallengeID: "web-01", Kind: FactKindVerification, Title: "holds", EvidenceArtifactID: "art_" + "shell", CreatorOperator: "op_b"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,9 +164,9 @@ func TestOnlyAVerificationChecksAGoal(t *testing.T) {
 		t.Fatalf("a verification that rests on nothing checks nothing, whatever other link joins it to the goal: %+v", goals)
 	}
 	// Resting on the goal, it checks it.
-	checked(t, b, "bee_b", fact)
+	checked(t, b, "op_b", fact)
 	if goals, _ := b.GoalsReached(ctx, "web-01"); !goals[0].Checked {
-		t.Fatalf("checked by another bee: %+v", goals)
+		t.Fatalf("checked by another operator: %+v", goals)
 	}
 }
 

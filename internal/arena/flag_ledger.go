@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // ErrNoArena is returned when a flag is found but no platform client is wired.
@@ -20,7 +20,7 @@ const MaxSubmitAttempts = 8
 // claimed it is assumed to be gone.
 const submitStale = 60 * time.Second
 
-// retryBackoff is how long a failed submission waits before the queen sends it
+// retryBackoff is how long a failed submission waits before the commander sends it
 // again. Without it a platform outage spent the whole retry budget of every
 // found flag in under a minute.
 const retryBackoff = 20 * time.Second
@@ -35,7 +35,7 @@ func NewFlagLedger(b *board.Board, c Client) *FlagLedger {
 }
 
 // RecordAndSubmit writes the flag down before it is sent anywhere, and sends it
-// once. The row is claimed in a transaction, so two bees that capture the same
+// once. The row is claimed in a transaction, so two operators that capture the same
 // flag at the same moment produce one submission instead of two.
 func (l *FlagLedger) RecordAndSubmit(ctx context.Context, challengeID, flag, artifactID string) (bool, error) {
 	flag = strings.TrimSpace(flag)
@@ -55,7 +55,7 @@ func (l *FlagLedger) RecordAndSubmit(ctx context.Context, challengeID, flag, art
 	accepted, msg, err := l.client.SubmitFlag(ctx, challengeID, flag)
 	now := time.Now().Unix()
 	if err != nil {
-		// The flag stays pending on disk and the queen retries it on later ticks.
+		// The flag stays pending on disk and the commander retries it on later ticks.
 		_, _ = l.board.DB().ExecContext(ctx, `UPDATE flag_ledger SET status = 'pending', last_response = ?, updated_at = ? WHERE flag_value = ?`,
 			"submit error: "+err.Error(), now, flag)
 		return false, err
@@ -90,7 +90,7 @@ func (l *FlagLedger) claim(ctx context.Context, challengeID, flag, artifactID st
 	case err != nil:
 		return false, "", err
 	default:
-		// A pending row is tried again whatever its attempt count: this is a bee
+		// A pending row is tried again whatever its attempt count: this is a operator
 		// that holds the flag right now. Only the background retry loop gives up.
 		stale := status == "submitting" && now-updatedAt > int64(submitStale.Seconds())
 		if status != "pending" && !stale {

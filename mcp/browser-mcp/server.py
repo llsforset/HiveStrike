@@ -4,7 +4,7 @@
 Designed for low overhead inside memory-bounded containers:
 - Strictly lazy: `tools/list` never launches Chromium.
 - Reuses a single browser + context + page per challenge instance.
-- Enforces the challenge-scoped HTTP proxy from HIVESTRIKE_BROWSER_PROXY / HTTP_PROXY.
+- Enforces the challenge-scoped HTTP proxy from BLACKLANCE_BROWSER_PROXY / HTTP_PROXY.
 - Allows only http:// and https:// navigation (blocks file://, chrome://, javascript:).
 - Auto-closes Chromium after idle timeout and cleans up reliably on EOF/SIGTERM.
 """
@@ -29,7 +29,7 @@ MAX_CONSOLE_ENTRIES = 50
 MAX_RECON_SCRIPTS = 8
 MAX_SCRIPT_BYTES = 262144
 SURFACE_CACHE_FILE = ".web_surface.json"
-DEFAULT_IDLE_SEC = max(15, int(os.environ.get("HIVESTRIKE_BROWSER_IDLE_SEC", "180")))
+DEFAULT_IDLE_SEC = max(15, int(os.environ.get("BLACKLANCE_BROWSER_IDLE_SEC", "180")))
 
 _VENDOR_SCRIPT_RE = re.compile(
     r"(?:^|/)(?:jquery|bootstrap|tailwind|lodash|underscore|moment|dayjs|polyfill|analytics|gtag|chunk-vendors)(?:[.\-_]|$)",
@@ -118,7 +118,7 @@ class BrowserSession:
     def __init__(self, idle_sec: int = DEFAULT_IDLE_SEC, proxy_url: str | None = None):
         self.idle_sec = max(1, int(idle_sec))
         self.proxy_url = proxy_url if proxy_url is not None else (
-            os.environ.get("HIVESTRIKE_BROWSER_PROXY") or os.environ.get("HTTP_PROXY") or ""
+            os.environ.get("BLACKLANCE_BROWSER_PROXY") or os.environ.get("HTTP_PROXY") or ""
         )
         self._lock = threading.RLock()
         self._pw: Any = None
@@ -467,7 +467,7 @@ class BrowserSession:
         timeout_ms = min(max(int(args.get("timeout_ms", 15000)), 1000), 45000)
         cache_dir = os.getcwd()
         if not os.access(cache_dir, os.W_OK):
-            cache_dir = os.environ.get("HIVESTRIKE_DATA_DIR") or "/tmp"
+            cache_dir = os.environ.get("BLACKLANCE_DATA_DIR") or "/tmp"
         cache_path = os.path.join(cache_dir, SURFACE_CACHE_FILE)
 
         if use_cache:

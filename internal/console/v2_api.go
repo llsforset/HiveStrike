@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 func (c *Console) openRunBoard(ctx context.Context, runID string) (target *board.Board, scopedRunID string, closer func(), extraFlags []string, err error) {
@@ -183,7 +183,7 @@ func (c *Console) apiRunRoom(w http.ResponseWriter, r *http.Request) {
 	views := make([]messageView, 0, len(msgs))
 	for _, m := range msgs {
 		views = append(views, messageView{
-			ID: m.ID, Ref: m.Ref(), Seq: m.Seq, Author: m.AuthorBee, Role: m.AuthorRole, Kind: m.Kind,
+			ID: m.ID, Ref: m.Ref(), Seq: m.Seq, Author: m.AuthorOperator, Role: m.AuthorRole, Kind: m.Kind,
 			Body: c.quietWithExtra(m.Body, extraFlags), ReplyTo: m.ReplyTo, ArtifactID: m.ArtifactID, BasedOn: m.BasedOn, At: m.CreatedAt,
 		})
 	}
@@ -204,13 +204,13 @@ func (c *Console) apiChallengeGraph(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, g)
 }
 
-func (c *Console) apiBeeCalls(w http.ResponseWriter, r *http.Request) {
+func (c *Console) apiOperatorCalls(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		http.NotFound(w, r)
 		return
 	}
-	rawCalls, err := c.board.BeeCallsOf(r.Context(), id)
+	rawCalls, err := c.board.OperatorCallsOf(r.Context(), id)
 	if err != nil {
 		apiError(w, err)
 		return
@@ -223,8 +223,8 @@ func (c *Console) apiBeeCalls(w http.ResponseWriter, r *http.Request) {
 		out = append(out, gc)
 	}
 	writeJSON(w, map[string]any{
-		"bee_id": id,
-		"calls":  out,
+		"operator_id": id,
+		"calls":       out,
 	})
 }
 

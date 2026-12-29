@@ -16,7 +16,7 @@ import (
 // while ago.
 func TestAnArtifactNothingRestsOnIsListedAndTheOthersAreKept(t *testing.T) {
 	ctx := context.Background()
-	b, err := Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestAnArtifactNothingRestsOnIsListedAndTheOthersAreKept(t *testing.T) {
 	if _, err := b.AddFact(ctx, Fact{ID: "fact_1", ChallengeID: "solved", Kind: "service", Title: "a service", EvidenceArtifactID: "art_evidence"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.EmitSignal(ctx, Signal{ID: "sig_1", ChallengeID: "solved", Kind: "vuln_lead", Title: "a lead", EvidenceArtifactID: "art_signal", CreatorBee: "bee_1"}); err != nil {
+	if _, err := b.EmitSignal(ctx, Signal{ID: "sig_1", ChallengeID: "solved", Kind: "vuln_lead", Title: "a lead", EvidenceArtifactID: "art_signal", CreatorOperator: "op_1"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -88,7 +88,7 @@ func TestAnArtifactNothingRestsOnIsListedAndTheOthersAreKept(t *testing.T) {
 // on.
 func TestTheLatestArtifactsOfAChallengeStayWhateverKeepRecentSays(t *testing.T) {
 	ctx := context.Background()
-	b, err := Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -94,7 +94,7 @@ window.makeRangePage = function (k) {
     } else {
       rules.appendChild(el("span", "chip", r.penalises ? "错交或重复提交按扣分处理" : "提交不扣分"));
       rules.appendChild(el("span", "chip", r.capture_path ? "工具输出里见到 Flag 就提交" : "只由干员主动提交 Flag"));
-      rules.appendChild(el("span", "chip", r.hints === "never" ? "不读靶场提示" : "提示只在最后关头读"));
+      rules.appendChild(el("span", "chip", r.hints === "never" ? "不读靶场提示" : r.hints === "smart" ? "智能门控提示（满足停滞与保底时长后自动开启）" : "提示只在最后关头读"));
     }
     body.appendChild(rules);
 
@@ -148,7 +148,7 @@ window.makeRangePage = function (k) {
     row("目标", r.started + " 个在开，" + r.waiting + " 道题在排队，最多同时开 " + r.slots + " 个");
     row("任务时限", r.deadline_sec > 0 ? (r.over ? "靶场说已经结束" : "还剩 " + howLong(r.seconds_left)) : "没有时限");
     row("提交", r.penalises ? "错交或重复按扣分处理" : "提交不扣分");
-    row("提示", r.hints === "never" ? "不读靶场提示" : "只在工作过三分之二之后、一道题一面 Flag 都没拿到时读一次");
+    row("提示", r.hints === "never" ? "不读靶场提示" : r.hints === "smart" ? "智能门控：Pass-1 零提示，满足保底时长与停滞波次且无近期突破后自动开启" : "只在工作过三分之二之后、一道题一面 Flag 都没拿到时读一次");
   }
   // 靶场在页面上的名字；没有靶场的引擎回答空字符串。
   function name() {

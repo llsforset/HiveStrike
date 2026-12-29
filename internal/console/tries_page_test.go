@@ -25,7 +25,7 @@ function node(tag) {
     addEventListener() {}, querySelectorAll() { return []; }, querySelector() { return null },
     // The icon of a chip is put inside the SVG the page makes, by its first child.
     get firstChild() { return this.children[0] || null; },
-    set innerHTML(v) { throw new Error("innerHTML: text of a bee must go in as text, not as markup"); },
+    set innerHTML(v) { throw new Error("innerHTML: text of a operator must go in as text, not as markup"); },
   };
 }
 for (const tag of ["div", "span", "a", "b", "i", "p", "h1", "h2", "h3", "button", "input", "select", "option", "table", "thead", "tbody", "tr", "th", "td", "label"]) {
@@ -46,16 +46,16 @@ for (const file of ["pages.js", "detail.js"]) {
   new Function(fs.readFileSync(file, "utf8") + "\n//# sourceURL=" + file)();
 }
 // The graph is already in hand: a page that has none fetches it before it draws.
-const state = { view: "challenge", challenge: "web-01", room: "web-01", tab: "records", busy: false, graph: { nodes: [], edges: [], bees: [], challenges: [] } };
-// What the engine sends about a lead that was tried: two bees on it, one
-// still working, one way that failed, and what the last bee said.
+const state = { view: "challenge", challenge: "web-01", room: "web-01", tab: "records", busy: false, graph: { nodes: [], edges: [], operators: [], challenges: [] } };
+// What the engine sends about a lead that was tried: two operators on it, one
+// still working, one way that failed, and what the last operator said.
 const tried = { id: "sig_a", kind: "vuln_lead", title: "sqli in /login", payload: {}, weight: 3, resolved: false, creator: "scout", at: 100,
   held_by: "web-01_exploit_1", tries: { tries: 2, open: 1, failed: 1, worked: false, failed_ways: ["union injection"], last_said: "the WAF blocks it" } };
 const fresh = { id: "sig_b", kind: "attack_surface", title: "/admin", payload: {}, weight: 2, resolved: false, creator: "scout", at: 101 };
 const worked = { id: "sig_c", kind: "vuln_lead", title: "the upload form", payload: {}, weight: 1, resolved: true, creator: "scout", at: 99,
   tries: { tries: 3, open: 0, failed: 2, worked: true, failed_ways: ["a web shell", "a large upload"], last_said: "" } };
-const detail = { challenge: { id: "web-01", title: "BookHub", status: "swarm", endpoints: [], flags: 0, flags_taken: 0 },
-  facts: [], signals: [tried, fresh, worked], dead_ends: [], bees: [], room: [], links: [], artifacts: [] };
+const detail = { challenge: { id: "web-01", title: "BookHub", status: "squad", endpoints: [], flags: 0, flags_taken: 0 },
+  facts: [], signals: [tried, fresh, worked], dead_ends: [], operators: [], room: [], links: [], artifacts: [] };
 state.detail = detail;
 // el is the one of app.js: an element with a class and a text placed by
 // textContent. A class is kept on the node, so that the page can be read by
@@ -84,7 +84,7 @@ try { out = pages.challenge(root); } catch (e) { console.log("the page of one ch
 const texts = [];
 (function walk(n) { if (!n || typeof n !== "object") return; if (n.text) texts.push(n.text); for (const c of n.children) walk(c); })(root);
 const page = texts.join("\n");
-const want = ["试过 2 次", "1 只在上面", "失败过的做法：union injection", "上一名干员说：the WAF blocks it", "有一条走通了", "失败过的做法：a web shell；a large upload"];
+const want = ["试过 2 次", "1 名在上面", "失败过的做法：union injection", "上一名干员说：the WAF blocks it", "有一条走通了", "失败过的做法：a web shell；a large upload"];
 const missing = want.filter((w) => page.indexOf(w) < 0);
 if (missing.length) { console.log("not on the page: " + missing.join(" | ") + "\nthe page:\n" + page); process.exit(1); }
 // A lead that was never tried carries no line of tries: nothing is said of

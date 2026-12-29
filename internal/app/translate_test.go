@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/llm"
 )
 
 func TestLoadTranslateConfigFromEnv(t *testing.T) {
@@ -161,7 +161,7 @@ func TestServeViewIsReadOnlyAndPreservesRuns(t *testing.T) {
 	dir := t.TempDir()
 	// Seed a DB containing an existing "running" run row; ServeView must neither
 	// mark it interrupted nor insert a new run row.
-	b, err := board.Open(filepath.Join(dir, "hivestrike.db"))
+	b, err := board.Open(filepath.Join(dir, "blacklance.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestServeViewIsReadOnlyAndPreservesRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, _ = ab.PostMessage(context.Background(), board.ChatMessage{Channel: board.GlobalChannel, AuthorBee: "scout", Body: "hello archive"})
+	_, _, _ = ab.PostMessage(context.Background(), board.ChatMessage{Channel: board.GlobalChannel, AuthorOperator: "scout", Body: "hello archive"})
 	_ = ab.Close()
 
 	// Standalone mock translator.
@@ -248,7 +248,7 @@ func TestServeViewIsReadOnlyAndPreservesRuns(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatalf("ServeView shutdown error: %v", err)
 	}
-	b2, err := board.Open(filepath.Join(dir, "hivestrike.db"))
+	b2, err := board.Open(filepath.Join(dir, "blacklance.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

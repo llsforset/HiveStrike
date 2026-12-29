@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/console"
-	"github.com/llsforset/HiveStrike/internal/llm"
-	"github.com/llsforset/HiveStrike/internal/rtk"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/console"
+	"github.com/llsforset/blacklance/internal/llm"
+	"github.com/llsforset/blacklance/internal/rtk"
 )
 
 // The management page. It is part of the engine and served by it, on the
@@ -24,9 +24,9 @@ import (
 // interface the address names, so it can be opened from another machine.
 //
 // ctf mode, the default, opens no listener for it: the engine does exactly
-// what it did before the page existed. ui mode serves it beside the swarm.
+// what it did before the page existed. ui mode serves it beside the squad.
 // view mode serves the read-only page over a local data directory without
-// starting the queen, bees, proxy, or range client.
+// starting the commander, operators, proxy, or range client.
 
 // consoleState is what the page reads of the running engine besides the
 // blackboard.
@@ -41,35 +41,35 @@ func (s consoleState) Counts() (active, done int) {
 
 func (s consoleState) Mode() string { return s.app.mode }
 
-func (s consoleState) QueenState() (paused bool, note string) {
-	return s.app.Queen().Paused(), ""
+func (s consoleState) CommanderState() (paused bool, note string) {
+	return s.app.Commander().Paused(), ""
 }
 
-// Running is the ids of the bees the engine has at work now.
-func (s consoleState) Running() []string { return s.app.Runner().RunningBeeIDs() }
+// Running is the ids of the operators the engine has at work now.
+func (s consoleState) Running() []string { return s.app.Runner().RunningOperatorIDs() }
 
 var _ console.EngineState = consoleState{}
 
-// Switches is what features the swarm runs with, by the name
-// HIVESTRIKE_DISABLE knows. A switch that was switched off at start-up is
+// Switches is what features the squad runs with, by the name
+// BLACKLANCE_DISABLE knows. A switch that was switched off at start-up is
 // off for the whole run.
 func (s consoleState) Switches() map[string]bool {
 	f := s.app.Runner().Features()
 	return map[string]bool{
 		"rtk": f.RTK, "observer": f.Observer, "fastpath": f.FastPath, "deadends": f.DeadEnds, "arsenal": f.Arsenal,
 		"boardread": f.BoardRead, "claimorder": f.ClaimOrder, "rebuttals": f.Rebuttals,
-		"autonomy": f.Autonomy, "requestbees": f.RequestBees, "verification": f.Verification, "bounties": f.Bounties, "votes": f.Votes, "disputes": f.Disputes, "difficulty": f.Difficulty,
-		"council": f.Council, "deadmethodguard": f.DeadMethodGuard, "stigmergy": f.Stigmergy,
+		"autonomy": f.Autonomy, "requestoperators": f.RequestOperators, "verification": f.Verification, "bounties": f.Bounties, "votes": f.Votes, "disputes": f.Disputes, "difficulty": f.Difficulty,
+		"council": f.Council, "boardsync": f.BoardSync,
 	}
 }
 
 type viewState struct{}
 
-func (viewState) Counts() (active, done int) { return 0, 0 }
-func (viewState) Mode() string               { return "view (read-only)" }
-func (viewState) QueenState() (bool, string) { return true, "read-only view" }
-func (viewState) Running() []string          { return nil }
-func (viewState) Switches() map[string]bool  { return nil }
+func (viewState) Counts() (active, done int)     { return 0, 0 }
+func (viewState) Mode() string                   { return "view (read-only)" }
+func (viewState) CommanderState() (bool, string) { return true, "read-only view" }
+func (viewState) Running() []string              { return nil }
+func (viewState) Switches() map[string]bool      { return nil }
 
 var _ console.EngineState = viewState{}
 
@@ -102,9 +102,9 @@ func resolveConsoleAddr(rawAddr string, password []byte) (string, error) {
 }
 
 // ServeView serves the management console over an existing (or fresh) data
-// directory without starting the engine, queen, bees, proxy, or arena client,
+// directory without starting the engine, commander, operators, proxy, or arena client,
 // and without mutating recorded run rows. The only writes performed are schema
-// migration of hivestrike.db (so message_translations exists) and caching
+// migration of blacklance.db (so message_translations exists) and caching
 // optional translations when translation is explicitly enabled.
 func ServeView(ctx context.Context, opts ViewOptions) error {
 	logf := opts.Logf
@@ -144,7 +144,7 @@ func ServeView(ctx context.Context, opts ViewOptions) error {
 	if opts.ConsoleTranslate && !opts.TranslateStandalone.Configured() {
 		profiles := append([]config.ModelProfile(nil), cfg.Models...)
 		if overlay, ok, oerr := config.LoadModelsOverlay(dataDir); oerr != nil {
-			logf("[hivestrike] WARNING: could not read models.yaml overlay: %v", oerr)
+			logf("[blacklance] WARNING: could not read models.yaml overlay: %v", oerr)
 		} else if ok && len(overlay) > 0 {
 			profiles = overlay
 		}
@@ -159,7 +159,7 @@ func ServeView(ctx context.Context, opts ViewOptions) error {
 		}
 		if router == nil || len(router.ProfilesByTier("fast")) == 0 {
 			router = nil
-			logf("[hivestrike] WARNING: -ui-translate requested in view mode, but no fast-tier model is configured (pass -config or set %s and %s); translation stays disabled",
+			logf("[blacklance] WARNING: -ui-translate requested in view mode, but no fast-tier model is configured (pass -config or set %s and %s); translation stays disabled",
 				EnvTranslateBaseURL, EnvTranslateModel)
 		}
 	}
@@ -168,14 +168,14 @@ func ServeView(ctx context.Context, opts ViewOptions) error {
 		return fmt.Errorf("translation: %w", err)
 	}
 	if opts.CheckOnly {
-		logf("[hivestrike] view mode check: listen=%s data=%s translation=%s", addr, dataDir, trDesc)
+		logf("[blacklance] view mode check: listen=%s data=%s translation=%s", addr, dataDir, trDesc)
 		return nil
 	}
 
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return fmt.Errorf("create data_dir %q: %w", dataDir, err)
 	}
-	dbPath := filepath.Join(dataDir, "hivestrike.db")
+	dbPath := filepath.Join(dataDir, "blacklance.db")
 	b, err := board.Open(dbPath)
 	if err != nil {
 		return err
@@ -209,17 +209,17 @@ func ServeView(ctx context.Context, opts ViewOptions) error {
 		_ = srv.Shutdown(shutdown)
 	}()
 	if len(opts.ConsolePassword) > 0 {
-		combinedLog("[hivestrike] read-only management page on http://%s (it asks for its password on every request; data=%s, history=%s)", ln.Addr(), dataDir, historyDir)
+		combinedLog("[blacklance] read-only management page on http://%s (it asks for its password on every request; data=%s, history=%s)", ln.Addr(), dataDir, historyDir)
 	} else {
-		combinedLog("[hivestrike] read-only management page on http://%s (loopback only; data=%s, history=%s)", ln.Addr(), dataDir, historyDir)
+		combinedLog("[blacklance] read-only management page on http://%s (loopback only; data=%s, history=%s)", ln.Addr(), dataDir, historyDir)
 	}
-	combinedLog("[hivestrike] console translation: %s", trDesc)
+	combinedLog("[blacklance] console translation: %s", trDesc)
 	if opts.OnListen != nil {
 		opts.OnListen(ln.Addr().String())
 	}
 	err = srv.Serve(ln)
 	if len(opts.ConsolePassword) > 0 {
-		logf("[hivestrike] %d requests to the management page came without the right password", c.WrongPasswords())
+		logf("[blacklance] %d requests to the management page came without the right password", c.WrongPasswords())
 	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil

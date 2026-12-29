@@ -6,7 +6,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
+	"github.com/llsforset/blacklance/internal/arena"
 )
 
 // The built-in testbed is the second range the engine already had. It must

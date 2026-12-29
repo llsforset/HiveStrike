@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // These tests hold the coordinator to the rules every range with a
@@ -29,7 +29,7 @@ type coordinatorFixture struct {
 func newFixture(t *testing.T, max int) *coordinatorFixture {
 	t.Helper()
 	f := &coordinatorFixture{r: newStubRange(max), hosts: map[string][]string{}}
-	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := board.Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("open board: %v", err)
 	}
@@ -51,7 +51,7 @@ func (f *coordinatorFixture) bringUp(t *testing.T) {
 }
 
 // A challenge is started before anything works on it, and what the start
-// answered is where its bees may go.
+// answered is where its operators may go.
 func TestAChallengeIsStartedBeforeItIsWorkedOn(t *testing.T) {
 	f := newFixture(t, 3)
 	f.r.add("c1")
@@ -109,8 +109,8 @@ func TestNoMoreTargetsRunThanTheRangeAllows(t *testing.T) {
 	}
 }
 
-// A bee reads where the target is from the board, so the addresses a start
-// answered must be on the board as the bee uses them, port included.
+// A operator reads where the target is from the board, so the addresses a start
+// answered must be on the board as the operator uses them, port included.
 func TestAStartedChallengeCarriesItsAddressesOnTheBoard(t *testing.T) {
 	f := newFixture(t, 3)
 	f.r.add("c1")

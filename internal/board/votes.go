@@ -10,12 +10,12 @@ import (
 	"time"
 )
 
-// How the swarm votes on a record of the board. A bee that has seen the
+// How the squad votes on a record of the board. A operator that has seen the
 // evidence a record rests on says of it that it holds or that it doubts it,
-// naming what it saw. The votes are read by the bees, on the board, and by
-// the queen; a lead that several bees doubt is tried later.
+// naming what it saw. The votes are read by the operators, on the board, and by
+// the commander; a lead that several operators doubt is tried later.
 
-// The two stances a bee may take on a record.
+// The two stances a operator may take on a record.
 const (
 	VoteConfirm  = "confirm"
 	VoteQuestion = "question"
@@ -26,21 +26,21 @@ var (
 	// ErrVoteStance: the vote is neither confirm nor question.
 	ErrVoteStance = errors.New("a vote is either confirm or question")
 	// ErrVoteWithoutEvidence: the vote names no evidence.
-	ErrVoteWithoutEvidence = errors.New("a vote must name the evidence the bee saw")
+	ErrVoteWithoutEvidence = errors.New("a vote must name the evidence the operator saw")
 	// ErrVoteUnknownRecord: the record voted on is not on the board of this challenge.
 	ErrVoteUnknownRecord = errors.New("the record voted on is not on the board of this challenge")
 	// ErrVoteUnknownEvidence: the vote names, as evidence, a record that is not on the board of this challenge.
 	ErrVoteUnknownEvidence = errors.New("the evidence of a vote must be a record of this challenge")
 )
 
-// Vote is what one bee says of one record: that it holds or that it doubts
+// Vote is what one operator says of one record: that it holds or that it doubts
 // it, with the evidence it saw.
 type Vote struct {
-	Challenge string
-	Record    RecordRef
-	BeeID     string
-	Stance    string
-	// Evidence holds the records the bee saw before it voted.
+	Challenge  string
+	Record     RecordRef
+	OperatorID string
+	Stance     string
+	// Evidence holds the records the operator saw before it voted.
 	Evidence []RecordRef
 }
 
@@ -49,14 +49,14 @@ type VoteCount struct {
 	Record    RecordRef
 	Confirms  int
 	Questions int
-	// Voters holds "bee:stance" for each bee that voted, oldest vote first.
+	// Voters holds "operator:stance" for each operator that voted, oldest vote first.
 	Voters []string
 }
 
-// Vote writes the vote of one bee on one record. A vote must take one of the
+// Vote writes the vote of one operator on one record. A vote must take one of the
 // two stances, and both the record voted on and every record named as
 // evidence must be on the board of the challenge: a vote on nothing counts
-// for nothing. A later vote of the same bee takes the place of the earlier.
+// for nothing. A later vote of the same operator takes the place of the earlier.
 func (b *Board) Vote(ctx context.Context, v Vote) error {
 	if v.Stance != VoteConfirm && v.Stance != VoteQuestion {
 		return ErrVoteStance
@@ -90,10 +90,10 @@ func (b *Board) Vote(ctx context.Context, v Vote) error {
 	if err != nil {
 		return err
 	}
-	_, err = b.db.ExecContext(ctx, `INSERT INTO record_votes (challenge_id, record_kind, record_id, bee_id, stance, evidence_json, created_at)
+	_, err = b.db.ExecContext(ctx, `INSERT INTO record_votes (challenge_id, record_kind, record_id, operator_id, stance, evidence_json, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (record_kind, record_id, bee_id) DO UPDATE SET stance = excluded.stance, evidence_json = excluded.evidence_json, created_at = excluded.created_at`,
-		v.Challenge, v.Record.Kind, v.Record.ID, clipRunes(v.BeeID, 80), v.Stance, string(evidence), time.Now().Unix())
+		ON CONFLICT (record_kind, record_id, operator_id) DO UPDATE SET stance = excluded.stance, evidence_json = excluded.evidence_json, created_at = excluded.created_at`,
+		v.Challenge, v.Record.Kind, v.Record.ID, clipRunes(v.OperatorID, 80), v.Stance, string(evidence), time.Now().Unix())
 	if err == nil {
 		b.bumpVersion(ctx, v.Challenge)
 	}
@@ -103,15 +103,15 @@ func (b *Board) Vote(ctx context.Context, v Vote) error {
 // VotesOf is how the votes on one record stand.
 func (b *Board) VotesOf(ctx context.Context, challengeID string, record RecordRef) (VoteCount, error) {
 	out := VoteCount{Record: record, Voters: []string{}}
-	rows, err := b.db.QueryContext(ctx, `SELECT bee_id, stance FROM record_votes
+	rows, err := b.db.QueryContext(ctx, `SELECT operator_id, stance FROM record_votes
 		WHERE challenge_id = ? AND record_kind = ? AND record_id = ? ORDER BY created_at, rowid`, challengeID, record.Kind, record.ID)
 	if err != nil {
 		return out, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var bee, stance string
-		if err := rows.Scan(&bee, &stance); err != nil {
+		var opID, stance string
+		if err := rows.Scan(&opID, &stance); err != nil {
 			return out, err
 		}
 		if stance == VoteQuestion {
@@ -119,16 +119,16 @@ func (b *Board) VotesOf(ctx context.Context, challengeID string, record RecordRe
 		} else {
 			out.Confirms++
 		}
-		out.Voters = append(out.Voters, bee+":"+stance)
+		out.Voters = append(out.Voters, opID+":"+stance)
 	}
 	return out, rows.Err()
 }
 
-// VoteCounts lists, for the records of a challenge that bees voted on, how
+// VoteCounts lists, for the records of a challenge that operators voted on, how
 // the votes stand: the most doubted first, then the most confirmed, then by
-// id. It is what the queen is told of the votes before a plan.
+// id. It is what the commander is told of the votes before a plan.
 func (b *Board) VoteCounts(ctx context.Context, challengeID string) ([]VoteCount, error) {
-	rows, err := b.db.QueryContext(ctx, `SELECT record_kind, record_id, bee_id, stance FROM record_votes
+	rows, err := b.db.QueryContext(ctx, `SELECT record_kind, record_id, operator_id, stance FROM record_votes
 		WHERE challenge_id = ? ORDER BY created_at, rowid`, challengeID)
 	if err != nil {
 		return nil, err
@@ -137,8 +137,8 @@ func (b *Board) VoteCounts(ctx context.Context, challengeID string) ([]VoteCount
 	var order []RecordRef
 	byRecord := map[RecordRef]*VoteCount{}
 	for rows.Next() {
-		var kind, id, bee, stance string
-		if err := rows.Scan(&kind, &id, &bee, &stance); err != nil {
+		var kind, id, opID, stance string
+		if err := rows.Scan(&kind, &id, &opID, &stance); err != nil {
 			return nil, err
 		}
 		r := RecordRef{Kind: kind, ID: id}
@@ -153,7 +153,7 @@ func (b *Board) VoteCounts(ctx context.Context, challengeID string) ([]VoteCount
 		} else {
 			c.Confirms++
 		}
-		c.Voters = append(c.Voters, bee+":"+stance)
+		c.Voters = append(c.Voters, opID+":"+stance)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -172,30 +172,30 @@ func (b *Board) VoteCounts(ctx context.Context, challengeID string) ([]VoteCount
 }
 
 // votesLine is what the board says under a record of the votes on it, or ""
-// when no bee voted on it.
+// when no operator voted on it.
 func (b *Board) votesLine(ctx context.Context, challengeID string, r RecordRef) string {
 	c, err := b.VotesOf(ctx, challengeID, r)
 	if err != nil || c.Questions+c.Confirms == 0 {
 		return ""
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "  votes: %s", beesWord(c.Questions, "doubt", "doubts")+" this lead")
+	fmt.Fprintf(&sb, "  votes: %s", operatorsWord(c.Questions, "doubt", "doubts")+" this lead")
 	if c.Confirms > 0 {
-		sb.WriteString(", " + beesWord(c.Confirms, "confirm", "confirms") + " it")
+		sb.WriteString(", " + operatorsWord(c.Confirms, "confirm", "confirms") + " it")
 	}
 	sb.WriteString("\n")
 	return sb.String()
 }
 
-// beesWord is "N bees doubt" or "1 bee doubts".
-func beesWord(n int, plural, singular string) string {
+// operatorsWord is "N operators doubt" or "1 operator doubts".
+func operatorsWord(n int, plural, singular string) string {
 	if n == 1 {
-		return fmt.Sprintf("1 bee %s", singular)
+		return fmt.Sprintf("1 operator %s", singular)
 	}
-	return fmt.Sprintf("%d bees %s", n, plural)
+	return fmt.Sprintf("%d operators %s", n, plural)
 }
 
-// votesOf reads, once for a graph, how the bees voted on every lead of the
+// votesOf reads, once for a graph, how the operators voted on every lead of the
 // board: by the id of the lead, only for the leads that were voted on.
 func (b *Board) votesOf(ctx context.Context) (map[string]*graphVoted, error) {
 	rows, err := b.db.QueryContext(ctx, `SELECT record_id, stance, COUNT(*) FROM record_votes

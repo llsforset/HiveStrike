@@ -7,22 +7,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/queen"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/commander"
 )
 
 // What must be seen in a rehearsal of the discussion room: a line from every
-// bee when it starts, saying what it is at; and the queen reading the room.
+// operator when it starts, saying what it is at; and the commander reading the room.
 //
 // In the second real run the room of the one challenge held five lines for
-// six bees, one bee of the six said anything, and the queen posted its plan
+// six operators, one operator of the six said anything, and the commander posted its plan
 // and took no part in anything else.
 
-// TestARehearsalHasALineFromEveryBeeSayingWhatItIsAt runs the whole engine
+// TestARehearsalHasALineFromEveryOperatorSayingWhatItIsAt runs the whole engine
 // on the testbed and reads the room of every challenge while the engine is
-// still up: every bee that ran left one line there when it started, under its
+// still up: every operator that ran left one line there when it started, under its
 // own name, saying what it was sent at.
-func TestARehearsalHasALineFromEveryBeeSayingWhatItIsAt(t *testing.T) {
+func TestARehearsalHasALineFromEveryOperatorSayingWhatItIsAt(t *testing.T) {
 	app, err := Wire(Options{
 		Config: testConfig(t), Local: true, Scripted: true,
 		TickInterval: 250 * time.Millisecond, CatalogPath: filepath.Join("..", "..", "arsenal", "catalog.yaml"),
@@ -59,7 +59,7 @@ func TestARehearsalHasALineFromEveryBeeSayingWhatItIsAt(t *testing.T) {
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
-	// Give a bee that is still writing its last line a moment, then read the
+	// Give a operator that is still writing its last line a moment, then read the
 	// rooms while the engine is still up: the board is closed when the run
 	// returns.
 	time.Sleep(400 * time.Millisecond)
@@ -68,10 +68,10 @@ func TestARehearsalHasALineFromEveryBeeSayingWhatItIsAt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bees, lines := 0, 0
+	operators, lines := 0, 0
 	for _, c := range challenges {
 		id := c.ID
-		runs, err := app.Board().BeeRunsOf(read, id)
+		runs, err := app.Board().OperatorRunsOf(read, id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -81,26 +81,26 @@ func TestARehearsalHasALineFromEveryBeeSayingWhatItIsAt(t *testing.T) {
 		}
 		starts := map[string]int{}
 		for _, m := range msgs {
-			// A start line is the engine's own, written under the bee's name.
+			// A start line is the engine's own, written under the operator's name.
 			if strings.HasPrefix(m.Body, "STARTING:") {
-				starts[m.AuthorBee]++
+				starts[m.AuthorOperator]++
 				lines++
 				if !strings.Contains(m.Body, "I am going to") {
-					t.Fatalf("%s: a start line says what the bee is going to do, this one does not: %q", id, m.Body)
+					t.Fatalf("%s: a start line says what the operator is going to do, this one does not: %q", id, m.Body)
 				}
 			}
 		}
 		for _, run := range runs {
-			bees++
+			operators++
 			if starts[run.ID] != 1 {
 				t.Fatalf("%s: %s (%s) ran and left %d start lines in the room, it leaves one:\n%s", id, run.ID, run.Role, starts[run.ID], roomOf(msgs))
 			}
 		}
 	}
 	// The testbed takes a scout and a solver on each of its challenges, and
-	// more than a plan's bees on the hard ones.
-	if bees < 14 || lines != bees {
-		t.Fatalf("%d bees ran and %d start lines were left: one line per bee", bees, lines)
+	// more than a plan's operators on the hard ones.
+	if operators < 14 || lines != operators {
+		t.Fatalf("%d operators ran and %d start lines were left: one line per operator", operators, lines)
 	}
 	cancel()
 	select {
@@ -110,10 +110,10 @@ func TestARehearsalHasALineFromEveryBeeSayingWhatItIsAt(t *testing.T) {
 	}
 }
 
-// TestTheQueenReadsTheRoomOnEveryTickOfTheWholeEngine starts the whole engine
-// and puts a request for help in the room of a challenge before the queen's
-// first tick: the queen answers it, in the room, as a reply to the request.
-func TestTheQueenReadsTheRoomOnEveryTickOfTheWholeEngine(t *testing.T) {
+// TestTheCommanderReadsTheRoomOnEveryTickOfTheWholeEngine starts the whole engine
+// and puts a request for help in the room of a challenge before the commander's
+// first tick: the commander answers it, in the room, as a reply to the request.
+func TestTheCommanderReadsTheRoomOnEveryTickOfTheWholeEngine(t *testing.T) {
 	cfg := testConfig(t)
 	app, err := Wire(Options{Config: cfg, Local: true, Scripted: true, TickInterval: time.Hour,
 		CatalogPath: "../../arsenal/no-catalog.yaml", Logf: func(string, ...any) {}})
@@ -125,9 +125,9 @@ func TestTheQueenReadsTheRoomOnEveryTickOfTheWholeEngine(t *testing.T) {
 	if err := app.SyncChallenges(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// A bee of one challenge asks the room for help before the queen looks.
+	// A operator of one challenge asks the room for help before the commander looks.
 	ask, _, err := app.board.PostMessage(ctx, board.ChatMessage{
-		Channel: "web-01", AuthorBee: "bee_stuck", AuthorRole: "exploit", Kind: board.MsgHelp,
+		Channel: "web-01", AuthorOperator: "op_stuck", AuthorRole: "exploit", Kind: board.MsgHelp,
 		Body: "the WAF blocks every payload I send to /login; how did you get past it?",
 	})
 	if err != nil {
@@ -142,27 +142,27 @@ func TestTheQueenReadsTheRoomOnEveryTickOfTheWholeEngine(t *testing.T) {
 	}
 	var answers int
 	for _, m := range msgs {
-		if m.AuthorBee == "queen" && m.ReplyTo == ask.ID && strings.Contains(m.Body, "QUEEN:") {
+		if m.AuthorOperator == "commander" && m.ReplyTo == ask.ID && strings.Contains(m.Body, "COMMANDER:") {
 			answers++
 		}
 	}
 	if answers != 1 {
-		t.Fatalf("after one tick of the whole engine the queen answered the request %d times:\n%s", answers, roomOf(msgs))
+		t.Fatalf("after one tick of the whole engine the commander answered the request %d times:\n%s", answers, roomOf(msgs))
 	}
 	// A second tick: the request was answered, and is not answered again.
 	if err := app.Tick(ctx, time.Now().Add(time.Second), time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if msgs, _ = app.board.MessagesOf(ctx, "web-01", 0); countReplies(msgs, ask.ID) != 1 {
-		t.Fatalf("the queen answered the request again on the next tick:\n%s", roomOf(msgs))
+		t.Fatalf("the commander answered the request again on the next tick:\n%s", roomOf(msgs))
 	}
 }
 
-// countReplies is how many lines of the queen in a room answer the message.
+// countReplies is how many lines of the commander in a room answer the message.
 func countReplies(msgs []board.ChatMessage, id string) int {
 	n := 0
 	for _, m := range msgs {
-		if m.AuthorBee == "queen" && m.ReplyTo == id {
+		if m.AuthorOperator == "commander" && m.ReplyTo == id {
 			n++
 		}
 	}
@@ -173,16 +173,16 @@ func countReplies(msgs []board.ChatMessage, id string) int {
 func roomOf(msgs []board.ChatMessage) string {
 	var sb strings.Builder
 	for _, m := range msgs {
-		sb.WriteString(m.Ref() + " " + m.AuthorBee + ": " + m.Body + "\n")
+		sb.WriteString(m.Ref() + " " + m.AuthorOperator + ": " + m.Body + "\n")
 	}
 	return sb.String()
 }
 
 // A rehearsal of the whole engine holds the meeting: the first plan of a
-// challenge that is planned is made after bees of different roles were asked
+// challenge that is planned is made after operators of different roles were asked
 // how they would go on, and the plan on the board says so.
 //
-// The meeting is what keeps three bees from being sent at one challenge with
+// The meeting is what keeps three operators from being sent at one challenge with
 // the same mission, as they were in the second real run: before the first
 // plan, the proposals of three roles are heard. The built-in model answers
 // the proposal question, so the meeting is seen to run from end to end.
@@ -232,7 +232,7 @@ func TestARehearsalHoldsAMeetingBeforeTheFirstPlanOfAChallenge(t *testing.T) {
 	for _, c := range challenges {
 		if p, _, err := app.Board().LatestPlan(read, c.ID); err == nil && p != nil {
 			planned++
-			if p.Source == queen.PlanSourceCouncil {
+			if p.Source == commander.PlanSourceCouncil {
 				met++
 			}
 		}

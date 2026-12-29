@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
 // -check reads the range's list once, before a run is left alone on it. What
@@ -40,7 +40,7 @@ func rangeCheck(t *testing.T, status int, body string, token string) (*RangeStat
 	})
 	cfg := testConfig(t)
 	cfg.Target, cfg.BenchmarkBaseURL, cfg.BenchmarkToken = config.TargetTSecBench, srv.URL, token
-	cfg.Models = []config.ModelProfile{{ID: "fast", Tier: "fast", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "HIVESTRIKE_TEST_KEY"}}
+	cfg.Models = []config.ModelProfile{{ID: "fast", Tier: "fast", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "BLACKLANCE_TEST_KEY"}}
 	app, err := Wire(Options{Config: cfg, CatalogPath: "../../arsenal/no-catalog.yaml",
 		Logf: func(string, ...any) {}})
 	if err != nil {
@@ -100,9 +100,9 @@ func TestCheckRangeTellsARangeThatDoesNotAnswer(t *testing.T) {
 
 // On a range where a wrong submission costs score, the capture path is off
 // unless the YAML chose otherwise. The wiring is where that rule reaches the
-// bees, so it is asserted on the wired runner: a run on the TSecBench range
+// operators, so it is asserted on the wired runner: a run on the TSecBench range
 // that submitted what a tool output merely looked like would pay for every
-// guess. The bee's own submit_flag is not touched by this.
+// guess. The operator's own submit_flag is not touched by this.
 func TestTheCapturePathIsOffOnARangeThatPenalises(t *testing.T) {
 	_, app, err := rangeCheck(t, 200, `[]`, "TOKEN-5")
 	if err != nil {

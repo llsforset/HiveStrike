@@ -6,12 +6,12 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // A run can be told to work on some of the challenges a range lists and on
 // no other: a first run on a range of dozens is made on one, to see how the
-// swarm behaves on a real target before it is let loose on all of them.
+// squad behaves on a real target before it is let loose on all of them.
 
 // onlyRange is a range that lists three challenges and remembers what it was
 // asked to start, stop and submit.

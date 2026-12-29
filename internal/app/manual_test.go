@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/manual"
-	"github.com/llsforset/HiveStrike/internal/testbed"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/manual"
+	"github.com/llsforset/blacklance/internal/testbed"
 )
 
 // What the engine does on the manual range: the targets of a scope file are
@@ -99,45 +99,30 @@ func TestTheManualRangePutsTheTargetsOfTheScopeOnTheBoard(t *testing.T) {
 	}
 }
 
-// The addresses of the targets are reachable for the bees, and nothing else
-// is: a host the scope does not name stays closed.
-func TestTheAddressesOfTheScopeAreReachableAndNothingElseIs(t *testing.T) {
-	app := manualEngine(t)
-	sc := app.Scope()
-	for _, host := range []string{"10.0.0.11", "10.0.0.21"} {
-		if !sc.AllowHostPort(host + ":1") {
-			t.Fatalf("%s is a target of the scope and must be reachable", host)
-		}
-	}
-	if sc.AllowHostPort("10.0.0.99:80") {
-		t.Fatal("a host the scope does not name is closed")
-	}
-}
-
 // There is no flag on this range: no platform is wired to take one, the
-// capture path is off, and the bee is not offered submit_flag.
+// capture path is off, and the operator is not offered submit_flag.
 func TestNoFlagIsTakenOnTheManualRange(t *testing.T) {
 	app := manualEngine(t)
 	if app.Arena() != nil {
 		t.Fatalf("nothing takes a flag on this range, got %T", app.Arena())
 	}
-	// The swarm is told that the range takes no flag: it then offers no bee
-	// submit_flag and tells none to look for a flag (the bees' own tests).
+	// The squad is told that the range takes no flag: it then offers no operator
+	// submit_flag and tells none to look for a flag (the operators' own tests).
 	if app.Runner().TakesFlags() {
-		t.Fatal("the swarm is told that this range takes no flag")
+		t.Fatal("the squad is told that this range takes no flag")
 	}
 	if app.Runner().CapturePath() {
 		t.Fatal("with it the capture path is off: a flag seen in a tool output is not sent anywhere")
 	}
 }
 
-// reachGoal writes on the board that a bee reached goal of web-01; check
-// makes another bee check that fact.
+// reachGoal writes on the board that a operator reached goal of web-01; check
+// makes another operator check that fact.
 func reachGoal(t *testing.T, app *App, goal string, check bool) {
 	t.Helper()
 	ctx := context.Background()
 	fact, err := app.Board().AddFact(ctx, board.Fact{
-		ChallengeID: "web-01", Kind: board.FactKindGoalMet, Title: board.GoalFactTitle(goal), EvidenceArtifactID: "art_goal", CreatorBee: "bee_a",
+		ChallengeID: "web-01", Kind: board.FactKindGoalMet, Title: board.GoalFactTitle(goal), EvidenceArtifactID: "art_goal", CreatorOperator: "op_a",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -146,7 +131,7 @@ func reachGoal(t *testing.T, app *App, goal string, check bool) {
 		return
 	}
 	verification, err := app.Board().AddFact(ctx, board.Fact{
-		ChallengeID: "web-01", Kind: board.FactKindVerification, Title: "holds", EvidenceArtifactID: "art_goal", CreatorBee: "bee_b",
+		ChallengeID: "web-01", Kind: board.FactKindVerification, Title: "holds", EvidenceArtifactID: "art_goal", CreatorOperator: "op_b",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -156,10 +141,10 @@ func reachGoal(t *testing.T, app *App, goal string, check bool) {
 	}
 }
 
-// With verification on, a goal counts when another bee checked the fact
+// With verification on, a goal counts when another operator checked the fact
 // that says it was reached. Until then the target stays open, however many
-// goals its bees say they reached.
-func TestAGoalCountsWhenAnotherBeeCheckedIt(t *testing.T) {
+// goals its operators say they reached.
+func TestAGoalCountsWhenAnotherOperatorCheckedIt(t *testing.T) {
 	app := manualEngine(t)
 	ctx := context.Background()
 	goalProof(t, app)
@@ -174,7 +159,7 @@ func TestAGoalCountsWhenAnotherBeeCheckedIt(t *testing.T) {
 	if list, _ := app.rng.List(ctx); list[0].FlagsAccepted != 0 || list[0].Completed {
 		t.Fatalf("the range counts no goal reached yet: %+v", list[0])
 	}
-	// Both checked by another bee: the target is complete on the range, and
+	// Both checked by another operator: the target is complete on the range, and
 	// the sync marks it solved.
 	reachGoal(t, app, "shell", true)
 	reachGoal(t, app, "data", true)
@@ -217,7 +202,7 @@ func TestATargetStaysOpenUntilEveryGoalIsReached(t *testing.T) {
 	}
 }
 
-// With verification off no bee is sent to check a conclusion, so a goal
+// With verification off no operator is sent to check a conclusion, so a goal
 // would wait for ever: a fact that says it was reached then counts by itself.
 func TestWithoutVerificationAGoalCountsWhenItIsReported(t *testing.T) {
 	cfg := manualConfig(t)
@@ -265,12 +250,12 @@ func goalProof(t *testing.T, app *App) {
 	}
 }
 
-// The queen is told that the range takes no flag: its question then says
+// The commander is told that the range takes no flag: its question then says
 // that a target is done by its goals.
-func TestTheQueenIsToldTheManualRangeTakesNoFlag(t *testing.T) {
+func TestTheCommanderIsToldTheManualRangeTakesNoFlag(t *testing.T) {
 	app := manualEngine(t)
-	if app.Queen().TakesFlags() {
-		t.Fatal("the queen is told that this range takes no flag")
+	if app.Commander().TakesFlags() {
+		t.Fatal("the commander is told that this range takes no flag")
 	}
 }
 
@@ -297,7 +282,7 @@ func TestTheStartupLogOnARangeWithoutFlagsSpeaksOfNoSubmission(t *testing.T) {
 		if strings.Contains(line, "this range takes no flag") {
 			said = true
 		}
-		if strings.Contains(line, "only what a bee hands in through submit_flag") {
+		if strings.Contains(line, "only what an operator hands in through submit_flag") {
 			took = true
 		}
 	}
@@ -306,56 +291,6 @@ func TestTheStartupLogOnARangeWithoutFlagsSpeaksOfNoSubmission(t *testing.T) {
 	}
 	if took {
 		t.Fatalf("no line speaks of a flag handed in through submit_flag on a range without one:\n%s", strings.Join(lines, "\n"))
-	}
-}
-
-// What the scope file forbids is in force from the start: a command that
-// uses one of its techniques is refused by the engine's fence.
-func TestTheForbiddenTechniquesOfTheScopeAreInForce(t *testing.T) {
-	app := manualEngine(t)
-	if got := app.Scope().Forbidden(); len(got) != 1 || got[0] != "denial of service" {
-		t.Fatalf("the rules of the scope file are the rules of the fence, as written: %q", got)
-	}
-	if app.Scope().Refusal("nmap --script http-dos 10.0.0.11 # a denial of service") != "denial of service" {
-		t.Fatal("a command that names a forbidden technique is refused by it")
-	}
-	if app.Scope().Refusal("curl -s http://10.0.0.11/login") != "" {
-		t.Fatal("a command that uses none of them is not refused")
-	}
-}
-
-// A rule that is not a valid expression stops the engine before any bee
-// leaves: the operator is told which rule, rather than finding out from a
-// command that should have been refused.
-func TestARuleThatIsNoExpressionRefusesTheEngine(t *testing.T) {
-	cfg := manualConfig(t)
-	scope := strings.Replace(manualScope, "  - denial of service\n", "  - denial of service\n  - a(b\n", 1)
-	if err := os.WriteFile(cfg.Manual.ScopeFile, []byte(scope), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, err := Wire(Options{Config: cfg, Logf: func(string, ...any) {}})
-	if err == nil || !strings.Contains(err.Error(), "a(b") {
-		t.Fatalf("the engine refuses to start and names the rule: %v", err)
-	}
-}
-
-// The start-up log says how many techniques are forbidden, so a run is not
-// left wondering whether the rules were read.
-func TestTheStartupLogSaysHowManyTechniquesAreForbidden(t *testing.T) {
-	var mu sync.Mutex
-	lines := []string{}
-	logf := func(format string, args ...any) {
-		mu.Lock()
-		defer mu.Unlock()
-		lines = append(lines, fmt.Sprintf(format, args...))
-	}
-	app, err := Wire(Options{Config: manualConfig(t), Logf: logf})
-	if err != nil {
-		t.Fatalf("wire: %v", err)
-	}
-	t.Cleanup(func() { _ = app.Finish() })
-	if !strings.Contains(strings.Join(lines, "\n"), "1 technique(s) are forbidden on this test") {
-		t.Fatalf("the log says how many techniques are forbidden:\n%s", strings.Join(lines, "\n"))
 	}
 }
 

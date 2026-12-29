@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// The settings page says which switches the swarm runs with. It is drawn by a
+// The settings page says which switches the squad runs with. It is drawn by a
 // browser, so the line is drawn here in Node and read back: what is on, what
 // is off, and nothing at all when the engine tells of no switches.
 const switchesPageScript = `
@@ -54,8 +54,8 @@ const textsOf = (n) => { const out = []; (function walk(x) { if (!x || typeof x 
 const missing = [];
 
 // Two switches on and one off.
-state.overview = { mode: "tsecbench", now: 100, started: 0, challenges: 7, challenges_solved: 2, bees_active: 1, bees_done: 3,
-  tokens: 10, tokens_by_tier: {}, queen: "running", help_open: 0, rooms: {}, by_status: {}, by_track: {}, can_control: false,
+state.overview = { mode: "tsecbench", now: 100, started: 0, challenges: 7, challenges_solved: 2, operators_active: 1, operators_done: 3,
+  tokens: 10, tokens_by_tier: {}, commander: "running", help_open: 0, rooms: {}, by_status: {}, by_track: {}, can_control: false,
   switches: { boardread: true, claimorder: false, rebuttals: true } };
 const root = node("div");
 pages.settings(root);

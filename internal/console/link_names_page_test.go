@@ -42,9 +42,9 @@ for (const file of ["pages.js", "detail.js"]) {
 }
 // A room with a note that rests on a lead, and a reply to the note.
 const state = { view: "challenge", challenge: "web-01", room: "web-01", tab: "plan", busy: false,
-  graph: { nodes: [], edges: [], bees: [], challenges: [] }, overview: { switches: {} } };
-const detail = { challenge: { id: "web-01", title: "BookHub", status: "swarm", endpoints: [], flags: 0, flags_taken: 0 },
-  facts: [], signals: [{ id: "sig_1", kind: "vuln_lead", title: "the login form can be injected" }], dead_ends: [], bees: [],
+  graph: { nodes: [], edges: [], operators: [], challenges: [] }, overview: { switches: {} } };
+const detail = { challenge: { id: "web-01", title: "BookHub", status: "squad", endpoints: [], flags: 0, flags_taken: 0 },
+  facts: [], signals: [{ id: "sig_1", kind: "vuln_lead", title: "the login form can be injected" }], dead_ends: [], operators: [],
   room: [
     { id: "msg_note1", ref: "web-01#1", author: "web-01_exploit_plan0_1", role: "exploit", kind: "note", body: "the upload takes a web shell, but the folder does not run it", based_on: [{ kind: "signal", id: "sig_1" }] },
     { id: "msg_reply1", ref: "web-01#2", author: "web-01_pivot_plan2_1", role: "pivot", kind: "reply", body: "that is wrong: the folder does run it, I just did", reply_to: "msg_note1" },

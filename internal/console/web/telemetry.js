@@ -193,7 +193,7 @@ window.makeTelemetryPage = function (k) {
       r.appendChild(el("td", "num", f.status === "valid" ? money(f.cost_usd_delta) : "—"));
       r.appendChild(el("td", "num", f.status === "valid" ? (f.llm_calls_delta || 0) + " / " + (f.tool_calls_delta || 0) : "—"));
       r.appendChild(el("td", "num", f.status === "valid" ? String(f.operators_delta || 0) : "—"));
-      const who = f.captured_by_bee ? (f.captured_by_role ? (ROLE[f.captured_by_role] || f.captured_by_role) + " · " : "") + f.captured_by_bee : "—";
+      const who = f.captured_by_operator ? (f.captured_by_role ? (ROLE[f.captured_by_role] || f.captured_by_role) + " · " : "") + f.captured_by_operator : "—";
       r.appendChild(el("td", "mono", who));
       r.appendChild(el("td", "muted", f.last_response || ""));
       tbody.appendChild(r);
@@ -215,7 +215,7 @@ window.makeTelemetryPage = function (k) {
     inp.value = filterText;
     inp.addEventListener("input", () => { filterText = inp.value; redrawBody(); });
     const sel = el("select");
-    for (const s of ["", "solved", "swarm", "blitz", "scouting", "parked", "pending"]) {
+    for (const s of ["", "solved", "squad", "blitz", "scouting", "parked", "pending"]) {
       const opt = el("option", null, s ? STATUS[s] : "全部状态");
       opt.value = s;
       sel.appendChild(opt);

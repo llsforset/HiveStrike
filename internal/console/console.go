@@ -1,5 +1,5 @@
-// Package console is the management page of HiveStrike: what the swarm knows,
-// what each bee did and what was said in the rooms, served by the engine
+// Package console is the management page of BlackLance: what the squad knows,
+// what each operator did and what was said in the rooms, served by the engine
 // itself. It listens on the loopback interface of its own host, and on
 // another interface only when a password is set: every read and every write
 // then waits for it.
@@ -24,7 +24,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 //go:embed web
@@ -40,7 +40,7 @@ type LogLine struct {
 type Console struct {
 	board *board.Board
 	state EngineState
-	// operator is the engine's hand on the swarm. Nil means the console can
+	// operator is the engine's hand on the squad. Nil means the console can
 	// only show.
 	operator Operator
 	// ranges is the engine's view of the range it fights on. Nil means the
@@ -50,6 +50,10 @@ type Console struct {
 	historyDir string
 	// models provides hot-reloadable model profile management when wired.
 	models ModelStore
+	// egress provides jump-host SSH proxy & command-forwarding management when wired.
+	egress EgressManager
+	// chat provides interactive non-CTF chat task launching when wired.
+	chat ChatTaskManager
 	// translator provides cached LLM-backed EN/ZH chat translation when wired.
 	translator Translator
 	// dedupHits reports live semantic bash-dedup cache hits when wired.
@@ -81,16 +85,16 @@ type Console struct {
 // EngineState is what the console reads of the running engine besides the
 // blackboard.
 type EngineState interface {
-	// Counts is how many bees are running and how many have ended.
+	// Counts is how many operators are running and how many have ended.
 	Counts() (active, done int)
 	// Mode names what the engine is fighting: a platform, the built-in testbed.
 	Mode() string
-	// QueenState says whether the queen is holding the ladder, and why.
-	QueenState() (paused bool, note string)
-	// Running is the ids of the bees the engine has at work now.
+	// CommanderState says whether the commander is holding the ladder, and why.
+	CommanderState() (paused bool, note string)
+	// Running is the ids of the operators the engine has at work now.
 	Running() []string
-	// Switches is what features the swarm runs with, each by the name
-	// HIVESTRIKE_DISABLE knows and whether it is on.
+	// Switches is what features the squad runs with, each by the name
+	// BLACKLANCE_DISABLE knows and whether it is on.
 	Switches() map[string]bool
 }
 
@@ -112,6 +116,12 @@ func (c *Console) SetHistoryDir(dir string) { c.historyDir = dir }
 
 // SetModelStore attaches the live model configuration & hot-reload handler.
 func (c *Console) SetModelStore(s ModelStore) { c.models = s }
+
+// SetEgressManager attaches the live egress proxy & jump-host manager.
+func (c *Console) SetEgressManager(m EgressManager) { c.egress = m }
+
+// SetChatTaskManager attaches the interactive non-CTF chat task launcher.
+func (c *Console) SetChatTaskManager(m ChatTaskManager) { c.chat = m }
 
 // SetTranslator attaches the fast-tier batch translator for EN/ZH room toggle.
 func (c *Console) SetTranslator(t Translator) { c.translator = t }
@@ -156,7 +166,7 @@ func (c *Console) reads() []readRoute {
 		{"GET /api/challenges", c.apiChallenges},
 		{"GET /api/challenges/{id}", c.apiChallenge},
 		{"GET /api/challenges/{id}/graph", c.apiChallengeGraph},
-		{"GET /api/bees/{id}/calls", c.apiBeeCalls},
+		{"GET /api/operators/{id}/calls", c.apiOperatorCalls},
 		{"GET /api/graph", c.apiGraph},
 		{"GET /api/rooms", c.apiRooms},
 		{"GET /api/rooms/{channel}", c.apiRoom},
@@ -169,6 +179,14 @@ func (c *Console) reads() []readRoute {
 		{"GET /api/models", c.apiModels},
 		{"GET /api/help", c.apiHelp},
 		{"GET /api/logs", c.apiLogs},
+		{"GET /api/data-mask", c.apiDataMaskGet},
+		{"GET /api/data-mask/hits", c.apiDataMaskHitsGet},
+		{"GET /api/data-mask/sessions", c.apiDataMaskSessionsGet},
+		{"GET /api/servers", c.apiServersList},
+		{"GET /api/egress", c.apiEgressGet},
+		{"GET /api/egress/profiles", c.apiEgressProfilesList},
+		{"GET /api/egress/command-lists", c.apiEgressCommandListsGet},
+		{"GET /api/chat/sessions", c.apiChatSessionsList},
 	}
 }
 
@@ -187,7 +205,7 @@ func (c *Console) Handler() http.Handler {
 	files.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFileFS(w, r, web, "web/index.html")
 	})
-	for _, name := range []string{"app.js", "pages.js", "graph.js", "detail.js", "range.js", "telemetry.js", "models.js", "gate.js"} {
+	for _, name := range []string{"app.js", "pages.js", "graph.js", "detail.js", "range.js", "telemetry.js", "models.js", "chat.js", "mask.js", "egress.js", "gate.js"} {
 		files.HandleFunc("GET /"+name, func(w http.ResponseWriter, r *http.Request) {
 			http.ServeFileFS(w, r, web, "web/"+name)
 		})
@@ -209,6 +227,30 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/models/{id}", c.apiModelPut)
 	mux.HandleFunc("DELETE /api/models/{id}", c.apiModelDelete)
 	mux.HandleFunc("POST /api/models/{id}/test", c.apiModelTest)
+	mux.HandleFunc("PUT /api/data-mask", c.apiDataMaskPut)
+	mux.HandleFunc("POST /api/data-mask/preview", c.apiDataMaskPreview)
+	mux.HandleFunc("DELETE /api/data-mask/hits", c.apiDataMaskHitsDelete)
+	mux.HandleFunc("POST /api/servers", c.apiServerCreate)
+	mux.HandleFunc("PUT /api/servers/{id}", c.apiServerUpdate)
+	mux.HandleFunc("DELETE /api/servers/{id}", c.apiServerDelete)
+	mux.HandleFunc("POST /api/servers/test", c.apiServerTest)
+	mux.HandleFunc("POST /api/servers/{id}/test", c.apiServerTest)
+	mux.HandleFunc("PUT /api/egress", c.apiEgressPut)
+	mux.HandleFunc("POST /api/egress/profiles", c.apiEgressProfileCreate)
+	mux.HandleFunc("PUT /api/egress/profiles/{id}", c.apiEgressProfileUpdate)
+	mux.HandleFunc("POST /api/egress/profiles/{id}/activate", c.apiEgressProfileActivate)
+	mux.HandleFunc("DELETE /api/egress/profiles/{id}", c.apiEgressProfileDelete)
+	mux.HandleFunc("POST /api/egress/command-lists", c.apiEgressCommandListCreate)
+	mux.HandleFunc("PUT /api/egress/command-lists/{id}", c.apiEgressCommandListUpdate)
+	mux.HandleFunc("DELETE /api/egress/command-lists/{id}", c.apiEgressCommandListDelete)
+	mux.HandleFunc("POST /api/chat/sessions", c.apiChatSessionCreate)
+	mux.HandleFunc("GET /api/chat/sessions/{id}", c.apiChatSessionGet)
+	mux.HandleFunc("POST /api/chat/sessions/{id}/send", c.apiChatSessionSend)
+	mux.HandleFunc("POST /api/chat/sessions/{id}/launch", c.apiChatSessionLaunch)
+	mux.HandleFunc("POST /api/chat/sessions/{id}/stop", c.apiChatSessionStop)
+	mux.HandleFunc("POST /api/chat/sessions/{id}/resume", c.apiChatSessionResume)
+	mux.HandleFunc("DELETE /api/chat/sessions/{id}", c.apiChatSessionDelete)
+	mux.HandleFunc("GET /api/tasks/{id}/report.md", c.apiTaskReportMarkdown)
 
 	return headers(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A file of the page is told by its handler being registered for

@@ -1,7 +1,7 @@
 # One offline image for linux/arm64 and linux/amd64. Network is used at build
 # time only; at run time nothing is downloaded.
 #
-# The build ends with a rehearsal: as root, with the bee and target users in
+# The build ends with a rehearsal: as root, with the operator and target users in
 # place, the engine solves the built-in testbed with the scripted model. An
 # image that cannot pass its own seven targets does not get built.
 
@@ -14,7 +14,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 COPY bench ./bench
 ARG TARGETARCH
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -ldflags="-s -w" -o /out/hivestrike ./cmd/hivestrike
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -ldflags="-s -w" -o /out/blacklance ./cmd/blacklance
 
 # The archives that were fetched on the build host, every architecture's copy.
 # Each step that uses one mounts it, so only what gets installed ends up in the
@@ -51,12 +51,15 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 
 # Two unprivileged accounts.
-#   bee    runs everything a model can steer: bash tools, background processes,
-#          MCP servers. It must not be able to read the arena token.
-#   target runs the rehearsal targets, so a shell on one of them cannot read
-#          the flag of another through /proc.
+#   operator runs everything a model can steer: bash tools, background processes,
+#            MCP servers. It must not be able to read the arena token.
+#   target   runs the rehearsal targets, so a shell on one of them cannot read
+#            the flag of another through /proc.
 # Both get a home at start-up from the engine; nothing is stored for them.
-RUN useradd --system --uid 1001 --no-create-home --shell /usr/sbin/nologin bee \
+# Debian base-passwd already defines an empty legacy "operator" group (gid 37);
+# give user "operator" its own dedicated unprivileged group bl_operator (gid 1001).
+RUN groupadd --system --gid 1001 bl_operator \
+    && useradd --system --uid 1001 --gid bl_operator --no-create-home --shell /usr/sbin/nologin operator \
     && useradd --system --uid 1002 --no-create-home --shell /usr/sbin/nologin target
 
 # Python packages come from a lock: every version pinned and every file of a
@@ -183,8 +186,57 @@ RUN --mount=type=bind,from=blobs,source=/chromium,target=/blobs \
       /opt/ms-playwright/chromium_headless_shell-1255/INSTALLATION_COMPLETE; \
     python3 -c 'import os; from playwright.sync_api import sync_playwright; p=sync_playwright().start(); assert os.path.exists(p.chromium.executable_path), p.chromium.executable_path; b=p.chromium.launch(headless=True); b.close(); p.stop()'
 
+# Extra reverse-engineering, forensics, and protocol/DB CLI tools in their own
+# layer so earlier pip/jadx/Playwright layers remain cached.
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update -o Acquire::Retries=5 -o Acquire::http::Timeout=30; \
+    apt-get install -y --no-install-recommends \
+      gdb-multiarch binutils-multiarch binwalk upx-ucl xxd bc \
+      libimage-exiftool-perl yara sqlite3 tcpdump \
+      redis-tools default-mysql-client postgresql-client ldap-utils php-cli; \
+    rm -rf /var/lib/apt/lists/*
+
+# Lightweight native C++ Ghidra decompiler (radare2 6.2.6 + r2ghidra 6.2.6).
+# Installed from official pinned release archives with SHA256 verification.
+ARG TARGETARCH
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    tmp="$(mktemp -d)"; \
+    fetch() { curl -fsSL -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }; \
+    case "$TARGETARCH" in \
+      amd64) \
+        fetch "https://github.com/radareorg/radare2/releases/download/6.2.6/radare2_6.2.6_amd64.deb" \
+          "$tmp/r2.deb" "0dddf90e217e38a6a658881b9ec7e217198487c75b7f82a332b3cbd30834636f"; \
+        fetch "https://github.com/radareorg/r2ghidra/releases/download/6.2.6/r2ghidra_6.2.6_amd64.deb" \
+          "$tmp/r2g.deb" "c553b2d0402d0568140934397e8f13ef9596aee56a760dba5bea88248c2a6305"; \
+        apt-get update -o Acquire::Retries=5 -o Acquire::http::Timeout=30; \
+        apt-get install -y --no-install-recommends "$tmp/r2.deb" "$tmp/r2g.deb"; \
+        rm -rf /var/lib/apt/lists/*; \
+        ;; \
+      arm64) \
+        fetch "https://github.com/radareorg/radare2/releases/download/6.2.6/radare2_6.2.6_arm64.deb" \
+          "$tmp/r2.deb" "527a8c8a970d5d5013d46ba20d50ef884e33650285c9b3ced64f225b87b7573d"; \
+        fetch "https://github.com/radareorg/r2ghidra/releases/download/6.2.6/r2ghidra-6.2.6-linux-arm-64.zip" \
+          "$tmp/r2g.zip" "91053ea6d56900ee422d0854907d430fa689fed8059d880073ba9569d04d747d"; \
+        apt-get update -o Acquire::Retries=5 -o Acquire::http::Timeout=30; \
+        apt-get install -y --no-install-recommends "$tmp/r2.deb"; \
+        rm -rf /var/lib/apt/lists/*; \
+        mkdir -p "$tmp/r2g" /usr/lib/radare2/6.2.6; \
+        unzip -q "$tmp/r2g.zip" -d "$tmp/r2g"; \
+        find "$tmp/r2g" -name '*.so' -exec cp -a {} /usr/lib/radare2/6.2.6/ \; ; \
+        sleigh_dir="$(find "$tmp/r2g" -type d -name 'r2ghidra_sleigh' | head -n 1)"; \
+        test -n "$sleigh_dir" && cp -a "$sleigh_dir" /usr/lib/radare2/6.2.6/; \
+        ;; \
+      *) echo "unsupported architecture: $TARGETARCH"; exit 1 ;; \
+    esac; \
+    rm -rf "$tmp"; \
+    r2 -v | head -n 1; \
+    test -d /usr/lib/radare2/6.2.6/r2ghidra_sleigh; \
+    r2 -q -2 -e scr.color=0 -c 'aaa; s entry0; af; pdg' /bin/true | grep -q 'entry0'
+
 # Last of the installs. From here on nothing carries a setuid or setgid bit:
-# the bee account must not have a way back to root through a utility of the
+# the operator account must not have a way back to root through a utility of the
 # base image.
 RUN set -eux; \
     find / -xdev \( -perm -4000 -o -perm -2000 \) -exec chmod u-s,g-s {} +; \
@@ -193,7 +245,7 @@ RUN set -eux; \
 
 ARG CONFIG_FILE=config.example.yaml
 WORKDIR /app
-COPY --from=builder /out/hivestrike /app/hivestrike
+COPY --from=builder /out/blacklance /app/blacklance
 COPY entrypoint.sh /app/entrypoint.sh
 COPY ${CONFIG_FILE} /app/config.yaml
 COPY mcp/ /app/mcp/
@@ -206,31 +258,33 @@ RUN mkdir -p /opt/wordlists/passwords && \
       | awk 'NF && !seen[$0]++' > /opt/wordlists/passwords/common.txt && \
     chmod -R a+rX /opt/wordlists
 # The configuration holds the arena token: owner read only, and the owner is root.
-RUN chmod +x /app/hivestrike /app/entrypoint.sh \
+RUN chmod +x /app/blacklance /app/entrypoint.sh \
     && chmod 0600 /app/config.yaml \
     && python3 -m pytest /app/mcp/ -q --import-mode=importlib
 
-# The bee user has to be able to use what was installed, from its own account.
-# It must also stay bee: with every setuid bit gone there is no file in the
+# The operator user has to be able to use what was installed, from its own account.
+# It must also stay operator: with every setuid bit gone there is no file in the
 # image that would run as root for it.
-RUN runuser -u bee -- env HOME=/tmp/bee-check python3 -c "import pwn, angr, capstone; print('bee imports the toolchain')" \
-    && runuser -u bee -- env HOME=/tmp/bee-check bash -c "curl --version | head -n 1; nmap --version | head -n 1; jadx --version; sqlmap --version" \
-    && runuser -u bee -- bash -c '! test -r /app/config.yaml; id -u | grep -qx 1001' \
-    && rm -rf /tmp/bee-check
+RUN runuser -u operator -- env HOME=/tmp/op-check python3 -c "import pwn, angr, capstone, z3, unicorn; print('operator imports the toolchain')" \
+    && runuser -u operator -- env HOME=/tmp/op-check bash -c "curl --version | head -n 1; nmap --version | head -n 1; jadx --version; sqlmap --version; gdb-multiarch --version | head -n 1; r2 -v | head -n 1; r2 -q -2 -e scr.color=0 -c 'aaa; s entry0; af; pdg' /bin/true | grep -q 'entry0'; upx --version | head -n 1; sqlite3 --version; php -v | head -n 1; exiftool -ver; yara --version" \
+    && runuser -u operator -- bash -c '! test -r /app/config.yaml; id -u | grep -qx 1001' \
+    && rm -rf /tmp/op-check
 
 # The rehearsal. It runs the way a competition container runs: the engine as
-# root, every model-steered subprocess as bee, the targets as target. It proves
+# root, every model-steered subprocess as operator, the targets as target. It proves
 # the privilege drop, the scrubbed environment, the command guard, the artifact
 # pipeline and the flag gate on this image, without a model key.
+COPY config.example.yaml /tmp/config.rehearsal.yaml
 RUN set -eux; \
-    /app/hivestrike -local -target local -scripted -tick 300ms -duration 240s -until-solved \
+    chmod 0600 /tmp/config.rehearsal.yaml; \
+    /app/blacklance -config /tmp/config.rehearsal.yaml -local -target local -scripted -tick 300ms -duration 240s -until-solved \
       -data /tmp/rehearsal -report /tmp/rehearsal/report.json > /tmp/rehearsal.log 2>&1 \
       || { tail -n 80 /tmp/rehearsal.log; exit 1; }; \
-    grep -q '"privilege_separation": "subprocesses run as bee"' /tmp/rehearsal/report.json; \
+    grep -q '"privilege_separation": "subprocesses run as operator"' /tmp/rehearsal/report.json; \
     grep -q '"solved": 7' /tmp/rehearsal/report.json; \
     grep -q '"accepted": 7' /tmp/rehearsal/report.json; \
-    grep -v '\[bee\] ' /tmp/rehearsal.log | tail -n 30; \
-    rm -rf /tmp/rehearsal /tmp/rehearsal.log /tmp/hivestrike
+    grep -v '\[operator\] ' /tmp/rehearsal.log | tail -n 30; \
+    rm -rf /tmp/config.rehearsal.yaml /tmp/rehearsal /tmp/rehearsal.log /tmp/blacklance
 
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/bin/tini", "--", "/app/entrypoint.sh"]

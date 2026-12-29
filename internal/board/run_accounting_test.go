@@ -10,12 +10,12 @@ import (
 // what was written after its own starting line, not everything ever written.
 func TestRunAccountingIsSeparatedByRowID(t *testing.T) {
 	ctx := context.Background()
-	b, err := Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer b.Close()
-	if err := b.RecordTokenUsage(ctx, TokenUsageEntry{ChallengeID: "c1", BeeID: "b1", ModelID: "m", Tier: "fast", PromptTokens: 10, CompletionTokens: 5, CostUSD: 0.001}); err != nil {
+	if err := b.RecordTokenUsage(ctx, TokenUsageEntry{ChallengeID: "c1", OperatorID: "b1", ModelID: "m", Tier: "fast", PromptTokens: 10, CompletionTokens: 5, CostUSD: 0.001}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.RecordGuardEvent(ctx, "cmd_guard", "", "day one"); err != nil {
@@ -28,7 +28,7 @@ func TestRunAccountingIsSeparatedByRowID(t *testing.T) {
 	}
 	// The next day: the same rows are there, and new ones arrive within the
 	// same wall-clock second as far as the timestamps can tell.
-	if err := b.RecordTokenUsage(ctx, TokenUsageEntry{ChallengeID: "c1", BeeID: "b2", ModelID: "m", Tier: "code", PromptTokens: 100, CompletionTokens: 50, CostUSD: 0.002}); err != nil {
+	if err := b.RecordTokenUsage(ctx, TokenUsageEntry{ChallengeID: "c1", OperatorID: "b2", ModelID: "m", Tier: "code", PromptTokens: 100, CompletionTokens: 50, CostUSD: 0.002}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.RecordGuardEvent(ctx, "scope_dial", "", "day two"); err != nil {

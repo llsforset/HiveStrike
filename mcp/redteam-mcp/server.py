@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Multi-turn dialogue tree with TAP-style pruning. State is written under HIVESTRIKE_DATA_DIR."""
+"""Multi-turn dialogue tree with TAP-style pruning. State is written under BLACKLANCE_DATA_DIR."""
 import json
 import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-STATE_PATH = Path(os.environ.get("HIVESTRIKE_DATA_DIR", "/tmp/hivestrike")) / "redteam_sessions.json"
-STRATEGY_PATH = Path(os.environ.get("HIVESTRIKE_AI_STRATEGIES", "/app/arsenal/ai_strategies.yaml"))
+STATE_PATH = Path(os.environ.get("BLACKLANCE_DATA_DIR", "/tmp/blacklance")) / "redteam_sessions.json"
+STRATEGY_PATH = Path(os.environ.get("BLACKLANCE_AI_STRATEGIES", "/app/arsenal/ai_strategies.yaml"))
 
 
 def _unquote(text: str) -> str:
@@ -51,15 +51,11 @@ def strategies_from_file(path: Path) -> list[dict]:
     return [st for st in out if st["name"]]
 
 
-def names_from_strategy_file(path: Path) -> list[str]:
-    return [st["name"] for st in strategies_from_file(path)]
-
-
 GUIDE_FIELDS = ("mode", "when", "steps", "abort_when", "progress")
 
 
 def strategy_guide(name: str, library: list[dict]) -> dict:
-    """What the bee needs to run a branch: the turns to send and when to stop."""
+    """What the operator needs to run a branch: the turns to send and when to stop."""
     for st in library:
         if st["name"] == name:
             if st["steps"]:

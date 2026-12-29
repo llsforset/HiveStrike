@@ -2,7 +2,7 @@
 """Static binary analysis and pseudo-C decompiler MCP over stdio JSON-RPC.
 
 Uses angr (CFGFast + Decompiler), pyelftools/readelf, radare2 (if present), and
-objdump to give bees clean pseudo-C code, function lists, strings/sections, and
+objdump to give operators clean pseudo-C code, function lists, strings/sections, and
 exact virtual-address byte reads (jump tables, S-boxes, VM bytecode) without
 manually transcribing thousands of lines of raw disassembly.
 """
@@ -17,7 +17,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-CACHE_DIR = Path(os.environ.get("HIVESTRIKE_DATA_DIR", "/tmp/hivestrike")) / "re_cache"
+CACHE_DIR = Path(os.environ.get("BLACKLANCE_DATA_DIR", "/tmp/blacklance")) / "re_cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 

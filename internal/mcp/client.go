@@ -9,17 +9,18 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/runtime"
+	"github.com/llsforset/blacklance/internal/runtime"
 )
 
 // defaultMCPHome is where the servers keep their caches and state. It is also
 // their HOME, so nothing of the engine user is reachable through it.
-const defaultMCPHome = "/tmp/hivestrike"
+const defaultMCPHome = "/tmp/blacklance"
 
 type ServerSpec struct {
 	Command  string
@@ -68,6 +69,9 @@ func StartStdio(spec ServerSpec) (*StdioClient, error) {
 	}
 	_ = os.MkdirAll(home, 0o755)
 	runtime.OwnDir(home)
+	tmpDir := filepath.Join(home, ".tmp")
+	_ = os.MkdirAll(tmpDir, 0o755)
+	runtime.OwnDir(tmpDir)
 	cmd := exec.Command(argv[0], argv[1:]...)
 	if spec.WorkDir != "" {
 		_ = os.MkdirAll(spec.WorkDir, 0o755)
@@ -101,12 +105,12 @@ func StartStdio(spec ServerSpec) (*StdioClient, error) {
 
 func scopedServerEnv(home, proxyURL string) []string {
 	// Most MCP servers work on local files only and receive no proxy. Only
-	// network-capable servers explicitly configured with a challenge-scoped
-	// ScopeProxy URL (such as browser-mcp) receive proxy variables.
+	// network-capable servers explicitly configured with an egress proxy URL
+	// (such as browser-mcp) receive proxy variables.
 	env := runtime.ScopedEnv(home, proxyURL, "")
-	env = append(env, "HIVESTRIKE_DATA_DIR="+home)
+	env = append(env, "BLACKLANCE_DATA_DIR="+home)
 	if proxyURL != "" {
-		env = append(env, "HIVESTRIKE_BROWSER_PROXY="+proxyURL)
+		env = append(env, "BLACKLANCE_BROWSER_PROXY="+proxyURL)
 	}
 	return env
 }

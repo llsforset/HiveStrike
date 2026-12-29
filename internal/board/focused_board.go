@@ -8,9 +8,12 @@ import (
 	"time"
 )
 
-const focusedConeThreshold = 12
+const focusedConeThreshold = 4
 
-var reScopeTokens = regexp.MustCompile(`(?i)(?:https?://[^\s"'()]+|/[a-z0-9_.\-/{}:]{3,64}|\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{2,5})?\b|:[0-9]{2,5}\b)`)
+var (
+	reScopeTokens = regexp.MustCompile(`(?i)(?:https?://[^\s"'()]+|/[a-z0-9_.\-/{}:]{3,64}|\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{2,5})?\b|:[0-9]{2,5}\b|[a-z0-9_.\-]+/[a-z0-9_.\-]+\.[a-z0-9]{1,8})`)
+	reRecordSeed  = regexp.MustCompile(`\b(?:fact|sig|dead|msg)_[0-9a-f]{8,24}\b`)
+)
 
 // RenderFocusedBoard renders a CAIRN-style causal-cone projection of the board
 // tailored to a worker's assigned signal and mission scope when a challenge has
@@ -21,18 +24,49 @@ func (b *Board) RenderFocusedBoard(ctx context.Context, challengeID, focusSignal
 	if strings.TrimSpace(focusSignalID) == "" && strings.TrimSpace(scopeHint) == "" {
 		return b.RenderCompactBoard(ctx, challengeID, now)
 	}
+	rendered, err := b.RenderFocusedBoardUntrimmed(ctx, challengeID, focusSignalID, scopeHint, now)
+	if err != nil {
+		return "", err
+	}
+	if r := []rune(rendered); len(r) > maxCompactRunes {
+		head := maxCompactRunes * 2 / 3
+		tail := maxCompactRunes - head
+		rendered = string(r[:head]) + "\n... [middle of board snapshot trimmed to stay within prompt budget; call board_read(section=...) for a specific section] ...\n" + string(r[len(r)-tail:])
+	}
+	return rendered, nil
+}
+
+// RenderFocusedBoardUntrimmed renders the full causal-cone board without
+// slicing the middle at maxCompactRunes, enabling reliable section extraction.
+func (b *Board) RenderFocusedBoardUntrimmed(ctx context.Context, challengeID, focusSignalID, scopeHint string, now time.Time) (string, error) {
+	if strings.TrimSpace(focusSignalID) == "" && strings.TrimSpace(scopeHint) == "" {
+		return b.RenderCompactBoardUntrimmed(ctx, challengeID, now)
+	}
+	ch, err := b.GetChallenge(ctx, challengeID)
+	if err != nil {
+		return "", err
+	}
+	minute := now.Unix() / 60
+	cacheKey := challengeID + "\x00" + focusSignalID + "\x00" + scopeHint
+	b.cacheMu.RLock()
+	cv, ok := b.focusedCache[cacheKey]
+	b.cacheMu.RUnlock()
+	if ok && cv.version == ch.BoardVersion && cv.minute == minute {
+		return cv.text, nil
+	}
 	facts, err := b.factsOfView(ctx, challengeID)
 	if err != nil {
 		return "", err
 	}
 	if len(facts) <= focusedConeThreshold {
-		return b.RenderCompactBoard(ctx, challengeID, now)
+		rendered, err := b.RenderCompactBoardUntrimmed(ctx, challengeID, now)
+		if err != nil {
+			return "", err
+		}
+		b.putFocusedCache(cacheKey, ch.BoardVersion, minute, rendered)
+		return rendered, nil
 	}
 
-	ch, err := b.GetChallenge(ctx, challengeID)
-	if err != nil {
-		return "", err
-	}
 	states, err := b.ChecksOf(ctx, challengeID, factIDsOf(facts))
 	if err != nil {
 		return "", err
@@ -42,13 +76,15 @@ func (b *Board) RenderFocusedBoard(ctx context.Context, challengeID, focusSignal
 		return "", err
 	}
 
-	// Build 3-hop causal neighborhood around focusSignalID across links.
-	inCone := computeCausalCone(focusSignalID, links, 3)
-	scopeToks := extractScopeKeywords(scopeHint)
+	// Build 3-hop causal neighborhood around focusSignalID and any record seeds
+	// cited directly in scopeHint (e.g. dual-seed cross-branch synthesis pairs).
+	seeds := extractConeSeeds(focusSignalID, scopeHint)
+	inCone := computeMultiSeedCausalCone(seeds, links, 3)
+	scopeToks := extractChallengeScopeKeywords(scopeHint, ch.TargetEndpoints)
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "## CHALLENGE %s (%s | track=%s | diff=%s | active=%ds)\nTargets: %s\nDescription:\n%s\n\n",
-		ch.ID, ch.Title, ch.Track, ch.Difficulty, ch.ActiveElapsedSec, strings.Join(ch.TargetEndpoints, ", "), clipRunes(ch.Description, 2000))
+		ch.ID, ch.Title, ch.Track, ch.Difficulty, ch.ActiveElapsedSec, strings.Join(ch.TargetEndpoints, ", "), ClipDescriptionRunes(ch.Description, 4000))
 
 	if sd, err := b.GetStateDigest(ctx, challengeID); err == nil && sd.Digest != "" {
 		fmt.Fprintf(&sb, "### LIVING STATE DIGEST (synthesized at %d facts — authoritative summary; do not redo verified work)\n%s\n\n",
@@ -104,9 +140,14 @@ func (b *Board) RenderFocusedBoard(ctx context.Context, challengeID, focusSignal
 			otherFacts = append(otherFacts, f)
 		}
 	}
-	// Ensure minimum recent context if cone matched very few items.
-	if len(coneFacts) < 6 && len(otherFacts) > 0 {
-		need := 6 - len(coneFacts)
+	// Ensure minimum recent context if cone matched very few items, without flooding
+	// focused workers with unrelated sibling-branch facts.
+	minPad := 3
+	if len(coneFacts) == 0 {
+		minPad = 5
+	}
+	if len(coneFacts) < minPad && len(otherFacts) > 0 {
+		need := minPad - len(coneFacts)
 		if need > len(otherFacts) {
 			need = len(otherFacts)
 		}
@@ -131,7 +172,15 @@ func (b *Board) RenderFocusedBoard(ctx context.Context, challengeID, focusSignal
 		case CheckUnknownState:
 			mark = "checked, finding unclear"
 		}
-		fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s) [%s]\n", f.ID, f.Kind, clipRunes(f.Title, 110), clipRunes(f.Summary, 180), f.EvidenceArtifactID, mark)
+		sumCap := 180
+		if f.Kind == "cred" || f.Kind == "loot" || f.Kind == "goal_met" || f.Kind == "decision" || f.Kind == FactKindVerification ||
+			isBreakthroughFact(f) || strings.Contains(f.Summary, "[verbatim:") || strings.Contains(f.Summary, "[verified-quote:") {
+			sumCap = 480
+		}
+		if len(ch.TargetEndpoints) == 0 && sumCap < 560 {
+			sumCap = 560
+		}
+		fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s) [%s]\n", f.ID, f.Kind, clipRunes(f.Title, 110), clipRunes(f.Summary, sumCap), f.EvidenceArtifactID, mark)
 	}
 	if len(otherFacts) > 0 {
 		var previews []string
@@ -147,7 +196,7 @@ func (b *Board) RenderFocusedBoard(ctx context.Context, challengeID, focusSignal
 			len(otherFacts), strings.Join(previews, "; "))
 	}
 
-	sb.WriteString("\n### HOT SIGNALS (Pheromone Ranked)\n")
+	sb.WriteString("\n### HOT SIGNALS (Priority Ranked)\n")
 	sigs, err := b.ActiveSignals(ctx, challengeID, now, 0.05)
 	if err != nil {
 		return "", err
@@ -162,15 +211,19 @@ func (b *Board) RenderFocusedBoard(ctx context.Context, challengeID, focusSignal
 	}
 	shownSigs := 0
 	for i, s := range sigs {
-		if shownSigs >= 10 && s.ID != focusSignalID {
+		if shownSigs >= 6 && s.ID != focusSignalID && !inCone[s.ID] {
 			continue
 		}
-		if i < 10 || s.ID == focusSignalID || inCone[s.ID] {
+		if i < 5 || s.ID == focusSignalID || inCone[s.ID] {
 			shownSigs++
+			payloadCap := 220
+			if s.ID == focusSignalID || i < 2 {
+				payloadCap = 750
+			}
 			if s.Kind == SigBounty {
-				fmt.Fprintf(&sb, "- [%s][w=%.2f][bounty] %s takes a %s bee payload=%s\n", s.ID, s.EffectiveWeight, clipRunes(s.Title, 110), bountyRoleName(s.PayloadJSON), clipRunes(s.PayloadJSON, 160))
+				fmt.Fprintf(&sb, "- [%s][w=%.2f][bounty] %s takes a %s operator payload=%s\n", s.ID, s.EffectiveWeight, clipRunes(s.Title, 110), bountyRoleName(s.PayloadJSON), clipRunes(s.PayloadJSON, payloadCap))
 			} else {
-				fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, clipRunes(s.Title, 110), clipRunes(s.PayloadJSON, 160))
+				fmt.Fprintf(&sb, "- [%s][w=%.2f][%s] %s payload=%s\n", s.ID, s.EffectiveWeight, s.Kind, clipRunes(s.Title, 110), clipRunes(s.PayloadJSON, payloadCap))
 			}
 			if undermined[s.ID] {
 				sb.WriteString("  [rests on a refuted conclusion: no basis for work]\n")
@@ -180,26 +233,26 @@ func (b *Board) RenderFocusedBoard(ctx context.Context, challengeID, focusSignal
 		}
 	}
 
-	sb.WriteString("\n### DEAD_ENDS (DO NOT REPEAT THESE EXACT TRIED PATHS; single-bee entries are unverified outside their exact input)\n")
+	sb.WriteString("\n### DEAD_ENDS (DO NOT REPEAT THESE EXACT TRIED PATHS; single-operator entries are unverified outside their exact input)\n")
 	deads, err := b.ListDeadEnds(ctx, challengeID)
 	if err != nil {
 		return "", err
 	}
-	fpBees := map[string]map[string]struct{}{}
+	fpOperators := map[string]map[string]struct{}{}
 	for _, d := range deads {
 		key := strings.ToLower(strings.TrimSpace(d.Fingerprint))
-		if fpBees[key] == nil {
-			fpBees[key] = map[string]struct{}{}
+		if fpOperators[key] == nil {
+			fpOperators[key] = map[string]struct{}{}
 		}
-		for _, part := range strings.Split(d.CreatorBee, ",") {
+		for _, part := range strings.Split(d.CreatorOperator, ",") {
 			if p := strings.TrimSpace(part); p != "" {
-				fpBees[key][p] = struct{}{}
+				fpOperators[key][p] = struct{}{}
 			}
 		}
 	}
 	var coneDeads, otherDeads []DeadEnd
 	for _, d := range deads {
-		if inCone[d.ID] || len(fpBees[strings.ToLower(strings.TrimSpace(d.Fingerprint))]) >= 2 || matchesAnyScopeToken(d.Fingerprint+" "+d.Reason, scopeToks) {
+		if inCone[d.ID] || len(fpOperators[strings.ToLower(strings.TrimSpace(d.Fingerprint))]) >= 2 || matchesAnyScopeToken(d.Fingerprint+" "+d.Reason, scopeToks) {
 			coneDeads = append(coneDeads, d)
 		} else {
 			otherDeads = append(otherDeads, d)
@@ -220,7 +273,7 @@ func (b *Board) RenderFocusedBoard(ctx context.Context, challengeID, focusSignal
 	}
 	for _, d := range shownDeads {
 		tag := "unverified — scoped to exact tried input"
-		if len(fpBees[strings.ToLower(strings.TrimSpace(d.Fingerprint))]) >= 2 {
+		if len(fpOperators[strings.ToLower(strings.TrimSpace(d.Fingerprint))]) >= 2 {
 			tag = "confirmed dead"
 		}
 		fmt.Fprintf(&sb, "- [%s] %s :: %s [%s]\n", d.ID, clipRunes(d.Fingerprint, 100), clipRunes(d.Reason, 140), tag)
@@ -287,15 +340,19 @@ func (b *Board) RenderFocusedBoard(ctx context.Context, challengeID, focusSignal
 		roots = append(roots, recentRoots[i])
 	}
 	for _, m := range roots {
-		author := m.AuthorBee
+		author := m.AuthorOperator
 		if m.AuthorRole != "" {
-			author = m.AuthorRole + " " + m.AuthorBee
+			author = m.AuthorRole + " " + m.AuthorOperator
 		}
-		fmt.Fprintf(&sb, "- [%s][%s] %s: %s\n", m.Ref(), m.Kind, author, clipRunes(m.Body, 240))
+		bodyCap := 240
+		if strings.HasPrefix(m.Body, "I am stopping here, stuck:") || strings.Contains(m.Body, "What I advise as the next step:") {
+			bodyCap = 1400
+		}
+		fmt.Fprintf(&sb, "- [%s][%s] %s: %s\n", m.Ref(), m.Kind, author, clipRunes(m.Body, bodyCap))
 		for _, r := range repliesByParent[m.ID] {
-			rAuthor := r.AuthorBee
-			if r.AuthorRole != "" && r.AuthorRole != r.AuthorBee {
-				rAuthor = r.AuthorRole + " " + r.AuthorBee
+			rAuthor := r.AuthorOperator
+			if r.AuthorRole != "" && r.AuthorRole != r.AuthorOperator {
+				rAuthor = r.AuthorRole + " " + r.AuthorOperator
 			} else if r.AuthorRole != "" {
 				rAuthor = r.AuthorRole
 			}
@@ -307,26 +364,60 @@ func (b *Board) RenderFocusedBoard(ctx context.Context, challengeID, focusSignal
 	}
 
 	if working := b.workingOn(ctx, challengeID); working != "" {
-		sb.WriteString("\n### BEES WORKING NOW (who is on which lead)\n")
+		sb.WriteString("\n### OPERATORS WORKING NOW (who is on which lead)\n")
 		sb.WriteString(working)
 	}
 
 	rendered := sb.String()
-	if r := []rune(rendered); len(r) > maxCompactRunes {
-		head := maxCompactRunes * 2 / 3
-		tail := maxCompactRunes - head
-		rendered = string(r[:head]) + "\n... [middle of board snapshot trimmed to stay within prompt budget; call board_read(section=...) for a specific section] ...\n" + string(r[len(r)-tail:])
-	}
+	b.putFocusedCache(cacheKey, ch.BoardVersion, minute, rendered)
 	return rendered, nil
 }
 
-func computeCausalCone(seedID string, links []Link, maxHops int) map[string]bool {
+const maxFocusedCacheEntries = 256
+
+func (b *Board) putFocusedCache(key string, version, minute int64, text string) {
+	b.cacheMu.Lock()
+	if b.focusedCache == nil || len(b.focusedCache) >= maxFocusedCacheEntries {
+		b.focusedCache = make(map[string]cachedView, 32)
+	}
+	b.focusedCache[key] = cachedView{version: version, minute: minute, text: text}
+	b.cacheMu.Unlock()
+}
+
+func extractConeSeeds(focusSignalID, scopeHint string) []string {
+	seen := map[string]bool{}
+	var seeds []string
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			seeds = append(seeds, id)
+		}
+	}
+	for _, part := range strings.FieldsFunc(focusSignalID, func(r rune) bool {
+		return r == ',' || r == '+' || r == ' ' || r == ';'
+	}) {
+		add(part)
+	}
+	for _, m := range reRecordSeed.FindAllString(scopeHint, 8) {
+		add(m)
+	}
+	return seeds
+}
+
+func computeMultiSeedCausalCone(seedIDs []string, links []Link, maxHops int) map[string]bool {
 	cone := map[string]bool{}
-	seedID = strings.TrimSpace(seedID)
-	if seedID == "" {
+	var frontier []string
+	for _, id := range seedIDs {
+		id = strings.TrimSpace(id)
+		if id != "" && !cone[id] {
+			cone[id] = true
+			frontier = append(frontier, id)
+		}
+	}
+	if len(frontier) == 0 {
 		return cone
 	}
-	cone[seedID] = true
 	adj := make(map[string][]string)
 	for _, l := range links {
 		if l.SrcID == "" || l.DstID == "" {
@@ -335,7 +426,6 @@ func computeCausalCone(seedID string, links []Link, maxHops int) map[string]bool
 		adj[l.SrcID] = append(adj[l.SrcID], l.DstID)
 		adj[l.DstID] = append(adj[l.DstID], l.SrcID)
 	}
-	frontier := []string{seedID}
 	for hop := 0; hop < maxHops && len(frontier) > 0; hop++ {
 		var next []string
 		for _, cur := range frontier {
@@ -351,16 +441,39 @@ func computeCausalCone(seedID string, links []Link, maxHops int) map[string]bool
 	return cone
 }
 
-func extractScopeKeywords(scopeHint string) []string {
+func extractChallengeScopeKeywords(scopeHint string, targetEndpoints []string) []string {
 	if strings.TrimSpace(scopeHint) == "" {
 		return nil
+	}
+	baseIgnore := map[string]bool{}
+	for _, ep := range targetEndpoints {
+		lowEP := strings.ToLower(strings.TrimRight(strings.TrimSpace(ep), "/"))
+		if lowEP == "" {
+			continue
+		}
+		baseIgnore[lowEP] = true
+		stripped := strings.TrimPrefix(strings.TrimPrefix(lowEP, "http://"), "https://")
+		if hostPort, _, ok := strings.Cut(stripped, "/"); ok {
+			stripped = hostPort
+		}
+		if stripped != "" {
+			baseIgnore[stripped] = true
+			if host, port, ok := strings.Cut(stripped, ":"); ok {
+				if host != "" {
+					baseIgnore[host] = true
+				}
+				if port != "" {
+					baseIgnore[":"+port] = true
+				}
+			}
+		}
 	}
 	matches := reScopeTokens.FindAllString(strings.ToLower(scopeHint), 12)
 	seen := map[string]bool{}
 	var out []string
 	for _, m := range matches {
-		m = strings.Trim(m, ".,;)")
-		if len(m) < 3 || seen[m] {
+		m = strings.Trim(strings.TrimRight(m, "/"), ".,;)")
+		if len(m) < 3 || seen[m] || baseIgnore[m] {
 			continue
 		}
 		seen[m] = true
@@ -380,4 +493,20 @@ func matchesAnyScopeToken(text string, tokens []string) bool {
 		}
 	}
 	return false
+}
+
+// ClipDescriptionRunes retains up to maxRunes of a challenge description while
+// preserving both the opening context (2/3) and the trailing deliverable/goals
+// contract (1/3) whenever truncation is required.
+func ClipDescriptionRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	head := maxRunes * 2 / 3
+	tail := maxRunes - head
+	return string(r[:head]) + "\n... [middle of description truncated] ...\n" + string(r[len(r)-tail:])
 }

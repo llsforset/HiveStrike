@@ -7,30 +7,30 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/llm"
 )
 
 // The engine keeps its own copy of the room for a session built in code;
 // this holds the two to one number.
 func TestTheEnginesRoomIsTheConfigurations(t *testing.T) {
-	if HistoryRoom != config.DefaultBeeHistoryRoom {
-		t.Fatalf("a request carries %d tokens of history at most by default, the configuration says %d", HistoryRoom, config.DefaultBeeHistoryRoom)
+	if HistoryRoom != config.DefaultOperatorHistoryRoom {
+		t.Fatalf("a request carries %d tokens of history at most by default, the configuration says %d", HistoryRoom, config.DefaultOperatorHistoryRoom)
 	}
 }
 
-// A request carries no more history than the bee was given room for.
+// A request carries no more history than the operator was given room for.
 //
-// In the second real run each blitz bee asked the model 57 times and carried
+// In the second real run each blitz operator asked the model 57 times and carried
 // 25,000 to 47,000 tokens of history on the later requests: 99% of the run's
 // 7.5 million tokens were input, and 8 thousand of its output were spent on
 // the same history sent over and over. The history was folded only when it
 // came near the model's context window, which says how much the model can
-// take and not how much a bee should carry.
+// take and not how much a operator should carry.
 //
 // The room is HistoryRoom, in tokens as the engine estimates them, with the
 // definitions of the tools left out of the count: they are the same on every
-// request. What a bee is given to read on one request is bounded whatever it
+// request. What a operator is given to read on one request is bounded whatever it
 // does, and the oldest turns are folded into the summary first.
 
 // measuringModel answers with a tool call that has a long result, and keeps
@@ -69,10 +69,10 @@ func (longTool) Execute(_ context.Context, _ string) (string, error) {
 	return strings.Repeat("result of the command ", 84), nil // 2004 characters
 }
 
-func TestNoRequestCarriesMoreHistoryThanTheBeeHasRoomFor(t *testing.T) {
+func TestNoRequestCarriesMoreHistoryThanTheOperatorHasRoomFor(t *testing.T) {
 	model := &measuringModel{turns: 60}
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "b", Tier: "fast", SystemPrompt: "operator",
 		RunBudget: 20 * time.Second, ConcludeBudget: time.Second, Completer: model, Tools: []Tool{longTool{}},
 	})
 	if _, err := s.Run(context.Background(), "go"); err != nil {
@@ -82,7 +82,7 @@ func TestNoRequestCarriesMoreHistoryThanTheBeeHasRoomFor(t *testing.T) {
 	sizes := append([]int(nil), model.sizes...)
 	model.mu.Unlock()
 	if len(sizes) < 50 {
-		t.Fatalf("the bee did not run long enough to need its history folded: %d requests", len(sizes))
+		t.Fatalf("the operator did not run long enough to need its history folded: %d requests", len(sizes))
 	}
 	largest := 0
 	for _, n := range sizes {
@@ -103,13 +103,13 @@ func TestNoRequestCarriesMoreHistoryThanTheBeeHasRoomFor(t *testing.T) {
 	}
 }
 
-// The room is a setting. A bee given a smaller one has its history folded
+// The room is a setting. A operator given a smaller one has its history folded
 // sooner.
 func TestTheRoomARequestHasIsGivenByTheEngine(t *testing.T) {
 	for _, room := range []int{6000, 20000} {
 		model := &measuringModel{turns: 40}
 		s := NewSession(SessionConfig{
-			ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+			ChallengeID: "c01", OperatorID: "b", Tier: "fast", SystemPrompt: "operator",
 			HistoryRoom: room,
 			RunBudget:   20 * time.Second, ConcludeBudget: time.Second, Completer: model, Tools: []Tool{longTool{}},
 		})
@@ -130,15 +130,15 @@ func TestTheRoomARequestHasIsGivenByTheEngine(t *testing.T) {
 	}
 }
 
-// What is folded is not lost: the summary a bee reads after its history was
+// What is folded is not lost: the summary a operator reads after its history was
 // folded names what it ran, so that it does not run it again.
 // The room is given and small: the test is of what the summary says, and
 // sixty results of 2,000 characters come to 60,000 tokens, which a request
 // may carry whole under the default room.
-func TestTheFoldedHistorySaysWhatTheBeeAlreadyDid(t *testing.T) {
+func TestTheFoldedHistorySaysWhatTheOperatorAlreadyDid(t *testing.T) {
 	model := &measuringModel{turns: 60}
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "b", Tier: "fast", SystemPrompt: "operator",
 		HistoryRoom: 6000,
 		RunBudget:   20 * time.Second, ConcludeBudget: time.Second, Completer: model, Tools: []Tool{longTool{}},
 	})
@@ -150,7 +150,7 @@ func TestTheFoldedHistorySaysWhatTheBeeAlreadyDid(t *testing.T) {
 		if strings.HasPrefix(m.Content, summaryHeader) {
 			summaries++
 			if !strings.Contains(m.Content, "ran echo_tool") {
-				t.Fatalf("the summary does not say what the bee ran:\n%s", m.Content)
+				t.Fatalf("the summary does not say what the operator ran:\n%s", m.Content)
 			}
 		}
 		if m.Role == "assistant" {
@@ -162,17 +162,17 @@ func TestTheFoldedHistorySaysWhatTheBeeAlreadyDid(t *testing.T) {
 	}
 }
 
-// What a bee is told when its history was folded names the two places where
+// What a operator is told when its history was folded names the two places where
 // what it found still is: the board, which holds the facts and the dead ends
 // it confirmed, and the artifacts, which hold the whole output of every
 // command by its id. A result that was folded keeps its artifact id in the
-// summary, so the bee can read it back instead of running the command again.
+// summary, so the operator can read it back instead of running the command again.
 func TestTheFoldedHistoryPointsToWhereWhatWasFoundStillIs(t *testing.T) {
 	// A tool whose result carries an artifact id, as every real one does.
 	tool := idTool{}
 	model := &measuringModel{turns: 60, tool: "artifact_tool"}
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "b", Tier: "fast", SystemPrompt: "operator",
 		HistoryRoom: 6000,
 		RunBudget:   20 * time.Second, ConcludeBudget: time.Second, Completer: model, Tools: []Tool{tool},
 	})
@@ -192,7 +192,7 @@ func TestTheFoldedHistoryPointsToWhereWhatWasFoundStillIs(t *testing.T) {
 		// The id of an output that was folded, to read it back by.
 		"art_1a2b3c4d5e6f",
 		"read_artifact",
-		// The board holds what the bee confirmed and what it found closed.
+		// The board holds what the operator confirmed and what it found closed.
 		"board_read",
 		"dead_ends",
 	} {
@@ -215,7 +215,7 @@ func (idTool) Execute(_ context.Context, _ string) (string, error) {
 }
 
 // The room holds with outputs as long as a real command's. One output after
-// the fence's cut is up to 16,000 characters, about 4,000 tokens: a bee
+// the fence's cut is up to 16,000 characters, about 4,000 tokens: a operator
 // that reads thirty of them would carry 120,000 tokens of history, and more
 // than the model's window. The default room is never more than 70% of the
 // window, 89,600 tokens when the window is the assumed 128,000: the history
@@ -224,7 +224,7 @@ func (idTool) Execute(_ context.Context, _ string) (string, error) {
 func TestTheRoomHoldsWithOutputsAsLongAsARealCommands(t *testing.T) {
 	model := &measuringModel{turns: 30, tool: "long_tool"}
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "fast", SystemPrompt: "bee",
+		ChallengeID: "c01", OperatorID: "b", Tier: "fast", SystemPrompt: "operator",
 		RunBudget: 20 * time.Second, ConcludeBudget: time.Second, Completer: model, Tools: []Tool{pageTool{}},
 	})
 	if _, err := s.Run(context.Background(), "go"); err != nil {
@@ -311,7 +311,7 @@ func TestHysteresisCompactionLeavesMultiTurnHeadroomAndFrozenPrefix(t *testing.T
 
 	room := 16000
 	s := NewSession(SessionConfig{
-		ChallengeID: "c01", BeeID: "b", Tier: "code", SystemPrompt: "system-fixed",
+		ChallengeID: "c01", OperatorID: "b", Tier: "code", SystemPrompt: "system-fixed",
 		HistoryRoom: room,
 		RunBudget:   20 * time.Second, ConcludeBudget: time.Second, Completer: comp, Tools: []Tool{pageTool{}},
 	})
@@ -338,7 +338,7 @@ func TestHysteresisCompactionLeavesMultiTurnHeadroomAndFrozenPrefix(t *testing.T
 	turns = 0
 	sizes = nil
 	s2 := NewSession(SessionConfig{
-		ChallengeID: "c02", BeeID: "b2", Tier: "code", SystemPrompt: "system-fixed",
+		ChallengeID: "c02", OperatorID: "b2", Tier: "code", SystemPrompt: "system-fixed",
 		HistoryRoom: room,
 		RunBudget:   20 * time.Second, ConcludeBudget: time.Second, Completer: comp, Tools: []Tool{pageTool{}},
 	})

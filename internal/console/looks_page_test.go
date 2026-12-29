@@ -9,14 +9,14 @@ import (
 )
 
 // A page script is run by a browser, and a syntax check does not see a name
-// that is used and never defined. This opens one bee on the page of its
+// that is used and never defined. This opens one operator on the page of its
 // challenge and reads what is drawn of the looks the observer took at it: what
-// the bee was doing, whether the observer acted, and whether it changed after.
+// the operator was doing, whether the observer acted, and whether it changed after.
 //
 // The words of a look are the model's: they go in as text and never as markup.
 const looksPageScript = `
 const fs = require("fs");
-// The box of a bee is put after its row, where the row is in the page.
+// The box of a operator is put after its row, where the row is in the page.
 function node(tag) {
   return {
     tagName: String(tag).toUpperCase(), parentElement: null, children: [], style: {}, dataset: {}, listeners: {}, classList: { add() {}, remove() {}, toggle() {} },
@@ -24,10 +24,10 @@ function node(tag) {
     appendChild(c) { this.children.push(c); c.parentElement = this; return c; }, prepend(c) { this.children.unshift(c); return c; },
     append(...cs) { for (const c of cs) { this.children.push(c); c.parentElement = this; } },
     replaceChildren() { this.children = []; }, remove() {}, setAttribute(k, v) { this[k] = v; }, getAttribute(k) { return this[k]; },
-    // A click is what opens a bee: the page's own listener is kept and called.
+    // A click is what opens a operator: the page's own listener is kept and called.
     addEventListener(name, fn) { (this.listeners[name] = this.listeners[name] || []).push(fn); },
     click() { for (const fn of this.listeners.click || []) fn({ preventDefault() {} }); },
-    // The box of a bee is put after its row.
+    // The box of a operator is put after its row.
     after(box) { const p = this.parentElement; if (!p) return; const i = p.children.indexOf(this); p.children.splice(i < 0 ? p.children.length : i + 1, 0, box); },
     querySelectorAll() { return []; }, querySelector() { return null },
     get firstChild() { return this.children[0] || null; },
@@ -51,18 +51,18 @@ global.fetch = async () => ({ ok: false, status: 0, json: async () => ({}) });
 for (const file of ["pages.js", "detail.js"]) {
   new Function(fs.readFileSync(file, "utf8") + "\n//# sourceURL=" + file)();
 }
-const state = { view: "challenge", challenge: "a-05", room: "a-05", tab: "bees", busy: false, graph: { nodes: [], edges: [], bees: [], challenges: [] } };
-// What the engine sends of one bee the observer looked at: by a rule at its
+const state = { view: "challenge", challenge: "a-05", room: "a-05", tab: "operators", busy: false, graph: { nodes: [], edges: [], operators: [], challenges: [] } };
+// What the engine sends of one operator the observer looked at: by a rule at its
 // start, by the model twice, and the model steered it the second time.
-const bee = { id: "a-05_blitz_primary_1", role: "blitz", tier: "fast", mission: "Bootstrap fast-path", outcome: "cancelled", turns: 41,
+const operator = { id: "a-05_blitz_primary_1", role: "blitz", tier: "fast", mission: "Bootstrap fast-path", outcome: "cancelled", turns: 41,
   started_at: 1797327000, ended_at: 1797327900, tokens: 1200, refused: 0, stopped: true, running: false, read: [], calls: [],
   looks: [
-    { bee_id: "a-05_blitz_primary_1", challenge_id: "a-05", at: 1797327004, ran: "4s", by: "rule", action: "steer", working: "", reason: "the same call was repeated 3 times without progress" },
-    { bee_id: "a-05_blitz_primary_1", challenge_id: "a-05", at: 1797327120, ran: "2m0s", by: "model", action: "ok", working: "reading the pages of the target", reason: "it is working" },
-    { bee_id: "a-05_blitz_primary_1", challenge_id: "a-05", at: 1797327240, ran: "4m0s", by: "model", action: "steer", working: "guessing file names under /api/admin/<img src=x onerror=alert(1)>", reason: "every name answers 404" },
+    { operator_id: "a-05_blitz_primary_1", challenge_id: "a-05", at: 1797327004, ran: "4s", by: "rule", action: "steer", working: "", reason: "the same call was repeated 3 times without progress" },
+    { operator_id: "a-05_blitz_primary_1", challenge_id: "a-05", at: 1797327120, ran: "2m0s", by: "model", action: "ok", working: "reading the pages of the target", reason: "it is working" },
+    { operator_id: "a-05_blitz_primary_1", challenge_id: "a-05", at: 1797327240, ran: "4m0s", by: "model", action: "steer", working: "guessing file names under /api/admin/<img src=x onerror=alert(1)>", reason: "every name answers 404" },
   ] };
-const detail = { challenge: { id: "a-05", title: "Contract approval", status: "swarm", endpoints: [], flags: 0, flags_taken: 0 },
-  facts: [], signals: [], dead_ends: [], bees: [bee], room: [], links: [], artifacts: [] };
+const detail = { challenge: { id: "a-05", title: "Contract approval", status: "squad", endpoints: [], flags: 0, flags_taken: 0 },
+  facts: [], signals: [], dead_ends: [], operators: [operator], room: [], links: [], artifacts: [] };
 state.detail = detail;
 const el = (tag, cls, text) => {
   const e = node(tag);
@@ -91,12 +91,12 @@ const pages = window.makeDetailPages(kit);
 const root = node("div");
 root.parentElement = node("main");
 pages.challenge(root);
-// The row of the bee is the one the page made a button of.
+// The row of the operator is the one the page made a button of.
 let row = null;
 (function find(n) { if (!n || typeof n !== "object") return; if (n.getAttribute("role") === "button" && !row) row = n; for (const c of n.children) find(c); })(root);
-if (!row) { console.log("the page draws no row for the bee"); process.exit(1); }
-// Clicking the row draws the box of the bee. The page is redrawn by the
-// click, as it is in the browser: the second drawing finds the bee open.
+if (!row) { console.log("the page draws no row for the operator"); process.exit(1); }
+// Clicking the row draws the box of the operator. The page is redrawn by the
+// click, as it is in the browser: the second drawing finds the operator open.
 row.click();
 pages.challenge(root);
 const texts = [];
@@ -106,32 +106,32 @@ const want = ["观察器的查看", "T1797327004", "4s", "规则", "纠偏", "th
   "T1797327120", "模型", "reading the pages of the target", "T1797327240", "guessing file names under /api/admin/<img src=x onerror=alert(1)>"];
 const missing = want.filter((w) => page.indexOf(w) < 0);
 if (missing.length) { console.log("not on the page: " + missing.join(" | ") + "\nthe page:\n" + page); process.exit(1); }
-// The row of the bee itself, before it is opened, says what the observer last
-// saw it doing and when: a person watching the swarm sees at a glance which
-// bee is working and which is off course. The row's own words are read, and
+// The row of the operator itself, before it is opened, says what the observer last
+// saw it doing and when: a person watching the squad sees at a glance which
+// operator is working and which is off course. The row's own words are read, and
 // not the box that is drawn under it once it is open.
 const rowTexts = [];
 (function walkRow(n) { if (!n || typeof n !== "object") return; if (n.text) rowTexts.push(n.text); for (const c of n.children) walkRow(c); })(row);
 const rowPage = rowTexts.join("\n");
 const rowWant = ["观察器最后看到（4m0s）：guessing file names under /api/admin/<img src=x onerror=alert(1)>"];
 const rowMissing = rowWant.filter((w) => rowPage.indexOf(w) < 0);
-if (rowMissing.length) { console.log("not on the row of the bee: " + rowMissing.join(" | ") + "\nthe row:\n" + rowPage); process.exit(1); }
-// A bee the observer never looked at says nothing of the observer on its row.
-const unlooked = Object.assign({}, bee, { id: "a-05_blitz_primary_2", looks: [] });
-detail.bees = [unlooked];
+if (rowMissing.length) { console.log("not on the row of the operator: " + rowMissing.join(" | ") + "\nthe row:\n" + rowPage); process.exit(1); }
+// A operator the observer never looked at says nothing of the observer on its row.
+const unlooked = Object.assign({}, operator, { id: "a-05_blitz_primary_2", looks: [] });
+detail.operators = [unlooked];
 const root2 = node("div");
 root2.parentElement = node("main");
-state.detail = { challenge: detail.challenge, facts: [], signals: [], dead_ends: [], bees: [unlooked], room: [], links: [], artifacts: [] };
+state.detail = { challenge: detail.challenge, facts: [], signals: [], dead_ends: [], operators: [unlooked], room: [], links: [], artifacts: [] };
 pages.challenge(root2);
 const plain = [];
 (function walk2(n) { if (!n || typeof n !== "object") return; if (n.text) plain.push(n.text); for (const c of n.children) walk2(c); })(root2);
-if (plain.some((t) => t.indexOf("观察器") >= 0)) { console.log("a bee the observer never looked at speaks of the observer:\n" + plain.join("\n")); process.exit(1); }
-console.log("the looks of a bee are drawn as text");
+if (plain.some((t) => t.indexOf("观察器") >= 0)) { console.log("a operator the observer never looked at speaks of the observer:\n" + plain.join("\n")); process.exit(1); }
+console.log("the looks of a operator are drawn as text");
 `
 
-// TestTheLooksOfABeeAreDrawnAsText opens one bee on the page and reads back
+// TestTheLooksOfAOperatorAreDrawnAsText opens one operator on the page and reads back
 // the looks the observer took at it.
-func TestTheLooksOfABeeAreDrawnAsText(t *testing.T) {
+func TestTheLooksOfAOperatorAreDrawnAsText(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node is not installed: the page's scripts were not run")
@@ -141,7 +141,7 @@ func TestTheLooksOfABeeAreDrawnAsText(t *testing.T) {
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("the looks of a bee are not drawn:\n%s", strings.TrimSpace(out.String()))
+		t.Fatalf("the looks of a operator are not drawn:\n%s", strings.TrimSpace(out.String()))
 	}
 	if !strings.Contains(out.String(), "drawn as text") {
 		t.Fatalf("the script ran but did not say the looks were drawn:\n%s", out.String())

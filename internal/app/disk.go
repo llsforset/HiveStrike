@@ -17,7 +17,7 @@ const (
 	// artifact by the time in its file name.
 	trimKeepRecent = 40
 	// trimOlderThan is how old an artifact must be before it may be
-	// emptied: a bee that wrote one a moment ago may still be reading it.
+	// emptied: a operator that wrote one a moment ago may still be reading it.
 	trimOlderThan = time.Hour
 	// trimEvery is how often the disk is looked at.
 	trimEvery = time.Minute

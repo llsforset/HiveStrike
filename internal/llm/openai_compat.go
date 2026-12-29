@@ -8,13 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/masking"
 )
 
 type apiError struct {
@@ -61,19 +64,16 @@ func callOpenAICompatWithKey(ctx context.Context, hc *http.Client, p config.Mode
 		p.BaseURL = os.Getenv("LLM_GATEWAY_URL")
 	}
 	url := strings.TrimRight(p.BaseURL, "/") + "/chat/completions"
-	maxTok := req.MaxTokens
-	if maxTok <= 0 {
-		maxTok = p.MaxTokens
-	}
-	if maxTok <= 0 {
-		maxTok = 4096
-	}
+	maxTok := fitMaxTokens(req.MaxTokens, p, req.Messages, req.Tools)
 	thinkingOff := p.ThinkingOff() || req.DisableThinking
 	payload := map[string]any{
 		"model":      p.Model,
 		"messages":   encodeMessagesFor(req.Messages, !thinkingOff),
 		"max_tokens": maxTok,
 		"stream":     true,
+	}
+	if req.OperatorID != "" {
+		payload["user"] = req.OperatorID
 	}
 	if req.Temperature != nil {
 		payload["temperature"] = *req.Temperature
@@ -112,12 +112,25 @@ func callOpenAICompatWithKey(ctx context.Context, hc *http.Client, p config.Mode
 			})
 		}
 		payload["tools"] = tools
+		if req.ToolChoice != "" {
+			payload["tool_choice"] = req.ToolChoice
+		}
 	}
 	rawReq, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawReq))
+	reqCtx := ctx
+	if req.OperatorID != "" || req.ChallengeID != "" {
+		sid := req.OperatorID
+		if req.ChallengeID != "" && req.OperatorID != "" {
+			sid = req.ChallengeID + "/" + req.OperatorID
+		} else if sid == "" {
+			sid = req.ChallengeID
+		}
+		reqCtx = masking.WithSessionID(reqCtx, sid)
+	}
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, bytes.NewReader(rawReq))
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +141,9 @@ func callOpenAICompatWithKey(ctx context.Context, hc *http.Client, p config.Mode
 	}
 	if key != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+key)
+	}
+	if err := masking.ApplyRequest(httpReq); err != nil {
+		return nil, &apiError{StatusCode: http.StatusForbidden, Body: err.Error(), Retryable: false}
 	}
 	resp, err := hc.Do(httpReq)
 	if err != nil {
@@ -143,6 +159,7 @@ func callOpenAICompatWithKey(ctx context.Context, hc *http.Client, p config.Mode
 		retryable := !q && (resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode >= 500)
 		return nil, &apiError{StatusCode: resp.StatusCode, Body: string(rawBody), QuotaExhausted: q, Retryable: retryable}
 	}
+	masking.RestoreResponse(resp)
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		return parseSSE(resp.Body, p.ID)
 	}
@@ -389,10 +406,6 @@ func (s *sseState) feed(raw string) (*CompletionResponse, bool) {
 	return nil, false
 }
 
-func encodeMessages(msgs []Message) []map[string]any {
-	return encodeMessagesFor(msgs, true)
-}
-
 func encodeMessagesFor(msgs []Message, keepReasoning bool) []map[string]any {
 	// Only assistant turns after the most recent user message need their
 	// reasoning_content passed back (DeepSeek thinking-mode contract). Earlier
@@ -440,9 +453,19 @@ func isAPIError(err error) (*apiError, bool) {
 // EstimateTokens is a local count for gateways that send no usage block.
 // ASCII runs at roughly four bytes per token, other scripts near one token per rune.
 func EstimateTokens(msgs []Message, tools []ToolDef) int {
+	lastUser := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			lastUser = i
+			break
+		}
+	}
 	total := 0
-	for _, m := range msgs {
-		total += 8 + estimateString(m.Content) + estimateString(m.Reasoning)
+	for i, m := range msgs {
+		total += 8 + estimateString(m.Content)
+		if i > lastUser {
+			total += estimateString(m.Reasoning)
+		}
 		for _, tc := range m.ToolCalls {
 			total += 12 + estimateString(tc.Name) + estimateString(tc.Arguments)
 		}
@@ -467,15 +490,64 @@ func estimateString(s string) int {
 	return ascii/4 + other
 }
 
+// fitMaxTokens resolves the output token budget for one request and dynamically
+// clamps it to the profile's remaining context window so configuring max_tokens
+// up to the full window (e.g. 1M) maximizes completion capacity without causing
+// HTTP 400 errors (prompt_tokens + max_tokens > context_window).
+func fitMaxTokens(requested int, p config.ModelProfile, msgs []Message, tools []ToolDef) int {
+	maxTok := requested
+	if maxTok <= 0 {
+		maxTok = p.MaxTokens
+	}
+	if maxTok <= 0 {
+		maxTok = 4096
+	}
+	if p.ContextWindow > 0 {
+		estIn := EstimateTokens(msgs, tools)
+		// Reserve a conservative 1.5x margin over the char heuristic plus 4K framing
+		// headroom so tokenizer differences on dense code/JSON/CJK never overrun.
+		reserved := estIn*3/2 + 4096
+		if avail := p.ContextWindow - reserved; avail >= 1024 && maxTok > avail {
+			maxTok = avail
+		}
+	}
+	return maxTok
+}
+
 // One call may run for ten minutes in total. A thinking model on the reason
 // tier streams its reasoning for several minutes before the first useful
 // token; a shorter cap cut exactly those calls. A hung stream is caught much
-// earlier by the idle timeout in parseSSE, and a runaway bee by its budget.
+// earlier by the idle timeout in parseSSE, and a runaway operator by its budget.
 const maxCallTime = 10 * time.Minute
+
+// DialFunc optionally overrides how the LLM HTTP client dials endpoints (e.g.
+// via an egress jump-host tunnel). Returning (nil, nil) falls back to direct.
+type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+var customDialer atomic.Pointer[DialFunc]
+
+// SetDialContext installs or clears (nil) an optional egress dialer for LLM calls.
+func SetDialContext(fn DialFunc) {
+	if fn == nil {
+		customDialer.Store(nil)
+		return
+	}
+	customDialer.Store(&fn)
+}
 
 var defaultHTTPClient = func() *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConns = 128
 	tr.MaxIdleConnsPerHost = 64
+	baseDialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if fp := customDialer.Load(); fp != nil && *fp != nil {
+			conn, err := (*fp)(ctx, network, addr)
+			if err != nil || conn != nil {
+				return conn, err
+			}
+		}
+		return baseDialer.DialContext(ctx, network, addr)
+	}
 	return &http.Client{Timeout: maxCallTime, Transport: tr}
 }()

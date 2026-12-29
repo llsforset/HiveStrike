@@ -5,7 +5,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
+	"github.com/llsforset/blacklance/internal/arena"
 )
 
 func TestTitleOfTruncatesByRuneNotByte(t *testing.T) {

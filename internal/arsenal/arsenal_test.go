@@ -163,7 +163,7 @@ entries:
 }
 
 // Every check in the catalog has to be a command a shell can parse. A quoting
-// mistake would reach a bee as a guaranteed failure.
+// mistake would reach a operator as a guaranteed failure.
 func TestCatalogCommandsParse(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil {

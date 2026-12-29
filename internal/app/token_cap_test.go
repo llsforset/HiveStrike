@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/queen"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/commander"
 )
 
 // waitFor polls what until it holds, and fails the test naming what when it
@@ -29,7 +29,7 @@ func cappedEngine(t *testing.T, challengeCap, runCap int64) (*App, *board.Board,
 	t.Helper()
 	cfg := testConfig(t)
 	cfg.ChallengeTokenCap, cfg.RunTokenCap = challengeCap, runCap
-	// Behind a lock: the engine logs from the goroutines of its bees while
+	// Behind a lock: the engine logs from the goroutines of its operators while
 	// the test reads the log from its own.
 	logged := newLogLines()
 	app, err := Wire(Options{Config: cfg, Scripted: true, Local: true, Logf: logged.logf})
@@ -41,20 +41,20 @@ func cappedEngine(t *testing.T, challengeCap, runCap int64) (*App, *board.Board,
 }
 
 // The token caps are insurance. When a challenge has spent what it is allowed
-// in a run, its bees are stopped and it is parked, and the log says why: the
-// swarm was sent at it with nothing left to learn in the second real run, and
-// spent one and a half million tokens on each of three bees that did the same
+// in a run, its operators are stopped and it is parked, and the log says why: the
+// squad was sent at it with nothing left to learn in the second real run, and
+// spent one and a half million tokens on each of three operators that did the same
 // thing.
 func TestAChallengeIsParkedWhenItSpentItsTokens(t *testing.T) {
 	app, b, logged := cappedEngine(t, 1_000_000, 10_000_000)
 	ctx := context.Background()
 	for _, id := range []string{"c-spent", "c-quiet"} {
-		if err := b.UpsertChallenge(ctx, board.Challenge{ID: id, Title: id, Status: board.StatusSwarm, BasePoints: 100}); err != nil {
+		if err := b.UpsertChallenge(ctx, board.Challenge{ID: id, Title: id, Status: board.StatusSquad, BasePoints: 100}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := 0; i < 6; i++ {
-		if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c-spent", BeeID: "bee", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
+		if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c-spent", OperatorID: "operator", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -79,12 +79,12 @@ func TestAChallengeIsParkedWhenItSpentItsTokens(t *testing.T) {
 func TestTheRunEndsWhenItSpentItsTokens(t *testing.T) {
 	app, b, logged := cappedEngine(t, 10_000_000, 10_000_000)
 	ctx := context.Background()
-	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c", Title: "c", Status: board.StatusSwarm, BasePoints: 100}); err != nil {
+	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c", Title: "c", Status: board.StatusSquad, BasePoints: 100}); err != nil {
 		t.Fatal(err)
 	}
 	// 60 requests reach the least run cap there is.
 	for i := 0; i < 60; i++ {
-		if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c", BeeID: "bee", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
+		if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c", OperatorID: "operator", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -97,21 +97,21 @@ func TestTheRunEndsWhenItSpentItsTokens(t *testing.T) {
 	if !strings.Contains(logged.text(), "run_token_cap") {
 		t.Fatalf("the log does not say the run ended on its token cap:\n%s", logged.text())
 	}
-	if c, _ := b.GetChallenge(ctx, "c"); c.Status != board.StatusSwarm {
+	if c, _ := b.GetChallenge(ctx, "c"); c.Status != board.StatusSquad {
 		t.Fatalf("a challenge is parked when the run is capped, not before the run ends: %+v", c)
 	}
 }
 
-// Parking a challenge that spent its tokens also stops the bee that is at
-// work on it. The first version of the check only changed the status: the bee
+// Parking a challenge that spent its tokens also stops the operator that is at
+// work on it. The first version of the check only changed the status: the operator
 // went on asking the model until its time was up, which is what the cap is
 // there to prevent.
-func TestTheBeeOnAChallengeIsStoppedWhenTheChallengeSpentItsTokens(t *testing.T) {
+func TestTheOperatorOnAChallengeIsStoppedWhenTheChallengeSpentItsTokens(t *testing.T) {
 	app, b, logged := cappedEngine(t, 1_000_000, 10_000_000)
 	ctx := context.Background()
 	// A challenge the scripted model works on step by step, and the one with
-	// the longest solution, five commands: its bee is still at work when the
-	// cap is reached. A challenge the model has no solution for ends its bee at
+	// the longest solution, five commands: its operator is still at work when the
+	// cap is reached. A challenge the model has no solution for ends its operator at
 	// once, and the shortest solution takes two commands in under a second.
 	if err := app.SyncChallenges(ctx); err != nil {
 		t.Fatal(err)
@@ -122,42 +122,42 @@ func TestTheBeeOnAChallengeIsStoppedWhenTheChallengeSpentItsTokens(t *testing.T)
 	}
 	// The model takes its time, as a real one does.
 	app.gateway.SetDelay(300 * time.Millisecond)
-	if err := app.spawner.SpawnForStage(ctx, *c, queen.StageDecision{Action: queen.ActionBlitz, Tier: "fast"}); err != nil {
+	if err := app.spawner.SpawnForStage(ctx, *c, commander.StageDecision{Action: commander.ActionBlitz, Tier: "fast"}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 20*time.Second, "a bee to be at work on "+c.ID, func() bool { return app.spawner.RunningBees(c.ID) == 1 })
-	// The bee is stopped while it works, and not as it leaves: it is waited
+	waitFor(t, 20*time.Second, "a operator to be at work on "+c.ID, func() bool { return app.spawner.RunningOperators(c.ID) == 1 })
+	// The operator is stopped while it works, and not as it leaves: it is waited
 	// for until it has run two commands of the solution.
 	turns := func() int {
 		n := 0
-		for _, id := range app.spawner.RunningBeeIDs() {
-			n += len(app.spawner.BeeCalls(id))
+		for _, id := range app.spawner.RunningOperatorIDs() {
+			n += len(app.spawner.OperatorCalls(id))
 		}
 		return n
 	}
-	waitFor(t, 30*time.Second, "the bee to have run two commands", func() bool { return turns() >= 2 })
-	// The model now takes long on every reply, so that the bee is still at
+	waitFor(t, 30*time.Second, "the operator to have run two commands", func() bool { return turns() >= 2 })
+	// The model now takes long on every reply, so that the operator is still at
 	// work when the cap stops it. Otherwise the scripted solution takes five
-	// commands in under two seconds, the flag is taken, and the bee ends
+	// commands in under two seconds, the flag is taken, and the operator ends
 	// "cancelled" because its challenge is solved, which is not the cap.
 	app.gateway.SetDelay(20 * time.Second)
 	for i := 0; i < 6; i++ {
-		if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: c.ID, BeeID: "bee", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
+		if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: c.ID, OperatorID: "operator", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := app.holdTokenCaps(ctx); err != nil {
 		t.Fatalf("caps: %v", err)
 	}
-	waitFor(t, 20*time.Second, "the bee on "+c.ID+" to be stopped", func() bool { return app.spawner.RunningBees(c.ID) == 0 })
-	// The outcome says who ended the bee: "cancelled" is the engine's word,
-	// and a bee that gave up on its own ends another way.
-	runs, err := b.BeeRunsOf(ctx, c.ID)
+	waitFor(t, 20*time.Second, "the operator on "+c.ID+" to be stopped", func() bool { return app.spawner.RunningOperators(c.ID) == 0 })
+	// The outcome says who ended the operator: "cancelled" is the engine's word,
+	// and a operator that gave up on its own ends another way.
+	runs, err := b.OperatorRunsOf(ctx, c.ID)
 	if err != nil || len(runs) != 1 {
-		t.Fatalf("one bee ran on %s: %+v %v", c.ID, runs, err)
+		t.Fatalf("one operator ran on %s: %+v %v", c.ID, runs, err)
 	}
 	if runs[0].Outcome != "cancelled" || runs[0].Turns >= 5 || strings.Contains(logged.text(), "[flag] accepted") {
-		t.Fatalf("the bee was not stopped by the engine while at work: it ended as %q after %d turns. Log:\n%s", runs[0].Outcome, runs[0].Turns, logged.text())
+		t.Fatalf("the operator was not stopped by the engine while at work: it ended as %q after %d turns. Log:\n%s", runs[0].Outcome, runs[0].Turns, logged.text())
 	}
 }
 
@@ -165,10 +165,10 @@ func TestTheBeeOnAChallengeIsStoppedWhenTheChallengeSpentItsTokens(t *testing.T)
 func TestUnderTheCapsNothingIsTouched(t *testing.T) {
 	app, b, logged := cappedEngine(t, 50_000_000, 300_000_000)
 	ctx := context.Background()
-	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c", Title: "c", Status: board.StatusSwarm, BasePoints: 100}); err != nil {
+	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c", Title: "c", Status: board.StatusSquad, BasePoints: 100}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c", BeeID: "bee", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
+	if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c", OperatorID: "operator", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
 		t.Fatal(err)
 	}
 	if err := app.holdTokenCaps(ctx); err != nil {
@@ -177,7 +177,7 @@ func TestUnderTheCapsNothingIsTouched(t *testing.T) {
 	if app.runCapped() {
 		t.Fatal("a run under its caps is marked as ended")
 	}
-	if c, _ := b.GetChallenge(ctx, "c"); c.Status != board.StatusSwarm {
+	if c, _ := b.GetChallenge(ctx, "c"); c.Status != board.StatusSquad {
 		t.Fatalf("a challenge under its cap was touched: %+v", c)
 	}
 	// The start-up line names the caps; under them nothing is said to have
@@ -187,28 +187,28 @@ func TestUnderTheCapsNothingIsTouched(t *testing.T) {
 	}
 }
 
-// The report shows what each bee was asked to carry: its requests, what they
+// The report shows what each operator was asked to carry: its requests, what they
 // carried in all, and the largest of them. A total of 1,739,999 tokens in 57
-// requests, the most a bee asked for in the second real run, reads as work;
+// requests, the most a operator asked for in the second real run, reads as work;
 // that no request was above 47,437 says it was the same history sent again.
-func TestTheReportShowsWhatEachBeeCarried(t *testing.T) {
+func TestTheReportShowsWhatEachOperatorCarried(t *testing.T) {
 	app, b, _ := cappedEngine(t, 1_000_000, 10_000_000)
 	ctx := context.Background()
-	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c", Title: "c", Status: board.StatusSwarm, BasePoints: 100}); err != nil {
+	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c", Title: "c", Status: board.StatusSquad, BasePoints: 100}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.StartBeeRun(ctx, board.BeeRun{ID: "b-heavy", ChallengeID: "c", Role: "blitz", StartedAt: 1, StartedNS: 1}); err != nil {
+	if err := b.StartOperatorRun(ctx, board.OperatorRun{ID: "b-heavy", ChallengeID: "c", Role: "blitz", StartedAt: 1, StartedNS: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.StartBeeRun(ctx, board.BeeRun{ID: "b-light", ChallengeID: "c", Role: "exploit", StartedAt: 2, StartedNS: 2}); err != nil {
+	if err := b.StartOperatorRun(ctx, board.OperatorRun{ID: "b-light", ChallengeID: "c", Role: "exploit", StartedAt: 2, StartedNS: 2}); err != nil {
 		t.Fatal(err)
 	}
 	for _, n := range []int{10_000, 30_000, 20_000} {
-		if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c", BeeID: "b-heavy", ModelID: "m", Tier: "fast", PromptTokens: n, CompletionTokens: 0}); err != nil {
+		if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c", OperatorID: "b-heavy", ModelID: "m", Tier: "fast", PromptTokens: n, CompletionTokens: 0}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c", BeeID: "b-light", ModelID: "m", Tier: "fast", PromptTokens: 900, CompletionTokens: 0}); err != nil {
+	if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c", OperatorID: "b-light", ModelID: "m", Tier: "fast", PromptTokens: 900, CompletionTokens: 0}); err != nil {
 		t.Fatal(err)
 	}
 	r := app.Report()
@@ -227,7 +227,7 @@ func TestTheReportShowsWhatEachBeeCarried(t *testing.T) {
 		"| b-light | exploit | 1 | 900 | 900 |",
 	} {
 		if !strings.Contains(md, want) {
-			t.Fatalf("the report does not show what each bee carried, missing %q:\n%s", want, md)
+			t.Fatalf("the report does not show what each operator carried, missing %q:\n%s", want, md)
 		}
 	}
 }
@@ -237,12 +237,12 @@ func TestTheReportSaysWhenACapWasReached(t *testing.T) {
 	app, b, _ := cappedEngine(t, 1_000_000, 10_000_000)
 	ctx := context.Background()
 	for _, id := range []string{"c-spent", "c-quiet"} {
-		if err := b.UpsertChallenge(ctx, board.Challenge{ID: id, Title: id, Status: board.StatusSwarm, BasePoints: 100}); err != nil {
+		if err := b.UpsertChallenge(ctx, board.Challenge{ID: id, Title: id, Status: board.StatusSquad, BasePoints: 100}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := 0; i < 6; i++ {
-		if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c-spent", BeeID: "bee", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
+		if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c-spent", OperatorID: "operator", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -266,11 +266,11 @@ func TestTheReportSaysWhenACapWasReached(t *testing.T) {
 func TestTheReportSaysWhenTheRunEndedOnItsCap(t *testing.T) {
 	app, b, _ := cappedEngine(t, 10_000_000, 10_000_000)
 	ctx := context.Background()
-	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c", Title: "c", Status: board.StatusSwarm, BasePoints: 100}); err != nil {
+	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c", Title: "c", Status: board.StatusSquad, BasePoints: 100}); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 60; i++ {
-		if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c", BeeID: "bee", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
+		if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c", OperatorID: "operator", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -290,10 +290,10 @@ func TestTheReportSaysWhenTheRunEndedOnItsCap(t *testing.T) {
 func TestACapLeftOutIsNoCap(t *testing.T) {
 	app, b, logged := cappedEngine(t, 0, 0)
 	ctx := context.Background()
-	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c", Title: "c", Status: board.StatusSwarm, BasePoints: 100}); err != nil {
+	if err := b.UpsertChallenge(ctx, board.Challenge{ID: "c", Title: "c", Status: board.StatusSquad, BasePoints: 100}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c", BeeID: "bee", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
+	if err := b.RecordTokenUsage(ctx, board.TokenUsageEntry{ChallengeID: "c", OperatorID: "operator", ModelID: "m", Tier: "fast", PromptTokens: 200_000, CompletionTokens: 0}); err != nil {
 		t.Fatal(err)
 	}
 	if err := app.holdTokenCaps(ctx); err != nil {
@@ -302,7 +302,7 @@ func TestACapLeftOutIsNoCap(t *testing.T) {
 	if app.runCapped() {
 		t.Fatalf("a run with no cap set is ended:\n%s", logged.text())
 	}
-	if c, _ := b.GetChallenge(ctx, "c"); c.Status != board.StatusSwarm {
+	if c, _ := b.GetChallenge(ctx, "c"); c.Status != board.StatusSquad {
 		t.Fatalf("a challenge with no cap set is parked: %+v", c)
 	}
 }

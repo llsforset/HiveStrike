@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // trimArtifactsTest wires an engine without a range and gives the test the
@@ -110,7 +110,7 @@ func TestAFullDiskEmptiesTheArtifactsNothingRestsOn(t *testing.T) {
 		"flag{kept}", "c", "art_proof", "accepted"); err != nil {
 		t.Fatal(err)
 	}
-	// An artifact written a moment ago is left alone: a bee may be reading it.
+	// An artifact written a moment ago is left alone: a operator may be reading it.
 	writeArtifact(t, b, dir, "art_fresh", "c", 5000, time.Now())
 	// The artifact of a challenge that is not solved is not touched.
 	writeArtifact(t, b, dir, "art_open", "other", 5000, old)

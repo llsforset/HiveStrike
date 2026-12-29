@@ -18,9 +18,9 @@ var reEnvVarName = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
 var deniedModelAPIKeyEnvs = map[string]bool{
 	"ARENA_TOKEN":                   true,
 	"BENCHMARK_TOKEN":               true,
-	"HIVESTRIKE_UI_PASSWORD":        true,
-	"HIVESTRIKE_TRANSLATE_API_KEY":  true,
-	"HIVESTRIKE_TRANSLATE_BASE_URL": true,
+	"BLACKLANCE_UI_PASSWORD":        true,
+	"BLACKLANCE_TRANSLATE_API_KEY":  true,
+	"BLACKLANCE_TRANSLATE_BASE_URL": true,
 	"UI_PASSWORD":                   true,
 	"CONSOLE_PASSWORD":              true,
 	"ARENA_BASE_URL":                true,

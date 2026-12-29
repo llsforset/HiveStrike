@@ -42,89 +42,78 @@ type Features struct {
 	FastPath bool `yaml:"fastpath"`
 	DeadEnds bool `yaml:"deadends"`
 	Arsenal  bool `yaml:"arsenal"`
-	// BoardRead gives every bee the tool board_read, to read the board of
-	// its challenge while it works. Without it a bee sees the board once,
+	// BoardRead gives every operator the tool board_read, to read the board of
+	// its challenge while it works. Without it a operator sees the board once,
 	// when it leaves.
 	BoardRead bool `yaml:"boardread"`
-	// ClaimOrder makes the order a bee is sent at the leads of its challenge
+	// ClaimOrder makes the order a operator is sent at the leads of its challenge
 	// follow how each lead went before: one that failed ranks lower, and the
-	// way that failed on a lead is named in the bee's mission, not to be sent
-	// again. Without it the leads are taken by pheromone alone.
+	// way that failed on a lead is named in the operator's mission, not to be sent
+	// again. Without it the leads are taken by priority alone.
 	ClaimOrder bool `yaml:"claimorder"`
-	// Rebuttals lets a bee rebut, in its final report, what another bee said
+	// Rebuttals lets a operator rebut, in its final report, what another operator said
 	// in the room. Without it the rebuttals of a report are not posted.
 	Rebuttals bool `yaml:"rebuttals"`
-	// Autonomy is how a bee works under a plan that names a direction and
-	// no lead: the bee is told the direction and which open leads lie in it,
+	// Autonomy is how a operator works under a plan that names a direction and
+	// no lead: the operator is told the direction and which open leads lie in it,
 	// picks the one it takes (claim_lead), and may open a lead of its own
-	// instead. Without it the bee takes the strongest lead that is free when
+	// instead. Without it the operator takes the strongest lead that is free when
 	// it leaves, as a line without a lead always did.
 	Autonomy bool `yaml:"autonomy"`
-	// RequestBees lets a bee ask the queen for another bee, with a role and
-	// a reason; the queen decides on its next tick and answers in the room.
-	// Without it the bee has no tool to ask with.
-	RequestBees bool `yaml:"requestbees"`
-	// Verification makes the queen send a bee to check a conclusion that no
-	// other bee checked, when the challenge has room for one. Without it
-	// conclusions are checked only by the bees that build on them.
+	// RequestOperators lets a operator ask the commander for another operator, with a role and
+	// a reason; the commander decides on its next tick and answers in the room.
+	// Without it the operator has no tool to ask with.
+	RequestOperators bool `yaml:"requestoperators"`
+	// Verification makes the commander send a operator to check a conclusion that no
+	// other operator checked, when the challenge has room for one. Without it
+	// conclusions are checked only by the operators that build on them.
 	Verification bool `yaml:"verification"`
-	// Bounties makes an unclaimed bounty — a lead a bee suspected and could
+	// Bounties makes an unclaimed bounty — a lead a operator suspected and could
 	// not prove, with the role that could prove it — a direction for the
-	// queen's next plan. Without it a bounty stays a lead any bee may take.
+	// commander's next plan. Without it a bounty stays a lead any operator may take.
 	Bounties bool `yaml:"bounties"`
-	// Votes gives every bee the tool record_vote: to say of a lead or a
-	// fact that it holds or that the bee doubts it, naming the evidence it
-	// saw. The votes are read on the board and by the queen, and a lead
-	// that bees doubt is tried later. Without it no vote is taken and a
+	// Votes gives every operator the tool record_vote: to say of a lead or a
+	// fact that it holds or that the operator doubts it, naming the evidence it
+	// saw. The votes are read on the board and by the commander, and a lead
+	// that operators doubt is tried later. Without it no vote is taken and a
 	// doubt weighs nothing.
 	Votes bool `yaml:"votes"`
-	// Disputes makes the queen read what the room left open before it plans
-	// — help requests no bee answered, and rebuttals their author never
-	// answered — and put them to the planning model. Without it the queen is
+	// Disputes makes the commander read what the room left open before it plans
+	// — help requests no operator answered, and rebuttals their author never
+	// answered — and put them to the planning model. Without it the commander is
 	// told of neither.
 	Disputes bool `yaml:"disputes"`
 	// Difficulty corrects the difficulty of a challenge as the work goes:
-	// raised when a round of the swarm ends without a flag, lowered when the
-	// challenge is solved fast. How many bees a plan may name follows it: one
+	// raised when a round of the squad ends without a flag, lowered when the
+	// challenge is solved fast. How many operators a plan may name follows it: one
 	// fewer for an easy challenge, one more for a hard one, within the limit
-	// of max_bees_per_challenge and the most a plan may hold. Without it the
+	// of max_operators_per_challenge and the most a plan may hold. Without it the
 	// grade stays as it was classified and every plan has the limit.
 	Difficulty bool `yaml:"difficulty"`
-	// Council makes the queen hold a short meeting before dividing swarm work:
+	// Council makes the commander hold a short meeting before dividing squad work:
 	// roles are asked how they would proceed, and the planner reads their
 	// proposals. CouncilMode ("auto" | "first" | "off", default "auto" in live
 	// runs when Council is true) selects adaptive stall-triggered heterogeneous
 	// deliberation ("auto"), first-plan deliberation ("first"), or disabled ("off").
 	Council     bool   `yaml:"council"`
 	CouncilMode string `yaml:"council_mode,omitempty"`
-	// DeadMethodGuard makes the command fence refuse a command that uses a
-	// method recorded as dead on the bee's challenge, and tell the bee what
-	// was tried on it. A method is known in a command by the words the bee
-	// that found it wrote down. It is on unless it is turned off: the user
-	// asked on 2026-12-16 that the fence refuse by method by default. It is
-	// a refusal on the text of a command, so a wrong match word refuses a
-	// command that uses another method; the word is read from the board each
-	// time a command is checked, and a bee can report the method again with
-	// other words. The bees are also told of dead methods in their missions
-	// and on the board.
-	DeadMethodGuard bool `yaml:"deadmethodguard"`
-	// Stigmergy switches worker coordination to quiet blackboard-mediated mode:
+	// BoardSync switches worker coordination to quiet blackboard-mediated mode:
 	// workers persist live findings via record_finding instead of broadcast room
 	// chatter, solo scout/blitz omit chat tools, and inboxes deliver only causal
 	// DAG news, key-asset breakthroughs, operator hints, direct replies, and
-	// explicit @bee/@lane mentions.
-	Stigmergy bool `yaml:"stigmergy"`
+	// explicit @operator/@lane mentions.
+	BoardSync bool `yaml:"boardsync"`
 }
 
 func DefaultFeatures() Features {
-	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestBees: true, Verification: true, Bounties: true, Votes: true, Disputes: true, Difficulty: true, Council: true, DeadMethodGuard: true}
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestOperators: true, Verification: true, Bounties: true, Votes: true, Disputes: true, Difficulty: true, Council: true}
 }
 
 type Config struct {
 	DataDir string `yaml:"data_dir"`
-	// BeeUser is the unprivileged account model-steered subprocesses run as
+	// OperatorUser is the unprivileged account model-steered subprocesses run as
 	// when the engine is root. Missing user or setpriv: they keep the engine uid.
-	BeeUser string `yaml:"bee_user"`
+	OperatorUser string `yaml:"operator_user"`
 	// MCPDir holds the MCP servers. Missing directory: the deferred MCP tools
 	// are simply not offered.
 	MCPDir string `yaml:"mcp_dir"`
@@ -142,47 +131,47 @@ type Config struct {
 	// TaskDeadline is how long a scoring task lasts. It bounds the time a
 	// challenge may take, so that a hosted run reaches every challenge.
 	TaskDeadline time.Duration `yaml:"task_deadline"`
-	// PlanMaxTokens is the most output tokens the queen's plan may take,
+	// PlanMaxTokens is the most output tokens the commander's plan may take,
 	// reasoning included. A thinking model's reasoning counts toward it, so
 	// a number too small cuts every plan off while the model is still
-	// thinking. Zero or left out means the default of the queen.
+	// thinking. Zero or left out means the default of the commander.
 	PlanMaxTokens int `yaml:"plan_max_tokens"`
-	// PlanTimeout bounds one call the queen makes for a plan. A thinking
+	// PlanTimeout bounds one call the commander makes for a plan. A thinking
 	// model may reason for a long time before it writes the plan; a call
 	// cut off by the clock ends with no plan and the work is divided by
-	// rule. Zero or a negative value means the default, which the queen's
+	// rule. Zero or a negative value means the default, which the commander's
 	// PlanCallTimeout names.
 	PlanTimeout time.Duration `yaml:"plan_timeout"`
-	// BeeBudgetScale is how many times the base time of its role a bee may
-	// spend: 2 gives a bee twice the time. A bee is bound by its time alone.
-	// Zero or a negative value means the default, which DefaultBeeBudgetScale
+	// OperatorBudgetScale is how many times the base time of its role a operator may
+	// spend: 2 gives a operator twice the time. A operator is bound by its time alone.
+	// Zero or a negative value means the default, which DefaultOperatorBudgetScale
 	// names.
-	BeeBudgetScale float64 `yaml:"bee_budget_scale"`
-	// BeeHistoryRoom is how much history one request of a bee carries at
+	OperatorBudgetScale float64 `yaml:"operator_budget_scale"`
+	// OperatorHistoryRoom is how much history one request of a operator carries at
 	// most, in tokens as the engine estimates them, before the older turns
 	// are folded into the summary. It is a limit on what is spent and not on
 	// what the model can take: every request sends the whole history again,
 	// so a history that grows with each turn is paid for on every turn. Zero
-	// or a negative value means the default, which DefaultBeeHistoryRoom
+	// or a negative value means the default, which DefaultOperatorHistoryRoom
 	// names.
-	BeeHistoryRoom int `yaml:"bee_history_room"`
+	OperatorHistoryRoom int `yaml:"operator_history_room"`
 	// ChallengeBudget is how much active time a challenge is given before
 	// the ladder parks it; the stages of the ladder divide it in the
 	// proportion they always had. Zero or a negative value means the
 	// default, which DefaultChallengeBudget names.
 	ChallengeBudget time.Duration `yaml:"challenge_budget"`
 	// ChallengeTokenCap is how many tokens one challenge may spend in a run
-	// before the engine stops its bees and parks it, and says so in the log
+	// before the engine stops its operators and parks it, and says so in the log
 	// and the report. RunTokenCap is the same for the whole run. They are
 	// insurance and not a budget to aim at: five to ten times what a run
 	// costs. Zero means the default, which DefaultChallengeTokenCap and
 	// DefaultRunTokenCap name.
 	ChallengeTokenCap int64 `yaml:"challenge_token_cap"`
 	RunTokenCap       int64 `yaml:"run_token_cap"`
-	// OperatorHints gives an operator's hint to the bees of a challenge
+	// OperatorHints gives an operator's hint to the operators of a challenge
 	// before the run starts: the challenge's id, and the path of a file that
 	// holds the words. Each is put on the board as the management page would
-	// put it, once the challenge is on the board and before a bee is sent at
+	// put it, once the challenge is on the board and before a operator is sent at
 	// it. The words are the operator's and are not read as anything else.
 	OperatorHints map[string]string `yaml:"operator_hints"`
 	// DiskMinFreeMB is how much room the data disk must keep. Below it the
@@ -200,18 +189,17 @@ type Config struct {
 	// issued for a scoring task, under the names it issued them in.
 	BenchmarkBaseURL string `yaml:"benchmark_base_url"`
 	BenchmarkToken   string `yaml:"benchmark_token"`
-	// BeeLimits is what one command of the model may take (memory,
-	// processes, file size, processor time); see BeeLimitSettings.
-	BeeLimits BeeLimitSettings  `yaml:"bee_limits"`
-	TSecBench TSecBenchSettings `yaml:"tsecbench"`
-	Manual    ManualSettings    `yaml:"manual"`
+	// OperatorLimits is what one command of the model may take (memory,
+	// processes, file size, processor time); see OperatorLimitSettings.
+	OperatorLimits OperatorLimitSettings `yaml:"operator_limits"`
+	TSecBench      TSecBenchSettings     `yaml:"tsecbench"`
+	Manual         ManualSettings        `yaml:"manual"`
 	// TokenInFile says a token was read from the YAML and not from the
 	// environment. The file then holds a secret, and who can read it matters.
 	TokenInFile              bool          `yaml:"-"`
 	LLMGatewayURL            string        `yaml:"llm_gateway_url"`
 	ProxyListenAddr          string        `yaml:"proxy_listen_addr"`
 	MaxConcurrentChallenges  int           `yaml:"max_concurrent_challenges"`
-	MaxBeesPerChallenge      int           `yaml:"max_bees_per_challenge"`
 	MaxTotalOperators        int           `yaml:"max_total_operators"`
 	MinOperatorsPerChallenge int           `yaml:"min_operators_per_challenge"`
 	MaxOperatorsPerChallenge int           `yaml:"max_operators_per_challenge"`
@@ -223,7 +211,7 @@ type Config struct {
 	FlagRegex                string        `yaml:"flag_regex"`
 	MaxScoutConcurrency      int           `yaml:"max_scout_concurrency"`
 	Features                 Features      `yaml:"features"`
-	// MaxNotes is how many findings and notes a bee may post in the rooms in
+	// MaxNotes is how many findings and notes a operator may post in the rooms in
 	// one run. A help request, an answer and a rebuttal are not counted.
 	MaxNotes int            `yaml:"max_notes"`
 	Models   []ModelProfile `yaml:"models"`
@@ -271,9 +259,6 @@ func (c *Config) EffectiveMaxOperatorsPerChallenge() int {
 	if c.MaxOperatorsPerChallenge > 0 {
 		return c.MaxOperatorsPerChallenge
 	}
-	if c.MaxBeesPerChallenge > 0 {
-		return c.MaxBeesPerChallenge
-	}
 	return 3
 }
 
@@ -294,27 +279,27 @@ func (c *Config) ShouldExitWhenDone(cliUntilSolved bool) bool {
 // line may still move the data directory, and Wire creates it.
 func Load(yamlPath string) (*Config, error) {
 	cfg := &Config{
-		DataDir:                 "/data",
-		ProxyListenAddr:         "127.0.0.1:18888",
-		MaxConcurrentChallenges: 3,
-		MaxBeesPerChallenge:     3,
-		ReasonTokenBudgetRatio:  0.25,
-		DailyRunDuration:        8 * time.Hour,
-		TaskDeadline:            DefaultTaskDeadline,
-		StuckAfter:              DefaultStuckAfter,
-		DiskMinFreeMB:           DefaultDiskMinFreeMB,
-		BeeLimits:               DefaultBeeLimits(),
-		TSecBench:               TSecBenchSettings{Hints: HintsLastResort, ResetsPerChallenge: 2},
-		FlagRegex:               DefaultFlagRegex,
-		MaxScoutConcurrency:     6,
-		Features:                DefaultFeatures(),
-		BeeUser:                 "bee",
-		MCPDir:                  "/app/mcp",
-		ArenaSyncInterval:       30 * time.Second,
-		TickInterval:            5 * time.Second,
+		DataDir:                  "/data",
+		ProxyListenAddr:          "127.0.0.1:18888",
+		MaxConcurrentChallenges:  3,
+		MaxOperatorsPerChallenge: 3,
+		ReasonTokenBudgetRatio:   0.25,
+		DailyRunDuration:         8 * time.Hour,
+		TaskDeadline:             DefaultTaskDeadline,
+		StuckAfter:               DefaultStuckAfter,
+		DiskMinFreeMB:            DefaultDiskMinFreeMB,
+		OperatorLimits:           DefaultOperatorLimits(),
+		TSecBench:                TSecBenchSettings{Hints: HintsLastResort, ResetsPerChallenge: 2},
+		FlagRegex:                DefaultFlagRegex,
+		MaxScoutConcurrency:      6,
+		Features:                 DefaultFeatures(),
+		OperatorUser:             "operator",
+		MCPDir:                   "/app/mcp",
+		ArenaSyncInterval:        30 * time.Second,
+		TickInterval:             5 * time.Second,
 	}
 	if yamlPath == "" {
-		yamlPath = os.Getenv("HIVESTRIKE_CONFIG")
+		yamlPath = os.Getenv("BLACKLANCE_CONFIG")
 	}
 	if yamlPath != "" {
 		raw, err := os.ReadFile(yamlPath)
@@ -331,7 +316,7 @@ func Load(yamlPath string) (*Config, error) {
 		}
 	}
 	cfg.TokenInFile = cfg.ArenaToken != "" || cfg.BenchmarkToken != ""
-	if v := os.Getenv("HIVESTRIKE_DATA_DIR"); v != "" {
+	if v := os.Getenv("BLACKLANCE_DATA_DIR"); v != "" {
 		cfg.DataDir = v
 	}
 	if v := os.Getenv("ARENA_BASE_URL"); v != "" {
@@ -357,37 +342,37 @@ func Load(yamlPath string) (*Config, error) {
 			}
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("HIVESTRIKE_CHALLENGES")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("BLACKLANCE_CHALLENGES")); v != "" {
 		cfg.ChallengeAllowlist = NormalizeChallengeIDs(strings.Split(v, ","))
 	}
-	if v := strings.TrimSpace(os.Getenv("HIVESTRIKE_CHALLENGE_BUDGET")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("BLACKLANCE_CHALLENGE_BUDGET")); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil {
-			return nil, fmt.Errorf("invalid HIVESTRIKE_CHALLENGE_BUDGET=%q: %w", v, err)
+			return nil, fmt.Errorf("invalid BLACKLANCE_CHALLENGE_BUDGET=%q: %w", v, err)
 		}
 		cfg.ChallengeBudget = d
 	}
-	if v := os.Getenv("HIVESTRIKE_PROXY_ADDR"); v != "" {
+	if v := os.Getenv("BLACKLANCE_PROXY_ADDR"); v != "" {
 		cfg.ProxyListenAddr = v
 	}
-	if v := os.Getenv("HIVESTRIKE_MAX_CONCURRENT_CHALLENGES"); v != "" {
+	if v := os.Getenv("BLACKLANCE_MAX_CONCURRENT_CHALLENGES"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
-			return nil, fmt.Errorf("invalid HIVESTRIKE_MAX_CONCURRENT_CHALLENGES=%q", v)
+			return nil, fmt.Errorf("invalid BLACKLANCE_MAX_CONCURRENT_CHALLENGES=%q", v)
 		}
 		cfg.MaxConcurrentChallenges = n
 	}
-	if v := os.Getenv("HIVESTRIKE_MAX_SCOUT_CONCURRENCY"); v != "" {
+	if v := os.Getenv("BLACKLANCE_MAX_SCOUT_CONCURRENCY"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
-			return nil, fmt.Errorf("invalid HIVESTRIKE_MAX_SCOUT_CONCURRENCY=%q", v)
+			return nil, fmt.Errorf("invalid BLACKLANCE_MAX_SCOUT_CONCURRENCY=%q", v)
 		}
 		cfg.MaxScoutConcurrency = n
 	}
-	if v := os.Getenv("HIVESTRIKE_FLAG_REGEX"); v != "" {
+	if v := os.Getenv("BLACKLANCE_FLAG_REGEX"); v != "" {
 		cfg.FlagRegex = v
 	}
-	if v := os.Getenv("HIVESTRIKE_DISABLE"); v != "" {
+	if v := os.Getenv("BLACKLANCE_DISABLE"); v != "" {
 		for _, name := range strings.Split(v, ",") {
 			switch strings.TrimSpace(strings.ToLower(name)) {
 			case "rtk":
@@ -408,8 +393,8 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.Rebuttals = false
 			case "autonomy":
 				cfg.Features.Autonomy = false
-			case "requestbees":
-				cfg.Features.RequestBees = false
+			case "requestoperators":
+				cfg.Features.RequestOperators = false
 			case "verification":
 				cfg.Features.Verification = false
 			case "bounties":
@@ -422,10 +407,8 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.Council = false
 			case "difficulty":
 				cfg.Features.Difficulty = false
-			case "deadmethodguard":
-				cfg.Features.DeadMethodGuard = false
-			case "stigmergy":
-				cfg.Features.Stigmergy = false
+			case "boardsync":
+				cfg.Features.BoardSync = false
 			}
 		}
 	}
@@ -435,8 +418,8 @@ func Load(yamlPath string) (*Config, error) {
 	if cfg.MaxNotes < 1 {
 		cfg.MaxNotes = DefaultMaxNotes
 	}
-	if cfg.BeeUser == "" {
-		cfg.BeeUser = "bee"
+	if cfg.OperatorUser == "" {
+		cfg.OperatorUser = "operator"
 	}
 	if cfg.ArenaSyncInterval < 2*time.Second {
 		cfg.ArenaSyncInterval = 30 * time.Second
@@ -444,17 +427,17 @@ func Load(yamlPath string) (*Config, error) {
 	if cfg.TickInterval < 200*time.Millisecond {
 		cfg.TickInterval = 5 * time.Second
 	}
-	if os.Getenv("HIVESTRIKE_NO_AUTOSUBMIT") != "" {
+	if os.Getenv("BLACKLANCE_NO_AUTOSUBMIT") != "" {
 		off := false
 		cfg.AutoSubmitFlags = &off
 	}
 	if cfg.FlagRegex == "" {
 		cfg.FlagRegex = DefaultFlagRegex
 	}
-	if v := os.Getenv("HIVESTRIKE_TASK_DEADLINE"); v != "" {
+	if v := os.Getenv("BLACKLANCE_TASK_DEADLINE"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil {
-			return nil, fmt.Errorf("invalid HIVESTRIKE_TASK_DEADLINE=%q: %w", v, err)
+			return nil, fmt.Errorf("invalid BLACKLANCE_TASK_DEADLINE=%q: %w", v, err)
 		}
 		cfg.TaskDeadline = d
 	}
@@ -551,7 +534,7 @@ func (c *Config) Warnings() []string {
 			}
 		}
 	}
-	if c.ArenaBaseURL == "" {
+	if c.ArenaBaseURL == "" && c.Target != TargetManual && c.Target != TargetTSecBench {
 		out = append(out, "no arena_base_url: nothing is synced from a platform unless -local is used")
 	}
 	return append(out, c.rangeWarnings()...)

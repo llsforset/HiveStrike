@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/blacklance/internal/llm"
 )
 
 type blockingTool struct {

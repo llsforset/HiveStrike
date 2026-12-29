@@ -45,32 +45,32 @@ const DefaultStuckAfter = 5 * time.Minute
 // long run and the reports.
 const DefaultDiskMinFreeMB = 1024
 
-// DefaultMaxNotes is how many findings and notes a bee may post in the rooms
+// DefaultMaxNotes is how many findings and notes a operator may post in the rooms
 // in one run, unless the YAML says otherwise. A help request, an answer and a
 // rebuttal are not counted. It is generous on purpose: the limit is there
-// for a bee that talks instead of working, not for one that finds much.
+// for a operator that talks instead of working, not for one that finds much.
 const DefaultMaxNotes = 10
 
-// How long a challenge and its bees may work, unless the YAML says otherwise.
+// How long a challenge and its operators may work, unless the YAML says otherwise.
 // Each is twice what it was when the numbers were fixed in the code. On the
-// first real run a blitz bee ended on its turn limit while it was still
+// first real run a blitz operator ended on its turn limit while it was still
 // working through what it had found on the target, and the challenge ran out
-// of its thirty minutes with two bees still at work on what the earlier ones
+// of its thirty minutes with two operators still at work on what the earlier ones
 // had found.
 const (
-	// DefaultBeeBudgetScale is how many times the base time of its role a
-	// bee may spend.
-	DefaultBeeBudgetScale = 2
-	// DefaultBeeHistoryRoom is how much history one request of a bee carries
+	// DefaultOperatorBudgetScale is how many times the base time of its role a
+	// operator may spend.
+	DefaultOperatorBudgetScale = 2
+	// DefaultOperatorHistoryRoom is how much history one request of a operator carries
 	// at most, in tokens as the engine estimates them. The user chose 100,000
-	// on 2026-12-16: wide, as the other limits are, so that a bee keeps more
+	// on 2026-12-16: wide, as the other limits are, so that a operator keeps more
 	// of its own turns before they are folded. The engine keeps its own copy
 	// of the number (runtime.HistoryRoom); TestTheEnginesRoomIsTheConfigurations
 	// holds the two together. The room is never more than 70% of the model's
 	// context window, whatever this number is: with the assumed window of
 	// 128,000 a request is folded from 89,600 tokens. What a larger room
 	// costs is written at runtime.HistoryRoom.
-	DefaultBeeHistoryRoom = 48_000
+	DefaultOperatorHistoryRoom = 48_000
 	// DefaultChallengeTokenCap is how many tokens one challenge may spend in
 	// a run, and DefaultRunTokenCap how many the whole run may spend, before
 	// the engine stops and says so. They are insurance, set wide. The second
@@ -78,21 +78,21 @@ const (
 	// nothing; the caps were fifty million and three hundred million then,
 	// and the user raised them on 2026-12-16 to five hundred million for one
 	// challenge and five thousand million for a run, which is sixty-six times
-	// and six hundred and sixty-six times that run. The room a bee's request
+	// and six hundred and sixty-six times that run. The room a operator's request
 	// has was raised on the same day, so a run spends more on input than it
 	// did then.
 	DefaultChallengeTokenCap = 500_000_000
 	DefaultRunTokenCap       = 5_000_000_000
 	// The least a cap can be. Below it a cap would stop a challenge before
 	// its scout had reported: the scout of the second real run spent 162,800
-	// tokens in seventeen requests, and a challenge is given two blitz bees
-	// and a swarm after that.
+	// tokens in seventeen requests, and a challenge is given two blitz operators
+	// and a squad after that.
 	MinChallengeTokenCap = 1_000_000
 	MinRunTokenCap       = 10_000_000
 	// DefaultChallengeBudget is the active time a challenge is given before
 	// the ladder parks it.
 	DefaultChallengeBudget = 60 * time.Minute
-	// DefaultPlanTimeout bounds one call the queen makes for a plan. A plan
+	// DefaultPlanTimeout bounds one call the commander makes for a plan. A plan
 	// may take sixteen thousand tokens of reasoning, at about a hundred
 	// tokens a second.
 	DefaultPlanTimeout = 180 * time.Second
@@ -108,8 +108,12 @@ const DefaultFlagRegex = `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}
 const (
 	// HintsNever: no hint is ever read.
 	HintsNever = "never"
-	// HintsLastResort: a hint is read late in the task, for a challenge
-	// that has no flag at all, and at most once per challenge.
+	// HintsSmart: adaptive four-gate hint policy (Pass-1 zero-hint sweep,
+	// difficulty/multi-flag 24m/40m free grind floor, recent-progress veto,
+	// and >=2 stagnant specialist waves before unlocking).
+	HintsSmart = "smart"
+	// HintsLastResort: legacy rule — read only past 2/3 of task_deadline
+	// for challenges with zero flags.
 	HintsLastResort = "last_resort"
 )
 
@@ -118,7 +122,7 @@ type TSecBenchSettings struct {
 	// Hints is HintsNever or HintsLastResort. The default is last_resort.
 	Hints string `yaml:"hints"`
 	// ResetsPerChallenge is how many times the target of a challenge is
-	// closed and started again after the bees damaged it. Zero means never.
+	// closed and started again after the operators damaged it. Zero means never.
 	ResetsPerChallenge int `yaml:"resets_per_challenge"`
 	// Only names the challenges the run works on, by their unique_code on
 	// the platform. Empty means every challenge the task lists. A first run
@@ -135,6 +139,9 @@ type ManualSettings struct {
 	// ReportFile is where the penetration report is written at the end. The
 	// default is report.md under the data directory.
 	ReportFile string `yaml:"report_file"`
+	// Dynamic allows starting target: manual with no initial scope_file so
+	// tasks can be launched interactively from the Web Console chat.
+	Dynamic bool `yaml:"dynamic"`
 }
 
 // rangeDefaults fills what a YAML may leave out.
@@ -145,14 +152,14 @@ func (c *Config) rangeDefaults() {
 	// The budgets are filled when they were left out, which is zero. A
 	// negative one is a mistake and not a default: it is left for Validate
 	// to refuse, and to name.
-	if c.BeeBudgetScale == 0 {
-		c.BeeBudgetScale = DefaultBeeBudgetScale
+	if c.OperatorBudgetScale == 0 {
+		c.OperatorBudgetScale = DefaultOperatorBudgetScale
 	}
 	if c.ChallengeBudget == 0 {
 		c.ChallengeBudget = DefaultChallengeBudget
 	}
-	if c.BeeHistoryRoom == 0 {
-		c.BeeHistoryRoom = DefaultBeeHistoryRoom
+	if c.OperatorHistoryRoom == 0 {
+		c.OperatorHistoryRoom = DefaultOperatorHistoryRoom
 	}
 	if c.PlanTimeout == 0 {
 		c.PlanTimeout = DefaultPlanTimeout
@@ -184,21 +191,21 @@ func (c *Config) validateRange() error {
 	if c.PlanTimeout < 0 {
 		problems = append(problems, "plan_timeout must not be negative: write 0s for the default")
 	}
-	if c.BeeBudgetScale < 0 {
-		problems = append(problems, "bee_budget_scale must not be negative: write 0 for the default")
+	if c.OperatorBudgetScale < 0 {
+		problems = append(problems, "operator_budget_scale must not be negative: write 0 for the default")
 	}
-	if c.BeeBudgetScale > 0 && c.BeeBudgetScale < 0.01 {
-		problems = append(problems, "bee_budget_scale must be at least 0.01: below it a bee is given one second")
+	if c.OperatorBudgetScale > 0 && c.OperatorBudgetScale < 0.01 {
+		problems = append(problems, "operator_budget_scale must be at least 0.01: below it an operator is given one second")
 	}
-	if c.BeeHistoryRoom < 0 {
-		problems = append(problems, "bee_history_room must not be negative: write 0 for the default")
+	if c.OperatorHistoryRoom < 0 {
+		problems = append(problems, "operator_history_room must not be negative: write 0 for the default")
 	}
-	// A bee's first request is its system prompt, the board, its mission and
+	// A operator's first request is its system prompt, the board, its mission and
 	// the definitions of its tools, up to 10,750 tokens in the second real
 	// run, and none of it can be folded away. A room of 2,000 would be
 	// folded on every turn and never fit.
-	if c.BeeHistoryRoom > 0 && c.BeeHistoryRoom < 2000 {
-		problems = append(problems, "bee_history_room must be at least 2000: a bee's first request is longer than that")
+	if c.OperatorHistoryRoom > 0 && c.OperatorHistoryRoom < 2000 {
+		problems = append(problems, "operator_history_room must be at least 2000: an operator's first request is longer than that")
 	}
 	if c.ChallengeBudget < 0 {
 		problems = append(problems, "challenge_budget must not be negative: write 0s for the default")
@@ -243,18 +250,18 @@ func (c *Config) validateRange() error {
 	}
 	// stuck_after is not checked here: zero and a negative value switch the
 	// watch off, which is the operator's choice and not a mistake to refuse.
-	if err := c.BeeLimits.validate(); err != nil {
+	if err := c.OperatorLimits.validate(); err != nil {
 		problems = append(problems, err.Error())
 	}
 	switch c.TSecBench.Hints {
-	case "", HintsNever, HintsLastResort:
+	case "", HintsNever, HintsSmart, HintsLastResort:
 	default:
-		problems = append(problems, "tsecbench.hints "+c.TSecBench.Hints+" is neither "+HintsNever+" nor "+HintsLastResort)
+		problems = append(problems, "tsecbench.hints "+c.TSecBench.Hints+" must be "+HintsNever+", "+HintsSmart+" or "+HintsLastResort)
 	}
 	if c.TSecBench.ResetsPerChallenge < 0 {
 		problems = append(problems, "tsecbench.resets_per_challenge must not be negative")
 	}
-	if c.Target == TargetManual && strings.TrimSpace(c.Manual.ScopeFile) == "" {
+	if c.Target == TargetManual && strings.TrimSpace(c.Manual.ScopeFile) == "" && !c.Manual.Dynamic {
 		problems = append(problems, "target manual needs manual.scope_file: the file that names the targets and the rules of the test")
 	}
 	if len(problems) == 0 {
@@ -297,7 +304,7 @@ func (c *Config) rangeWarnings() []string {
 //
 // Left unchosen, it is on, as it always was, except on a range where a wrong
 // submission costs score (penalises): there a guess is paid for, so only
-// the flags a bee hands in through submit_flag go. What the YAML or the
+// the flags a operator hands in through submit_flag go. What the YAML or the
 // environment chose goes on every range.
 func (c *Config) CapturePath(penalises bool) bool {
 	if c.AutoSubmitFlags != nil {

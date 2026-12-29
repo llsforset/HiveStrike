@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-CACHE_DIR = Path(os.environ.get("HIVESTRIKE_DATA_DIR", "/tmp/hivestrike")) / "bin_cache"
+CACHE_DIR = Path(os.environ.get("BLACKLANCE_DATA_DIR", "/tmp/blacklance")) / "bin_cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 

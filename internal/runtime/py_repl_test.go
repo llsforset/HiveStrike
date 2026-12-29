@@ -6,17 +6,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/firewall"
-	"github.com/llsforset/HiveStrike/internal/rtk"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/rtk"
 )
 
 func TestPyREPLPersistsStateResetsAndRecoversFromTimeout(t *testing.T) {
 	t.Setenv("ARENA_TOKEN", "hidden-arena-secret")
-	scope, err := firewall.NewScope(nil, nil)
-	if err != nil {
-		t.Fatalf("scope: %v", err)
-	}
 	workDir := t.TempDir()
 	db, err := board.Open(filepath.Join(t.TempDir(), "board.db"))
 	if err != nil {
@@ -32,10 +27,9 @@ func TestPyREPLPersistsStateResetsAndRecoversFromTimeout(t *testing.T) {
 	var capturedArtifact string
 	tool := NewPyREPLTool(
 		workDir,
-		"http://127.0.0.1:18080",
+		"",
 		"",
 		[]string{"http://10.0.0.5:8080"},
-		scope,
 		filter,
 		"c-repl",
 		func(flags []string, artifactID, _ string) {
@@ -77,16 +71,7 @@ func TestPyREPLPersistsStateResetsAndRecoversFromTimeout(t *testing.T) {
 		t.Fatalf("expected RTK flag detection with artifact id, got flags=%v art=%q out=%s", capturedFlags, capturedArtifact, out3)
 	}
 
-	// Turn 4: firewall guard blocks proxy-stripping code before execution.
-	blocked, err := tool.Execute(ctx, `{"code":"S.trust_env = False"}`)
-	if err != nil {
-		t.Fatalf("turn 4 err: %v", err)
-	}
-	if !strings.Contains(blocked, "HIVESTRIKE_CMD_GUARD") {
-		t.Fatalf("expected proxy-strip refusal, got: %s", blocked)
-	}
-
-	// Turn 5: timeout kills hung cell cleanly, and subsequent call auto-restarts kernel.
+	// Turn 4: timeout kills hung cell cleanly, and subsequent call auto-restarts kernel.
 	timedOut, err := tool.Execute(ctx, `{"code":"while True:\n    time.sleep(0.05)","timeout_sec":1}`)
 	if err != nil {
 		t.Fatalf("turn 5 err: %v", err)

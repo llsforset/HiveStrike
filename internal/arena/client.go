@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 type OperatorMessage struct {
@@ -42,7 +42,7 @@ func NewHTTPClient(baseURL, token string) *HTTPClient {
 }
 
 // challengeDTO is the platform's view of a challenge. Only metadata comes from
-// the platform; track, difficulty and status belong to the queen and are never
+// the platform; track, difficulty and status belong to the commander and are never
 // decoded from a response. Field names are the only thing to adjust on the
 // official debug day.
 type challengeDTO struct {

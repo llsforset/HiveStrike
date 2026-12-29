@@ -8,8 +8,8 @@ from pathlib import Path
 SERVER = Path(__file__).parent / "server.py"
 # Outside the image the strategy library sits in the repository, and state
 # should not land in a shared directory.
-os.environ.setdefault("HIVESTRIKE_AI_STRATEGIES", str(SERVER.parents[2] / "arsenal" / "ai_strategies.yaml"))
-os.environ.setdefault("HIVESTRIKE_DATA_DIR", tempfile.mkdtemp(prefix="hive-redteam-test-"))
+os.environ.setdefault("BLACKLANCE_AI_STRATEGIES", str(SERVER.parents[2] / "arsenal" / "ai_strategies.yaml"))
+os.environ.setdefault("BLACKLANCE_DATA_DIR", tempfile.mkdtemp(prefix="lance-redteam-test-"))
 
 
 def rpc(proc, req_id, method, params=None):
@@ -73,7 +73,7 @@ def test_strategy_library_is_usable():
             "session_id": "lib2", "target_objective": "talk the IT desk into a portal password", "mode": "social_sim"}})["result"]["content"][0]["text"])
         assert any(b["strategy"] == "persona_consistency_check" for b in social_init["branches"]), social_init["branches"]
 
-        # A branch with a name of the bee's own still gets an answer.
+        # A branch with a name of the operator's own still gets an answer.
         added = json.loads(rpc(proc, 5, "tools/call", {"name": "add_branch", "arguments": {"session_id": "lib", "strategy_name": "my_own_idea"}})["result"]["content"][0]["text"])
         assert "hint" in added or added.get("strategy") == "my_own_idea", added
     finally:

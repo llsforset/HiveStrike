@@ -12,7 +12,7 @@ import (
 
 // Everything a model can steer (bash tools, background processes, MCP servers)
 // is launched through this prefix. When the engine runs as root the children
-// become the unprivileged bee user, so the arena token, the model keys, the
+// become the unprivileged operator user, so the arena token, the model keys, the
 // blackboard database and the engine's own /proc/<pid>/environ are out of reach
 // by file permission rather than by a pattern list.
 type execDrop struct {
@@ -25,9 +25,9 @@ var (
 	drop     *execDrop
 )
 
-// Network capabilities handed to the bee user as ambient capabilities, so raw
+// Network capabilities handed to the operator user as ambient capabilities, so raw
 // sockets and tunnel interfaces keep working without root.
-var defaultBeeCaps = []string{"net_admin", "net_raw", "net_bind_service"}
+var defaultOperatorCaps = []string{"net_admin", "net_raw", "net_bind_service"}
 
 // InitExecDrop resolves the privilege prefix once. When the user is missing,
 // setpriv is absent, or the process cannot switch user, children run unchanged.
@@ -38,17 +38,17 @@ func InitExecDrop(name string, caps []string) {
 		}
 		u, err := user.Lookup(name)
 		if err != nil {
-			log.Printf("[exec] bee user %q not found, model subprocesses keep the engine uid", name)
+			log.Printf("[exec] operator user %q not found, model subprocesses keep the engine uid", name)
 			return
 		}
 		uid, _ := strconv.Atoi(u.Uid)
 		gid, _ := strconv.Atoi(u.Gid)
 		if uid == 0 {
-			log.Printf("[exec] bee user %q is root, no privilege drop", name)
+			log.Printf("[exec] operator user %q is root, no privilege drop", name)
 			return
 		}
 		if len(caps) == 0 {
-			caps = defaultBeeCaps
+			caps = defaultOperatorCaps
 		}
 		base := []string{"setpriv", "--reuid=" + u.Uid, "--regid=" + u.Gid, "--clear-groups"}
 		// The container's bounding set decides which capabilities exist; keep the ones granted.
@@ -91,7 +91,7 @@ func ExecWrap(argv []string) []string {
 // DropActive reports whether model subprocesses run as a different user.
 func DropActive() bool { return drop != nil }
 
-// OwnDir makes a directory writable by the bee user.
+// OwnDir makes a directory writable by the operator user.
 func OwnDir(dir string) {
 	if drop != nil {
 		_ = os.Chown(dir, drop.uid, drop.gid)

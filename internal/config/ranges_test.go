@@ -36,7 +36,7 @@ func TestTargetNamesAndDefault(t *testing.T) {
 func TestTSecBenchComesFromItsOwnEnvironment(t *testing.T) {
 	t.Setenv("BENCHMARK_BASE_URL", "https://tsec.example/api")
 	t.Setenv("BENCHMARK_TOKEN", "00000000-0000-4000-8000-000000000001")
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -66,8 +66,8 @@ func TestATSecBenchTokenInTheYAMLIsInTheFile(t *testing.T) {
 		t.Fatalf("token=%q in_file=%v target=%q err=%v", cfg.BenchmarkToken, cfg.TokenInFile, cfg.Target, err)
 	}
 	// The environment wins over the file for which token is used. The file
-	// still holds a token, so it is still a file the bees must not read:
-	// which token the engine uses is one question, and what a bee can read
+	// still holds a token, so it is still a file the operators must not read:
+	// which token the engine uses is one question, and what a operator can read
 	// is another.
 	t.Setenv("BENCHMARK_TOKEN", "from-env")
 	cfg, err = Load(path)
@@ -87,7 +87,7 @@ func TestATSecBenchTokenInTheYAMLIsInTheFile(t *testing.T) {
 // The task's time limit is the platform's to set; the YAML says how long.
 func TestTaskDeadlineIsConfigurable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	if err := os.WriteFile(path, []byte("task_deadline: 90m\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -104,12 +104,12 @@ func TestTaskDeadlineIsConfigurable(t *testing.T) {
 	}
 }
 
-// How long the queen's plan may be is the operator's to set: a thinking
+// How long the commander's plan may be is the operator's to set: a thinking
 // model's reasoning counts toward it, and a number too small cuts every plan
-// off. Left out, it is the queen's default.
+// off. Left out, it is the commander's default.
 func TestPlanMaxTokensIsConfigurable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	if err := os.WriteFile(path, []byte("plan_max_tokens: 16384\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestPlanMaxTokensIsConfigurable(t *testing.T) {
 // hints can be switched off entirely. A damaged target is started again at
 // most twice.
 func TestTSecBenchDefaults(t *testing.T) {
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -188,7 +188,7 @@ func TestValidateRefusesWhatCannotRunAboutRanges(t *testing.T) {
 func TestWarningsNameARangeWithoutItsAddress(t *testing.T) {
 	t.Setenv("BENCHMARK_BASE_URL", "")
 	t.Setenv("BENCHMARK_TOKEN", "")
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	t.Setenv("LLM_GATEWAY_URL", "http://127.0.0.1:9000/v1")
 	cfg, err := Load("")
 	if err != nil {
@@ -209,7 +209,7 @@ func TestWarningsNameARangeWithoutItsAddress(t *testing.T) {
 // The capture path submits a flag that was merely seen in a tool output. On
 // a range where a wrong submission costs score, a guess costs score: there
 // the path is off unless the YAML or the environment says otherwise. The
-// bee's own submission through submit_flag is untouched by this, and is
+// operator's own submission through submit_flag is untouched by this, and is
 // the only way a flag goes to such a range.
 func TestTheCapturePathIsOffByDefaultWhereAWrongFlagCosts(t *testing.T) {
 	penalises := true
@@ -235,8 +235,8 @@ func TestTheCapturePathIsOffByDefaultWhereAWrongFlagCosts(t *testing.T) {
 
 // The environment switch is a choice too, for a run that sets no YAML.
 func TestTheEnvironmentSwitchIsAChoiceForTheCapturePath(t *testing.T) {
-	t.Setenv("HIVESTRIKE_NO_AUTOSUBMIT", "1")
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_NO_AUTOSUBMIT", "1")
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	t.Setenv("BENCHMARK_BASE_URL", "")
 	t.Setenv("BENCHMARK_TOKEN", "")
 	cfg, err := Load("")
@@ -244,7 +244,7 @@ func TestTheEnvironmentSwitchIsAChoiceForTheCapturePath(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	if cfg.CapturePath(true) || cfg.CapturePath(false) {
-		t.Fatal("HIVESTRIKE_NO_AUTOSUBMIT turns the capture path off, on every range")
+		t.Fatal("BLACKLANCE_NO_AUTOSUBMIT turns the capture path off, on every range")
 	}
 }
 
@@ -255,7 +255,7 @@ func TestTheEnvironmentSwitchIsAChoiceForTheCapturePath(t *testing.T) {
 func TestATSecBenchRunIsToldToConfirmTheShapeOfAFlag(t *testing.T) {
 	t.Setenv("BENCHMARK_BASE_URL", "https://tsec.example/api")
 	t.Setenv("BENCHMARK_TOKEN", "00000000-0000-4000-8000-000000000002")
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -291,13 +291,13 @@ func TestATSecBenchRunIsToldToConfirmTheShapeOfAFlag(t *testing.T) {
 	}
 }
 
-// The budgets of a challenge, of its bees and of the queen's planning call
+// The budgets of a challenge, of its operators and of the commander's planning call
 // are the configuration's to set. Each is read from the YAML, and each
 // refuses what cannot run. The defaults are written out here, and a test in
 // the packages that use them holds them to the same numbers.
 func TestTheBudgetsAreConfigurable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	t.Setenv("HIVESTRIKE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
+	t.Setenv("BLACKLANCE_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	write := func(text string) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
@@ -310,11 +310,11 @@ func TestTheBudgetsAreConfigurable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.BeeBudgetScale != 2 || cfg.ChallengeBudget != 60*time.Minute || cfg.PlanTimeout != 180*time.Second {
-		t.Fatalf("the defaults are a bee budget scale of 2, a challenge budget of 60m and a plan timeout of 180s, got %v, %s, %s", cfg.BeeBudgetScale, cfg.ChallengeBudget, cfg.PlanTimeout)
+	if cfg.OperatorBudgetScale != 2 || cfg.ChallengeBudget != 60*time.Minute || cfg.PlanTimeout != 180*time.Second {
+		t.Fatalf("the defaults are a operator budget scale of 2, a challenge budget of 60m and a plan timeout of 180s, got %v, %s, %s", cfg.OperatorBudgetScale, cfg.ChallengeBudget, cfg.PlanTimeout)
 	}
 	// Chosen: what the YAML says.
-	write("data_dir: /tmp/x\nbee_budget_scale: 3\nchallenge_budget: 2h\nplan_timeout: 4m\n")
+	write("data_dir: /tmp/x\noperator_budget_scale: 3\nchallenge_budget: 2h\nplan_timeout: 4m\n")
 	cfg, err = Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -322,11 +322,11 @@ func TestTheBudgetsAreConfigurable(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("a chosen budget is accepted: %v", err)
 	}
-	if cfg.BeeBudgetScale != 3 || cfg.ChallengeBudget != 2*time.Hour || cfg.PlanTimeout != 4*time.Minute {
-		t.Fatalf("the chosen budgets are read: scale %v, challenge %s, plan %s", cfg.BeeBudgetScale, cfg.ChallengeBudget, cfg.PlanTimeout)
+	if cfg.OperatorBudgetScale != 3 || cfg.ChallengeBudget != 2*time.Hour || cfg.PlanTimeout != 4*time.Minute {
+		t.Fatalf("the chosen budgets are read: scale %v, challenge %s, plan %s", cfg.OperatorBudgetScale, cfg.ChallengeBudget, cfg.PlanTimeout)
 	}
 	// Smaller than the default is a choice too.
-	write("data_dir: /tmp/x\nbee_budget_scale: 0.5\nchallenge_budget: 30m\nplan_timeout: 40s\n")
+	write("data_dir: /tmp/x\noperator_budget_scale: 0.5\nchallenge_budget: 30m\nplan_timeout: 40s\n")
 	cfg, err = Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -336,11 +336,11 @@ func TestTheBudgetsAreConfigurable(t *testing.T) {
 	}
 	// What cannot run is refused, and the reason names the setting.
 	for text, want := range map[string]string{
-		"bee_budget_scale: -1\n":    "bee_budget_scale must not be negative",
-		"bee_budget_scale: 0.001\n": "bee_budget_scale must be at least 0.01",
-		"challenge_budget: -5m\n":   "challenge_budget must not be negative",
-		"challenge_budget: 2m\n":    "challenge_budget must be at least 3m",
-		"plan_timeout: -1s\n":       "plan_timeout must not be negative",
+		"operator_budget_scale: -1\n":    "operator_budget_scale must not be negative",
+		"operator_budget_scale: 0.001\n": "operator_budget_scale must be at least 0.01",
+		"challenge_budget: -5m\n":        "challenge_budget must not be negative",
+		"challenge_budget: 2m\n":         "challenge_budget must be at least 3m",
+		"plan_timeout: -1s\n":            "plan_timeout must not be negative",
 	} {
 		write("data_dir: /tmp/x\n" + text)
 		cfg, err = Load(path)
@@ -352,7 +352,7 @@ func TestTheBudgetsAreConfigurable(t *testing.T) {
 		}
 	}
 	// Zero is the default, not a mistake: it is how a YAML says nothing.
-	write("data_dir: /tmp/x\nbee_budget_scale: 0\nchallenge_budget: 0s\nplan_timeout: 0s\n")
+	write("data_dir: /tmp/x\noperator_budget_scale: 0\nchallenge_budget: 0s\nplan_timeout: 0s\n")
 	cfg, err = Load(path)
 	if err != nil {
 		t.Fatal(err)

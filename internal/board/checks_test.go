@@ -11,18 +11,18 @@ import (
 // How the board says whether a conclusion has been checked and how the check
 // came out.
 //
-// Before, the board knew only that some bee had written a verification of a
+// Before, the board knew only that some operator had written a verification of a
 // conclusion. It did not know what the verification said, so a conclusion a
-// bee refuted went on standing like one another bee confirmed.
+// operator refuted went on standing like one another operator confirmed.
 
-// checkOf is a check of the fact claim, written by a bee: a verification of
+// checkOf is a check of the fact claim, written by a operator: a verification of
 // kind FactKindVerification whose title starts with title and that rests on
 // the claim.
-func checkOf(t *testing.T, b *Board, art, claim, bee, title string) string {
+func checkOf(t *testing.T, b *Board, art, claim, operator, title string) string {
 	t.Helper()
 	ctx := context.Background()
 	v, err := b.AddFact(ctx, Fact{ChallengeID: "k1", Kind: FactKindVerification, Title: title, Summary: "what I did and saw",
-		EvidenceArtifactID: art, CreatorBee: bee})
+		EvidenceArtifactID: art, CreatorOperator: operator})
 	if err != nil {
 		t.Fatalf("verification: %v", err)
 	}
@@ -33,7 +33,7 @@ func checkOf(t *testing.T, b *Board, art, claim, bee, title string) string {
 }
 
 // A conclusion is unchecked, confirmed or refuted by what the checks of it
-// say, and a refutation outweighs a confirmation. A check by the bee that
+// say, and a refutation outweighs a confirmation. A check by the operator that
 // wrote the conclusion is no check, and a verification that says neither
 // HOLDS nor REFUTED is a check whose finding cannot be read.
 func TestTheBoardSaysHowAConclusionWasChecked(t *testing.T) {
@@ -44,7 +44,7 @@ func TestTheBoardSaysHowAConclusionWasChecked(t *testing.T) {
 		t.Fatal(err)
 	}
 	claim := func(title string) string {
-		id, err := b.AddFact(ctx, Fact{ChallengeID: "k1", Kind: "vuln", Title: title, Summary: "s", EvidenceArtifactID: art, CreatorBee: "bee_a"})
+		id, err := b.AddFact(ctx, Fact{ChallengeID: "k1", Kind: "vuln", Title: title, Summary: "s", EvidenceArtifactID: art, CreatorOperator: "op_a"})
 		if err != nil {
 			t.Fatalf("claim: %v", err)
 		}
@@ -57,15 +57,15 @@ func TestTheBoardSaysHowAConclusionWasChecked(t *testing.T) {
 	odd := claim("a vendor account guards the console")
 	self := claim("the proxy stamps an edge token on what it fetches")
 
-	checkOf(t, b, art, holds, "bee_b", CheckHolds+" the intern's cookie is accepted nine times out of ten")
-	checkOf(t, b, art, refuted, "bee_c", CheckRefuted+" /flag.txt answers that there is no such file")
-	// Confirmed by one bee and refuted by another.
-	checkOf(t, b, art, both, "bee_b", CheckHolds+" a jar is uploaded and kept")
-	checkOf(t, b, art, both, "bee_c", CheckRefuted+" the jar is never run")
+	checkOf(t, b, art, holds, "op_b", CheckHolds+" the intern's cookie is accepted nine times out of ten")
+	checkOf(t, b, art, refuted, "op_c", CheckRefuted+" /flag.txt answers that there is no such file")
+	// Confirmed by one operator and refuted by another.
+	checkOf(t, b, art, both, "op_b", CheckHolds+" a jar is uploaded and kept")
+	checkOf(t, b, art, both, "op_c", CheckRefuted+" the jar is never run")
 	// A verification that says neither, in the words a model might write.
-	checkOf(t, b, art, odd, "bee_b", "I tried it and it seems right")
-	// The bee that wrote the conclusion writes its own verification.
-	checkOf(t, b, art, self, "bee_a", CheckHolds+" I checked my own work")
+	checkOf(t, b, art, odd, "op_b", "I tried it and it seems right")
+	// The operator that wrote the conclusion writes its own verification.
+	checkOf(t, b, art, self, "op_a", CheckHolds+" I checked my own work")
 
 	states, err := b.ChecksOf(ctx, "k1", []string{plain, holds, refuted, both, odd, self, "fact_made_up"})
 	if err != nil {
@@ -87,7 +87,7 @@ func TestTheBoardSaysHowAConclusionWasChecked(t *testing.T) {
 	// The title is read past what a model puts in front of the word.
 	for _, title := range []string{`"HOLDS" it holds`, "*HOLDS:* it holds", "holds: it holds"} {
 		x := claim("a conclusion checked under an odd title " + title)
-		checkOf(t, b, art, x, "bee_b", title)
+		checkOf(t, b, art, x, "op_b", title)
 		if s, err := b.CheckStateOf(ctx, "k1", x); err != nil || s != CheckHoldsState {
 			t.Fatalf("a check titled %q says the conclusion holds; the board says %q (%v)", title, s, err)
 		}
@@ -104,7 +104,7 @@ func TestAFactIsReadBackById(t *testing.T) {
 	b, other, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
 	f, err := b.FactOf(ctx, "k1", ids[0])
-	if err != nil || f == nil || f.ID != ids[0] || f.Title != "nginx 1.25" || f.EvidenceArtifactID == "" || f.CreatorBee != "bee_a" || f.ChallengeID != "k1" {
+	if err != nil || f == nil || f.ID != ids[0] || f.Title != "nginx 1.25" || f.EvidenceArtifactID == "" || f.CreatorOperator != "op_a" || f.ChallengeID != "k1" {
 		t.Fatalf("the fact is read back whole: %v %+v", err, f)
 	}
 	if f, err := b.FactOf(ctx, "k1", other); err != nil || f != nil {
@@ -115,10 +115,10 @@ func TestAFactIsReadBackById(t *testing.T) {
 	}
 }
 
-// The compact board says of every fact whether another bee checked it and how
+// The compact board says of every fact whether another operator checked it and how
 // the check came out. Before, every fact stood in one list under the title
 // CONFIRMED FACTS, so a refuted conclusion read as solid as one that another
-// bee confirmed.
+// operator confirmed.
 func TestTheCompactBoardMarksHowAConclusionWasChecked(t *testing.T) {
 	b, _, _ := openKnowledgeBoard(t)
 	ctx := context.Background()
@@ -127,7 +127,7 @@ func TestTheCompactBoardMarksHowAConclusionWasChecked(t *testing.T) {
 		t.Fatal(err)
 	}
 	claim := func(title string) string {
-		id, err := b.AddFact(ctx, Fact{ChallengeID: "k1", Kind: "vuln", Title: title, Summary: "s", EvidenceArtifactID: art, CreatorBee: "bee_a"})
+		id, err := b.AddFact(ctx, Fact{ChallengeID: "k1", Kind: "vuln", Title: title, Summary: "s", EvidenceArtifactID: art, CreatorOperator: "op_a"})
 		if err != nil {
 			t.Fatalf("claim: %v", err)
 		}
@@ -136,8 +136,8 @@ func TestTheCompactBoardMarksHowAConclusionWasChecked(t *testing.T) {
 	plain := claim("the login form cannot be injected")
 	holds := claim("the approval endpoint takes any employee's session")
 	refuted := claim("the flag is in /flag.txt")
-	checkOf(t, b, art, holds, "bee_b", CheckHolds+" the intern's cookie is accepted nine times out of ten")
-	checkOf(t, b, art, refuted, "bee_c", CheckRefuted+" /flag.txt answers that there is no such file")
+	checkOf(t, b, art, holds, "op_b", CheckHolds+" the intern's cookie is accepted nine times out of ten")
+	checkOf(t, b, art, refuted, "op_c", CheckRefuted+" /flag.txt answers that there is no such file")
 
 	view, err := b.RenderCompactBoard(ctx, "k1", time.Now())
 	if err != nil {
@@ -152,10 +152,10 @@ func TestTheCompactBoardMarksHowAConclusionWasChecked(t *testing.T) {
 		t.Errorf("a fact nobody checked is marked unchecked:\n%s", plainLine)
 	}
 	if !strings.Contains(holdsLine, "confirmed") || strings.Contains(holdsLine, "refuted") {
-		t.Errorf("a conclusion another bee confirmed is marked confirmed:\n%s", holdsLine)
+		t.Errorf("a conclusion another operator confirmed is marked confirmed:\n%s", holdsLine)
 	}
 	if !strings.Contains(refutedLine, "refuted") || strings.Contains(refutedLine, "confirmed") {
-		t.Errorf("a conclusion another bee refuted is marked refuted:\n%s", refutedLine)
+		t.Errorf("a conclusion another operator refuted is marked refuted:\n%s", refutedLine)
 	}
 	if !strings.Contains(view, "do not build on it") {
 		t.Errorf("the board says that a refuted conclusion is no basis for work:\n%s", view)
@@ -172,10 +172,10 @@ func lineOf(text, id string) string {
 	return ""
 }
 
-// A plan sends bees at leads, and a lead may rest on a conclusion. When
-// another bee refutes that conclusion, the lines of the plan that go by the
+// A plan sends operators at leads, and a lead may rest on a conclusion. When
+// another operator refutes that conclusion, the lines of the plan that go by the
 // lead rest on nothing: the board says which lines those are, so that the
-// queen divides the work again instead of sending bees on as before.
+// commander divides the work again instead of sending operators on as before.
 func TestTheBoardSaysWhichLinesOfAPlanRestOnAResolvedConclusion(t *testing.T) {
 	b, _, _ := openKnowledgeBoard(t)
 	ctx := context.Background()
@@ -183,15 +183,15 @@ func TestTheBoardSaysWhichLinesOfAPlanRestOnAResolvedConclusion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim, err := b.AddFact(ctx, Fact{ChallengeID: "k1", Kind: "vuln", Title: "the upload takes a jar", Summary: "s", EvidenceArtifactID: art, CreatorBee: "bee_a"})
+	claim, err := b.AddFact(ctx, Fact{ChallengeID: "k1", Kind: "vuln", Title: "the upload takes a jar", Summary: "s", EvidenceArtifactID: art, CreatorOperator: "op_a"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	lead, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigVulnLead, Title: "upload a jar through the importer", PheromoneBase: 3, CreatorBee: "bee_a"})
+	lead, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigVulnLead, Title: "upload a jar through the importer", PriorityBase: 3, CreatorOperator: "op_a"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigVulnLead, Title: "sqli in the search box", PheromoneBase: 3, CreatorBee: "bee_a"})
+	other, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigVulnLead, Title: "sqli in the search box", PriorityBase: 3, CreatorOperator: "op_a"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func TestTheBoardSaysWhichLinesOfAPlanRestOnAResolvedConclusion(t *testing.T) {
 	if _, err := b.AddLink(ctx, Link{SrcKind: RecFact, SrcID: claim, DstKind: RecSignal, DstID: lead, Kind: LinkBasedOn, ChallengeID: "k1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.SavePlan(ctx, Plan{ID: "plan_1", Challenge: "k1", Action: "swarm", Tier: "code", Source: "model", CreatedAt: 1}, []PlanRole{
+	if err := b.SavePlan(ctx, Plan{ID: "plan_1", Challenge: "k1", Action: "squad", Tier: "code", Source: "model", CreatedAt: 1}, []PlanRole{
 		{Role: "exploit", Count: 1, Goal: "upload the jar", Signal: lead},
 		{Role: "exploit", Count: 1, Goal: "inject in the search box", Signal: other},
 	}); err != nil {
@@ -210,7 +210,7 @@ func TestTheBoardSaysWhichLinesOfAPlanRestOnAResolvedConclusion(t *testing.T) {
 	if lines, err := b.UnderminedLines(ctx, "k1"); err != nil || len(lines) != 0 {
 		t.Fatalf("before a check no line of the plan rests on nothing: %v %+v", err, lines)
 	}
-	checkOf(t, b, art, claim, "bee_b", CheckRefuted+" the importer answers 415 to every jar")
+	checkOf(t, b, art, claim, "op_b", CheckRefuted+" the importer answers 415 to every jar")
 
 	lines, err := b.UnderminedLines(ctx, "k1")
 	if err != nil {

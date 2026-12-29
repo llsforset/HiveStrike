@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
+	"github.com/llsforset/blacklance/internal/arena"
 
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/testbed"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/testbed"
 )
 
 // What the management page reads of the range. It all comes from what the
@@ -24,7 +24,7 @@ func rangeConfig(t *testing.T, target string) *config.Config {
 	t.Helper()
 	cfg := testConfig(t)
 	cfg.Target = target
-	cfg.Models = []config.ModelProfile{{ID: "fast", Tier: "fast", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "HIVESTRIKE_TEST_KEY"}}
+	cfg.Models = []config.ModelProfile{{ID: "fast", Tier: "fast", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "BLACKLANCE_TEST_KEY"}}
 	return cfg
 }
 
@@ -99,7 +99,7 @@ func TestThePageReadsTheRangeFromWhatTheEngineHolds(t *testing.T) {
 		t.Fatalf("hints as a last resort, no capture path, and a range that penalises: %+v", v)
 	}
 	if len(v.Targets) != 0 {
-		t.Fatalf("nothing is started before the queen sends a bee: %+v", v.Targets)
+		t.Fatalf("nothing is started before the commander sends a operator: %+v", v.Targets)
 	}
 }
 

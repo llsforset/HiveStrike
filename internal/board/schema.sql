@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS challenges (
     park_count INTEGER NOT NULL DEFAULT 0,
     flag_submitted TEXT NOT NULL DEFAULT '',
     board_version INTEGER NOT NULL DEFAULT 1,
+    task_kind TEXT NOT NULL DEFAULT '',
+    workspace_dir TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL
 );
 
@@ -45,7 +47,7 @@ CREATE TABLE IF NOT EXISTS facts (
     title TEXT NOT NULL,
     summary TEXT NOT NULL,
     evidence_artifact_id TEXT NOT NULL DEFAULT '',
-    creator_bee TEXT NOT NULL,
+    creator_operator TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     FOREIGN KEY (challenge_id) REFERENCES challenges(id) ON DELETE CASCADE
 );
@@ -57,10 +59,10 @@ CREATE TABLE IF NOT EXISTS signals (
     title TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     evidence_artifact_id TEXT NOT NULL DEFAULT '',
-    pheromone_base REAL NOT NULL DEFAULT 1.0,
+    priority_base REAL NOT NULL DEFAULT 1.0,
     half_life_sec REAL NOT NULL DEFAULT 3600.0,
     resolved INTEGER NOT NULL DEFAULT 0,
-    creator_bee TEXT NOT NULL,
+    creator_operator TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     FOREIGN KEY (challenge_id) REFERENCES challenges(id) ON DELETE CASCADE
 );
@@ -69,7 +71,7 @@ CREATE INDEX IF NOT EXISTS idx_signals_chal_res ON signals(challenge_id, resolve
 CREATE TABLE IF NOT EXISTS signal_leases (
     signal_id TEXT NOT NULL,
     angle TEXT NOT NULL DEFAULT 'primary',
-    owner_bee TEXT NOT NULL,
+    owner_operator TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
     PRIMARY KEY (signal_id, angle),
     FOREIGN KEY (signal_id) REFERENCES signals(id) ON DELETE CASCADE
@@ -80,7 +82,7 @@ CREATE TABLE IF NOT EXISTS dead_ends (
     challenge_id TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     reason TEXT NOT NULL,
-    creator_bee TEXT NOT NULL,
+    creator_operator TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     FOREIGN KEY (challenge_id) REFERENCES challenges(id) ON DELETE CASCADE
 );
@@ -134,7 +136,7 @@ CREATE TABLE IF NOT EXISTS flag_ledger (
 CREATE TABLE IF NOT EXISTS token_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     challenge_id TEXT NOT NULL,
-    bee_id TEXT NOT NULL,
+    operator_id TEXT NOT NULL,
     model_id TEXT NOT NULL,
     tier TEXT NOT NULL,
     prompt_tokens INTEGER NOT NULL,
@@ -143,7 +145,7 @@ CREATE TABLE IF NOT EXISTS token_ledger (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_token_ledger_chal ON token_ledger(challenge_id);
-CREATE INDEX IF NOT EXISTS idx_token_ledger_bee ON token_ledger(bee_id);
+CREATE INDEX IF NOT EXISTS idx_token_ledger_operator ON token_ledger(operator_id);
 
 CREATE TABLE IF NOT EXISTS guard_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

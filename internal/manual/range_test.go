@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
+	"github.com/llsforset/blacklance/internal/arena"
 )
 
 func scopeOf(t *testing.T) *Scope {
@@ -39,7 +39,7 @@ func TestTheRangeListsTheTargetsOfTheScope(t *testing.T) {
 	if !strings.Contains(web.Description, "Command execution on the web server.") || !strings.Contains(web.Description, "Public portal with a login.") {
 		t.Fatalf("the description says what the target is and what is to be reached on it: %q", web.Description)
 	}
-	// The rules of the test and what is forbidden are in it too: every bee
+	// The rules of the test and what is forbidden are in it too: every operator
 	// reads the description of its challenge before its first step.
 	for _, told := range []string{"Rules of the test:", "Test only what is listed here.", "Forbidden on this test", "denial of service", "changing data"} {
 		if !strings.Contains(web.Description, told) {
@@ -94,8 +94,8 @@ func TestATargetIsCompleteWhenAllItsGoalsAreReached(t *testing.T) {
 	if !done() {
 		t.Fatal("both goals reached complete the target")
 	}
-	// What the next bee reads of it: each goal says whether it is reached,
-	// so no bee works on one that is done.
+	// What the next operator reads of it: each goal says whether it is reached,
+	// so no operator works on one that is done.
 	list, _ := r.List(context.Background())
 	if !strings.Contains(list[0].Description, "goal shell (REACHED)") || !strings.Contains(list[0].Description, "goal data (REACHED)") {
 		t.Fatalf("a reached goal is named as reached in the description: %q", list[0].Description)
@@ -153,7 +153,7 @@ func TestARangeThatIsToldNothingSeesNothingReached(t *testing.T) {
 	}
 }
 
-// The range takes no flag: there is none to take, and a flag a bee thinks
+// The range takes no flag: there is none to take, and a flag a operator thinks
 // it found is not sent anywhere.
 func TestTheRangeTakesNoFlagAndOffersNoHint(t *testing.T) {
 	r := New(scopeOf(t), nil)
@@ -201,5 +201,51 @@ func TestTheScopeFileIsReadOnce(t *testing.T) {
 	r := New(s, nil)
 	if list, err := r.List(context.Background()); err != nil || len(list) != 2 {
 		t.Fatalf("the range answers from the scope it was built with: %v %v", list, err)
+	}
+}
+
+func TestDynamicRangeSupportsWorkspaceAuditTargets(t *testing.T) {
+	r := NewEmpty("Dynamic Workspace", nil)
+	if list, err := r.List(context.Background()); err != nil || len(list) != 0 {
+		t.Fatalf("empty dynamic range should start with 0 targets: %v %v", list, err)
+	}
+	notified := 0
+	r.OnChange(func(_ Target) { notified++ })
+
+	r.AddRules([]string{"Do not modify source files."}, []string{"denial of service"})
+	err := r.AddTarget(Target{
+		ID:           "audit-01",
+		Name:         "Core API Source Audit",
+		Kind:         "audit",
+		WorkspaceDir: "/tmp/example-repo",
+		Role:         "Go HTTP backend",
+		Credentials:  []string{"test-user:pass"},
+		Deliverables: []string{"audit_findings.md"},
+		Goals:        []Goal{{ID: "auth-bypass", Text: "Identify authentication bypasses."}},
+	})
+	if err != nil {
+		t.Fatalf("add workspace-only audit target: %v", err)
+	}
+	if notified < 1 {
+		t.Fatalf("expected OnChange notification on AddTarget, got %d", notified)
+	}
+	list, err := r.List(context.Background())
+	if err != nil || len(list) != 1 {
+		t.Fatalf("expected 1 listed target, got %v %v", list, err)
+	}
+	ch := list[0]
+	if ch.TaskKind != "audit" || ch.WorkspaceDir != "/tmp/example-repo" || len(ch.Endpoints) != 0 {
+		t.Fatalf("unexpected challenge metadata: %+v", ch)
+	}
+	for _, want := range []string{"Workspace directory: /tmp/example-repo", "test-user:pass", "audit_findings.md", "Do not modify source files."} {
+		if !strings.Contains(ch.Description, want) {
+			t.Fatalf("expected %q in description:\n%s", want, ch.Description)
+		}
+	}
+	if !r.RemoveTarget("audit-01") {
+		t.Fatal("expected RemoveTarget to return true")
+	}
+	if list, _ := r.List(context.Background()); len(list) != 0 {
+		t.Fatalf("expected 0 targets after removal, got %d", len(list))
 	}
 }

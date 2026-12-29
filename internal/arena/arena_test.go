@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 type fakeArena struct {
@@ -34,7 +34,7 @@ func (f *fakeArena) PollOperatorMessages(ctx context.Context) ([]OperatorMessage
 
 func TestFlagLedgerDedupeAndPersistence(t *testing.T) {
 	ctx := context.Background()
-	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := board.Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -81,7 +81,7 @@ func (a *slowArena) PollOperatorMessages(context.Context) ([]OperatorMessage, er
 
 func newLedger(t *testing.T) (*board.Board, *slowArena, *FlagLedger) {
 	t.Helper()
-	b, err := board.Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := board.Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestLedgerWithoutArenaReturnsErrorInsteadOfPanicking(t *testing.T) {
 	}
 }
 
-// Several bees on one challenge see the same flag and each try to submit it.
+// Several operators on one challenge see the same flag and each try to submit it.
 func TestConcurrentCapturesProduceOneSubmission(t *testing.T) {
 	_, sa, ledger := newLedger(t)
 	var wg sync.WaitGroup
@@ -132,7 +132,7 @@ func TestFailedSubmissionStaysPendingAndIsRetried(t *testing.T) {
 		t.Fatalf("the flag must stay pending on disk, got %q", status)
 	}
 	sa.fail = false
-	// The next queen tick comes seconds later. Retrying at once would spend the
+	// The next commander tick comes seconds later. Retrying at once would spend the
 	// whole budget of the flag during a short platform outage.
 	if err := ledger.RetryPending(ctx, 16); err != nil {
 		t.Fatal(err)

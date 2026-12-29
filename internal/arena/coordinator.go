@@ -12,11 +12,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // The coordinator sits between the engine and a range that starts and stops
-// its targets. The queen and the sync loop ask it; it alone makes the
+// its targets. The commander and the sync loop ask it; it alone makes the
 // lifecycle calls of the range, so that no two parts of the engine can start
 // one target twice or let more targets run than the range allows.
 //
@@ -39,7 +39,7 @@ import (
 type Coordinator struct {
 	rng   Range
 	board *board.Board
-	// SetHosts makes the addresses of a challenge reachable for its bees
+	// SetHosts makes the addresses of a challenge reachable for its operators
 	// and takes back the ones it held. Nil means the engine keeps no scope,
 	// as in a test.
 	SetHosts func(challengeID string, hosts []string)
@@ -231,7 +231,8 @@ func (c *Coordinator) Sync(ctx context.Context) error {
 				c.logf("[range] %s is %s on the range; taking it over", id, ci.State)
 			}
 			if ci.State == ChRunning && len(ci.Endpoints) > 0 {
-				same := sameList(c.addressesOf(id), ci.Endpoints)
+				prevAddrs := c.addressesOf(id)
+				same := sameList(prevAddrs, ci.Endpoints)
 				if tookOver || !same {
 					// On takeover the board may already hold these endpoints from
 					// a prior process while the in-memory scope is still empty.
@@ -241,6 +242,18 @@ func (c *Coordinator) Sync(ctx context.Context) error {
 					// Its addresses are the range's to give: what the range
 					// lists now is where the target is.
 					_ = c.board.SetTargetEndpoints(context.WithoutCancel(ctx), id, ci.Endpoints)
+					if !tookOver && len(prevAddrs) > 0 {
+						// Notify currently running operators in the challenge room immediately
+						// when a live target rotates ports/addresses (e.g. mid-run reset) so
+						// they never waste turns sleeping or port-scanning stale hosts.
+						_, _, _ = c.board.PostMessage(context.WithoutCancel(ctx), board.ChatMessage{
+							Channel:        id,
+							AuthorOperator: "commander",
+							AuthorRole:     "system",
+							Kind:           board.MsgSystem,
+							Body:           fmt.Sprintf("TARGET ENDPOINTS UPDATED by range: %s (previous endpoint(s) %s closed after reset/rotation; replay proven primitives against the new endpoint immediately).", strings.Join(ci.Endpoints, ", "), strings.Join(prevAddrs, ", ")),
+						})
+					}
 				}
 			}
 		default:
@@ -266,6 +279,7 @@ func (c *Coordinator) store(ctx context.Context, chals []ChallengeInfo, _ []boar
 		}
 		if err := c.board.UpsertChallenge(ctx, board.Challenge{
 			ID: ci.ID, Title: ci.Title, Description: ci.Description, TargetEndpoints: endpoints,
+			TaskKind: board.TaskKind(ci.TaskKind), WorkspaceDir: ci.WorkspaceDir,
 			BasePoints: ci.Points, Difficulty: rangeDifficulty(ci.Difficulty),
 		}); err != nil {
 			c.logf("[range] could not store %s: %v", ci.ID, err)
@@ -277,7 +291,7 @@ func (c *Coordinator) store(ctx context.Context, chals []ChallengeInfo, _ []boar
 // rangeDifficulty is the range's grade of a challenge as the board names
 // it, when the range says one of the three grades. It is where a challenge
 // starts: the board keeps it only for a challenge that is new on it, and
-// what the bees find out later is never written over by it.
+// what the operators find out later is never written over by it.
 func rangeDifficulty(grade string) board.Difficulty {
 	switch board.Difficulty(strings.ToLower(strings.TrimSpace(grade))) {
 	case board.DiffEasy:
@@ -611,8 +625,8 @@ func (c *Coordinator) ResetsLeft(challengeID string) int {
 }
 
 // Reset closes the target of a challenge so that it is started again from
-// its beginning: it is for a challenge whose bees left the target worse than
-// they found it, and that is about to be given up on. The next bee sent at
+// its beginning: it is for a challenge whose operators left the target worse than
+// they found it, and that is about to be given up on. The next operator sent at
 // the challenge starts it afresh.
 //
 // It answers whether a reset was made. False, and no error, when there is

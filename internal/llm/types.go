@@ -23,23 +23,24 @@ type Message struct {
 	// Reasoning is what a thinking model thought before it wrote an assistant
 	// message. A gateway of that kind refuses the next request unless it is
 	// sent back with the message, so it travels with the message: into the
-	// next request, and into the transcript of the bee.
+	// next request, and into the transcript of the operator.
 	Reasoning string `json:"reasoning,omitempty"`
 }
 
 type CompletionRequest struct {
 	ChallengeID     string
-	BeeID           string
+	OperatorID      string
 	Tier            string
 	PinnedProfileID string
 	Messages        []Message
 	Tools           []ToolDef
+	ToolChoice      string
 	MaxTokens       int
 	Temperature     *float64
 	SkipLedger      bool
 	// SkipCircuit keeps auxiliary callers (such as console UI translation) from
 	// mutating a profile's failure streak or cooldown, so they cannot trip the
-	// queen's gateway health probe and pause the swarm.
+	// commander's gateway health probe and pause the squad.
 	SkipCircuit bool
 	// DisableThinking overrides a thinking-enabled profile for one compact call
 	// (e.g. a planner JSON retry after a thinking-budget length truncation).
@@ -57,5 +58,5 @@ type CompletionResponse struct {
 }
 
 type TokenRecorder interface {
-	RecordTokens(ctx context.Context, challengeID, beeID, modelID, tier string, promptTok, compTok int, costUSD float64)
+	RecordTokens(ctx context.Context, challengeID, operatorID, modelID, tier string, promptTok, compTok int, costUSD float64)
 }

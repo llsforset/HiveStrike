@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 func FindSiblingPlaybook(ctx context.Context, b *board.Board, fingerprint string) (*board.CampaignMemory, error) {
@@ -24,7 +24,7 @@ func FindSiblingPlaybook(ctx context.Context, b *board.Board, fingerprint string
 // day: what was found, which leads mattered, and which paths were dead ends.
 func DistillSolved(ctx context.Context, b *board.Board, challengeID string) error {
 	ch, err := b.GetChallenge(ctx, challengeID)
-	if err != nil || ch.FlagSubmitted == "" {
+	if err != nil || (ch.FlagSubmitted == "" && ch.Status != board.StatusSolved) {
 		return err
 	}
 	facts, err := b.ListFacts(ctx, challengeID, 30)

@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// What the queen is told of a room before it plans: the help requests no bee
+// What the commander is told of a room before it plans: the help requests no operator
 // answered, and the disputes nobody settled.
 
 // messagesOfQuery reads messages with the columns messageSelect names, from
@@ -37,16 +37,16 @@ func (b *Board) messagesOfQuery(ctx context.Context, fromWhere string, args ...a
 	return out, rows.Err()
 }
 
-// UnansweredHelp lists the help requests of a challenge that no bee answered
-// and whose bee is still at work, oldest first. A request is answered the
-// moment a bee replies to it (its state on the board is then no longer open),
-// and closed when the bee that asked leaves; both are the board's own record
+// UnansweredHelp lists the help requests of a challenge that no operator answered
+// and whose operator is still at work, oldest first. A request is answered the
+// moment a operator replies to it (its state on the board is then no longer open),
+// and closed when the operator that asked leaves; both are the board's own record
 // of the request, so nothing is inferred from the messages here. A request
-// for another bee is read apart (OpenBeeRequests) and is not listed here.
+// for another operator is read apart (OpenOperatorRequests) and is not listed here.
 func (b *Board) UnansweredHelp(ctx context.Context, challengeID string) ([]ChatMessage, error) {
 	return b.messagesOfQuery(ctx, `WHERE m.channel = ? AND m.kind = ? AND m.body NOT LIKE ?
 		  AND EXISTS (SELECT 1 FROM help_requests h WHERE h.message_id = m.id AND h.status = ?)
-		ORDER BY m.seq`, challengeID, MsgHelp, BeeRequestPrefix+" %", HelpOpen)
+		ORDER BY m.seq`, challengeID, MsgHelp, OperatorRequestPrefix+" %", HelpOpen)
 }
 
 // MarkRebuttal says that a message of a room is a rebuttal: a reply that
@@ -67,8 +67,8 @@ func (b *Board) OpenDisputes(ctx context.Context, challengeID string) ([]ChatMes
 	return b.messagesOfQuery(ctx, `JOIN rebuttals rb ON rb.message_id = m.id
 		JOIN chat_messages disputed ON disputed.id = m.reply_to
 		WHERE rb.challenge_id = ? AND m.channel = ?
-		  AND disputed.author_bee != m.author_bee
-		  AND NOT EXISTS (SELECT 1 FROM chat_messages a WHERE a.channel = m.channel AND a.reply_to = m.id AND a.author_bee = disputed.author_bee)
+		  AND disputed.author_operator != m.author_operator
+		  AND NOT EXISTS (SELECT 1 FROM chat_messages a WHERE a.channel = m.channel AND a.reply_to = m.id AND a.author_operator = disputed.author_operator)
 		ORDER BY m.seq`, challengeID, challengeID)
 }
 
@@ -93,12 +93,12 @@ func (b *Board) OpenDisputesOf(ctx context.Context, challengeID string) ([]Dispu
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, Dispute{Rebuttal: r, Disputed: disputed.AuthorBee})
+		out = append(out, Dispute{Rebuttal: r, Disputed: disputed.AuthorOperator})
 	}
 	return out, nil
 }
 
-// Ruling is what the queen said of one message of a room, and the line it
+// Ruling is what the commander said of one message of a room, and the line it
 // said it in.
 type Ruling struct {
 	ChallengeID string
@@ -108,10 +108,10 @@ type Ruling struct {
 	CreatedAt   int64
 }
 
-// UnruledDisputes lists the open disputes of a challenge the queen said
-// nothing of yet, oldest first. A dispute the queen ruled on stays a dispute
+// UnruledDisputes lists the open disputes of a challenge the commander said
+// nothing of yet, oldest first. A dispute the commander ruled on stays a dispute
 // (OpenDisputes lists it) until the author of the rebutted message answers;
-// it is only not put to the queen again.
+// it is only not put to the commander again.
 func (b *Board) UnruledDisputes(ctx context.Context, challengeID string) ([]Dispute, error) {
 	all, err := b.OpenDisputesOf(ctx, challengeID)
 	if err != nil {
@@ -130,14 +130,14 @@ func (b *Board) UnruledDisputes(ctx context.Context, challengeID string) ([]Disp
 	return out, nil
 }
 
-// ruled says whether the queen ruled on a message.
+// ruled says whether the commander ruled on a message.
 func (b *Board) ruled(ctx context.Context, messageID string) (bool, error) {
 	var n int
 	err := b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM rulings WHERE message_id = ?`, messageID).Scan(&n)
 	return n > 0, err
 }
 
-// SaveRuling keeps what the queen said of a message. A message is ruled on
+// SaveRuling keeps what the commander said of a message. A message is ruled on
 // once: a second ruling on the same message is not written, and the first
 // one stays.
 func (b *Board) SaveRuling(ctx context.Context, r Ruling) error {
@@ -146,7 +146,7 @@ func (b *Board) SaveRuling(ctx context.Context, r Ruling) error {
 	return err
 }
 
-// RulingOf is the queen's ruling on a message, nil when there is none.
+// RulingOf is the commander's ruling on a message, nil when there is none.
 func (b *Board) RulingOf(ctx context.Context, messageID string) (*Ruling, error) {
 	var r Ruling
 	err := b.db.QueryRowContext(ctx, `SELECT message_id, challenge_id, line_id, body, created_at FROM rulings WHERE message_id = ?`, messageID).

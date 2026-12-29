@@ -19,7 +19,7 @@ import (
 //   - a fact, a lead or a dead end names it as its evidence;
 //   - fewer than keepRecent artifacts of its challenge are newer than it,
 //     that is, it is among the keepRecent latest of its challenge;
-//   - it was written after olderThan: a bee may still be reading it.
+//   - it was written after olderThan: a operator may still be reading it.
 //
 // The rows themselves are not removed: the board keeps saying what was
 // written and where. What the caller does with the file is its own affair.

@@ -7,11 +7,11 @@ import (
 )
 
 // The board keeps that a challenge's difficulty was lowered for a fast solve,
-// so that the ticks of the queen that follow do not lower it again; what it
+// so that the ticks of the commander that follow do not lower it again; what it
 // keeps outlives the board being closed and opened again.
 func TestTheBoardKeepsThatADifficultyWasLowered(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "hive.db")
+	path := filepath.Join(t.TempDir(), "lance.db")
 	b, err := Open(path)
 	if err != nil {
 		t.Fatal(err)

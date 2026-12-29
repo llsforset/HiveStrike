@@ -18,18 +18,18 @@ func containsAll(text string, parts ...string) bool {
 }
 
 // A lead remembers how often it was tried, by whom, and how. Before this the
-// board knew only that a bee held a lease on a signal, and forgot it the
-// moment the lease was released: the next bee was sent at a lead that three
+// board knew only that a operator held a lease on a signal, and forgot it the
+// moment the lease was released: the next operator was sent at a lead that three
 // before it had found to be nothing, in the same way.
 
-// A claim of a signal is written down as an attempt, and the bee's end
+// A claim of a signal is written down as an attempt, and the operator's end
 // writes how it went.
-func TestAClaimOfASignalIsAnAttemptThatIsClosedWhenTheBeeEnds(t *testing.T) {
+func TestAClaimOfASignalIsAnAttemptThatIsClosedWhenTheOperatorEnds(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
 	s1 := ids[2]
 	id, err := b.OpenAttempt(ctx, Attempt{
-		ChallengeID: "k1", SignalID: s1, BeeID: "bee_b", Role: "exploit", Approach: "union injection in the login form",
+		ChallengeID: "k1", SignalID: s1, OperatorID: "op_b", Role: "exploit", Approach: "union injection in the login form",
 		StartedAt: time.Now(),
 	})
 	if err != nil {
@@ -38,10 +38,10 @@ func TestAClaimOfASignalIsAnAttemptThatIsClosedWhenTheBeeEnds(t *testing.T) {
 	if id == "" {
 		t.Fatalf("an attempt has an id")
 	}
-	// While the bee works, the attempt is open.
+	// While the operator works, the attempt is open.
 	open, err := b.OpenAttempts(ctx, s1)
-	if err != nil || len(open) != 1 || open[0].BeeID != "bee_b" {
-		t.Fatalf("the attempt is open while its bee works: %+v, %v", open, err)
+	if err != nil || len(open) != 1 || open[0].OperatorID != "op_b" {
+		t.Fatalf("the attempt is open while its operator works: %+v, %v", open, err)
 	}
 	if err := b.CloseAttempt(ctx, id, OutcomeFailed, "WAF blocks the comment that closes the union"); err != nil {
 		t.Fatalf("close attempt: %v", err)
@@ -60,12 +60,12 @@ func TestAClaimOfASignalIsAnAttemptThatIsClosedWhenTheBeeEnds(t *testing.T) {
 	}
 }
 
-// An attempt is closed once. A bee that ends twice (a panic on the way out,
+// An attempt is closed once. A operator that ends twice (a panic on the way out,
 // a report after a cancel) does not overwrite how its attempt went.
 func TestAnAttemptIsClosedOnce(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
-	id, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: ids[2], BeeID: "bee_b", Approach: "first"})
+	id, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: ids[2], OperatorID: "op_b", Approach: "first"})
 	if err != nil {
 		t.Fatalf("open attempt: %v", err)
 	}
@@ -89,7 +89,7 @@ func TestASignalSaysHowItWasTried(t *testing.T) {
 	ctx := context.Background()
 	s1 := ids[2]
 	for i, approach := range []string{"union injection", "blind boolean injection", "time-based injection"} {
-		id, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: s1, BeeID: "bee_b", Approach: approach})
+		id, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: s1, OperatorID: "op_b", Approach: approach})
 		if err != nil {
 			t.Fatalf("open attempt: %v", err)
 		}
@@ -103,11 +103,11 @@ func TestASignalSaysHowItWasTried(t *testing.T) {
 		}
 	}
 	// An attempt on another signal is not counted here.
-	other, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigVulnLead, Title: "upload takes a php", PheromoneBase: 1})
+	other, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigVulnLead, Title: "upload takes a php", PriorityBase: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: other, BeeID: "bee_c", Approach: "something else"}); err != nil {
+	if id, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: other, OperatorID: "op_c", Approach: "something else"}); err != nil {
 		t.Fatal(err)
 	} else if err := b.CloseAttempt(ctx, id, OutcomeFailed, "no"); err != nil {
 		t.Fatal(err)
@@ -140,7 +140,7 @@ func TestASignalSaysHowItWasTried(t *testing.T) {
 	}
 	// An attempt that is still open counts as a try, and its approach is not
 	// one that failed.
-	if _, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: s1, BeeID: "bee_d", Approach: "stacked queries"}); err != nil {
+	if _, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: s1, OperatorID: "op_d", Approach: "stacked queries"}); err != nil {
 		t.Fatal(err)
 	}
 	summary, _ = b.SignalHistory(ctx, s1)
@@ -154,20 +154,20 @@ func TestASignalSaysHowItWasTried(t *testing.T) {
 func TestAnAttemptNamesASignalOfItsChallenge(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
-	if _, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: "", BeeID: "bee_b"}); err == nil {
+	if _, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: "", OperatorID: "op_b"}); err == nil {
 		t.Fatalf("an attempt without a signal is refused")
 	}
-	if _, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k2", SignalID: ids[2], BeeID: "bee_b"}); err == nil {
+	if _, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k2", SignalID: ids[2], OperatorID: "op_b"}); err == nil {
 		t.Fatalf("an attempt on another challenge's signal is refused")
 	}
 }
 
-// What a lead was tried with is part of the compact board a bee reads.
+// What a lead was tried with is part of the compact board a operator reads.
 func TestTheBoardShowsHowALeadWasTried(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
 	s1 := ids[2]
-	id, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: s1, BeeID: "bee_b", Approach: "union injection"})
+	id, err := b.OpenAttempt(ctx, Attempt{ChallengeID: "k1", SignalID: s1, OperatorID: "op_b", Approach: "union injection"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,22 +183,22 @@ func TestTheBoardShowsHowALeadWasTried(t *testing.T) {
 	}
 }
 
-// The dead ends written since a moment are the ones a bee that left at that
+// The dead ends written since a moment are the ones a operator that left at that
 // moment wrote. They are what says why its attempt on a lead failed.
 func TestTheDeadEndsWrittenSinceAMomentAreListedNewestLast(t *testing.T) {
 	b, _, _ := openKnowledgeBoard(t)
 	ctx := context.Background()
-	old, err := b.RecordDeadEnd(ctx, DeadEnd{ChallengeID: "k1", Fingerprint: "old", Reason: "written before", CreatorBee: "bee_a", CreatedAt: time.Now().Add(-time.Hour)})
+	old, err := b.RecordDeadEnd(ctx, DeadEnd{ChallengeID: "k1", Fingerprint: "old", Reason: "written before", CreatorOperator: "op_a", CreatedAt: time.Now().Add(-time.Hour)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	since := time.Now().Add(-time.Minute).Unix()
-	newer, err := b.RecordDeadEnd(ctx, DeadEnd{ChallengeID: "k1", Fingerprint: "new", Reason: "WAF blocks the closing comment", CreatorBee: "bee_b"})
+	newer, err := b.RecordDeadEnd(ctx, DeadEnd{ChallengeID: "k1", Fingerprint: "new", Reason: "WAF blocks the closing comment", CreatorOperator: "op_b"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Another challenge's dead end is not among them.
-	if _, err := b.RecordDeadEnd(ctx, DeadEnd{ChallengeID: "k2", Fingerprint: "elsewhere", Reason: "not this one", CreatorBee: "bee_b"}); err != nil {
+	if _, err := b.RecordDeadEnd(ctx, DeadEnd{ChallengeID: "k2", Fingerprint: "elsewhere", Reason: "not this one", CreatorOperator: "op_b"}); err != nil {
 		t.Fatal(err)
 	}
 	list, err := b.DeadEndsSince(ctx, "k1", since)

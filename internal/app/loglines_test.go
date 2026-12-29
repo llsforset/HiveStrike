@@ -7,7 +7,7 @@ import (
 )
 
 // logLines keeps what an engine says in its log, for a test to read. The
-// engine logs from its own goroutines, the queen's and every bee's, while the
+// engine logs from its own goroutines, the commander's and every operator's, while the
 // test reads from its own; the lock is what keeps those two apart. A
 // strings.Builder written and read without it was the only race the race
 // detector found in a whole run of the tree, and it was in a test.

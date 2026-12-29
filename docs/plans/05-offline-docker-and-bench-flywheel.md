@@ -2,43 +2,43 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` or `superpowers:executing-plans`. 前置依赖：Plan 01–04 全部测试通过。按 Task 17 → Task 18 严格执行。
 
-**Goal:** 将所有模块总装为单一可执行入口 `cmd/hivestrike/main.go` + 零策略看门狗 `entrypoint.sh` + 全离线单容器 `Dockerfile`，并搭建带消融开关的压测指标 `bench/`。
+**Goal:** 将所有模块总装为单一可执行入口 `cmd/blacklance/main.go` + 零策略看门狗 `entrypoint.sh` + 全离线单容器 `Dockerfile`，并搭建带消融开关的压测指标 `bench/`。
 
-> **2026-12-09 修订：** 平台同步不重置题目状态。MCP 工具按题目在工蜂内创建，总装只把 `Manager` 交给 `SwarmRunner`。`Shutdown` 先取消工蜂再刷 WAL。看门狗只在非 0 退出时拉起。镜像在构建期固化固定版本工具并校验 SHA256。
+> **2026-12-09 修订：** 平台同步不重置题目状态。MCP 工具按题目在干员内创建，总装只把 `Manager` 交给 `SquadRunner`。`Shutdown` 先取消干员再刷 WAL。看门狗只在非 0 退出时拉起。镜像在构建期固化固定版本工具并校验 SHA256。
 
-> **2026-12-10 实现后说明：** 本计划的代码块就是现在的 `cmd/hivestrike/main.go`、`entrypoint.sh`、`Dockerfile`，以及 `internal/app/app.go` 的节选和 `config.example.yaml` 的前半部分。总装不在 `main` 里：装配、主循环、收尾、运行报告在 `internal/app`（`Wire`、`Run`、`Finish`、`Report`），`main` 只解析旗标。退出码 2 表示配置错误，看门狗不重启。`Dockerfile` 的构建器交叉编译；运行镜像是 `python:3.12-slim-trixie`；镜像内建 `bee`、`target` 两个系统用户；JRE 与 Chromium 按架构各用固定 SHA256 的离线包；Python 包按 `requirements.txt` 锁文件安装（固定版本加哈希，`make requirements` 用 `tools/freeze_requirements.py` 重新生成）；构建的最后一步在镜像里用脚本模型打内置的 7 个靶标，不过则构建失败。本地靶场的靶标在 `bench/targets`（`go:embed`），启动器和平台替身在 `internal/testbed`，脚本模型在 `internal/scripted`。`hivebench` 的 7 赛道评测仍是进程内路由，不是独立靶机。镜像里实际装了什么见 `docs/STATUS.md`。见总方案 6.7、6.8。
+> **2026-12-10 实现后说明：** 本计划的代码块就是现在的 `cmd/blacklance/main.go`、`entrypoint.sh`、`Dockerfile`，以及 `internal/app/app.go` 的节选和 `config.example.yaml` 的前半部分。总装不在 `main` 里：装配、主循环、收尾、运行报告在 `internal/app`（`Wire`、`Run`、`Finish`、`Report`），`main` 只解析旗标。退出码 2 表示配置错误，看门狗不重启。`Dockerfile` 的构建器交叉编译；运行镜像是 `python:3.12-slim-trixie`；镜像内建 `operator`、`target` 两个系统用户；JRE 与 Chromium 按架构各用固定 SHA256 的离线包；Python 包按 `requirements.txt` 锁文件安装（固定版本加哈希，`make requirements` 用 `tools/freeze_requirements.py` 重新生成）；构建的最后一步在镜像里用脚本模型打内置的 7 个靶标，不过则构建失败。本地靶场的靶标在 `bench/targets`（`go:embed`），启动器和平台替身在 `internal/testbed`，脚本模型在 `internal/scripted`。`lancebench` 的 7 赛道评测仍是进程内路由，不是独立靶机。镜像里实际装了什么见 `docs/STATUS.md`。见总方案 6.7、6.8。
 
 > **2026-12-11 实现后说明：** 新增管理页面（新包 `internal/console`，页面文件在 `internal/console/web`，用 `go:embed` 编进二进制，不需要改 `Dockerfile`）和启动模式。源码没有逐字收进本计划的代码块，以源文件为准，契约见总方案 6.9：
 >
 > - **启动模式**：`-mode ctf`（默认）不开任何监听，是比赛用的模式；`-mode ui` 在回环地址上提供管理页面（`-ui-listen`，默认 `127.0.0.1:8080`，主机一律改成 `127.0.0.1`）。`app.Options` 多了 `Console`、`ConsoleAddr`；`App.ConsoleAddr()`、`App.Operator()`、`App.serveConsole`。端口被占用时整次运行失败。
 > - **页面的数据接口**只读：`/api/overview`、`/api/challenges`、`/api/challenges/{id}`、`/api/graph`、`/api/rooms`、`/api/rooms/{channel}`、`/api/help`、`/api/logs`。视图里没有 Flag 字段和文件路径，文字在出去之前把 Flag 换成 `[flag]`。
 > - **操作接口**：`POST /api/control/{hold | release | hint | redispatch | say}`，实现是 `internal/app/control.go` 的 `operator`。请求必须是 JSON 且同源，别的网站不能借页面操作引擎。
-> - **运行报告**多一项 `observer_asks`（替绕圈的蜂发出的求助数）。
+> - **运行报告**多一项 `observer_asks`（替绕圈的干员发出的求助数）。
 
-**Architecture:** 容器 PID 1 运行 `entrypoint.sh`（零策略 Watchdog：进程异常退出自动拉起、收到 `SIGTERM` 转发给 Go 进程等待 15s 优雅落盘 SQLite WAL）；`bench/runner.go` 离线驱动多组配置（Base / +FastPath / +RTK / +Observer / Full HiveStrike）自动输出对比指标。
+**Architecture:** 容器 PID 1 运行 `entrypoint.sh`（零策略 Watchdog：进程异常退出自动拉起、收到 `SIGTERM` 转发给 Go 进程等待 15s 优雅落盘 SQLite WAL）；`bench/runner.go` 离线驱动多组配置（Base / +FastPath / +RTK / +Observer / Full BlackLance）自动输出对比指标。
 
 **Tech Stack:** Go 1.24+, Docker (`python:3.12-slim-trixie`), Bash Watchdog.
 
 ---
 
-### Task 17: 总装 `cmd/hivestrike/main.go`、零策略看门狗与全离线 `Dockerfile`
+### Task 17: 总装 `cmd/blacklance/main.go`、零策略看门狗与全离线 `Dockerfile`
 
 **设计灵感保真：** `sapper-v2` 零策略看门狗 + 阿里赛单容器离线 & 8 小时跨天 `SIGTERM` 无损续跑。
 
 **Files:**
-- Create: `cmd/hivestrike/main.go`（只解析旗标）
+- Create: `cmd/blacklance/main.go`（只解析旗标）
 - Create: `internal/app/app.go`、`internal/app/report.go`（装配、主循环、收尾、运行报告）
-- Create: `cmd/hivestrike/main_test.go`、`internal/app/app_test.go`
+- Create: `cmd/blacklance/main_test.go`、`internal/app/app_test.go`
 - Create: `entrypoint.sh`
 - Create: `Dockerfile`、`.dockerignore`、`requirements.txt`、`tools/freeze_requirements.py`
 - Create: `config.example.yaml`
 - Create: `internal/testbed/`、`bench/targets/`、`internal/scripted/`（本地靶场、平台替身、脚本模型，给测试和构建末尾的彩排用）
 
 **Interfaces:**
-- Consumes: 全部 `internal/*` 包（`config`, `board`, `firewall`, `llm`, `arena`, `rtk`, `observer`, `validator`, `mcp`, `arsenal`, `bees`, `queen`）
-- Produces: 静态单二进制 `/app/hivestrike` 与单容器离线镜像 `hivestrike:competition`
+- Consumes: 全部 `internal/*` 包（`config`, `board`, `firewall`, `llm`, `arena`, `rtk`, `observer`, `validator`, `mcp`, `arsenal`, `operators`, `commander`）
+- Produces: 静态单二进制 `/app/blacklance` 与单容器离线镜像 `blacklance:competition`
 
-- [ ] **Step 1: 编写端到端冒烟测试 `internal/app/app_test.go` 与 `cmd/hivestrike/main_test.go`**
+- [ ] **Step 1: 编写端到端冒烟测试 `internal/app/app_test.go` 与 `cmd/blacklance/main_test.go`**
 
 ```go
 // internal/app/app_test.go
@@ -50,7 +50,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
 func testConfig(t *testing.T) *config.Config {
@@ -59,13 +59,13 @@ func testConfig(t *testing.T) *config.Config {
 		DataDir:                 filepath.Join(t.TempDir(), "data"),
 		ProxyListenAddr:         "127.0.0.1:0",
 		MaxConcurrentChallenges: 3,
-		MaxBeesPerChallenge:     3,
+		MaxOperatorsPerChallenge:     3,
 		ReasonTokenBudgetRatio:  0.25,
 		DailyRunDuration:        time.Hour,
 		FlagRegex:               `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`,
 		MaxScoutConcurrency:     6,
 		Features:                config.DefaultFeatures(),
-		BeeUser:                 "bee",
+		OperatorUser:                 "operator",
 		MCPDir:                  filepath.Join(t.TempDir(), "no-mcp"),
 		ArenaSyncInterval:       30 * time.Second,
 		TickInterval:            5 * time.Second,
@@ -94,24 +94,24 @@ func TestWireRefusesWhatCannotRun(t *testing.T) {
 
 // 同一个文件里的 TestScriptedRehearsalSolvesEveryTrack 是整台引擎的彩排：内置靶场、脚本模型，
 // 从平台同步一路跑到 Flag 被接受（辅助函数 rehearse、checkSolvedRun 也在这个文件里）。
-// cmd/hivestrike/main_test.go 则编译出真实二进制，测旗标解析、-check 的退出码和进程的生命周期。
+// cmd/blacklance/main_test.go 则编译出真实二进制，测旗标解析、-check 的退出码和进程的生命周期。
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test ./internal/app/... ./cmd/hivestrike/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test ./internal/app/... ./cmd/blacklance/... -v`
 Expected: FAIL.
 
-- [ ] **Step 3: 实现 `cmd/hivestrike/main.go`、`internal/app`、`entrypoint.sh` 与 `Dockerfile`**
+- [ ] **Step 3: 实现 `cmd/blacklance/main.go`、`internal/app`、`entrypoint.sh` 与 `Dockerfile`**
 
 ```go
-// cmd/hivestrike/main.go
-// Command hivestrike runs the swarm.
+// cmd/blacklance/main.go
+// Command blacklance runs the squad.
 //
-//	hivestrike -config /app/config.yaml                             against a platform
-//	hivestrike -check                                               wiring and keys only, then exit
-//	hivestrike -local -duration 5m -report report.md                built-in testbed, real models
-//	hivestrike -local -scripted -tick 300ms -duration 1m            built-in testbed, built-in model
+//	blacklance -config /app/config.yaml                             against a platform
+//	blacklance -check                                               wiring and keys only, then exit
+//	blacklance -local -duration 5m -report report.md                built-in testbed, real models
+//	blacklance -local -scripted -tick 300ms -duration 1m            built-in testbed, built-in model
 //
 // Parsing flags is all this file does. The wiring, the loop, the shutdown and
 // the report live in internal/app, so they can be tested without a process.
@@ -126,8 +126,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/llsforset/HiveStrike/internal/app"
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/app"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
 func main() {
@@ -138,7 +138,7 @@ func main() {
 	dataDir := flag.String("data", "", "blackboard and workspaces (default: data_dir from the YAML; a scratch directory with -local)")
 	local := flag.Bool("local", false, "fight the built-in testbed instead of a platform")
 	scripted := flag.Bool("scripted", false, "run on the built-in scripted model and spend no tokens; needs -local")
-	tick := flag.Duration("tick", 0, "queen decision interval (default: tick_interval from the YAML, 5s)")
+	tick := flag.Duration("tick", 0, "commander decision interval (default: tick_interval from the YAML, 5s)")
 	duration := flag.Duration("duration", 0, "stop after this long (default: daily_run_duration from the YAML)")
 	reportPath := flag.String("report", "", "write the run report here (.md, or .json for machine readable)")
 	check := flag.Bool("check", false, "validate the configuration and the wiring, then exit")
@@ -159,7 +159,7 @@ func main() {
 	// watchdog does not restart on it, because the same file fails the same way.
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
-		log.Printf("hivestrike: %v", err)
+		log.Printf("blacklance: %v", err)
 		os.Exit(2)
 	}
 	if *mcpDir != "" {
@@ -167,19 +167,19 @@ func main() {
 	}
 	if *dataDir != "" {
 		cfg.DataDir = *dataDir
-	} else if *local && os.Getenv("HIVESTRIKE_DATA_DIR") == "" {
+	} else if *local && os.Getenv("BLACKLANCE_DATA_DIR") == "" {
 		// A rehearsal proves the engine from an empty board, and never touches
 		// the blackboard of a real campaign. Each one gets a directory of its
 		// own: on a board that an earlier rehearsal had already solved there
 		// would be nothing left to do, and the report would read as a success
-		// without a single bee having run.
-		scratch, err := os.MkdirTemp(os.TempDir(), "hivestrike-rehearsal-")
+		// without a single operator having run.
+		scratch, err := os.MkdirTemp(os.TempDir(), "blacklance-rehearsal-")
 		if err != nil {
-			log.Printf("hivestrike: could not create a directory for the rehearsal: %v", err)
+			log.Printf("blacklance: could not create a directory for the rehearsal: %v", err)
 			os.Exit(2)
 		}
 		cfg.DataDir = scratch
-		log.Printf("[hivestrike] local rehearsal, data goes to %s (-data to keep one board)", scratch)
+		log.Printf("[blacklance] local rehearsal, data goes to %s (-data to keep one board)", scratch)
 	}
 	if *duration > 0 {
 		cfg.DailyRunDuration = *duration
@@ -191,15 +191,15 @@ func main() {
 		Logf: log.Printf,
 	})
 	if err != nil {
-		log.Printf("hivestrike: %v", err)
+		log.Printf("blacklance: %v", err)
 		os.Exit(2)
 	}
 	if *check {
-		// A file that holds the arena token and can be read by the bees is not
+		// A file that holds the arena token and can be read by the operators is not
 		// a warning to read past: the check fails until it is fixed.
 		if leaks := engine.CredentialLeaks(); len(leaks) > 0 {
 			for _, leak := range leaks {
-				log.Printf("hivestrike: %s", leak)
+				log.Printf("blacklance: %s", leak)
 			}
 			_ = engine.Shutdown(context.Background())
 			os.Exit(2)
@@ -212,7 +212,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := engine.Run(ctx); err != nil {
-		log.Printf("hivestrike: %v", err)
+		log.Printf("blacklance: %v", err)
 		os.Exit(1)
 	}
 	// The report closes the log of every run.
@@ -245,21 +245,21 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/arsenal"
-	"github.com/llsforset/HiveStrike/internal/bees"
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/firewall"
-	"github.com/llsforset/HiveStrike/internal/llm"
-	"github.com/llsforset/HiveStrike/internal/mcp"
-	"github.com/llsforset/HiveStrike/internal/observer"
-	"github.com/llsforset/HiveStrike/internal/queen"
-	"github.com/llsforset/HiveStrike/internal/rtk"
-	"github.com/llsforset/HiveStrike/internal/runtime"
-	"github.com/llsforset/HiveStrike/internal/scripted"
-	"github.com/llsforset/HiveStrike/internal/testbed"
-	"github.com/llsforset/HiveStrike/internal/validator"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/arsenal"
+	"github.com/llsforset/blacklance/internal/operators"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/firewall"
+	"github.com/llsforset/blacklance/internal/llm"
+	"github.com/llsforset/blacklance/internal/mcp"
+	"github.com/llsforset/blacklance/internal/observer"
+	"github.com/llsforset/blacklance/internal/commander"
+	"github.com/llsforset/blacklance/internal/rtk"
+	"github.com/llsforset/blacklance/internal/runtime"
+	"github.com/llsforset/blacklance/internal/scripted"
+	"github.com/llsforset/blacklance/internal/testbed"
+	"github.com/llsforset/blacklance/internal/validator"
 )
 
 // Options are the switches that have no place in the YAML.
@@ -311,13 +311,13 @@ type App struct {
 	router   *llm.Router
 	filter   *rtk.Filter
 	observer *observer.Observer
-	queen    *queen.Queen
-	spawner  *bees.SwarmRunner
+	commander    *commander.Commander
+	spawner  *operators.SquadRunner
 	gateway  *scripted.Gateway
 	testbed  *testbed.Testbed
 
 	// warnings are legal but costly; leaks are the ones that hand the arena
-	// token to the bees. Both are written while the engine is wired and read
+	// token to the operators. Both are written while the engine is wired and read
 	// under mu.
 	warnings []string
 	leaks    []string
@@ -340,16 +340,16 @@ type App struct {
 	finished    bool
 }
 
-// tokenRecorder writes usage under a context of its own: a bee that is
+// tokenRecorder writes usage under a context of its own: a operator that is
 // cancelled while a completion is in flight still spent those tokens, and the
 // reason-tier quota is driven by this ledger.
 type tokenRecorder struct{ b *board.Board }
 
-func (r tokenRecorder) RecordTokens(ctx context.Context, chalID, beeID, modelID, tier string, pTok, cTok int, cost float64) {
+func (r tokenRecorder) RecordTokens(ctx context.Context, chalID, operatorID, modelID, tier string, pTok, cTok int, cost float64) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	_ = r.b.RecordTokenUsage(wctx, board.TokenUsageEntry{
-		ChallengeID: chalID, BeeID: beeID, ModelID: modelID, Tier: tier,
+		ChallengeID: chalID, OperatorID: operatorID, ModelID: modelID, Tier: tier,
 		PromptTokens: pTok, CompletionTokens: cTok, CostUSD: cost,
 	})
 }
@@ -392,7 +392,7 @@ func Wire(opts Options) (*App, error) {
 			continue
 		}
 		a.warnings = append(a.warnings, w)
-		logf("[hivestrike] WARNING: %s", w)
+		logf("[blacklance] WARNING: %s", w)
 	}
 
 	// The children of an earlier run are ended before this one starts any:
@@ -405,26 +405,26 @@ func Wire(opts Options) (*App, error) {
 	runtime.MarkRun(runID)
 	ended, err := runtime.KillLeftovers(opts.ProcRoot, runID)
 	if err != nil {
-		logf("[hivestrike] children of an earlier run were not looked for: %v", err)
+		logf("[blacklance] children of an earlier run were not looked for: %v", err)
 	} else if ended > 0 {
-		logf("[hivestrike] ended %d processes left by an earlier run", ended)
+		logf("[blacklance] ended %d processes left by an earlier run", ended)
 	}
-	// Model-driven subprocesses drop to the bee user before anything is built
+	// Model-driven subprocesses drop to the operator user before anything is built
 	// on top of them: the command guard relaxes only when the drop really works.
-	runtime.InitExecDrop(cfg.BeeUser, nil)
+	runtime.InitExecDrop(cfg.OperatorUser, nil)
 	firewall.SetCredentialIsolation(runtime.DropActive())
 
 	// Every command the model steers is started under limits, so that one bad
 	// command ends by itself and not the engine with it. The count of
 	// processes is a limit on a user and not on a command: it is set only
-	// where the bees have a user of their own. Where they share the engine's,
+	// where the operators have a user of their own. Where they share the engine's,
 	// it would take in every other process of that user, the engine's own
 	// included, and no command could be started at all.
 	// A configuration built without the defaults (a test, a library caller)
 	// names nothing: it gets what the YAML would have given it.
-	cfgLimits := cfg.BeeLimits
+	cfgLimits := cfg.OperatorLimits
 	if cfgLimits.IsZero() {
-		cfgLimits = config.DefaultBeeLimits()
+		cfgLimits = config.DefaultOperatorLimits()
 	}
 	limits := runtime.Limits{
 		MemoryKB: cfgLimits.MemoryMB << 10,
@@ -433,9 +433,9 @@ func Wire(opts Options) (*App, error) {
 	}
 	if runtime.DropActive() {
 		limits.Processes = cfgLimits.Processes
-		logf("[hivestrike] a command of the bees may take: %s", limits)
+		logf("[blacklance] a command of the operators may take: %s", limits)
 	} else {
-		logf("[hivestrike] a command of the bees may take: %s; no limit on the count of processes, the bees share the engine's user", limits)
+		logf("[blacklance] a command of the operators may take: %s; no limit on the count of processes, the operators share the engine's user", limits)
 	}
 	runtime.SetLimits(limits)
 
@@ -444,7 +444,7 @@ func Wire(opts Options) (*App, error) {
 			return nil, err
 		}
 	}
-	dbPath := filepath.Join(cfg.DataDir, "hivestrike.db")
+	dbPath := filepath.Join(cfg.DataDir, "blacklance.db")
 	b, err := board.Open(dbPath)
 	if err != nil {
 		return nil, err
@@ -533,7 +533,7 @@ func Wire(opts Options) (*App, error) {
 	if err := rtk.SetFlagPattern(cfg.FlagRegex); err != nil {
 		return fail(fmt.Errorf("flag_regex: %w", err))
 	}
-	// What the board keeps of a bee's tool calls is shown on pages, so a flag
+	// What the board keeps of a operator's tool calls is shown on pages, so a flag
 	// is taken out of it there by the same pattern that finds one.
 	board.SetFlagRedactor(func(text string) string {
 		for _, flag := range rtk.ExtractCandidateFlags(text) {
@@ -553,15 +553,15 @@ func Wire(opts Options) (*App, error) {
 		a.coord = arena.NewCoordinator(rng, b)
 		a.coord.SetHosts = func(id string, hosts []string) { scope.SetChallengeHosts(id, hosts) }
 		a.coord.Logf = logf
-		// A target the bees left unusable is closed and started again, at
+		// A target the operators left unusable is closed and started again, at
 		// most this many times per challenge. The setting is named for the
 		// TSecBench range, the one range today whose targets are started by
 		// the engine; it holds for any range with a lifecycle.
 		a.coord.MaxResets = cfg.TSecBench.ResetsPerChallenge
 		if a.coord.MaxResets > 0 {
-			logf("[hivestrike] a challenge's target is reset at most %d times after its bees leave it unusable", a.coord.MaxResets)
+			logf("[blacklance] a challenge's target is reset at most %d times after its operators leave it unusable", a.coord.MaxResets)
 		} else {
-			logf("[hivestrike] a challenge's target is never reset (tsecbench.resets_per_challenge is 0)")
+			logf("[blacklance] a challenge's target is never reset (tsecbench.resets_per_challenge is 0)")
 		}
 	}
 	a.ledger = arena.NewFlagLedger(b, a.arena)
@@ -619,22 +619,22 @@ func Wire(opts Options) (*App, error) {
 		}
 	}
 
-	a.spawner = bees.NewSwarmRunner(
+	a.spawner = operators.NewSquadRunner(
 		b, a.router, a.filter, a.observer, val, extraTools, a.mcpMgr, scope,
 		filepath.Join(cfg.DataDir, "workspaces"),
-		"http://"+proxy.Addr(), "socks5://"+socks.Addr(), cfg.MaxBeesPerChallenge,
+		"http://"+proxy.Addr(), "socks5://"+socks.Addr(), cfg.MaxOperatorsPerChallenge,
 	)
 	a.spawner.SetFeatures(cfg.Features)
 	a.spawner.SetMaxNotes(cfg.MaxNotes)
 	// On a range where a wrong submission costs score, the capture path is
-	// off unless the YAML chose otherwise: only the flags a bee hands in are
+	// off unless the YAML chose otherwise: only the flags a operator hands in are
 	// sent there. The log says so, because a run that sends nothing on its
 	// own looks like a run that found nothing.
 	_, penalises := rng.(arena.Penalises)
 	capture := cfg.CapturePath(penalises)
 	a.spawner.SetAutoSubmit(capture)
 	if !capture {
-		a.logf("[hivestrike] the capture path is off: a flag seen in a tool output is not submitted on its own; only what a bee hands in through submit_flag")
+		a.logf("[blacklance] the capture path is off: a flag seen in a tool output is not submitted on its own; only what a operator hands in through submit_flag")
 	}
 	a.spawner.SetLogf(logf)
 	// The management page shows the last lines of the engine's log. It is
@@ -655,37 +655,37 @@ func Wire(opts Options) (*App, error) {
 	a.sealFile(opts.ConfigPath, a.cfg.TokenInFile)
 	a.sealCredentials(dbPath, dbPath+"-wal", dbPath+"-shm")
 
-	a.queen = queen.New(b, a.arena, a.spawner, queen.QueenConfig{
+	a.commander = commander.New(b, a.arena, a.spawner, commander.CommanderConfig{
 		MaxConcurrentChallenges: cfg.MaxConcurrentChallenges,
 		MaxScoutConcurrency:     cfg.MaxScoutConcurrency,
 		ReasonBudgetRatio:       cfg.ReasonTokenBudgetRatio,
 		DisableFastPath:         !cfg.Features.FastPath,
-		// A plan names no more bees than the swarm would run on one challenge.
-		MaxBeesPerChallenge: cfg.MaxBeesPerChallenge,
+		// A plan names no more operators than the squad would run on one challenge.
+		MaxOperatorsPerChallenge: cfg.MaxOperatorsPerChallenge,
 	})
-	// The queen asks a model how to divide the work of a swarm stage. When no
+	// The commander asks a model how to divide the work of a squad stage. When no
 	// profile answers, or the answer is not usable, it divides by rule.
-	a.queen.SetPlanner(queen.NewModelPlanner(a.router))
-	// Plans name directions, and each bee chooses its lead, when the autonomy
-	// switch is on; the same switch is told to the bees below.
-	a.queen.SetAutonomy(cfg.Features.Autonomy)
-	// A bee may ask the queen for another bee; the queen answers in the room.
-	a.queen.SetRequestBees(cfg.Features.RequestBees)
-	// A conclusion no other bee checked may be checked by a bee of its own.
-	a.queen.SetVerification(cfg.Features.Verification)
-	// A bounty no bee took is a direction for the queen's next plan.
-	a.queen.SetBounties(cfg.Features.Bounties)
-	// The queen is told of the votes of the bees before it plans.
-	a.queen.SetVotes(cfg.Features.Votes)
-	// The queen reads what the room left open before it plans.
-	a.queen.SetDisputes(cfg.Features.Disputes)
+	a.commander.SetPlanner(commander.NewModelPlanner(a.router))
+	// Plans name directions, and each operator chooses its lead, when the autonomy
+	// switch is on; the same switch is told to the operators below.
+	a.commander.SetAutonomy(cfg.Features.Autonomy)
+	// A operator may ask the commander for another operator; the commander answers in the room.
+	a.commander.SetRequestOperators(cfg.Features.RequestOperators)
+	// A conclusion no other operator checked may be checked by a operator of its own.
+	a.commander.SetVerification(cfg.Features.Verification)
+	// A bounty no operator took is a direction for the commander's next plan.
+	a.commander.SetBounties(cfg.Features.Bounties)
+	// The commander is told of the votes of the operators before it plans.
+	a.commander.SetVotes(cfg.Features.Votes)
+	// The commander reads what the room left open before it plans.
+	a.commander.SetDisputes(cfg.Features.Disputes)
 	// The difficulty of a challenge is corrected as the work goes.
-	a.queen.SetAdaptiveDifficulty(cfg.Features.Difficulty)
-	a.queen.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
+	a.commander.SetAdaptiveDifficulty(cfg.Features.Difficulty)
+	a.commander.BindFlagRetry(func(ctx context.Context) error { return a.ledger.RetryPending(ctx, 16) })
 	if a.coord != nil {
-		// No bee is sent at a challenge before its target is started. The
+		// No operator is sent at a challenge before its target is started. The
 		// coordinator starts it, or answers that the range has no slot.
-		a.queen.SetSpawnGate(func(ctx context.Context, id string) error {
+		a.commander.SetSpawnGate(func(ctx context.Context, id string) error {
 			if a.coord.Over() {
 				return arena.ErrTaskOver
 			}
@@ -699,16 +699,16 @@ func Wire(opts Options) (*App, error) {
 	}
 	if cfg.Target == config.TargetTSecBench {
 		// A hint on this range costs score by a share the range does not
-		// name until the hint is read. The queen asks before it reads one.
-		a.queen.SetHintGate(a.hintGate(cfg))
+		// name until the hint is read. The commander asks before it reads one.
+		a.commander.SetHintGate(a.hintGate(cfg))
 	}
 	if a.coord != nil {
 		// Before a challenge is parked, its target may be started again.
-		a.queen.SetResetter(a.coord.Reset)
+		a.commander.SetResetter(a.coord.Reset)
 	}
-	// While no profile can take a request the queen holds the ladder: bees
+	// While no profile can take a request the commander holds the ladder: operators
 	// spawned into an outage would only burn every challenge's active budget.
-	a.queen.SetHealthProbe(a.router.Available)
+	a.commander.SetHealthProbe(a.router.Available)
 
 	a.guardWG.Add(1)
 	go a.writeGuardEvents()
@@ -725,20 +725,20 @@ func Wire(opts Options) (*App, error) {
 		}
 	})
 
-	isolation := "none (engine and bees share a user)"
+	isolation := "none (engine and operators share a user)"
 	if runtime.DropActive() {
-		isolation = "subprocesses run as " + cfg.BeeUser
+		isolation = "subprocesses run as " + cfg.OperatorUser
 	}
-	logf("[hivestrike] mode=%s | data=%s | proxy=%s | socks=%s | privilege separation: %s",
+	logf("[blacklance] mode=%s | data=%s | proxy=%s | socks=%s | privilege separation: %s",
 		a.mode, cfg.DataDir, proxy.Addr(), socks.Addr(), isolation)
-	logf("[hivestrike] models: %s", describeModels(profiles))
+	logf("[blacklance] models: %s", describeModels(profiles))
 	if denied := a.credentialHosts(); len(denied) > 0 {
-		logf("[hivestrike] hosts closed to the bees: %s", strings.Join(denied, ", "))
+		logf("[blacklance] hosts closed to the operators: %s", strings.Join(denied, ", "))
 	}
 	return a, nil
 }
 
-// sealCredentials proves that the user the bees run as cannot read the files
+// sealCredentials proves that the user the operators run as cannot read the files
 // that hold the arena token: the configuration and the blackboard. A file that
 // is bind-mounted into the container keeps the permissions of its host, which
 // are usually 0644.
@@ -758,39 +758,39 @@ func (a *App) sealCredentials(paths ...string) {
 // the token: the blackboard always does, the configuration only when the
 // token was written into it.
 func (a *App) sealFile(path string, sensitive bool) {
-	if !runtime.DropActive() || path == "" || !beeCanRead(path) {
+	if !runtime.DropActive() || path == "" || !operatorCanRead(path) {
 		return
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
-		a.logf("[hivestrike] %s is readable by %s and its permissions cannot be changed: %v", path, a.cfg.BeeUser, err)
+		a.logf("[blacklance] %s is readable by %s and its permissions cannot be changed: %v", path, a.cfg.OperatorUser, err)
 	}
-	if !beeCanRead(path) {
-		a.logf("[hivestrike] %s was readable by %s; permissions tightened to 0600", path, a.cfg.BeeUser)
+	if !operatorCanRead(path) {
+		a.logf("[blacklance] %s was readable by %s; permissions tightened to 0600", path, a.cfg.OperatorUser)
 		return
 	}
 	if !sensitive {
-		a.logf("[hivestrike] %s is readable by the %s user and holds no token", path, a.cfg.BeeUser)
+		a.logf("[blacklance] %s is readable by the %s user and holds no token", path, a.cfg.OperatorUser)
 		return
 	}
-	warning := fmt.Sprintf("%s is readable by the %s user: any bee can read the arena token. Give the file mode 0600, or leave arena_token out of it and pass ARENA_TOKEN in the environment", path, a.cfg.BeeUser)
+	warning := fmt.Sprintf("%s is readable by the %s user: any operator can read the arena token. Give the file mode 0600, or leave arena_token out of it and pass ARENA_TOKEN in the environment", path, a.cfg.OperatorUser)
 	a.mu.Lock()
 	a.warnings = append(a.warnings, warning)
 	a.leaks = append(a.leaks, warning)
 	a.mu.Unlock()
-	a.logf("[hivestrike] WARNING: %s", warning)
+	a.logf("[blacklance] WARNING: %s", warning)
 }
 
 // CredentialLeaks lists the files that hold the arena token and stayed
-// readable by the bees. -check refuses to pass while there is one.
+// readable by the operators. -check refuses to pass while there is one.
 func (a *App) CredentialLeaks() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]string(nil), a.leaks...)
 }
 
-// beeCanRead asks the bee user itself, through the same privilege prefix every
-// bee subprocess goes through.
-func beeCanRead(path string) bool {
+// operatorCanRead asks the operator user itself, through the same privilege prefix every
+// operator subprocess goes through.
+func operatorCanRead(path string) bool {
 	argv := runtime.ExecWrap([]string{"test", "-r", path})
 	return exec.Command(argv[0], argv[1:]...).Run() == nil
 }
@@ -818,7 +818,7 @@ func endpointHosts(endpoints []string) []string {
 	return hosts
 }
 
-// credentialHosts are the hosts a bee must never touch: the platform itself
+// credentialHosts are the hosts a operator must never touch: the platform itself
 // and every model endpoint. Traffic there is out of scope by definition and
 // would carry the engine's own credentials if any leaked. Each host is named
 // once, however many profiles share it.
@@ -842,7 +842,7 @@ func (a *App) credentialHosts() []string {
 
 // SyncChallenges pulls the challenge list into the board and the scope. A
 // challenge that comes back unchanged keeps its runtime state: no status
-// writes, no version bump, so running bees are not interrupted.
+// writes, no version bump, so running operators are not interrupted.
 func (a *App) SyncChallenges(ctx context.Context) error {
 	a.mu.Lock()
 	a.syncs++
@@ -899,9 +899,9 @@ func (a *App) SyncChallenges(ctx context.Context) error {
 	return nil
 }
 
-// Tick syncs when due and runs one round of queen decisions. delta is the time
-// since the previous tick; the queen credits it only to challenges with
-// running bees.
+// Tick syncs when due and runs one round of commander decisions. delta is the time
+// since the previous tick; the commander credits it only to challenges with
+// running operators.
 func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) error {
 	a.mu.Lock()
 	due := now.Sub(a.lastSync) >= a.cfg.ArenaSyncInterval
@@ -923,7 +923,7 @@ func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) erro
 			a.logf("[range] %v", err)
 		}
 	}
-	err := a.queen.Tick(ctx, now, delta)
+	err := a.commander.Tick(ctx, now, delta)
 	if summaryDue {
 		a.logf("[run] %s", a.summary())
 	}
@@ -948,19 +948,19 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	duration, unbounded := runDuration(configured, deadline)
 	if unbounded {
-		a.logf("[hivestrike] no run duration: stopping on SIGTERM")
+		a.logf("[blacklance] no run duration: stopping on SIGTERM")
 	} else {
 		logf := a.logf
 		timer := time.AfterFunc(duration, func() {
-			logf("[hivestrike] run duration %s reached", duration)
+			logf("[blacklance] run duration %s reached", duration)
 			cancel()
 		})
 		defer timer.Stop()
 		if deadline > 0 && configured != duration {
-			a.logf("[hivestrike] the task ends %s from now: the run stops at %s, with %s to close targets and send the last flags",
+			a.logf("[blacklance] the task ends %s from now: the run stops at %s, with %s to close targets and send the last flags",
 				deadline, duration.Round(time.Second), deadlineMargin)
 		} else {
-			a.logf("[hivestrike] run duration %s", duration)
+			a.logf("[blacklance] run duration %s", duration)
 		}
 	}
 	// The management page, when the engine runs with one, is up before the
@@ -1008,18 +1008,18 @@ func (a *App) Run(ctx context.Context) error {
 		err := a.Tick(runCtx, now, delta)
 		watch.end()
 		if err != nil {
-			a.logf("[queen] tick error: %v", err)
+			a.logf("[commander] tick error: %v", err)
 		}
 		if a.opts.UntilSolved && a.allSolved(runCtx) {
-			a.logf("[hivestrike] stopping: every challenge on the board is solved")
+			a.logf("[blacklance] stopping: every challenge on the board is solved")
 			return a.Finish()
 		}
 		select {
 		case <-runCtx.Done():
 			if ctx.Err() == nil {
-				a.logf("[hivestrike] stopping: run duration reached")
+				a.logf("[blacklance] stopping: run duration reached")
 			} else {
-				a.logf("[hivestrike] stopping: %v", ctx.Err())
+				a.logf("[blacklance] stopping: %v", ctx.Err())
 			}
 			return a.Finish()
 		case <-ticker.C:
@@ -1027,7 +1027,7 @@ func (a *App) Run(ctx context.Context) error {
 	}
 }
 
-// Finish drains the engine in order and writes the report: stop the bees, wait
+// Finish drains the engine in order and writes the report: stop the operators, wait
 // for their last writes, send flags still waiting, take the report while the
 // board is open, then close everything down to the database.
 func (a *App) Finish() error {
@@ -1042,7 +1042,7 @@ func (a *App) Finish() error {
 	grace, cancelGrace := context.WithTimeout(context.Background(), shutdownGrace)
 	a.spawner.CancelAll()
 	if err := a.spawner.WaitIdle(grace); err != nil {
-		a.logf("[hivestrike] bees were still running after %s; continuing the shutdown", shutdownGrace)
+		a.logf("[blacklance] operators were still running after %s; continuing the shutdown", shutdownGrace)
 	}
 	cancelGrace()
 
@@ -1058,7 +1058,7 @@ func (a *App) Finish() error {
 	if a.coord != nil {
 		closeCtx, cancelClose := context.WithTimeout(context.Background(), 15*time.Second)
 		if err := a.coord.ReleaseAll(closeCtx); err != nil {
-			a.logf("[hivestrike] WARNING: targets may still be running on the range: %v", err)
+			a.logf("[blacklance] WARNING: targets may still be running on the range: %v", err)
 		}
 		cancelClose()
 	}
@@ -1068,12 +1068,12 @@ func (a *App) Finish() error {
 	a.report = report
 	a.mu.Unlock()
 	a.close()
-	a.logf("[hivestrike] stopped: %s", report.headline())
+	a.logf("[blacklance] stopped: %s", report.headline())
 	if a.opts.ReportPath != "" {
 		if err := a.WriteReport(a.opts.ReportPath); err != nil {
-			a.logf("[hivestrike] could not write the report: %v", err)
+			a.logf("[blacklance] could not write the report: %v", err)
 		} else {
-			a.logf("[hivestrike] report written to %s", a.opts.ReportPath)
+			a.logf("[blacklance] report written to %s", a.opts.ReportPath)
 		}
 	}
 	return nil
@@ -1111,19 +1111,19 @@ forward_term() {
 trap forward_term SIGTERM SIGINT
 
 while true; do
-  /app/hivestrike "$@" &
+  /app/blacklance "$@" &
   CHILD_PID=$!
   wait "$CHILD_PID"
   CODE=$?
   if [ "$CODE" -eq 0 ]; then
-    echo "[watchdog] hivestrike exited 0; not restarting"
+    echo "[watchdog] blacklance exited 0; not restarting"
     exit 0
   fi
   if [ "$CODE" -eq 2 ]; then
-    echo "[watchdog] hivestrike exited 2 (configuration); fix the configuration, not restarting"
+    echo "[watchdog] blacklance exited 2 (configuration); fix the configuration, not restarting"
     exit 2
   fi
-  echo "[watchdog] hivestrike exited code=$CODE; restarting in 2s..."
+  echo "[watchdog] blacklance exited code=$CODE; restarting in 2s..."
   sleep 2
 done
 ```
@@ -1132,7 +1132,7 @@ done
 # One offline image for linux/arm64 and linux/amd64. Network is used at build
 # time only; at run time nothing is downloaded.
 #
-# The build ends with a rehearsal: as root, with the bee and target users in
+# The build ends with a rehearsal: as root, with the operator and target users in
 # place, the engine solves the built-in testbed with the scripted model. An
 # image that cannot pass its own seven targets does not get built.
 
@@ -1145,7 +1145,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 COPY bench ./bench
 ARG TARGETARCH
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -ldflags="-s -w" -o /out/hivestrike ./cmd/hivestrike
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -ldflags="-s -w" -o /out/blacklance ./cmd/blacklance
 
 # The archives that were fetched on the build host, every architecture's copy.
 # Each step that uses one mounts it, so only what gets installed ends up in the
@@ -1177,12 +1177,12 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 
 # Two unprivileged accounts.
-#   bee    runs everything a model can steer: bash tools, background processes,
+#   operator    runs everything a model can steer: bash tools, background processes,
 #          MCP servers. It must not be able to read the arena token.
 #   target runs the rehearsal targets, so a shell on one of them cannot read
 #          the flag of another through /proc.
 # Both get a home at start-up from the engine; nothing is stored for them.
-RUN useradd --system --uid 1001 --no-create-home --shell /usr/sbin/nologin bee \
+RUN useradd --system --uid 1001 --no-create-home --shell /usr/sbin/nologin operator \
     && useradd --system --uid 1002 --no-create-home --shell /usr/sbin/nologin target
 
 # Python packages come from a lock: every version pinned and every file of a
@@ -1310,7 +1310,7 @@ RUN --mount=type=bind,from=blobs,source=/chromium,target=/blobs \
     python3 -c 'import os; from playwright.sync_api import sync_playwright; p=sync_playwright().start(); assert os.path.exists(p.chromium.executable_path), p.chromium.executable_path; b=p.chromium.launch(headless=True); b.close(); p.stop()'
 
 # Last of the installs. From here on nothing carries a setuid or setgid bit:
-# the bee account must not have a way back to root through a utility of the
+# the operator account must not have a way back to root through a utility of the
 # base image.
 RUN set -eux; \
     find / -xdev \( -perm -4000 -o -perm -2000 \) -exec chmod u-s,g-s {} +; \
@@ -1318,37 +1318,37 @@ RUN set -eux; \
     test -z "$left"
 
 WORKDIR /app
-COPY --from=builder /out/hivestrike /app/hivestrike
+COPY --from=builder /out/blacklance /app/blacklance
 COPY entrypoint.sh /app/entrypoint.sh
 COPY config.example.yaml /app/config.yaml
 COPY mcp/ /app/mcp/
 COPY arsenal/ /app/arsenal/
 # The configuration holds the arena token: owner read only, and the owner is root.
-RUN chmod +x /app/hivestrike /app/entrypoint.sh \
+RUN chmod +x /app/blacklance /app/entrypoint.sh \
     && chmod 0600 /app/config.yaml \
     && python3 -m pytest /app/mcp/ -q --import-mode=importlib
 
-# The bee user has to be able to use what was installed, from its own account.
-# It must also stay bee: with every setuid bit gone there is no file in the
+# The operator user has to be able to use what was installed, from its own account.
+# It must also stay operator: with every setuid bit gone there is no file in the
 # image that would run as root for it.
-RUN runuser -u bee -- env HOME=/tmp/bee-check python3 -c "import pwn, angr, capstone; print('bee imports the toolchain')" \
-    && runuser -u bee -- env HOME=/tmp/bee-check bash -c "curl --version | head -n 1; nmap --version | head -n 1; jadx --version; sqlmap --version" \
-    && runuser -u bee -- bash -c '! test -r /app/config.yaml; id -u | grep -qx 1001' \
-    && rm -rf /tmp/bee-check
+RUN runuser -u operator -- env HOME=/tmp/operator-check python3 -c "import pwn, angr, capstone; print('operator imports the toolchain')" \
+    && runuser -u operator -- env HOME=/tmp/operator-check bash -c "curl --version | head -n 1; nmap --version | head -n 1; jadx --version; sqlmap --version" \
+    && runuser -u operator -- bash -c '! test -r /app/config.yaml; id -u | grep -qx 1001' \
+    && rm -rf /tmp/operator-check
 
 # The rehearsal. It runs the way a competition container runs: the engine as
-# root, every model-steered subprocess as bee, the targets as target. It proves
+# root, every model-steered subprocess as operator, the targets as target. It proves
 # the privilege drop, the scrubbed environment, the command guard, the artifact
 # pipeline and the flag gate on this image, without a model key.
 RUN set -eux; \
-    /app/hivestrike -local -scripted -tick 300ms -duration 240s -until-solved \
+    /app/blacklance -local -scripted -tick 300ms -duration 240s -until-solved \
       -data /tmp/rehearsal -report /tmp/rehearsal/report.json > /tmp/rehearsal.log 2>&1 \
       || { tail -n 80 /tmp/rehearsal.log; exit 1; }; \
-    grep -q '"privilege_separation": "subprocesses run as bee"' /tmp/rehearsal/report.json; \
+    grep -q '"privilege_separation": "subprocesses run as operator"' /tmp/rehearsal/report.json; \
     grep -q '"solved": 7' /tmp/rehearsal/report.json; \
     grep -q '"accepted": 7' /tmp/rehearsal/report.json; \
-    grep -v '\[bee\] ' /tmp/rehearsal.log | tail -n 30; \
-    rm -rf /tmp/rehearsal /tmp/rehearsal.log /tmp/hivestrike
+    grep -v '\[operator\] ' /tmp/rehearsal.log | tail -n 30; \
+    rm -rf /tmp/rehearsal /tmp/rehearsal.log /tmp/blacklance
 
 VOLUME ["/data"]
 ENTRYPOINT ["/app/entrypoint.sh"]
@@ -1356,29 +1356,29 @@ ENTRYPOINT ["/app/entrypoint.sh"]
 
 ```yaml
 # config.example.yaml（全文 192 行；下面是全局设置，平台与四家模型的档位见文件本身）
-# HiveStrike 配置。镜像内是 /app/config.yaml。文件里不放密钥：模型密钥放在环境变量里，
+# BlackLance 配置。镜像内是 /app/config.yaml。文件里不放密钥：模型密钥放在环境变量里，
 # 由每个 profile 的 api_key_env 指定变量名；平台令牌也可以用环境变量 ARENA_TOKEN。
 #
 # 没有配置任何模型时，进程以退出码 2 结束，看门狗不会重启它。先用 -check 检查一遍：
-#   hivestrike -config /app/config.yaml -check
+#   blacklance -config /app/config.yaml -check
 
 data_dir: /data
 
 # 模型能操纵的子进程（bash 工具、后台进程、MCP 服务）以这个系统用户运行，读不到平台令牌。
 # 引擎不是 root、该用户不存在、或系统里没有 setpriv 时，它们与引擎同用户。
-bee_user: bee
+operator_user: operator
 
 # MCP 服务目录，每个子目录一个 server.py。目录不存在时只是不提供延迟工具。
 mcp_dir: /app/mcp
 
 proxy_listen_addr: 127.0.0.1:18888
 max_concurrent_challenges: 3
-max_bees_per_challenge: 3
+max_operators_per_challenge: 3
 max_scout_concurrency: 6
 reason_token_budget_ratio: 0.25
 daily_run_duration: 8h
 
-# 蜂后的决策间隔，和向平台同步题目的间隔。
+# 指挥官的决策间隔，和向平台同步题目的间隔。
 tick_interval: 5s
 arena_sync_interval: 30s
 
@@ -1401,14 +1401,14 @@ features:
 
 - [ ] **Step 4: 运行测试确认通过并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test -race ./... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test -race ./... -v`
 Expected: PASS（全仓库全部测试通过）。
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
-git add cmd/hivestrike internal/app entrypoint.sh Dockerfile .dockerignore requirements.txt tools config.example.yaml
-git commit -m "feat(app): wire full HiveStrike engine, zero-policy watchdog, and offline Dockerfile"
+cd /Users/lensen/Desktop/project/BlackLance
+git add cmd/blacklance internal/app entrypoint.sh Dockerfile .dockerignore requirements.txt tools config.example.yaml
+git commit -m "feat(app): wire full BlackLance engine, zero-policy watchdog, and offline Dockerfile"
 ```
 
 ---
@@ -1448,9 +1448,9 @@ func TestAblationReportMetrics(t *testing.T) {
 	}
 	md := RenderAblationMarkdown(map[string]Summary{
 		"01_baseline":   base,
-		"04_hivestrike": full,
+		"04_blacklance": full,
 	})
-	if !strings.Contains(md, "04_hivestrike") || !strings.Contains(md, "100.0%") {
+	if !strings.Contains(md, "04_blacklance") || !strings.Contains(md, "100.0%") {
 		t.Fatalf("unexpected ablation markdown:\n%s", md)
 	}
 }
@@ -1458,7 +1458,7 @@ func TestAblationReportMetrics(t *testing.T) {
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test ./bench/... -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test ./bench/... -v`
 Expected: FAIL.
 
 - [ ] **Step 3: 实现 `bench/runner.go`**
@@ -1575,12 +1575,12 @@ func RenderAblationMarkdown(suites map[string]Summary) string {
 
 - [ ] **Step 4: 运行全仓库最终验收测试并提交**
 
-Run: `cd /Users/lensen/Desktop/project/HiveStrike && go test -race ./... && python3 -m pytest mcp/ -v`
+Run: `cd /Users/lensen/Desktop/project/BlackLance && go test -race ./... && python3 -m pytest mcp/ -v`
 Expected: Go 与 Python 全部 18 个 Task 单元测试 100% PASS。
 
 Run:
 ```bash
-cd /Users/lensen/Desktop/project/HiveStrike
+cd /Users/lensen/Desktop/project/BlackLance
 git add bench && git commit -m "feat(bench): add 7-track offline benchmark metrics and ablation report generator"
 ```
 
@@ -1590,5 +1590,5 @@ git add bench && git commit -m "feat(bench): add 7-track offline benchmark metri
 
 1. **断网实跑验证**：`docker run --network none` 下验证全部 MCP、二进制工具、`arsenal_lookup` 100% 启动零报错。
 2. **8 小时耐力与停机恢复演练**：运行满 2 小时后强制 `docker stop`（触发 `SIGTERM`），重新 `docker start` 验证 SQLite WAL 黑板、已解 Flag 账本、跨题记忆 100% 恢复。
-3. **仅国内模型消融对照**：依次对比 `基线单兵` → `+快通道Bootstrap` → `+RTK降噪+旁路Observer` → `+完整6类蜂群+精确弹药库`，保存 `bench/` 生成的 Markdown/JSON 消融表用于 **15 万最佳原创奖答辩**。
+3. **仅国内模型消融对照**：依次对比 `基线单兵` → `+快通道Bootstrap` → `+RTK降噪+旁路Observer` → `+完整6类特遣小队+精确弹药库`，保存 `bench/` 生成的 Markdown/JSON 消融表用于 **15 万最佳原创奖答辩**。
 4. **01.11 开放调试当日**：按官方接入手册仅替换 `internal/arena/client.go` 的 4 个 HTTP 路径与 JSON 字段，跑通练习题并在 **01.15 前冻结镜像**。

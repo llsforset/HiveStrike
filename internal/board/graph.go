@@ -10,39 +10,39 @@ import (
 	"strings"
 )
 
-// The clue graph: every card is one row of the blackboard or one bee run, and
+// The clue graph: every card is one row of the blackboard or one operator run, and
 // every line is a relation that is written down somewhere. Nothing is
 // inferred: no line is drawn from a likeness between two records.
 
 // Graph node kinds.
 const (
-	NodeTarget = "target"
-	NodeBee    = "bee"
-	NodeFact   = "fact"
-	NodeSignal = "signal"
-	NodeDead   = "dead"
-	NodeFlag   = "flag"
-	NodeChat   = "chat"
+	NodeTarget   = "target"
+	NodeOperator = "operator"
+	NodeFact     = "fact"
+	NodeSignal   = "signal"
+	NodeDead     = "dead"
+	NodeFlag     = "flag"
+	NodeChat     = "chat"
 )
 
 // Graph edge kinds, and where each one is written down.
 const (
-	// EdgeLaunched: the first bee of a challenge was sent at the target. Only
-	// the first one: a later bee left after reading the records, and takes the
+	// EdgeLaunched: the first operator of a challenge was sent at the target. Only
+	// the first one: a later operator left after reading the records, and takes the
 	// lines of what it read.
 	EdgeLaunched = "launched"
-	// EdgeWrote: the creator_bee column of a record.
+	// EdgeWrote: the creator_operator column of a record.
 	EdgeWrote = "wrote"
-	// EdgeObserver: a dead end the observer wrote, under "observer:<bee>".
+	// EdgeObserver: a dead end the observer wrote, under "observer:<operator>".
 	EdgeObserver = "observer"
-	// EdgeEvidence: a call of the bee produced the artifact the record rests
+	// EdgeEvidence: a call of the operator produced the artifact the record rests
 	// on (its output named the artifact).
 	EdgeEvidence = "evidence"
-	// EdgeClaimed: the claimed_signal_id column of the bee run.
+	// EdgeClaimed: the claimed_signal_id column of the operator run.
 	EdgeClaimed = "claimed"
-	// EdgeRead: the bee_reads table, written at launch from the board text.
+	// EdgeRead: the operator_reads table, written at launch from the board text.
 	EdgeRead = "read"
-	// EdgeCaptured: the flag ledger row names an artifact a call of the bee
+	// EdgeCaptured: the flag ledger row names an artifact a call of the operator
 	// produced.
 	EdgeCaptured = "captured"
 	// EdgeBasedOn and EdgeReplies: the links table.
@@ -91,7 +91,7 @@ type Graph struct {
 	Challenges []GraphChallenge `json:"challenges"`
 	Nodes      []GraphNode      `json:"nodes"`
 	Edges      []GraphEdge      `json:"edges"`
-	Bees       []GraphBee       `json:"bees"`
+	Operators  []GraphOperator  `json:"operators"`
 }
 
 // reArtifactRef reads an artifact id off a tool result, the way the filter
@@ -100,8 +100,8 @@ var reArtifactRef = regexp.MustCompile(`artifact_id=(art_\w+)`)
 
 // Marks a tool result can start with, as the tools write them.
 const (
-	markGuard    = "[HIVESTRIKE_CMD_GUARD"
-	markScope    = "[HIVESTRIKE_SCOPE_GUARD"
+	markGuard    = "[BLACKLANCE_CMD_GUARD"
+	markScope    = "[BLACKLANCE_SCOPE_GUARD"
 	markCancel   = "[command cancelled]"
 	markToolFail = "tool error:"
 )
@@ -169,7 +169,7 @@ func (b *Board) Graph(ctx context.Context) (*Graph, error) {
 		}
 		rows.Close()
 	}
-	runs, err := b.allBeeRuns(ctx)
+	runs, err := b.allOperatorRuns(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +183,7 @@ func (b *Board) Graph(ctx context.Context) (*Graph, error) {
 		return &t
 	}
 	// The cards. A card's name says what it stands for, so a line can be read
-	// without the graph: "target:g1", "fact:fact_ab12", "bee:g1_scout_primary_1".
+	// without the graph: "target:g1", "fact:fact_ab12", "operator:g1_scout_primary_1".
 	add := func(kind, id, chal, label string, t *int64, detail any) string {
 		raw, _ := json.Marshal(detail)
 		g.Nodes = append(g.Nodes, GraphNode{ID: node(kind, id), Kind: kind, Chal: chal, Label: label, T: t, Detail: raw})
@@ -214,13 +214,13 @@ func (b *Board) Graph(ctx context.Context) (*Graph, error) {
 		}
 		return rows.Err()
 	}
-	if err := read(`SELECT id, challenge_id, title, kind, summary, evidence_artifact_id, creator_bee, created_at FROM facts`, &facts); err != nil {
+	if err := read(`SELECT id, challenge_id, title, kind, summary, evidence_artifact_id, creator_operator, created_at FROM facts`, &facts); err != nil {
 		return nil, err
 	}
-	if err := read(`SELECT id, challenge_id, title, kind, payload_json, evidence_artifact_id, creator_bee, created_at FROM signals`, &signals); err != nil {
+	if err := read(`SELECT id, challenge_id, title, kind, payload_json, evidence_artifact_id, creator_operator, created_at FROM signals`, &signals); err != nil {
 		return nil, err
 	}
-	if err := read(`SELECT id, challenge_id, fingerprint, '', reason, '', creator_bee, created_at FROM dead_ends`, &deads); err != nil {
+	if err := read(`SELECT id, challenge_id, fingerprint, '', reason, '', creator_operator, created_at FROM dead_ends`, &deads); err != nil {
 		return nil, err
 	}
 	for _, r := range facts {
@@ -235,7 +235,7 @@ func (b *Board) Graph(ctx context.Context) (*Graph, error) {
 	if err != nil {
 		return nil, err
 	}
-	// How the bees voted on each lead, read once too.
+	// How the operators voted on each lead, read once too.
 	voted, err := b.votesOf(ctx)
 	if err != nil {
 		return nil, err
@@ -304,17 +304,17 @@ func (b *Board) Graph(ctx context.Context) (*Graph, error) {
 		if err != nil {
 			return nil, err
 		}
-		add(NodeChat, m.ID, m.Channel, clipRunes(m.Body, 80), when(m.Channel, m.CreatedAt*1e9), graphChatDetail{Kind: m.Kind, Author: m.AuthorBee, Body: m.Body})
+		add(NodeChat, m.ID, m.Channel, clipRunes(m.Body, 80), when(m.Channel, m.CreatedAt*1e9), graphChatDetail{Kind: m.Kind, Author: m.AuthorOperator, Body: m.Body})
 	}
-	// The bees: a card for each run, and what the page shows of it.
-	produced := map[string]map[string]bool{} // bee -> the artifacts its calls produced
+	// The operators: a card for each run, and what the page shows of it.
+	produced := map[string]map[string]bool{} // operator -> the artifacts its calls produced
 	for i := range runs {
 		r := runs[i]
-		calls, err := b.BeeCallsOf(ctx, r.ID)
+		calls, err := b.OperatorCallsOf(ctx, r.ID)
 		if err != nil {
 			return nil, err
 		}
-		gb := GraphBee{ID: r.ID, Chal: r.ChallengeID, Role: r.Role, Tier: r.Tier}
+		gb := GraphOperator{ID: r.ID, Chal: r.ChallengeID, Role: r.Role, Tier: r.Tier}
 		produced[r.ID] = map[string]bool{}
 		for _, c := range calls {
 			gc := graphCall(c)
@@ -329,9 +329,9 @@ func (b *Board) Graph(ctx context.Context) (*Graph, error) {
 				produced[r.ID][m[1]] = true
 			}
 		}
-		gb.Tokens, _ = b.BeeTokenTotal(ctx, r.ID)
-		g.Bees = append(g.Bees, gb)
-		add(NodeBee, r.ID, r.ChallengeID, r.ID, when(r.ChallengeID, r.StartedNS), graphBeeDetail{Role: r.Role, Tier: r.Tier, Outcome: r.Outcome, Turns: r.Turns, Claimed: r.Claimed, Mission: r.Mission, Refused: gb.Refused, Stopped: gb.Stopped, Tokens: gb.Tokens, Calls: len(gb.Calls)})
+		gb.Tokens, _ = b.OperatorTokenTotal(ctx, r.ID)
+		g.Operators = append(g.Operators, gb)
+		add(NodeOperator, r.ID, r.ChallengeID, r.ID, when(r.ChallengeID, r.StartedNS), graphOperatorDetail{Role: r.Role, Tier: r.Tier, Outcome: r.Outcome, Turns: r.Turns, Claimed: r.Claimed, Mission: r.Mission, Refused: gb.Refused, Stopped: gb.Stopped, Tokens: gb.Tokens, Calls: len(gb.Calls)})
 	}
 
 	// The lines. One line per pair of cards: the strongest relation wins, so
@@ -346,35 +346,35 @@ func (b *Board) Graph(ctx context.Context) (*Graph, error) {
 			best[pair] = kind
 		}
 	}
-	// beeNode is the bee behind a creator column. The observer writes under
-	// "observer:<bee>".
-	beeNode := func(creator string) string {
+	// opNode is the operator behind a creator column. The observer writes under
+	// "observer:<operator>".
+	opNode := func(creator string) string {
 		if strings.HasPrefix(creator, "observer:") {
-			return node(NodeBee, strings.TrimPrefix(creator, "observer:"))
+			return node(NodeOperator, strings.TrimPrefix(creator, "observer:"))
 		}
-		return node(NodeBee, creator)
+		return node(NodeOperator, creator)
 	}
-	// The first bee of a challenge was sent at the target.
-	firstBee := map[string]string{}
+	// The first operator of a challenge was sent at the target.
+	firstOp := map[string]string{}
 	for _, r := range runs {
-		if _, ok := firstBee[r.ChallengeID]; !ok {
-			firstBee[r.ChallengeID] = r.ID
-			link(node(NodeTarget, r.ChallengeID), node(NodeBee, r.ID), EdgeLaunched)
+		if _, ok := firstOp[r.ChallengeID]; !ok {
+			firstOp[r.ChallengeID] = r.ID
+			link(node(NodeTarget, r.ChallengeID), node(NodeOperator, r.ID), EdgeLaunched)
 		}
 	}
 	for _, r := range facts {
 		if r.kind == "loot" && r.label == "flag captured" {
 			continue
 		}
-		link(beeNode(r.creator), node(NodeFact, r.id), wroteKind(r.creator))
+		link(opNode(r.creator), node(NodeFact, r.id), wroteKind(r.creator))
 	}
 	for _, r := range signals {
-		link(beeNode(r.creator), node(NodeSignal, r.id), wroteKind(r.creator))
+		link(opNode(r.creator), node(NodeSignal, r.id), wroteKind(r.creator))
 	}
 	for _, r := range deads {
-		link(beeNode(r.creator), node(NodeDead, r.id), wroteKind(r.creator))
+		link(opNode(r.creator), node(NodeDead, r.id), wroteKind(r.creator))
 	}
-	// A call of a bee produced the artifact a record rests on.
+	// A call of a operator produced the artifact a record rests on.
 	artOf := map[string]string{} // card -> the artifact it rests on
 	for _, r := range facts {
 		if r.artifact != "" && !(r.kind == "loot" && r.label == "flag captured") {
@@ -386,31 +386,31 @@ func (b *Board) Graph(ctx context.Context) (*Graph, error) {
 			artOf[node(NodeSignal, r.id)] = r.artifact
 		}
 	}
-	for bee, arts := range produced {
+	for opID, arts := range produced {
 		for card, art := range artOf {
 			if arts[art] {
-				link(node(NodeBee, bee), card, EdgeEvidence)
+				link(node(NodeOperator, opID), card, EdgeEvidence)
 			}
 		}
 	}
-	// What each bee had read when it left, and the signal it held.
+	// What each operator had read when it left, and the signal it held.
 	for _, r := range runs {
-		reads, err := b.BeeReads(ctx, r.ID)
+		reads, err := b.OperatorReads(ctx, r.ID)
 		if err != nil {
 			return nil, err
 		}
 		for _, ref := range reads {
-			link(node(ref.Kind, ref.ID), node(NodeBee, r.ID), EdgeRead)
+			link(node(ref.Kind, ref.ID), node(NodeOperator, r.ID), EdgeRead)
 		}
 		if r.Claimed != "" {
-			link(node(NodeSignal, r.Claimed), node(NodeBee, r.ID), EdgeClaimed)
+			link(node(NodeSignal, r.Claimed), node(NodeOperator, r.ID), EdgeClaimed)
 		}
 	}
-	// The flag was captured by the bee whose call produced its artifact.
+	// The flag was captured by the operator whose call produced its artifact.
 	for chal, art := range flagArt {
-		for bee, arts := range produced {
+		for opID, arts := range produced {
 			if arts[art] {
-				link(node(NodeBee, bee), node(NodeFlag, chal), EdgeCaptured)
+				link(node(NodeOperator, opID), node(NodeFlag, chal), EdgeCaptured)
 			}
 		}
 	}
@@ -449,8 +449,8 @@ type graphRecord struct {
 	created                                           int64 // unix seconds
 }
 
-// graphBeeDetail is what the card of a bee run carries.
-type graphBeeDetail struct {
+// graphOperatorDetail is what the card of a operator run carries.
+type graphOperatorDetail struct {
 	Role    string `json:"role"`
 	Tier    string `json:"tier"`
 	Outcome string `json:"outcome"`
@@ -479,18 +479,18 @@ type graphRecordDetail struct {
 	Artifact string `json:"artifact,omitempty"`
 	Creator  string `json:"creator,omitempty"`
 	// Tried says how a lead was tried, when it was: counts and nothing of
-	// what a bee said, which stays on the page of the challenge.
+	// what a operator said, which stays on the page of the challenge.
 	Tried *graphTried `json:"tried,omitempty"`
 	// Takes is the role a bounty says could prove it, when that is one of
-	// the roles of the swarm. What a bee wrote is read by the engine; the
+	// the roles of the squad. What a operator wrote is read by the engine; the
 	// page only gets a name it knows.
 	Takes string `json:"takes,omitempty"`
-	// Voted says how the bees voted on the record, when any did. Counts
+	// Voted says how the operators voted on the record, when any did. Counts
 	// only: who voted is on the page of the challenge.
 	Voted *graphVoted `json:"voted,omitempty"`
 }
 
-// graphVoted is how the bees voted on one record, as the graph tells it.
+// graphVoted is how the operators voted on one record, as the graph tells it.
 type graphVoted struct {
 	Questions int `json:"questions"`
 	Confirms  int `json:"confirms"`
@@ -568,16 +568,16 @@ func artifactTimeNS(path string, createdSec int64) int64 {
 	return createdSec * 1e9
 }
 
-// allBeeRuns is every bee run of the board, in the order the bees left.
-func (b *Board) allBeeRuns(ctx context.Context) ([]BeeRun, error) {
-	rows, err := b.db.QueryContext(ctx, beeRunSelect+` ORDER BY started_ns ASC, rowid ASC`)
+// allOperatorRuns is every operator run of the board, in the order the operators left.
+func (b *Board) allOperatorRuns(ctx context.Context) ([]OperatorRun, error) {
+	rows, err := b.db.QueryContext(ctx, operatorRunSelect+` ORDER BY started_ns ASC, rowid ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []BeeRun
+	var out []OperatorRun
 	for rows.Next() {
-		r, err := scanBeeRun(rows.Scan)
+		r, err := scanOperatorRun(rows.Scan)
 		if err != nil {
 			return nil, err
 		}
@@ -586,9 +586,9 @@ func (b *Board) allBeeRuns(ctx context.Context) ([]BeeRun, error) {
 	return out, rows.Err()
 }
 
-// GraphBee is what a page shows of one bee run: its record on the board, its
+// GraphOperator is what a page shows of one operator run: its record on the board, its
 // tokens, and its tool calls with the marks of the fence on them.
-type GraphBee struct {
+type GraphOperator struct {
 	ID     string      `json:"id"`
 	Chal   string      `json:"chal"`
 	Role   string      `json:"role"`
@@ -597,13 +597,13 @@ type GraphBee struct {
 	Calls  []GraphCall `json:"calls"`
 	// Refused is how many calls a fence refused; Stopped says that a call was
 	// cancelled before it finished, as when the challenge was solved or the
-	// bee was stopped.
+	// operator was stopped.
 	Refused int  `json:"refused"`
 	Stopped bool `json:"stopped"`
 }
 
-// GraphCall is one tool call of a bee run as the page shows it. Result is what
-// the bee read, cut to a summary; it holds target text and is shown as text.
+// GraphCall is one tool call of a operator run as the page shows it. Result is what
+// the operator read, cut to a summary; it holds target text and is shown as text.
 type GraphCall struct {
 	// Turn is the model call the tool was asked in, counted from 1.
 	Turn      int    `json:"turn"`
@@ -617,7 +617,7 @@ type GraphCall struct {
 
 // graphCall marks one kept call by what the tools wrote at the start of its
 // result.
-func graphCall(c BeeCall) GraphCall {
+func graphCall(c OperatorCall) GraphCall {
 	out := GraphCall{Turn: c.Turn, Tool: c.Tool, Arguments: c.Arguments, Result: c.Result}
 	trimmed := strings.TrimSpace(c.Result)
 	switch {
@@ -633,4 +633,4 @@ func graphCall(c BeeCall) GraphCall {
 
 // GraphCallOf is one kept call as a page shows it, marked the way the graph
 // marks it: refused by a fence, cancelled before it finished, or failed.
-func GraphCallOf(c BeeCall) GraphCall { return graphCall(c) }
+func GraphCallOf(c OperatorCall) GraphCall { return graphCall(c) }

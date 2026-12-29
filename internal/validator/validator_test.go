@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 type okArena struct{}
@@ -25,7 +25,7 @@ func (okArena) PollOperatorMessages(context.Context) ([]arena.OperatorMessage, e
 func TestVerbatimFlagProvenanceGate(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	b, _ := board.Open(filepath.Join(tmp, "hive.db"))
+	b, _ := board.Open(filepath.Join(tmp, "lance.db"))
 	defer b.Close()
 	_ = b.UpsertChallenge(ctx, board.Challenge{ID: "c01", Title: "t"})
 
@@ -51,7 +51,7 @@ func TestVerbatimFlagProvenanceGate(t *testing.T) {
 func TestGateFallsBackToTheArtifactThatHoldsTheFlag(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	b, _ := board.Open(filepath.Join(tmp, "hive.db"))
+	b, _ := board.Open(filepath.Join(tmp, "lance.db"))
 	defer b.Close()
 	_ = b.UpsertChallenge(ctx, board.Challenge{ID: "c01", Title: "t"})
 	_ = b.UpsertChallenge(ctx, board.Challenge{ID: "c02", Title: "other"})
@@ -124,7 +124,7 @@ func TestFileContainsAcrossBlockBoundary(t *testing.T) {
 func TestSelfEchoedArtifactRejectedUnlessNonEchoedProofExists(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
-	b, _ := board.Open(filepath.Join(tmp, "hive.db"))
+	b, _ := board.Open(filepath.Join(tmp, "lance.db"))
 	defer b.Close()
 	_ = b.UpsertChallenge(ctx, board.Challenge{ID: "f2-05", Title: "validator"})
 

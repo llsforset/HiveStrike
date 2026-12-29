@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/config"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
 func TestRouterFailoverQuotaExhaustedAndThinkingMirror(t *testing.T) {
@@ -51,7 +51,7 @@ func TestRouterFailoverQuotaExhaustedAndThinkingMirror(t *testing.T) {
 	}, nil)
 
 	resp, err := router.Complete(context.Background(), CompletionRequest{
-		ChallengeID: "c01", BeeID: "scout-1", Tier: "fast",
+		ChallengeID: "c01", OperatorID: "scout-1", Tier: "fast",
 		Messages: []Message{{Role: "user", Content: "ping"}},
 	})
 	if err != nil {
@@ -203,7 +203,7 @@ func TestStreamUsageOptIn(t *testing.T) {
 	}
 }
 
-// Every profile in cooldown used to fail the bee at once. It now waits for the
+// Every profile in cooldown used to fail the operator at once. It now waits for the
 // circuit to reopen, bounded, and reports ErrExhausted when it never does.
 func TestRouterWaitsForCooldownInsteadOfFailing(t *testing.T) {
 	var calls atomic.Int32
@@ -245,10 +245,10 @@ func TestRouterWaitsForCooldownInsteadOfFailing(t *testing.T) {
 	}
 }
 
-type recorderFunc func(ctx context.Context, challengeID, beeID, modelID, tier string, promptTok, compTok int, costUSD float64)
+type recorderFunc func(ctx context.Context, challengeID, operatorID, modelID, tier string, promptTok, compTok int, costUSD float64)
 
-func (f recorderFunc) RecordTokens(ctx context.Context, challengeID, beeID, modelID, tier string, promptTok, compTok int, costUSD float64) {
-	f(ctx, challengeID, beeID, modelID, tier, promptTok, compTok, costUSD)
+func (f recorderFunc) RecordTokens(ctx context.Context, challengeID, operatorID, modelID, tier string, promptTok, compTok int, costUSD float64) {
+	f(ctx, challengeID, operatorID, modelID, tier, promptTok, compTok, costUSD)
 }
 
 // A stream that arrives in one piece used to race the EOF signal against the
@@ -305,17 +305,17 @@ func TestTruncatedStreamIsNotReplayed(t *testing.T) {
 	}
 }
 
-// The queen asks the router whether a bee can be sent at all, and holds the
-// ladder while the answer is no. The answer must be about the tiers bees are
+// The commander asks the router whether a operator can be sent at all, and holds the
+// ladder while the answer is no. The answer must be about the tiers operators are
 // sent with: a request falls to a lower tier (reason to code to fast, code to
 // fast) and never to a higher one, so the fast tier is where every request
 // can be served, and the only one it cannot be served without.
 //
 // A configuration with models but none of the fast tier is refused at
 // start-up (internal/app). What is left is a profile of the fast tier that
-// is cooling down while the others are well: the queen was told a bee could
+// is cooling down while the others are well: the commander was told a operator could
 // be sent, sent a scout, and the scout ended at once with no profile for its
-// tier; the next tick sent another. The bees of a challenge go out by
+// tier; the next tick sent another. The operators of a challenge go out by
 // hundreds and nothing is ever done.
 func TestTheRouterIsAvailableOnlyWhenTheFastTierCanTakeARequest(t *testing.T) {
 	router := NewRouter([]config.ModelProfile{
@@ -353,8 +353,8 @@ func TestTheRouterIsAvailableOnlyWhenTheFastTierCanTakeARequest(t *testing.T) {
 	}
 }
 
-// A profile that is put into cooldown takes the queen's ladder with it: while
-// every profile of the fast tier is cooling down no bee is sent. The run of
+// A profile that is put into cooldown takes the commander's ladder with it: while
+// every profile of the fast tier is cooling down no operator is sent. The run of
 // 2026-12-15 was held for two minutes and its log said only "no model profile
 // is available": not which profile, nor what the gateway had answered. The
 // calls that fail are not in the token ledger either, which holds the ones
@@ -380,7 +380,7 @@ func TestAFailedCallIsWrittenToTheLog(t *testing.T) {
 	defer cancel()
 	// One call is three attempts; three calls trip the circuit.
 	for i := 0; i < 3; i++ {
-		_, _ = router.Complete(ctx, CompletionRequest{Tier: "fast", BeeID: "bee-7", ChallengeID: "c1",
+		_, _ = router.Complete(ctx, CompletionRequest{Tier: "fast", OperatorID: "operator-7", ChallengeID: "c1",
 			Messages: []Message{{Role: "user", Content: "ping"}}})
 	}
 	mu.Lock()

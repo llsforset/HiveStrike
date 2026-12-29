@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// The graph says on a lead's card how many bees were sent at it. The graph is
+// The graph says on a lead's card how many operators were sent at it. The graph is
 // drawn by a browser, and a name used and never defined leaves the page blank
 // the moment the card is read, so the two places that say it are drawn here
 // in Node and read back.
@@ -42,12 +42,12 @@ global.localStorage = { getItem: () => null, setItem() {} };
 global.matchMedia = () => ({ matches: false, addEventListener() {} });
 global.fetch = async () => ({ ok: false, status: 0, json: async () => ({}) });
 new Function(fs.readFileSync("graph.js", "utf8") + "\n//# sourceURL=graph.js")();
-// A lead three bees were sent at: one is on it now, one came to nothing, and
+// A lead three operators were sent at: one is on it now, one came to nothing, and
 // one got somewhere; and a lead nobody was sent at.
 const tried = { id: "signal:sig_a", kind: "signal", chal: "c1", label: "sqli in /login", t: 12,
   detail: { kind: "vuln_lead", creator: "c1_scout_primary_1", tried: { tries: 3, open: 1, failed: 1, worked: true } } };
 const fresh = { id: "signal:sig_b", kind: "signal", chal: "c1", label: "/admin", t: 13, detail: { kind: "attack_surface", creator: "c1_scout_primary_1" } };
-const state = { graph: { nodes: [tried, fresh], edges: [], bees: [], challenges: [] } };
+const state = { graph: { nodes: [tried, fresh], edges: [], operators: [], challenges: [] } };
 const panel = node("div");
 const el = (tag, cls, text) => { const e = node(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const kit = new Proxy({ state, el, svgEl: (t) => node(t), $: () => panel }, { get: (t, key) => {
@@ -61,7 +61,7 @@ const textsOf = (n) => { const out = []; (function walk(x) { if (!x || typeof x 
 
 // What the card says.
 const card = page.describe(tried);
-const want = "试过 3 次，1 只在上面，1 次没成，有一条走通了";
+const want = "试过 3 次，1 名在上面，1 次没成，有一条走通了";
 const missing = [];
 if (String(card.sub).indexOf(want) < 0) missing.push("the card's line: " + card.sub);
 if (String(card.tip).indexOf(want) < 0) missing.push("the card's hover text: " + card.tip);

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/llm"
+	"github.com/llsforset/blacklance/internal/llm"
 )
 
 // A thinking model may reason before it calls a tool, and a gateway of that
@@ -56,9 +56,9 @@ func newThinkingSession(t *testing.T, completer Completer) *Session {
 	t.Helper()
 	return NewSession(SessionConfig{
 		ChallengeID:    "c01",
-		BeeID:          "scout-1",
+		OperatorID:     "scout-1",
 		Tier:           "fast",
-		SystemPrompt:   "You are a test bee.",
+		SystemPrompt:   "You are a test operator.",
 		RunBudget:      5 * time.Second,
 		ConcludeBudget: 2 * time.Second,
 		Completer:      completer,
@@ -75,12 +75,12 @@ func TestTheReasoningOfAnAnswerTravelsWithItIntoTheNextRequest(t *testing.T) {
 		t.Fatalf("the gateway refused a request: %v", err)
 	}
 	if !strings.Contains(res.FinalText, "done after thinking") || res.Turns != 2 {
-		t.Fatalf("the bee did not finish its two turns: %+v", res)
+		t.Fatalf("the operator did not finish its two turns: %+v", res)
 	}
 }
 
 func TestTheReasoningSurvivesTheCheckpointOfATranscript(t *testing.T) {
-	// A bee that is resumed reads its transcript back, and its next request
+	// A operator that is resumed reads its transcript back, and its next request
 	// holds the answers of the earlier run: the reasoning has to be in the file.
 	path := t.TempDir() + "/tx.jsonl"
 	first := newThinkingSession(t, &thinkingGateway{})
@@ -110,9 +110,9 @@ func TestTheReasoningSurvivesTheCheckpointOfATranscript(t *testing.T) {
 	// refuses a request that lacks the reasoning of any earlier answer.
 	resumed := NewSession(SessionConfig{
 		ChallengeID:    "c01",
-		BeeID:          "scout-1",
+		OperatorID:     "scout-1",
 		Tier:           "fast",
-		SystemPrompt:   "You are a test bee.",
+		SystemPrompt:   "You are a test operator.",
 		RunBudget:      5 * time.Second,
 		ConcludeBudget: 2 * time.Second,
 		Completer:      &thinkingGateway{},
@@ -121,9 +121,9 @@ func TestTheReasoningSurvivesTheCheckpointOfATranscript(t *testing.T) {
 	})
 	res, err := resumed.Run(context.Background(), "continue")
 	if err != nil {
-		t.Fatalf("the gateway refused the request of the resumed bee: %v", err)
+		t.Fatalf("the gateway refused the request of the resumed operator: %v", err)
 	}
 	if !strings.Contains(res.FinalText, "done") {
-		t.Fatalf("the resumed bee did not finish: %+v", res)
+		t.Fatalf("the resumed operator did not finish: %+v", res)
 	}
 }

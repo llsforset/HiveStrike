@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Unified dual-mode entrypoint for HiveStrike (Hosted direct <-> Local VPN + UI).
+# Unified dual-mode entrypoint for BlackLance (Hosted direct <-> Local VPN + UI).
 #
 #   Hosted mode (default, zero CLI args, no .ovpn mounted):
 #     - No OpenVPN, no UI port forwarder.
-#     - Runs /app/hivestrike (defaults to -mode ctf: no web UI, no online translation).
+#     - Runs /app/blacklance (defaults to -mode ctf: no web UI, no online translation).
 #
-#   Local mode (auto-detected when HIVESTRIKE_VPN_CONFIG or /run/vpn-src/task.ovpn exists):
+#   Local mode (auto-detected when BLACKLANCE_VPN_CONFIG or /run/vpn-src/task.ovpn exists):
 #     - Copies the .ovpn to root-only 0600 /run/vpn/task.ovpn, starts OpenVPN, waits for tun0.
-#     - When effective mode is ui/view and HIVESTRIKE_UI_FORWARD_PORT is set, starts an
+#     - When effective mode is ui/view and BLACKLANCE_UI_FORWARD_PORT is set, starts an
 #       eth0:<fwd> -> 127.0.0.1:<ui-port> socat forwarder so the host browser can reach the UI
-#       while keeping loopback isolated from bees.
+#       while keeping loopback isolated from operators.
 #
 # Watchdog policy: restart after a crash, never after a clean exit (0) or configuration error (2).
 set -u
@@ -17,14 +17,14 @@ CHILD_PID=0
 SOCAT_PID=0
 
 # Ensure root-only permissions on config and traversable native data dirs so
-# privilege separation (bee uid 1001) and CredentialLeaks checks pass cleanly.
+# privilege separation (operator uid 1001) and CredentialLeaks checks pass cleanly.
 if [ -f /app/config.yaml ]; then
   chmod 0600 /app/config.yaml 2>/dev/null || true
 fi
-DATA_DIR="${HIVESTRIKE_DATA_DIR:-/var/lib/hivestrike/data}"
+DATA_DIR="${BLACKLANCE_DATA_DIR:-/var/lib/blacklance/data}"
 mkdir -p "$DATA_DIR/artifacts" "$DATA_DIR/workspaces" /data 2>/dev/null || true
-chmod 0755 /var/lib/hivestrike "$DATA_DIR" "$DATA_DIR/artifacts" "$DATA_DIR/workspaces" 2>/dev/null || true
-chown bee:bee "$DATA_DIR/workspaces" 2>/dev/null || true
+chmod 0755 /var/lib/blacklance "$DATA_DIR" "$DATA_DIR/artifacts" "$DATA_DIR/workspaces" 2>/dev/null || true
+chown operator:operator "$DATA_DIR/workspaces" 2>/dev/null || true
 
 cleanup_helpers() {
   if [ "$SOCAT_PID" -ne 0 ]; then
@@ -50,13 +50,13 @@ forward_term() {
 trap forward_term SIGTERM SIGINT
 
 # 1. Auto-detect local OpenVPN profile (skipped completely in hosted mode).
-VPN_SRC="${HIVESTRIKE_VPN_CONFIG:-}"
+VPN_SRC="${BLACKLANCE_VPN_CONFIG:-}"
 if [ -z "$VPN_SRC" ] && [ -f /run/vpn-src/task.ovpn ]; then
   VPN_SRC="/run/vpn-src/task.ovpn"
 fi
 if [ -n "$VPN_SRC" ]; then
   if [ ! -f "$VPN_SRC" ]; then
-    echo "[entrypoint] ERROR: HIVESTRIKE_VPN_CONFIG=$VPN_SRC does not exist"
+    echo "[entrypoint] ERROR: BLACKLANCE_VPN_CONFIG=$VPN_SRC does not exist"
     exit 2
   fi
   if ! command -v openvpn >/dev/null 2>&1; then
@@ -91,8 +91,8 @@ if [ -n "$VPN_SRC" ]; then
 fi
 
 # 2. Detect effective mode & optional local UI port forwarder (strictly off in ctf mode).
-EFF_MODE="${HIVESTRIKE_MODE:-ctf}"
-EFF_LISTEN="${HIVESTRIKE_UI_LISTEN:-127.0.0.1:8080}"
+EFF_MODE="${BLACKLANCE_MODE:-ctf}"
+EFF_LISTEN="${BLACKLANCE_UI_LISTEN:-127.0.0.1:8080}"
 prev=""
 for arg in "$@"; do
   case "$prev" in
@@ -107,7 +107,7 @@ for arg in "$@"; do
 done
 EFF_MODE="$(printf '%s' "$EFF_MODE" | tr '[:upper:]' '[:lower:]')"
 
-FWD_PORT="${HIVESTRIKE_UI_FORWARD_PORT:-}"
+FWD_PORT="${BLACKLANCE_UI_FORWARD_PORT:-}"
 if [ -n "$FWD_PORT" ] && { [ "$EFF_MODE" = "ui" ] || [ "$EFF_MODE" = "view" ]; }; then
   UI_PORT="${EFF_LISTEN##*:}"
   UI_PORT="${UI_PORT:-8080}"
@@ -118,23 +118,23 @@ if [ -n "$FWD_PORT" ] && { [ "$EFF_MODE" = "ui" ] || [ "$EFF_MODE" = "view" ]; }
   SOCAT_PID=$!
 fi
 
-echo "[watchdog] starting hivestrike mode=${EFF_MODE} args=${*:-<default>} vpn=${VPN_SRC:+on} gateway_override=${LLM_GATEWAY_URL:+set} benchmark_url=${BENCHMARK_BASE_URL:+set} benchmark_token=${BENCHMARK_TOKEN:+set} model_key=${HIVESTRIKE_MODEL_KEY:+set}"
+echo "[watchdog] starting blacklance mode=${EFF_MODE} args=${*:-<default>} vpn=${VPN_SRC:+on} gateway_override=${LLM_GATEWAY_URL:+set} benchmark_url=${BENCHMARK_BASE_URL:+set} benchmark_token=${BENCHMARK_TOKEN:+set} model_key=${BLACKLANCE_MODEL_KEY:+set}"
 
 while true; do
-  /app/hivestrike "$@" &
+  /app/blacklance "$@" &
   CHILD_PID=$!
   wait "$CHILD_PID"
   CODE=$?
   if [ "$CODE" -eq 0 ]; then
-    echo "[watchdog] hivestrike exited 0; not restarting"
+    echo "[watchdog] blacklance exited 0; not restarting"
     cleanup_helpers
     exit 0
   fi
   if [ "$CODE" -eq 2 ]; then
-    echo "[watchdog] hivestrike exited 2 (configuration); fix the configuration, not restarting"
+    echo "[watchdog] blacklance exited 2 (configuration); fix the configuration, not restarting"
     cleanup_helpers
     exit 2
   fi
-  echo "[watchdog] hivestrike exited code=$CODE; restarting in 2s..."
+  echo "[watchdog] blacklance exited code=$CODE; restarting in 2s..."
   sleep 2
 done

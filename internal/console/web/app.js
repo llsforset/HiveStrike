@@ -1,4 +1,4 @@
-/* BLACKLANCE · HiveStrike 战术控制台。
+/* BLACKLANCE · BlackLance 战术控制台。
    无构建步骤、零外部依赖、严格同源 CSP：所有来自题目、模型或 agent 的文字
    一律经 textContent 写入，绝不使用 innerHTML。 */
 (function () {
@@ -63,33 +63,33 @@
   const command = (args) => {
     try { const a = JSON.parse(args); return typeof a.command === "string" ? a.command : args; } catch (e) { return args; }
   };
-  const roleFromBee = (id) => {
+  const roleFromOperator = (id) => {
     const s = String(id || "");
-    for (const r of ["neuro_sym", "psych_redteam", "exploit", "pivot", "scout", "blitz"]) {
+    for (const r of ["neuro_sym", "psych_redteam", "striker", "verifier", "exploit", "pivot", "scout", "blitz"]) {
       if (s.includes("_" + r + "_") || s === r) return r;
     }
     return s.split("_")[1] || "";
   };
 
   // ------------------------------------------------------------ 中文名（保持单行与 2 空格缩进以兼容测试解析）
-  const ROLE = { scout: "侦察手", blitz: "突击手", exploit: "尖兵", neuro_sym: "解析手", psych_redteam: "影袭手", pivot: "渗透手" };
-  const ROLE_TAG = { scout: "RECON", blitz: "BLITZ", exploit: "VANGUARD", neuro_sym: "CIPHER", psych_redteam: "SPECTER", pivot: "GHOST" };
+  const ROLE = { scout: "侦察手", blitz: "突击手", striker: "主攻手", exploit: "尖兵", neuro_sym: "解析手", psych_redteam: "影袭手", pivot: "渗透手", verifier: "复核手" };
+  const ROLE_TAG = { scout: "RECON", blitz: "BLITZ", striker: "STRIKER", exploit: "VANGUARD", neuro_sym: "CIPHER", psych_redteam: "SPECTER", pivot: "GHOST", verifier: "VERIFY" };
   const TIER = { fast: "快速档", code: "代码档", reason: "推理档" };
-  const STATUS = { pending: "未开始", scouting: "侦察中", blitz: "突击中", swarm: "协同攻坚中", parked: "已挂起", solved: "已解出" };
+  const STATUS = { pending: "未开始", scouting: "侦察中", blitz: "突击中", squad: "协同攻坚中", parked: "已挂起", solved: "已解出" };
   const DIFF = { unknown: "未定级", easy: "简单", medium: "中等", hard: "困难" };
   const TRACK = { unknown: "未分类", web: "Web", source_audit: "源码审计", binary_pwn: "二进制", social_sim: "社会工程", ai_agent: "AI 智能体", intranet: "内网", full_chain: "全链路" };
   const FACT_KIND = { service: "服务", endpoint: "端点", cred: "凭据", vuln: "漏洞", loot: "战利品", origin: "起点", note: "备注", config: "配置", verification: "核实" };
   const SIG_KIND = { attack_surface: "攻击面", vuln_lead: "漏洞线索", credential: "凭据", shell_session: "会话", internal_net: "内网", binary_sample: "二进制样本", source_repo: "源码仓库", ai_agent_target: "AI 目标", bounty: "悬赏", human_hint: "人工提示" };
-  const NODE = { target: "目标", bee: "干员", fact: "事实", signal: "线索", dead: "死路", flag: "Flag", chat: "讨论" };
+  const NODE = { target: "目标", operator: "干员", fact: "事实", signal: "线索", dead: "死路", flag: "Flag", chat: "讨论" };
   const EDGE = { launched: "打这道题时第一个出发", wrote: "写下", observer: "Observer 以它的名义记下", evidence: "它的工具调用产出了这条记录的证据", read: "出发时读到了", claimed: "认领", captured: "拿到 Flag", based_on: "基于", replies: "回答" };
   const MSG_KIND = { finding: "发现", help: "求助", reply: "回复", plan: "分工", note: "运营者", system: "系统" };
   const OUTCOME = { completed: "正常结束", concluded: "得出结论", cancelled: "被打断", aborted: "异常中断", error: "出错", failed: "出错", panic: "崩溃", timeout: "超时", forbidden: "用了被禁的手法，被引擎终止" };
-  const HELP = { open: "待回应", queen_noted: "指挥已记", answered: "已回应", closed: "已收下" };
+  const HELP = { open: "待回应", commander_noted: "指挥已记", answered: "已回应", closed: "已收下" };
   const LOOK = { ok: "放着不管", steer: "纠偏", ask: "替它向讨论室求助", kill: "终止该干员" };
 
   // ------------------------------------------------------------ 状态
   let savedLang = "en";
-  try { savedLang = localStorage.getItem("hive-chat-lang") === "zh" ? "zh" : "en"; } catch (e) { /* 忽略 */ }
+  try { savedLang = localStorage.getItem("lance-chat-lang") === "zh" ? "zh" : "en"; } catch (e) { /* 忽略 */ }
 
   const state = {
     view: "overview",
@@ -104,7 +104,7 @@
     graphChallenge: null,
     graphReads: false,
     graphCalls: false,
-    beeCallsCache: {},
+    operatorCallsCache: {},
     rooms: [],
     roomData: null,
     logs: [],
@@ -118,6 +118,20 @@
     allowlistCanControl: false,
     models: [],
     modelsCanControl: false,
+    chatAvailable: true,
+    chatCanLaunch: true,
+    chatReason: "",
+    chatSessions: [],
+    chatSessionID: "",
+    chatDetail: null,
+    maskConfig: null,
+    maskCatalog: null,
+    maskHits: [],
+    egressAvailable: true,
+    egressActive: null,
+    egressServers: [],
+    egressProfiles: [],
+    egressCommandLists: [],
     translations: {},   // key -> zh string
     chatLang: savedLang,
     xlateUnavailable: "",
@@ -144,6 +158,15 @@
       throw err;
     }
     return res.json();
+  }
+  async function getText(path) {
+    const res = await fetch(path, { cache: "no-store", credentials: "same-origin", headers: gate.headers() });
+    if (!res.ok) {
+      const err = new Error(gate.asks(res.status) ? "引擎要这一页的口令" : "引擎回答 " + res.status);
+      err.status = res.status;
+      throw err;
+    }
+    return res.text();
   }
   async function sendJSON(method, path, body, extraOpts) {
     const opts = {
@@ -177,20 +200,20 @@
     if (state.graphChallenge === chalID) {
       state.graph = g;
       // 合并已缓存的干员工具调用
-      for (const b of (g.bees || [])) {
-        if ((!b.calls || !b.calls.length) && state.beeCallsCache[b.id]) b.calls = state.beeCallsCache[b.id];
+      for (const b of (g.operators || [])) {
+        if ((!b.calls || !b.calls.length) && state.operatorCallsCache[b.id]) b.calls = state.operatorCallsCache[b.id];
       }
     }
     return g;
   }
-  async function loadBeeCalls(beeID) {
-    if (!beeID) return [];
-    if (state.beeCallsCache[beeID]) return state.beeCallsCache[beeID];
-    const data = await getJSON("/api/bees/" + encodeURIComponent(beeID) + "/calls");
+  async function loadOperatorCalls(operatorID) {
+    if (!operatorID) return [];
+    if (state.operatorCallsCache[operatorID]) return state.operatorCallsCache[operatorID];
+    const data = await getJSON("/api/operators/" + encodeURIComponent(operatorID) + "/calls");
     const calls = (data && data.calls) || [];
-    state.beeCallsCache[beeID] = calls;
-    if (state.graph && state.graph.bees) {
-      const hit = state.graph.bees.find((b) => b.id === beeID);
+    state.operatorCallsCache[operatorID] = calls;
+    if (state.graph && state.graph.operators) {
+      const hit = state.graph.operators.find((b) => b.id === operatorID);
       if (hit) hit.calls = calls;
     }
     return calls;
@@ -322,7 +345,7 @@
         xlateAbort = null;
       }
     }
-    try { localStorage.setItem("hive-chat-lang", state.chatLang); } catch (e) { /* 忽略 */ }
+    try { localStorage.setItem("lance-chat-lang", state.chatLang); } catch (e) { /* 忽略 */ }
     paint();
   }
   function isReadOnlyRun(runID) {
@@ -413,6 +436,42 @@
         const data = await getJSON("/api/models");
         state.models = (data && data.models) || [];
         state.modelsCanControl = !!(data && data.can_control);
+      } else if (v === "chat") {
+        const res = await getJSON("/api/chat/sessions");
+        state.chatAvailable = !!(res && res.available);
+        state.chatCanLaunch = !!(res && res.can_launch);
+        state.chatReason = (res && res.reason) || "";
+        state.chatSessions = (res && res.sessions) || [];
+        if (!state.chatSessionID && state.chatSessions.length) {
+          state.chatSessionID = state.chatSessions[0].id;
+        }
+        if (state.chatSessionID) {
+          try {
+            state.chatDetail = await getJSON("/api/chat/sessions/" + encodeURIComponent(state.chatSessionID));
+          } catch (e) {
+            state.chatDetail = null;
+          }
+        }
+      } else if (v === "mask") {
+        const [cfgRes, hitsRes] = await Promise.all([
+          getJSON("/api/data-mask"),
+          getJSON("/api/data-mask/hits?limit=100").catch(() => ({ hits: [] })),
+        ]);
+        state.maskConfig = (cfgRes && cfgRes.config) || null;
+        state.maskCatalog = (cfgRes && cfgRes.catalog) || null;
+        state.maskHits = (hitsRes && hitsRes.hits) || [];
+      } else if (v === "egress") {
+        const [eg, srvs, profs, lists] = await Promise.all([
+          getJSON("/api/egress"),
+          getJSON("/api/servers").catch(() => ({ items: [] })),
+          getJSON("/api/egress/profiles").catch(() => ({ items: [] })),
+          getJSON("/api/egress/command-lists").catch(() => ({ items: [] })),
+        ]);
+        state.egressAvailable = !!(eg && eg.available);
+        state.egressActive = (eg && eg.active) || null;
+        state.egressServers = (srvs && srvs.items) || [];
+        state.egressProfiles = (profs && profs.items) || [];
+        state.egressCommandLists = (lists && lists.items) || [];
       } else if (v === "logs") {
         state.logs = await getJSON("/api/logs");
       } else if (v === "settings") {
@@ -451,7 +510,7 @@
       const online = await pollOnce(seq);
       if (!online || seq !== pollSeq) return;
       paint();
-      const delay = state.view === "logs" ? 1500 : (state.view === "telemetry" || state.view === "models") ? 5000 : 2500;
+      const delay = state.view === "logs" ? 1500 : (state.view === "telemetry" || state.view === "models" || state.view === "mask" || state.view === "egress") ? 5000 : 2500;
       pollTimer = setTimeout(tick, delay);
     };
     tick();
@@ -479,15 +538,18 @@
 
   // ------------------------------------------------------------ 侧栏与顶栏
   const VIEWS = {
+    chat: { crumb: "任务对话" },
     overview: { crumb: "总览" },
-    challenges: { crumb: "题目" },
+    challenges: { crumb: "题目 / 任务" },
     graph: { crumb: "攻击图谱" },
     rooms: { crumb: "讨论室" },
     telemetry: { crumb: "遥测与历史" },
     logs: { crumb: "实时日志" },
     models: { crumb: "模型配置" },
+    egress: { crumb: "出口与转发" },
+    mask: { crumb: "数据脱敏" },
     settings: { crumb: "运行设置" },
-    challenge: { crumb: "题目详情" },
+    challenge: { crumb: "任务详情" },
   };
 
   function paintBadges(o) {
@@ -498,7 +560,7 @@
       b.hidden = !show;
     };
     const unsolved = Math.max(0, (o.challenges || 0) - (o.challenges_solved || 0));
-    set("#nav-active", String(o.bees_active || 0), (o.bees_active || 0) > 0);
+    set("#nav-active", String(o.operators_active || 0), (o.operators_active || 0) > 0);
     set("#nav-unsolved", String(unsolved), unsolved > 0);
     set("#nav-help", String(o.help_open || 0), (o.help_open || 0) > 0);
   }
@@ -509,14 +571,14 @@
     const word = $("#engine-word");
     const pause = $("#pause-btn");
     if (!o) return;
-    if (o.queen === "paused") {
+    if (o.commander === "paused") {
       if (dot) dot.className = "engine-dot idle";
       if (engine) engine.classList.remove("live");
       if (word) word.textContent = "指挥已暂停";
-    } else if (o.bees_active > 0) {
+    } else if (o.operators_active > 0) {
       if (dot) dot.className = "engine-dot ok";
       if (engine) engine.classList.add("live");
-      if (word) word.textContent = "作战中 · " + o.bees_active + " 在途";
+      if (word) word.textContent = "作战中 · " + o.operators_active + " 在途";
     } else {
       if (dot) dot.className = "engine-dot";
       if (engine) engine.classList.remove("live");
@@ -525,7 +587,7 @@
     if (!pause) return;
     if (o.can_control === false) { pause.hidden = true; return; }
     pause.hidden = false;
-    pause.textContent = o.queen === "paused" ? "恢复指挥" : "暂停指挥";
+    pause.textContent = o.commander === "paused" ? "恢复指挥" : "暂停指挥";
   }
 
   // ------------------------------------------------------------ 路由
@@ -535,6 +597,7 @@
     const path = parts[0];
     const arg = parts[1];
     switch (path) {
+      case "chat": return { view: "chat" };
       case "challenges": return { view: "challenges" };
       case "challenge": return { view: "challenge", challenge: arg ? decodeURIComponent(arg) : null };
       case "graph": return { view: "graph", graphChallenge: arg ? decodeURIComponent(arg) : undefined };
@@ -542,6 +605,8 @@
       case "telemetry": return { view: "telemetry" };
       case "logs": return { view: "logs" };
       case "models": return { view: "models" };
+      case "egress": return { view: "egress" };
+      case "mask": return { view: "mask" };
       case "settings": return { view: "settings" };
       default: return { view: "overview" };
     }
@@ -597,10 +662,11 @@
   }
 
   // ------------------------------------------------------------ 绘制
-  let paintOverview, paintChallenges, paintChallenge, paintGraphPage, paintRooms, paintTelemetry, paintLogs, paintModels, paintSettings;
+  let paintChat, paintOverview, paintChallenges, paintChallenge, paintGraphPage, paintRooms, paintTelemetry, paintLogs, paintModels, paintEgress, paintMask, paintSettings;
   function paint() {
     const v = state.view;
-    if (v === "overview" && paintOverview) paintOverview($("#view-overview"));
+    if (v === "chat" && paintChat) paintChat($("#view-chat"));
+    else if (v === "overview" && paintOverview) paintOverview($("#view-overview"));
     else if (v === "challenges" && paintChallenges) paintChallenges($("#view-challenges"));
     else if (v === "challenge" && paintChallenge) paintChallenge($("#view-challenges"));
     else if (v === "graph" && paintGraphPage) paintGraphPage($("#view-graph"));
@@ -608,13 +674,15 @@
     else if (v === "telemetry" && paintTelemetry) paintTelemetry($("#view-telemetry"));
     else if (v === "logs" && paintLogs) paintLogs($("#view-logs"));
     else if (v === "models" && paintModels) paintModels($("#view-models"));
+    else if (v === "egress" && paintEgress) paintEgress($("#view-egress"));
+    else if (v === "mask" && paintMask) paintMask($("#view-mask"));
     else if (v === "settings" && paintSettings) paintSettings($("#view-settings"));
     if (state.overview) { paintChrome(state.overview); paintBadges(state.overview); }
   }
 
   const shared = {
-    state, $, el, svgEl, num, compact, money, clock, dateTime, howLong, flat, command, roleFromBee,
-    getJSON, postJSON, putJSON, deleteJSON, loadGraphFor, loadBeeCalls, translateMessages, resetTranslateQueue, setChatLang,
+    state, $, el, svgEl, num, compact, money, clock, dateTime, howLong, flat, command, roleFromOperator,
+    getJSON, getText, postJSON, putJSON, deleteJSON, loadGraphFor, loadOperatorCalls, translateMessages, resetTranslateQueue, setChatLang,
     isReadOnlyRun, openRunRooms, openRunTelemetry, go, schedule, paint, toast,
     ROLE, ROLE_TAG, TIER, STATUS, DIFF, TRACK, FACT_KIND, SIG_KIND, NODE, EDGE, MSG_KIND, OUTCOME, HELP, LOOK,
   };
@@ -624,6 +692,10 @@
   const detail = window.makeDetailPages(Object.assign({}, shared, { graphPage }));
   const telemetryPage = window.makeTelemetryPage(shared);
   const modelsPage = window.makeModelsPage(shared);
+  const chatPage = window.makeChatPage(shared);
+  const maskPage = window.makeMaskPage(shared);
+  const egressPage = window.makeEgressPage(shared);
+  paintChat = chatPage.page;
   paintOverview = base.overview;
   paintChallenges = base.challenges;
   paintChallenge = detail.challenge;
@@ -632,6 +704,8 @@
   paintTelemetry = telemetryPage.page;
   paintLogs = base.logs;
   paintModels = modelsPage.page;
+  paintEgress = egressPage.page;
+  paintMask = maskPage.page;
   paintSettings = base.settings;
 
   // ------------------------------------------------------------ 顶栏操作
@@ -640,7 +714,7 @@
     pauseBtn.addEventListener("click", async () => {
       pauseBtn.disabled = true;
       try {
-        const held = state.overview && state.overview.queen === "paused";
+        const held = state.overview && state.overview.commander === "paused";
         await postJSON(held ? "/api/control/release" : "/api/control/hold", {});
         await pollOnce(pollSeq);
         paint();
@@ -662,13 +736,13 @@
   // ------------------------------------------------------------ 主题与侧栏（默认深色）
   const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
   function savedTheme() {
-    try { return localStorage.getItem("hive-theme") || "dark"; } catch (e) { return "dark"; }
+    try { return localStorage.getItem("lance-theme") || "dark"; } catch (e) { return "dark"; }
   }
   function applyTheme() {
     const saved = savedTheme();
     const theme = saved === "light" || saved === "dark" ? saved : (darkQuery.matches ? "dark" : "light");
     document.documentElement.dataset.theme = theme;
-    document.documentElement.dataset.hiveTheme = saved;
+    document.documentElement.dataset.lanceTheme = saved;
     const tw = $("#theme-word");
     if (tw) tw.textContent = theme === "dark" ? "浅色" : "深色";
   }
@@ -678,7 +752,7 @@
   if (themeBtn) {
     themeBtn.addEventListener("click", () => {
       const dark = document.documentElement.dataset.theme === "dark";
-      try { localStorage.setItem("hive-theme", dark ? "light" : "dark"); } catch (e) { /* 忽略 */ }
+      try { localStorage.setItem("lance-theme", dark ? "light" : "dark"); } catch (e) { /* 忽略 */ }
       applyTheme();
       paint();
     });
@@ -686,13 +760,13 @@
 
   function initLayout() {
     let collapsed = false;
-    try { collapsed = localStorage.getItem("hive-collapsed") === "1"; } catch (e) { /* 忽略 */ }
+    try { collapsed = localStorage.getItem("lance-collapsed") === "1"; } catch (e) { /* 忽略 */ }
     const shell = document.querySelector(".shell");
     if (!shell) return;
     const narrow = () => window.matchMedia("(max-width: 900px)").matches;
     const setCollapsed = (on) => {
       shell.classList.toggle("collapsed", on);
-      try { localStorage.setItem("hive-collapsed", on ? "1" : "0"); } catch (e) { /* 忽略 */ }
+      try { localStorage.setItem("lance-collapsed", on ? "1" : "0"); } catch (e) { /* 忽略 */ }
     };
     const setExpanded = (on) => shell.classList.toggle("expanded", on);
     setCollapsed(collapsed);

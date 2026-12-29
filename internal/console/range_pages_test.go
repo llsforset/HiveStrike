@@ -47,8 +47,8 @@ const base = window.makeBasePages(kit);
 const views = JSON.parse(process.argv[1]);
 const out = {};
 for (const [name, v] of Object.entries(views)) {
-  state.overview = { mode: v.mode, now: 100, started: 0, challenges: v.challenges, challenges_solved: v.completed, bees_active: 0, bees_done: 0, tokens: 0, tokens_by_tier: { reason: 0, code: 0, fast: 0 },
-    queen: "running", help_open: 0, rooms: {}, by_status: {}, by_track: {}, can_control: false, switches: {} };
+  state.overview = { mode: v.mode, now: 100, started: 0, challenges: v.challenges, challenges_solved: v.completed, operators_active: 0, operators_done: 0, tokens: 0, tokens_by_tier: { reason: 0, code: 0, fast: 0 },
+    commander: "running", help_open: 0, rooms: {}, by_status: {}, by_track: {}, can_control: false, switches: {} };
   state.range = v;
   state.challenges = [];
   const root = node("div"); base.overview(root);

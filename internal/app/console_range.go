@@ -4,11 +4,11 @@ import (
 	"context"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/arena"
-	"github.com/llsforset/HiveStrike/internal/board"
-	"github.com/llsforset/HiveStrike/internal/config"
-	"github.com/llsforset/HiveStrike/internal/console"
-	"github.com/llsforset/HiveStrike/internal/manual"
+	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/config"
+	"github.com/llsforset/blacklance/internal/console"
+	"github.com/llsforset/blacklance/internal/manual"
 )
 
 // What the management page reads of the range the engine fights on. All of it
@@ -60,7 +60,7 @@ func (a *App) rangeView(ctx context.Context) console.RangeView {
 			if ci.Completed {
 				v.Completed++
 			}
-			// The same count the queen closes a challenge by, and the one the
+			// The same count the commander closes a challenge by, and the one the
 			// page shows beside each challenge.
 			taken, total, _, _ := a.flagProgress(id)
 			if caps.NoFlags {
@@ -123,7 +123,7 @@ func (s consoleState) Range(ctx context.Context) console.RangeView {
 }
 
 // FlagProgress is what the engine holds about the flags of one challenge. It
-// is the count the queen closes a challenge by, so the page shows what will
+// is the count the commander closes a challenge by, so the page shows what will
 // happen and not a second count of its own.
 //
 // A range that takes no flag counts goals where another counts flags, for

@@ -13,7 +13,7 @@ import (
 // it, so links have something real to join.
 func openKnowledgeBoard(t *testing.T) (*Board, string, []string) {
 	t.Helper()
-	b, err := Open(filepath.Join(t.TempDir(), "hive.db"))
+	b, err := Open(filepath.Join(t.TempDir(), "lance.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -29,21 +29,21 @@ func openKnowledgeBoard(t *testing.T) (*Board, string, []string) {
 	if err != nil {
 		t.Fatalf("artifact: %v", err)
 	}
-	f1, err := b.AddFact(ctx, Fact{ChallengeID: "k1", Kind: "service", Title: "nginx 1.25", Summary: "s", EvidenceArtifactID: art, CreatorBee: "bee_a"})
+	f1, err := b.AddFact(ctx, Fact{ChallengeID: "k1", Kind: "service", Title: "nginx 1.25", Summary: "s", EvidenceArtifactID: art, CreatorOperator: "op_a"})
 	if err != nil {
 		t.Fatalf("fact: %v", err)
 	}
-	f2, err := b.AddFact(ctx, Fact{ChallengeID: "k1", Kind: "endpoint", Title: "/admin", Summary: "s", EvidenceArtifactID: art, CreatorBee: "bee_a"})
+	f2, err := b.AddFact(ctx, Fact{ChallengeID: "k1", Kind: "endpoint", Title: "/admin", Summary: "s", EvidenceArtifactID: art, CreatorOperator: "op_a"})
 	if err != nil {
 		t.Fatalf("fact: %v", err)
 	}
-	s1, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigVulnLead, Title: "sqli in login", PheromoneBase: 3, CreatorBee: "bee_a"})
+	s1, err := b.EmitSignal(ctx, Signal{ChallengeID: "k1", Kind: SigVulnLead, Title: "sqli in login", PriorityBase: 3, CreatorOperator: "op_a"})
 	if err != nil {
 		t.Fatalf("signal: %v", err)
 	}
 	// A fact of another challenge: a link to it must be refused.
 	art2, _ := b.AddArtifact(ctx, Artifact{ChallengeID: "k2", Kind: "command_output", FilePath: filepath.Join(t.TempDir(), "b.log"), SHA256: "00", SizeBytes: 1})
-	fOther, err := b.AddFact(ctx, Fact{ChallengeID: "k2", Kind: "service", Title: "other fact", EvidenceArtifactID: art2, CreatorBee: "bee_z"})
+	fOther, err := b.AddFact(ctx, Fact{ChallengeID: "k2", Kind: "service", Title: "other fact", EvidenceArtifactID: art2, CreatorOperator: "op_z"})
 	if err != nil {
 		t.Fatalf("fact: %v", err)
 	}
@@ -51,7 +51,7 @@ func openKnowledgeBoard(t *testing.T) (*Board, string, []string) {
 }
 
 // A link is only written when both records are real and on the same
-// challenge. A bee that names a record it invented, or one that belongs to
+// challenge. A operator that names a record it invented, or one that belongs to
 // another challenge, is refused: the rest of its report is kept.
 func TestLinkOnlyJoinsRecordsThatExistOnTheChallenge(t *testing.T) {
 	b, fOther, ids := openKnowledgeBoard(t)
@@ -95,40 +95,40 @@ func TestLinkOnlyJoinsRecordsThatExistOnTheChallenge(t *testing.T) {
 	}
 }
 
-// A bee run is written when the bee leaves and closed when it ends, with what
+// A operator run is written when the operator leaves and closed when it ends, with what
 // it had read. The claim on a signal outlives the lease, which is released
-// when the bee ends.
-func TestBeeRunKeepsTheClaimAndWhatTheBeeRead(t *testing.T) {
+// when the operator ends.
+func TestOperatorRunKeepsTheClaimAndWhatTheOperatorRead(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
 	f1, s1 := ids[0], ids[2]
-	r := BeeRun{ID: "k1_exploit_primary_1", ChallengeID: "k1", Role: "exploit", Tier: "code", StartedAt: 100, StartedNS: 100_000_000_001, Mission: "take the login", Claimed: s1}
-	if err := b.StartBeeRun(ctx, r); err != nil {
+	r := OperatorRun{ID: "k1_exploit_primary_1", ChallengeID: "k1", Role: "exploit", Tier: "code", StartedAt: 100, StartedNS: 100_000_000_001, Mission: "take the login", Claimed: s1}
+	if err := b.StartOperatorRun(ctx, r); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	if err := b.RecordBeeReads(ctx, r.ID, []RecordRef{{RecFact, f1}, {RecSignal, s1}}); err != nil {
+	if err := b.RecordOperatorReads(ctx, r.ID, []RecordRef{{RecFact, f1}, {RecSignal, s1}}); err != nil {
 		t.Fatalf("reads: %v", err)
 	}
-	if err := b.EndBeeRun(ctx, r.ID, "completed", 7); err != nil {
+	if err := b.EndOperatorRun(ctx, r.ID, "completed", 7); err != nil {
 		t.Fatalf("end: %v", err)
 	}
-	runs, err := b.BeeRunsOf(ctx, "k1")
+	runs, err := b.OperatorRunsOf(ctx, "k1")
 	if err != nil || len(runs) != 1 {
 		t.Fatalf("runs: %+v err=%v", runs, err)
 	}
 	if runs[0].Claimed != s1 || runs[0].Outcome != "completed" || runs[0].Turns != 7 || runs[0].Mission != "take the login" {
 		t.Fatalf("the run must keep its claim, mission and outcome: %+v", runs[0])
 	}
-	reads, err := b.BeeReads(ctx, r.ID)
+	reads, err := b.OperatorReads(ctx, r.ID)
 	if err != nil || len(reads) != 2 {
 		t.Fatalf("reads: %+v err=%v", reads, err)
 	}
-	got, err := b.BeeRun(ctx, r.ID)
+	got, err := b.OperatorRun(ctx, r.ID)
 	if err != nil || got == nil || got.Role != "exploit" {
-		t.Fatalf("BeeRun: %+v err=%v", got, err)
+		t.Fatalf("OperatorRun: %+v err=%v", got, err)
 	}
-	if _, err := b.BeeRun(ctx, "no_such_bee"); err == nil {
-		t.Fatal("a bee that never ran must not be found")
+	if _, err := b.OperatorRun(ctx, "no_such_op"); err == nil {
+		t.Fatal("a operator that never ran must not be found")
 	}
 }
 
@@ -138,7 +138,7 @@ func TestPlanKeepsItsLinesAndDropsAForeignSignal(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
 	s1 := ids[2]
-	p := Plan{ID: "plan_1", Challenge: "k1", Action: "swarm", Tier: "code", Source: "model", Rationale: "two angles", Division: []string{"exploit takes the login", "scout rechecks"}, CreatedAt: 5}
+	p := Plan{ID: "plan_1", Challenge: "k1", Action: "squad", Tier: "code", Source: "model", Rationale: "two angles", Division: []string{"exploit takes the login", "scout rechecks"}, CreatedAt: 5}
 	roles := []PlanRole{{Role: "exploit", Count: 1, Goal: "sql injection in /login", Signal: s1}, {Role: "pivot", Count: 1, Goal: "x", Signal: "sig_foreign"}}
 	if err := b.SavePlan(ctx, p, roles); err != nil {
 		t.Fatalf("save: %v", err)
@@ -162,21 +162,21 @@ func TestRoomRefusesTheSameMessageTwice(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
 	f1 := ids[0]
-	first, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_a", AuthorRole: "exploit", Kind: MsgFinding, Body: "The login form builds SQL from the username."})
+	first, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_a", AuthorRole: "exploit", Kind: MsgFinding, Body: "The login form builds SQL from the username."})
 	if err != nil {
 		t.Fatalf("post: %v", err)
 	}
 	if first.Seq != 1 || first.Ref() != "k1#1" {
 		t.Fatalf("the first message of a room is #1: %+v", first)
 	}
-	_, _, err = b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_b", Kind: MsgFinding, Body: "the  login form builds sql from the username"})
+	_, _, err = b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_b", Kind: MsgFinding, Body: "the  login form builds sql from the username"})
 	if !errors.Is(err, ErrDuplicateMessage) {
-		t.Fatalf("the same message from another bee must be refused as a duplicate, got %v", err)
+		t.Fatalf("the same message from another operator must be refused as a duplicate, got %v", err)
 	}
-	if _, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_b", Body: "   "}); !errors.Is(err, ErrEmptyMessage) {
+	if _, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_b", Body: "   "}); !errors.Is(err, ErrEmptyMessage) {
 		t.Fatalf("an empty message must be refused, got %v", err)
 	}
-	second, dropped, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_b", Kind: MsgFinding, Body: "/admin answers 302 without a session.",
+	second, dropped, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_b", Kind: MsgFinding, Body: "/admin answers 302 without a session.",
 		BasedOn: []RecordRef{{RecFact, f1}, {RecFact, "fact_made_up"}}})
 	if err != nil {
 		t.Fatalf("post: %v", err)
@@ -196,7 +196,7 @@ func TestRoomRefusesTheSameMessageTwice(t *testing.T) {
 		t.Fatalf("a message must be linked to the record it is based on: %+v", links)
 	}
 	// Another room is independent.
-	other, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k2", AuthorBee: "bee_b", Body: "The login form builds SQL from the username."})
+	other, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k2", AuthorOperator: "op_b", Body: "The login form builds SQL from the username."})
 	if err != nil || other.Seq != 1 {
 		t.Fatalf("another room takes the same words: %+v err=%v", other, err)
 	}
@@ -214,19 +214,19 @@ func TestRoomRefusesTheSameMessageTwice(t *testing.T) {
 }
 
 // A help request is open from the moment it is asked, answered when a reply
-// arrives, and closed when the bee that asked is done or leaves.
+// arrives, and closed when the operator that asked is done or leaves.
 func TestHelpRequestIsAnsweredAndClosed(t *testing.T) {
 	b, _, _ := openKnowledgeBoard(t)
 	ctx := context.Background()
-	ask, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_a", Kind: MsgHelp, Body: "The payload is blocked at /login. What else should I try?"})
+	ask, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_a", Kind: MsgHelp, Body: "The payload is blocked at /login. What else should I try?"})
 	if err != nil {
 		t.Fatalf("post: %v", err)
 	}
 	open, err := b.HelpRequests(ctx, HelpOpen)
-	if err != nil || len(open) != 1 || open[0].BeeID != "bee_a" || open[0].MessageID != ask.ID {
+	if err != nil || len(open) != 1 || open[0].OperatorID != "op_a" || open[0].MessageID != ask.ID {
 		t.Fatalf("open requests: %+v err=%v", open, err)
 	}
-	reply, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_b", Kind: MsgReply, Body: "Try the username field with a quote.", ReplyTo: ask.ID})
+	reply, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_b", Kind: MsgReply, Body: "Try the username field with a quote.", ReplyTo: ask.ID})
 	if err != nil {
 		t.Fatalf("reply: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestHelpRequestIsAnsweredAndClosed(t *testing.T) {
 	if len(answered) != 1 || answered[0].ReplyCount != 1 {
 		t.Fatalf("answered requests: %+v", answered)
 	}
-	if err := b.CloseHelpOf(ctx, "bee_a"); err != nil {
+	if err := b.CloseHelpOf(ctx, "op_a"); err != nil {
 		t.Fatalf("close: %v", err)
 	}
 	if open, _ := b.HelpRequests(ctx, HelpOpen); len(open) != 0 {
@@ -258,27 +258,27 @@ func TestHelpRequestIsAnsweredAndClosed(t *testing.T) {
 	}
 }
 
-// A bee is handed each message once: its own lines are not handed back, and
+// A operator is handed each message once: its own lines are not handed back, and
 // neither is the global room twice.
-func TestBeeIsHandedEachMessageOnce(t *testing.T) {
+func TestOperatorIsHandedEachMessageOnce(t *testing.T) {
 	b, _, _ := openKnowledgeBoard(t)
 	ctx := context.Background()
-	b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_a", Body: "first"})
-	b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_b", Body: "second"})
-	b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_b", Body: "my own line"})
-	b.PostMessage(ctx, ChatMessage{Channel: GlobalChannel, AuthorBee: "queen", Body: "general advice"})
-	unread, err := b.UnreadFor(ctx, "bee_b", "k1")
+	b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_a", Body: "first"})
+	b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_b", Body: "second"})
+	b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_b", Body: "my own line"})
+	b.PostMessage(ctx, ChatMessage{Channel: GlobalChannel, AuthorOperator: "commander", Body: "general advice"})
+	unread, err := b.UnreadFor(ctx, "op_b", "k1")
 	if err != nil || len(unread) != 2 {
-		t.Fatalf("bee_b must see the first line and the global one: %+v err=%v", unread, err)
+		t.Fatalf("op_b must see the first line and the global one: %+v err=%v", unread, err)
 	}
 	for _, m := range unread {
-		_ = b.MarkBeeRead(ctx, "bee_b", m.ID)
+		_ = b.MarkOperatorRead(ctx, "op_b", m.ID)
 	}
-	if unread, _ := b.UnreadFor(ctx, "bee_b", "k1"); len(unread) != 0 {
+	if unread, _ := b.UnreadFor(ctx, "op_b", "k1"); len(unread) != 0 {
 		t.Fatalf("nothing may be handed twice: %+v", unread)
 	}
-	b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_a", Body: "third"})
-	if unread, _ := b.UnreadFor(ctx, "bee_b", "k1"); len(unread) != 1 || unread[0].Body != "third" {
+	b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_a", Body: "third"})
+	if unread, _ := b.UnreadFor(ctx, "op_b", "k1"); len(unread) != 1 || unread[0].Body != "third" {
 		t.Fatalf("a new line must be handed: %+v", unread)
 	}
 }
@@ -286,7 +286,7 @@ func TestBeeIsHandedEachMessageOnce(t *testing.T) {
 // A blackboard written before these tables existed is brought up to date when
 // it is opened, and its rows are still there.
 func TestOldBlackboardGainsTheNewTables(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "hive.db")
+	path := filepath.Join(t.TempDir(), "lance.db")
 	b, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -296,7 +296,7 @@ func TestOldBlackboardGainsTheNewTables(t *testing.T) {
 		t.Fatal(err)
 	}
 	// What a board from before looked like: none of the new tables.
-	for _, table := range []string{"links", "bee_runs", "bee_reads", "plans", "plan_roles", "chat_messages", "chat_reads", "help_requests"} {
+	for _, table := range []string{"links", "operator_runs", "operator_reads", "plans", "plan_roles", "chat_messages", "chat_reads", "help_requests"} {
 		if _, err := b.DB().ExecContext(ctx, "DROP TABLE "+table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}
@@ -313,11 +313,11 @@ func TestOldBlackboardGainsTheNewTables(t *testing.T) {
 	if err != nil || ch == nil {
 		t.Fatalf("the old row must still be there: %+v err=%v", ch, err)
 	}
-	if _, _, err := b.PostMessage(ctx, ChatMessage{Channel: "old", AuthorBee: "bee", Body: "after the upgrade"}); err != nil {
+	if _, _, err := b.PostMessage(ctx, ChatMessage{Channel: "old", AuthorOperator: "operator", Body: "after the upgrade"}); err != nil {
 		t.Fatalf("the new tables must work after the upgrade: %v", err)
 	}
-	if _, err := b.BeeRunsOf(ctx, "old"); err != nil {
-		t.Fatalf("bee_runs: %v", err)
+	if _, err := b.OperatorRunsOf(ctx, "old"); err != nil {
+		t.Fatalf("operator_runs: %v", err)
 	}
 }
 
@@ -333,25 +333,25 @@ func TestDedupKey(t *testing.T) {
 	}
 }
 
-// The compact board a bee reads lists what grew out of what, and from the text
-// alone the engine can tell which records the bee had read when it left.
-func TestCompactBoardShowsTheLinksAndNamesWhatTheBeeRead(t *testing.T) {
+// The compact board a operator reads lists what grew out of what, and from the text
+// alone the engine can tell which records the operator had read when it left.
+func TestCompactBoardShowsTheLinksAndNamesWhatTheOperatorRead(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
 	f1, f2, s1 := ids[0], ids[1], ids[2]
-	dead, err := b.RecordDeadEnd(ctx, DeadEnd{ChallengeID: "k1", Fingerprint: "web:xss:/x", Reason: "no reflection", CreatorBee: "bee_a"})
+	dead, err := b.RecordDeadEnd(ctx, DeadEnd{ChallengeID: "k1", Fingerprint: "web:xss:/x", Reason: "no reflection", CreatorOperator: "op_a"})
 	if err != nil {
 		t.Fatalf("dead end: %v", err)
 	}
 	if _, err := b.AddLink(ctx, Link{SrcKind: RecFact, SrcID: f1, DstKind: RecSignal, DstID: s1, Kind: LinkBasedOn, ChallengeID: "k1"}); err != nil {
 		t.Fatalf("link: %v", err)
 	}
-	msg, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_c", AuthorRole: "exploit", Kind: MsgFinding,
+	msg, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_c", AuthorRole: "exploit", Kind: MsgFinding,
 		Body: "the error page echoes the query", BasedOn: []RecordRef{{RecFact, f2}}})
 	if err != nil {
 		t.Fatalf("message: %v", err)
 	}
-	if _, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_d", Kind: MsgReply, Body: "quote the username and it breaks", ReplyTo: msg.ID}); err != nil {
+	if _, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_d", Kind: MsgReply, Body: "quote the username and it breaks", ReplyTo: msg.ID}); err != nil {
 		t.Fatalf("reply: %v", err)
 	}
 
@@ -364,13 +364,13 @@ func TestCompactBoardShowsTheLinksAndNamesWhatTheBeeRead(t *testing.T) {
 		"fact " + f1 + " --(based_on)--> signal " + s1,
 		"fact " + f2 + " --(based_on)--> chat " + msg.ID,
 		"DISCUSSION ROOM",
-		"k1#1", "exploit bee_c", "quote the username and it breaks",
+		"k1#1", "exploit op_c", "quote the username and it breaks",
 	} {
 		if !strings.Contains(view, want) {
 			t.Errorf("the board should say %q:\n%s", want, view)
 		}
 	}
-	// What a bee read when it left is read back out of this very text.
+	// What a operator read when it left is read back out of this very text.
 	read := RecordsInBoardText(view)
 	want := []RecordRef{{RecFact, f1}, {RecFact, f2}, {RecSignal, s1}, {RecDead, dead}}
 	if len(read) != len(want) {
@@ -384,7 +384,7 @@ func TestCompactBoardShowsTheLinksAndNamesWhatTheBeeRead(t *testing.T) {
 }
 
 // The compact board is cached by version. A message or a link changes what it
-// says, so the next bee to be launched in the same minute reads the new line
+// says, so the next operator to be launched in the same minute reads the new line
 // and not the cached view from before.
 func TestRoomWritesEndTheLifeOfTheCachedBoard(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
@@ -398,7 +398,7 @@ func TestRoomWritesEndTheLifeOfTheCachedBoard(t *testing.T) {
 	if !strings.Contains(first, "(nothing said yet)") || !strings.Contains(first, "(none recorded yet)") {
 		t.Fatalf("a fresh board has no line and no link: %s", first)
 	}
-	msg, dropped, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_a", Body: "the error page echoes the query", BasedOn: []RecordRef{{RecFact, f1}}})
+	msg, dropped, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_a", Body: "the error page echoes the query", BasedOn: []RecordRef{{RecFact, f1}}})
 	if err != nil || len(dropped) != 0 {
 		t.Fatalf("post: %v dropped=%+v", err, dropped)
 	}
@@ -435,7 +435,7 @@ func TestGlobalRoomJoinsNoRecord(t *testing.T) {
 	b, _, ids := openKnowledgeBoard(t)
 	ctx := context.Background()
 	f1 := ids[0]
-	msg, dropped, err := b.PostMessage(ctx, ChatMessage{Channel: GlobalChannel, AuthorBee: "queen", Body: "quote every parameter before you move on", BasedOn: []RecordRef{{RecFact, f1}}})
+	msg, dropped, err := b.PostMessage(ctx, ChatMessage{Channel: GlobalChannel, AuthorOperator: "commander", Body: "quote every parameter before you move on", BasedOn: []RecordRef{{RecFact, f1}}})
 	if err != nil || msg.Ref() != GlobalChannel+"#1" {
 		t.Fatalf("post: %+v err=%v", msg, err)
 	}
@@ -446,11 +446,11 @@ func TestGlobalRoomJoinsNoRecord(t *testing.T) {
 	// what it says and joined to nothing.
 	// A reply in the global room answers a message of that room; it is kept as
 	// what it says and joined to nothing.
-	ask, _, err := b.PostMessage(ctx, ChatMessage{Channel: GlobalChannel, AuthorBee: "bee_a", Body: "who has seen a login like this?"})
+	ask, _, err := b.PostMessage(ctx, ChatMessage{Channel: GlobalChannel, AuthorOperator: "op_a", Body: "who has seen a login like this?"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, _, err := b.PostMessage(ctx, ChatMessage{Channel: GlobalChannel, AuthorBee: "bee_b", Kind: MsgReply, Body: "the one on the second host", ReplyTo: ask.ID})
+	reply, _, err := b.PostMessage(ctx, ChatMessage{Channel: GlobalChannel, AuthorOperator: "op_b", Kind: MsgReply, Body: "the one on the second host", ReplyTo: ask.ID})
 	if err != nil || reply.ReplyTo != ask.ID {
 		t.Fatalf("reply: %+v err=%v", reply, err)
 	}
@@ -459,7 +459,7 @@ func TestGlobalRoomJoinsNoRecord(t *testing.T) {
 		t.Fatalf("the global room must leave no link on a challenge: %+v err=%v", links, err)
 	}
 	// A line for a name that is no challenge has no room.
-	if _, _, err := b.PostMessage(ctx, ChatMessage{Channel: "nowhere", AuthorBee: "bee_b", Body: "into the void"}); err == nil {
+	if _, _, err := b.PostMessage(ctx, ChatMessage{Channel: "nowhere", AuthorOperator: "op_b", Body: "into the void"}); err == nil {
 		t.Fatal("a channel that is no challenge must be refused")
 	}
 }
@@ -469,7 +469,7 @@ func TestGlobalRoomJoinsNoRecord(t *testing.T) {
 func TestReplyIsJoinedOnlyInsideItsRoom(t *testing.T) {
 	b, _, _ := openKnowledgeBoard(t)
 	ctx := context.Background()
-	inK2, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k2", AuthorBee: "bee_z", Body: "the upload takes a jar"})
+	inK2, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k2", AuthorOperator: "op_z", Body: "the upload takes a jar"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -482,7 +482,7 @@ func TestReplyIsJoinedOnlyInsideItsRoom(t *testing.T) {
 		return ls
 	}
 	// A reply in k1 to a message that lives in k2 is refused explicitly.
-	reply, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorBee: "bee_b", Kind: MsgReply, Body: "try a name with ../", ReplyTo: inK2.ID})
+	reply, _, err := b.PostMessage(ctx, ChatMessage{Channel: "k1", AuthorOperator: "op_b", Kind: MsgReply, Body: "try a name with ../", ReplyTo: inK2.ID})
 	if !errors.Is(err, ErrInvalidReplyTarget) {
 		t.Fatalf("a reply to another room must be rejected with ErrInvalidReplyTarget: %+v err=%v", reply, err)
 	}
@@ -490,7 +490,7 @@ func TestReplyIsJoinedOnlyInsideItsRoom(t *testing.T) {
 		t.Fatalf("no link may be written across rooms: %+v", ls)
 	}
 	// A reply to a message of its own room is joined to it.
-	reply, _, err = b.PostMessage(ctx, ChatMessage{Channel: "k2", AuthorBee: "bee_b", Kind: MsgReply, Body: "try a name with ../", ReplyTo: inK2.ID})
+	reply, _, err = b.PostMessage(ctx, ChatMessage{Channel: "k2", AuthorOperator: "op_b", Kind: MsgReply, Body: "try a name with ../", ReplyTo: inK2.ID})
 	if err != nil || reply.ReplyTo != inK2.ID {
 		t.Fatalf("reply: %+v err=%v", reply, err)
 	}

@@ -20,41 +20,41 @@ const GlobalChannel = "global"
 const (
 	// MsgFinding: a milestone worth telling the others about.
 	MsgFinding = "finding"
-	// MsgHelp: a bee asks the room for help and keeps working until an answer
+	// MsgHelp: a operator asks the room for help and keeps working until an answer
 	// reaches it.
 	MsgHelp = "help"
 	// MsgReply: an answer to a help request or to a message.
 	MsgReply = "reply"
-	// MsgPlan: the queen's division of labour, written at the opening of a stage.
+	// MsgPlan: the commander's division of labour, written at the opening of a stage.
 	MsgPlan = "plan"
 	// MsgNote: an operator's own words.
 	MsgNote = "note"
-	// MsgSystem: the engine's own line (a flag accepted, a bee stopped).
+	// MsgSystem: the engine's own line (a flag accepted, a operator stopped).
 	MsgSystem = "system"
 )
 
 // Help request states.
 const (
-	HelpOpen       = "open"
-	HelpQueenNoted = "queen_noted"
-	HelpAnswered   = "answered"
-	HelpClosed     = "closed"
+	HelpOpen           = "open"
+	HelpCommanderNoted = "commander_noted"
+	HelpAnswered       = "answered"
+	HelpClosed         = "closed"
 )
 
 // ChatMessage is one line of a discussion room.
 type ChatMessage struct {
-	Channel    string      `json:"channel"`
-	Seq        int64       `json:"seq"`
-	ID         string      `json:"id"`
-	AuthorBee  string      `json:"author_bee"`
-	AuthorRole string      `json:"author_role"`
-	Kind       string      `json:"kind"`
-	Body       string      `json:"body"`
-	ReplyTo    string      `json:"reply_to"`
-	BasedOn    []RecordRef `json:"based_on"`
-	ArtifactID string      `json:"artifact_id"`
-	RelayOf    string      `json:"relay_of"`
-	CreatedAt  int64       `json:"created_at"`
+	Channel        string      `json:"channel"`
+	Seq            int64       `json:"seq"`
+	ID             string      `json:"id"`
+	AuthorOperator string      `json:"author_operator"`
+	AuthorRole     string      `json:"author_role"`
+	Kind           string      `json:"kind"`
+	Body           string      `json:"body"`
+	ReplyTo        string      `json:"reply_to"`
+	BasedOn        []RecordRef `json:"based_on"`
+	ArtifactID     string      `json:"artifact_id"`
+	RelayOf        string      `json:"relay_of"`
+	CreatedAt      int64       `json:"created_at"`
 }
 
 // Ref is the name of a message inside its channel: "<channel>#<seq>".
@@ -116,7 +116,7 @@ func (b *Board) PostMessage(ctx context.Context, m ChatMessage) (posted ChatMess
 		return m, nil, err
 	}
 	// The check and the insert sit in one transaction on one connection, so two
-	// bees posting one line at the same moment cannot both pass it.
+	// operators posting one line at the same moment cannot both pass it.
 	var n int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chat_messages WHERE channel = ? AND dedup_key = ?`, m.Channel, key).Scan(&n); err != nil {
 		return m, nil, err
@@ -175,9 +175,9 @@ func (b *Board) PostMessage(ctx context.Context, m ChatMessage) (posted ChatMess
 		}
 		m.ReplyTo = resolved
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO chat_messages (channel, seq, id, author_bee, author_role, kind, body, reply_to, based_on_json, artifact_id, relay_of, dedup_key, created_at, run_id)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO chat_messages (channel, seq, id, author_operator, author_role, kind, body, reply_to, based_on_json, artifact_id, relay_of, dedup_key, created_at, run_id)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.Channel, m.Seq, m.ID, clipRunes(m.AuthorBee, 80), m.AuthorRole, m.Kind, m.Body, m.ReplyTo, string(refsJSON), m.ArtifactID, m.RelayOf, key, m.CreatedAt, b.CurrentRunID()); err != nil {
+		m.Channel, m.Seq, m.ID, clipRunes(m.AuthorOperator, 80), m.AuthorRole, m.Kind, m.Body, m.ReplyTo, string(refsJSON), m.ArtifactID, m.RelayOf, key, m.CreatedAt, b.CurrentRunID()); err != nil {
 		return m, nil, err
 	}
 	for _, r := range kept {
@@ -195,7 +195,7 @@ func (b *Board) PostMessage(ctx context.Context, m ChatMessage) (posted ChatMess
 	if err := tx.Commit(); err != nil {
 		return m, nil, err
 	}
-	// The room is part of what the board shows a bee, so a new line ends the
+	// The room is part of what the board shows a operator, so a new line ends the
 	// life of the cached view like any other write.
 	if challengeID != "" {
 		b.bumpVersion(ctx, challengeID)
@@ -287,54 +287,44 @@ func containsRef(list []RecordRef, r RecordRef) bool {
 
 // OpenHelp opens a help request for a message that asks for help.
 func (b *Board) OpenHelp(ctx context.Context, m ChatMessage) error {
-	_, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO help_requests (message_id, channel, bee_id, status, reply_count, created_at, updated_at)
-		VALUES (?, ?, ?, 'open', 0, ?, ?)`, m.ID, m.Channel, m.AuthorBee, m.CreatedAt, time.Now().Unix())
+	_, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO help_requests (message_id, channel, operator_id, status, reply_count, created_at, updated_at)
+		VALUES (?, ?, ?, 'open', 0, ?, ?)`, m.ID, m.Channel, m.AuthorOperator, m.CreatedAt, time.Now().Unix())
 	return err
 }
 
-// NoteQueenAck records that the commander acknowledged a help request without
+// NoteCommanderAck records that the commander acknowledged a help request without
 // claiming a peer operator already answered it, preventing repeated boilerplate
 // replies while keeping peer answers clearly distinguished.
-func (b *Board) NoteQueenAck(ctx context.Context, messageID string) error {
+func (b *Board) NoteCommanderAck(ctx context.Context, messageID string) error {
 	_, err := b.db.ExecContext(ctx, `UPDATE help_requests SET
 		status = CASE WHEN status = 'open' THEN ? ELSE status END, updated_at = ? WHERE message_id = ?`,
-		HelpQueenNoted, time.Now().Unix(), messageID)
+		HelpCommanderNoted, time.Now().Unix(), messageID)
 	return err
 }
 
 // NoteHelpReply counts a reply under its request and marks it answered.
 func (b *Board) NoteHelpReply(ctx context.Context, messageID string) error {
 	_, err := b.db.ExecContext(ctx, `UPDATE help_requests SET reply_count = reply_count + 1,
-		status = CASE WHEN status IN ('open', 'queen_noted') THEN 'answered' ELSE status END, updated_at = ? WHERE message_id = ?`,
+		status = CASE WHEN status IN ('open', 'commander_noted') THEN 'answered' ELSE status END, updated_at = ? WHERE message_id = ?`,
 		time.Now().Unix(), messageID)
 	return err
 }
 
-// CloseHelp closes a help request: the bee that asked says it is done, or it
-// left without saying so.
-func (b *Board) CloseHelp(ctx context.Context, messageID, status string) error {
-	if status != HelpClosed && status != HelpAnswered {
-		status = HelpClosed
-	}
-	_, err := b.db.ExecContext(ctx, `UPDATE help_requests SET status = ?, updated_at = ? WHERE message_id = ?`, status, time.Now().Unix(), messageID)
+// CloseHelpOf closes every open request of one operator, when the operator leaves.
+func (b *Board) CloseHelpOf(ctx context.Context, operatorID string) error {
+	_, err := b.db.ExecContext(ctx, `UPDATE help_requests SET status = 'closed', updated_at = ? WHERE operator_id = ? AND status IN ('open', 'answered', 'commander_noted')`, time.Now().Unix(), operatorID)
 	return err
 }
 
-// CloseHelpOf closes every open request of one bee, when the bee leaves.
-func (b *Board) CloseHelpOf(ctx context.Context, beeID string) error {
-	_, err := b.db.ExecContext(ctx, `UPDATE help_requests SET status = 'closed', updated_at = ? WHERE bee_id = ? AND status IN ('open', 'answered', 'queen_noted')`, time.Now().Unix(), beeID)
-	return err
-}
-
-// MarkBeeRead records that a bee has been handed a message, so it is not told
+// MarkOperatorRead records that a operator has been handed a message, so it is not told
 // the same line twice.
-func (b *Board) MarkBeeRead(ctx context.Context, beeID, messageID string) error {
-	_, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (bee_id, message_id) VALUES (?, ?)`, beeID, messageID)
+func (b *Board) MarkOperatorRead(ctx context.Context, operatorID, messageID string) error {
+	_, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (operator_id, message_id) VALUES (?, ?)`, operatorID, messageID)
 	return err
 }
 
-// MarkBeeReadBatch records multiple delivered message ids as read by beeID.
-func (b *Board) MarkBeeReadBatch(ctx context.Context, beeID string, ids []string) error {
+// MarkOperatorReadBatch records multiple delivered message ids as read by operatorID.
+func (b *Board) MarkOperatorReadBatch(ctx context.Context, operatorID string, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -343,7 +333,7 @@ func (b *Board) MarkBeeReadBatch(ctx context.Context, beeID string, ids []string
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO chat_reads (bee_id, message_id) VALUES (?, ?)`)
+	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO chat_reads (operator_id, message_id) VALUES (?, ?)`)
 	if err != nil {
 		return err
 	}
@@ -352,7 +342,7 @@ func (b *Board) MarkBeeReadBatch(ctx context.Context, beeID string, ids []string
 		if id == "" {
 			continue
 		}
-		if _, err := stmt.ExecContext(ctx, beeID, id); err != nil {
+		if _, err := stmt.ExecContext(ctx, operatorID, id); err != nil {
 			return err
 		}
 	}
@@ -391,19 +381,20 @@ func (b *Board) ThreadDepth(ctx context.Context, channel, msgID string) int {
 }
 
 // MarkAllReadFor seeds a newly spawned operator's read cursor to cover every
-// existing message in its challenge room (already summarized in RenderCompactBoard)
-// and older global broadcasts, while leaving the latest 10 HQ Broadcast (global)
-// messages unread so newly launched operators still see recent cross-challenge tips.
-func (b *Board) MarkAllReadFor(ctx context.Context, beeID, challengeID string) error {
-	if _, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (bee_id, message_id)
-		SELECT ?, id FROM chat_messages WHERE channel = ?`, beeID, challengeID); err != nil {
+// existing non-directed message in the room. Being mentioned does not
+// imply the operator has seen the message in the truncated snapshot.
+// Keep the latest ten global broadcasts unread as well.
+func (b *Board) MarkAllReadFor(ctx context.Context, operatorID, challengeID string) error {
+	if _, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (operator_id, message_id)
+		SELECT ?, id FROM chat_messages WHERE channel = ?
+        AND instr(lower(body), '@' || lower(?)) = 0`, operatorID, challengeID, operatorID); err != nil {
 		return err
 	}
-	_, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (bee_id, message_id)
+	_, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (operator_id, message_id)
 		SELECT ?, id FROM chat_messages
 		WHERE channel = ?
 		  AND id NOT IN (SELECT id FROM chat_messages WHERE channel = ? ORDER BY seq DESC LIMIT 10)`,
-		beeID, GlobalChannel, GlobalChannel)
+		operatorID, GlobalChannel, GlobalChannel)
 	return err
 }
 
@@ -435,12 +426,12 @@ func (b *Board) MessagesOf(ctx context.Context, channel string, after int64) ([]
 	return out, rows.Err()
 }
 
-const messageSelect = `SELECT channel, seq, id, author_bee, author_role, kind, body, reply_to, based_on_json, artifact_id, relay_of, created_at FROM chat_messages`
+const messageSelect = `SELECT channel, seq, id, author_operator, author_role, kind, body, reply_to, based_on_json, artifact_id, relay_of, created_at FROM chat_messages`
 
 func scanMessage(scan func(dest ...any) error) (ChatMessage, error) {
 	var m ChatMessage
 	var refs string
-	err := scan(&m.Channel, &m.Seq, &m.ID, &m.AuthorBee, &m.AuthorRole, &m.Kind, &m.Body, &m.ReplyTo, &refs, &m.ArtifactID, &m.RelayOf, &m.CreatedAt)
+	err := scan(&m.Channel, &m.Seq, &m.ID, &m.AuthorOperator, &m.AuthorRole, &m.Kind, &m.Body, &m.ReplyTo, &refs, &m.ArtifactID, &m.RelayOf, &m.CreatedAt)
 	if err != nil {
 		return m, err
 	}
@@ -448,16 +439,16 @@ func scanMessage(scan func(dest ...any) error) (ChatMessage, error) {
 	return m, nil
 }
 
-// UnreadFor returns the messages of two channels that a bee has not been
+// UnreadFor returns the messages of two channels that a operator has not been
 // handed yet: its challenge's and the global one. A reply to its own help
 // request comes first, whatever channel it is in.
-func (b *Board) UnreadFor(ctx context.Context, beeID, challengeID string) ([]ChatMessage, error) {
-	rows, err := b.db.QueryContext(ctx, `SELECT m.channel, m.seq, m.id, m.author_bee, m.author_role, m.kind, m.body, m.reply_to, m.based_on_json, m.artifact_id, m.relay_of, m.created_at
+func (b *Board) UnreadFor(ctx context.Context, operatorID, challengeID string) ([]ChatMessage, error) {
+	rows, err := b.db.QueryContext(ctx, `SELECT m.channel, m.seq, m.id, m.author_operator, m.author_role, m.kind, m.body, m.reply_to, m.based_on_json, m.artifact_id, m.relay_of, m.created_at
 		FROM chat_messages m
 		WHERE m.channel IN (?, ?)
-		  AND NOT EXISTS (SELECT 1 FROM chat_reads r WHERE r.bee_id = ? AND r.message_id = m.id)
-		  AND m.author_bee <> ?
-		ORDER BY m.created_at ASC, m.channel ASC, m.seq ASC`, challengeID, GlobalChannel, beeID, beeID)
+		  AND NOT EXISTS (SELECT 1 FROM chat_reads r WHERE r.operator_id = ? AND r.message_id = m.id)
+		  AND m.author_operator <> ?
+		ORDER BY m.created_at ASC, m.channel ASC, m.seq ASC`, challengeID, GlobalChannel, operatorID, operatorID)
 	if err != nil {
 		return nil, err
 	}
@@ -534,17 +525,17 @@ func (b *Board) AllHelpRequests(ctx context.Context) ([]HelpRequest, error) {
 type HelpRequest struct {
 	MessageID  string `json:"message_id"`
 	Channel    string `json:"channel"`
-	BeeID      string `json:"bee_id"`
+	OperatorID string `json:"operator_id"`
 	Status     string `json:"status"`
 	ReplyCount int    `json:"reply_count"`
 	CreatedAt  int64  `json:"created_at"`
 }
 
-const helpSelect = `SELECT message_id, channel, bee_id, status, reply_count, created_at FROM help_requests`
+const helpSelect = `SELECT message_id, channel, operator_id, status, reply_count, created_at FROM help_requests`
 
 func scanHelp(scan func(dest ...any) error) (HelpRequest, error) {
 	var h HelpRequest
-	err := scan(&h.MessageID, &h.Channel, &h.BeeID, &h.Status, &h.ReplyCount, &h.CreatedAt)
+	err := scan(&h.MessageID, &h.Channel, &h.OperatorID, &h.Status, &h.ReplyCount, &h.CreatedAt)
 	return h, err
 }
 

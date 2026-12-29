@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/board"
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // A view is what the console says about a row of the blackboard. It is not
@@ -25,7 +25,7 @@ type challengeView struct {
 	Points      int      `json:"points"`
 	Endpoints   []string `json:"endpoints"`
 	Description string   `json:"description"`
-	// ActiveSec is how long bees have worked on the challenge.
+	// ActiveSec is how long operators have worked on the challenge.
 	ActiveSec int64 `json:"active_sec"`
 	// Solved says whether a flag of the challenge was accepted; it does not
 	// say which.
@@ -43,10 +43,10 @@ type challengeView struct {
 	// range holds no target for it.
 	RangeState   string `json:"range_state,omitempty"`
 	FirstStarted int64  `json:"first_started_at"`
-	// BeesActive is how many operators are currently running on this challenge;
-	// BeesDone is how many have finished.
-	BeesActive int `json:"bees_active"`
-	BeesDone   int `json:"bees_done"`
+	// OperatorsActive is how many operators are currently running on this challenge;
+	// OperatorsDone is how many have finished.
+	OperatorsActive int `json:"operators_active"`
+	OperatorsDone   int `json:"operators_done"`
 }
 
 func viewOf(c board.Challenge) challengeView {
@@ -84,11 +84,11 @@ type overviewView struct {
 	// knows it.
 	Tokens int64            `json:"tokens"`
 	ByTier map[string]int64 `json:"tokens_by_tier"`
-	// Bees is how many bees have ended; Active how many are running.
-	Bees   int    `json:"bees_done"`
-	Active int    `json:"bees_active"`
-	Queen  string `json:"queen"`
-	Mode   string `json:"mode"`
+	// Operators is how many operators have ended; Active how many are running.
+	Operators int    `json:"operators_done"`
+	Active    int    `json:"operators_active"`
+	Commander string `json:"commander"`
+	Mode      string `json:"mode"`
 	// Help is how many help requests stand open.
 	Help    int            `json:"help_open"`
 	Rooms   map[string]int `json:"rooms"`
@@ -100,8 +100,8 @@ type overviewView struct {
 	// CanTranslate reports whether an online translator is attached. When
 	// false, the page hides the EN/ZH toggle and issues no translate requests.
 	CanTranslate bool `json:"can_translate"`
-	// Switches is what features the swarm runs with, by the name
-	// HIVESTRIKE_DISABLE knows. Empty for a console over a board alone.
+	// Switches is what features the squad runs with, by the name
+	// BLACKLANCE_DISABLE knows. Empty for a console over a board alone.
 	Switches map[string]bool `json:"switches"`
 }
 
@@ -112,7 +112,7 @@ func (c *Console) apiOverview(w http.ResponseWriter, r *http.Request) {
 		apiError(w, err)
 		return
 	}
-	v := overviewView{ByStatus: map[string]int{}, ByTrack: map[string]int{}, ByTier: map[string]int64{}, Rooms: map[string]int{}, Queen: "running", Mode: "unknown"}
+	v := overviewView{ByStatus: map[string]int{}, ByTrack: map[string]int{}, ByTier: map[string]int64{}, Rooms: map[string]int{}, Commander: "running", Mode: "unknown"}
 	for _, ch := range challenges {
 		v.Challenges++
 		v.ByStatus[string(ch.Status)]++
@@ -130,7 +130,7 @@ func (c *Console) apiOverview(w http.ResponseWriter, r *http.Request) {
 	for tier, t := range byTier {
 		v.ByTier[tier] = t.Tokens
 	}
-	// A request someone answered but the bee that asked has not taken up yet
+	// A request someone answered but the operator that asked has not taken up yet
 	// is still standing.
 	open, err := c.unclosedHelp(ctx)
 	if err != nil {
@@ -148,11 +148,11 @@ func (c *Console) apiOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	v.Started, v.Now = c.since.Unix(), time.Now().Unix()
 	if c.state != nil {
-		v.Active, v.Bees = c.state.Counts()
+		v.Active, v.Operators = c.state.Counts()
 		v.Mode = c.state.Mode()
-		paused, _ := c.state.QueenState()
+		paused, _ := c.state.CommanderState()
 		if paused {
-			v.Queen = "paused"
+			v.Commander = "paused"
 		}
 	}
 	v.CanControl = c.operator != nil
@@ -173,12 +173,12 @@ func (c *Console) apiChallenges(w http.ResponseWriter, r *http.Request) {
 		apiError(w, err)
 		return
 	}
-	activeBees, doneBees, _ := c.board.BeeCountsByChallenge(ctx)
+	activeOps, doneOps, _ := c.board.OperatorCountsByChallenge(ctx)
 	out := make([]challengeView, 0, len(challenges))
 	for _, ch := range challenges {
 		v := c.viewWithRange(ctx, ch)
-		v.BeesActive = activeBees[ch.ID]
-		v.BeesDone = doneBees[ch.ID]
+		v.OperatorsActive = activeOps[ch.ID]
+		v.OperatorsDone = doneOps[ch.ID]
 		out = append(out, v)
 	}
 	writeJSON(w, out)
@@ -305,8 +305,8 @@ func (c *Console) quietGraph(g *board.Graph) {
 			}
 		}
 	}
-	for i := range g.Bees {
-		gb := &g.Bees[i]
+	for i := range g.Operators {
+		gb := &g.Operators[i]
 		for j := range gb.Calls {
 			gb.Calls[j].Arguments = c.quiet(gb.Calls[j].Arguments)
 			gb.Calls[j].Result = c.quiet(gb.Calls[j].Result)
@@ -332,19 +332,19 @@ type signalView struct {
 	Creator  string  `json:"creator"`
 	Artifact string  `json:"artifact_id,omitempty"`
 	At       int64   `json:"at"`
-	// HeldBy is the bee that holds the lease of the lead, if one does.
+	// HeldBy is the operator that holds the lease of the lead, if one does.
 	HeldBy string `json:"held_by,omitempty"`
 	// Tries is how the lead was tried. It is left out when it never was.
 	Tries *triesView `json:"tries,omitempty"`
 	// Takes is the role a bounty says could prove it, as one of the roles
-	// of the swarm. The engine reads it out of what a bee wrote and keeps
+	// of the squad. The engine reads it out of what a operator wrote and keeps
 	// only a name it knows; it is left out for any other lead.
 	Takes string `json:"takes,omitempty"`
-	// Votes is how the bees voted on the lead, when any did. Counts only.
+	// Votes is how the operators voted on the lead, when any did. Counts only.
 	Votes *votesView `json:"votes,omitempty"`
 }
 
-// votesView is how the bees voted on a lead, as the page shows it.
+// votesView is how the operators voted on a lead, as the page shows it.
 type votesView struct {
 	Questions int `json:"questions"`
 	Confirms  int `json:"confirms"`
@@ -352,7 +352,7 @@ type votesView struct {
 
 // triesView is how a lead was tried, as the page shows it.
 type triesView struct {
-	// Tries is how many bees were sent at the lead; Open of them are on it now.
+	// Tries is how many operators were sent at the lead; Open of them are on it now.
 	Tries int `json:"tries"`
 	Open  int `json:"open"`
 	// Failed is how many came to nothing; Worked says whether one got further
@@ -362,7 +362,7 @@ type triesView struct {
 	// Ways are the approaches that failed on the lead, which are not sent
 	// again.
 	Ways []string `json:"failed_ways"`
-	// LastSaid is what the bee that ended last said of how it went.
+	// LastSaid is what the operator that ended last said of how it went.
 	LastSaid string `json:"last_said"`
 }
 
@@ -386,8 +386,8 @@ type deadView struct {
 	At          int64  `json:"at"`
 }
 
-// beeView is one bee run as the page shows it, with what it asked of its tools.
-type beeView struct {
+// operatorView is one operator run as the page shows it, with what it asked of its tools.
+type operatorView struct {
 	ID      string `json:"id"`
 	Role    string `json:"role"`
 	Tier    string `json:"tier"`
@@ -396,22 +396,22 @@ type beeView struct {
 	Outcome string `json:"outcome,omitempty"`
 	Turns   int    `json:"turns"`
 	Started int64  `json:"started_at"`
-	// Ended is 0 while the bee is still working.
+	// Ended is 0 while the operator is still working.
 	Ended   int64 `json:"ended_at,omitempty"`
 	Tokens  int64 `json:"tokens"`
 	Refused int   `json:"refused"`
 	Stopped bool  `json:"stopped"`
-	// Running says whether the engine has the bee at work now: a run whose
+	// Running says whether the engine has the operator at work now: a run whose
 	// row is open can be one the engine lost count of.
 	Running bool              `json:"running"`
 	Calls   []board.GraphCall `json:"calls"`
-	// Read is what the board told the bee when it left.
+	// Read is what the board told the operator when it left.
 	Read []board.RecordRef `json:"read"`
-	// Looks are the looks the observer took at the bee, oldest first: what it
+	// Looks are the looks the observer took at the operator, oldest first: what it
 	// was seen doing and what was done about it.
-	Looks []board.BeeLook `json:"looks"`
-	// Carried says what the requests of the bee were made of. It is nil for a
-	// bee that asked its model nothing.
+	Looks []board.OperatorLook `json:"looks"`
+	// Carried says what the requests of the operator were made of. It is nil for a
+	// operator that asked its model nothing.
 	Carried *board.Carried `json:"carried,omitempty"`
 }
 
@@ -438,7 +438,7 @@ type planView struct {
 	ID     string `json:"id"`
 	Action string `json:"action"`
 	Tier   string `json:"tier"`
-	// Source is "model" when the queen thought the plan out, "rule" when the
+	// Source is "model" when the commander thought the plan out, "rule" when the
 	// ladder's rules made it.
 	Source    string           `json:"source"`
 	Rationale string           `json:"rationale"`
@@ -462,7 +462,7 @@ type challengeDetailView struct {
 	Facts     []factView     `json:"facts"`
 	Signals   []signalView   `json:"signals"`
 	DeadEnds  []deadView     `json:"dead_ends"`
-	Bees      []beeView      `json:"bees"`
+	Operators []operatorView `json:"operators"`
 	Room      []messageView  `json:"room"`
 	Plan      *planView      `json:"plan"`
 	Links     []board.Link   `json:"links"`
@@ -471,11 +471,11 @@ type challengeDetailView struct {
 	Help int `json:"help_open"`
 }
 
-// leaseHolders is the bee behind each signal lease of one challenge that has
+// leaseHolders is the operator behind each signal lease of one challenge that has
 // not run out. A lease is written for an angle of a signal; what a page shows
 // is that the lead is taken, and by whom.
 func (c *Console) leaseHolders(ctx context.Context, challengeID string) (map[string]string, error) {
-	rows, err := c.board.DB().QueryContext(ctx, `SELECT l.signal_id, l.owner_bee FROM signal_leases l JOIN signals s ON s.id = l.signal_id
+	rows, err := c.board.DB().QueryContext(ctx, `SELECT l.signal_id, l.owner_operator FROM signal_leases l JOIN signals s ON s.id = l.signal_id
 		WHERE s.challenge_id = ? AND l.expires_at > ?`, challengeID, time.Now().Unix())
 	if err != nil {
 		return nil, err
@@ -483,19 +483,19 @@ func (c *Console) leaseHolders(ctx context.Context, challengeID string) (map[str
 	defer rows.Close()
 	out := map[string]string{}
 	for rows.Next() {
-		var signal, bee string
-		if err := rows.Scan(&signal, &bee); err != nil {
+		var signal, opID string
+		if err := rows.Scan(&signal, &opID); err != nil {
 			return nil, err
 		}
-		// The angle that is named first is the one the bee was sent at.
+		// The angle that is named first is the one the operator was sent at.
 		if _, taken := out[signal]; !taken {
-			out[signal] = bee
+			out[signal] = opID
 		}
 	}
 	return out, rows.Err()
 }
 
-// running is the set of bees the engine has at work now, by id.
+// running is the set of operators the engine has at work now, by id.
 func (c *Console) running(ctx context.Context) map[string]bool {
 	out := map[string]bool{}
 	if c.state != nil {
@@ -514,10 +514,10 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 	if err != nil {
 		return nil, err
 	}
-	// Every list is there, empty or not: a page reads d.bees.length before it
+	// Every list is there, empty or not: a page reads d.operators.length before it
 	// looks at what is in it.
 	d := &challengeDetailView{Challenge: c.viewWithRange(ctx, *ch), Facts: []factView{}, Signals: []signalView{}, DeadEnds: []deadView{},
-		Bees: []beeView{}, Room: []messageView{}, Links: []board.Link{}, Artifacts: []artifactView{}}
+		Operators: []operatorView{}, Room: []messageView{}, Links: []board.Link{}, Artifacts: []artifactView{}}
 	running := c.running(ctx)
 	facts, err := c.board.ListRecentFacts(ctx, id, 200)
 	if err != nil {
@@ -526,7 +526,7 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 	for _, f := range facts {
 		d.Facts = append(d.Facts, factView{
 			ID: f.ID, Kind: f.Kind, Title: c.quiet(f.Title), Summary: c.quiet(f.Summary),
-			Artifact: f.EvidenceArtifactID, Creator: f.CreatorBee, At: f.CreatedAt.Unix(),
+			Artifact: f.EvidenceArtifactID, Creator: f.CreatorOperator, At: f.CreatedAt.Unix(),
 		})
 	}
 	now := time.Now()
@@ -542,19 +542,19 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 		payload, _ := c.quietPayload(s.PayloadJSON)
 		sv := signalView{
 			ID: s.ID, Kind: string(s.Kind), Title: c.quiet(s.Title), Payload: payload,
-			Weight: s.EffectiveWeight, Resolved: s.Resolved, Creator: s.CreatorBee, Artifact: s.EvidenceArtifactID,
+			Weight: s.EffectiveWeight, Resolved: s.Resolved, Creator: s.CreatorOperator, Artifact: s.EvidenceArtifactID,
 			At: s.CreatedAt.Unix(), HeldBy: holders[s.ID],
 		}
-		// What role a bounty takes, when it names one of the swarm.
+		// What role a bounty takes, when it names one of the squad.
 		sv.Takes = board.BountyTakes(string(s.Kind), s.PayloadJSON)
-		// How the bees voted on the lead, when any did.
+		// How the operators voted on the lead, when any did.
 		if v, err := c.board.VotesOf(ctx, s.ChallengeID, board.RecordRef{Kind: board.RecSignal, ID: s.ID}); err != nil {
 			return nil, err
 		} else if v.Questions+v.Confirms > 0 {
 			sv.Votes = &votesView{Questions: v.Questions, Confirms: v.Confirms}
 		}
 		// How the lead was tried, when it was. What was said of how it went
-		// was written by a bee, so a flag is taken out of it.
+		// was written by a operator, so a flag is taken out of it.
 		if h, err := c.board.SignalHistory(ctx, s.ID); err != nil {
 			return nil, err
 		} else if h.Tries > 0 {
@@ -572,7 +572,7 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 	}
 	for _, x := range deads {
 		d.DeadEnds = append(d.DeadEnds, deadView{
-			ID: x.ID, Fingerprint: x.Fingerprint, Reason: c.quiet(x.Reason), Creator: x.CreatorBee, At: x.CreatedAt.Unix(),
+			ID: x.ID, Fingerprint: x.Fingerprint, Reason: c.quiet(x.Reason), Creator: x.CreatorOperator, At: x.CreatedAt.Unix(),
 		})
 	}
 	arts, err := c.board.ListArtifacts(ctx, id, 200)
@@ -582,41 +582,41 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 	for _, a := range arts {
 		d.Artifacts = append(d.Artifacts, artifactView{ID: a.ID, Kind: a.Kind, SHA: a.SHA256, Size: a.SizeBytes, At: a.CreatedAt.Unix()})
 	}
-	runs, err := c.board.BeeRunsOf(ctx, id)
+	runs, err := c.board.OperatorRunsOf(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	for _, run := range runs {
-		calls, err := c.board.BeeCallsOf(ctx, run.ID)
+		calls, err := c.board.OperatorCallsOf(ctx, run.ID)
 		if err != nil {
 			return nil, err
 		}
-		reads, err := c.board.BeeReads(ctx, run.ID)
+		reads, err := c.board.OperatorReads(ctx, run.ID)
 		if err != nil {
 			return nil, err
 		}
-		bv := beeView{
+		bv := operatorView{
 			ID: run.ID, Role: run.Role, Tier: run.Tier, Mission: c.quiet(run.Mission), Claimed: run.Claimed,
 			Outcome: run.Outcome, Turns: run.Turns, Started: run.StartedAt, Ended: run.EndedAt,
 			Running: run.EndedAt == 0 || running[run.ID], Read: reads,
 		}
-		bv.Tokens, err = c.board.BeeTokenTotal(ctx, run.ID)
+		bv.Tokens, err = c.board.OperatorTokenTotal(ctx, run.ID)
 		if err != nil {
 			return nil, err
 		}
-		// What the observer saw the bee doing and did about it. The words
-		// are a model's or a bee's, so a flag is taken out of them.
-		looks, err := c.board.BeeLooksOf(ctx, run.ID)
+		// What the observer saw the operator doing and did about it. The words
+		// are a model's or a operator's, so a flag is taken out of them.
+		looks, err := c.board.OperatorLooksOf(ctx, run.ID)
 		if err != nil {
 			return nil, err
 		}
-		bv.Looks = []board.BeeLook{}
+		bv.Looks = []board.OperatorLook{}
 		for _, l := range looks {
 			l.Working, l.Reason = c.quiet(l.Working), c.quiet(l.Reason)
 			bv.Looks = append(bv.Looks, l)
 		}
-		// What the requests of the bee carried.
-		carried, err := c.board.BeeCarried(ctx, run.ID)
+		// What the requests of the operator carried.
+		carried, err := c.board.OperatorCarried(ctx, run.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -635,11 +635,11 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 			bv.Calls = append(bv.Calls, gc)
 		}
 		if bv.Running {
-			d.Challenge.BeesActive++
+			d.Challenge.OperatorsActive++
 		} else {
-			d.Challenge.BeesDone++
+			d.Challenge.OperatorsDone++
 		}
-		d.Bees = append(d.Bees, bv)
+		d.Operators = append(d.Operators, bv)
 	}
 	room, err := c.board.MessagesOf(ctx, id, 0)
 	if err != nil {
@@ -721,7 +721,7 @@ func (c *Console) messageViews(msgs []board.ChatMessage) []messageView {
 	out := make([]messageView, 0, len(msgs))
 	for _, m := range msgs {
 		out = append(out, messageView{
-			ID: m.ID, Ref: m.Ref(), Seq: m.Seq, Author: m.AuthorBee, Role: m.AuthorRole, Kind: m.Kind,
+			ID: m.ID, Ref: m.Ref(), Seq: m.Seq, Author: m.AuthorOperator, Role: m.AuthorRole, Kind: m.Kind,
 			Body: c.quiet(m.Body), ReplyTo: m.ReplyTo, ArtifactID: m.ArtifactID, BasedOn: m.BasedOn, At: m.CreatedAt,
 		})
 	}
@@ -792,18 +792,18 @@ func (c *Console) apiRooms(w http.ResponseWriter, r *http.Request) {
 // helpView is one help request as the page shows it: who asked, where, what
 // it asked and how it stands.
 type helpView struct {
-	Message string `json:"message"`
-	Channel string `json:"channel"`
-	Bee     string `json:"bee"`
-	Status  string `json:"status"`
-	Replies int    `json:"replies"`
-	Body    string `json:"body"`
-	ReplyTo string `json:"reply_to,omitempty"`
-	At      int64  `json:"at"`
+	Message  string `json:"message"`
+	Channel  string `json:"channel"`
+	Operator string `json:"operator"`
+	Status   string `json:"status"`
+	Replies  int    `json:"replies"`
+	Body     string `json:"body"`
+	ReplyTo  string `json:"reply_to,omitempty"`
+	At       int64  `json:"at"`
 }
 
 // unclosedHelp is every help request that still stands: one nobody has
-// answered, and one that was answered but not yet taken up by the bee that
+// answered, and one that was answered but not yet taken up by the operator that
 // asked.
 func (c *Console) unclosedHelp(ctx context.Context) ([]board.HelpRequest, error) {
 	open, err := c.board.HelpRequests(ctx, board.HelpOpen)
@@ -827,7 +827,7 @@ func (c *Console) apiHelp(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]helpView, 0, len(rows))
 	for _, h := range rows {
-		hv := helpView{Message: h.MessageID, Channel: h.Channel, Bee: h.BeeID, Status: h.Status, Replies: h.ReplyCount, At: h.CreatedAt}
+		hv := helpView{Message: h.MessageID, Channel: h.Channel, Operator: h.OperatorID, Status: h.Status, Replies: h.ReplyCount, At: h.CreatedAt}
 		if m, err := c.board.Message(ctx, h.MessageID); err == nil && m != nil {
 			hv.Body = c.quiet(m.Body)
 			hv.ReplyTo = m.ReplyTo

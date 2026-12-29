@@ -14,9 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/llsforset/HiveStrike/internal/firewall"
-	"github.com/llsforset/HiveStrike/internal/llm"
-	"github.com/llsforset/HiveStrike/internal/rtk"
+	"github.com/llsforset/blacklance/internal/llm"
+	"github.com/llsforset/blacklance/internal/rtk"
 )
 
 const pyKernelStartupTimeout = 10 * time.Second
@@ -38,9 +37,9 @@ os.dup2(_devnull, 0)
 os.dup2(_devnull, 1)
 os.dup2(_devnull, 2)
 
-_work_dir = os.environ.pop("HIVESTRIKE_WORK_DIR", os.getcwd())
+_work_dir = os.environ.pop("BLACKLANCE_WORK_DIR", os.getcwd())
 try:
-    _targets = json.loads(os.environ.pop("HIVESTRIKE_TARGETS", "[]"))
+    _targets = json.loads(os.environ.pop("BLACKLANCE_TARGETS", "[]"))
 except Exception:
     _targets = []
 
@@ -176,18 +175,16 @@ type PyREPLTool struct {
 	proxyURL    string
 	socksURL    string
 	targets     []string
-	scope       *firewall.Scope
 	filter      *rtk.Filter
 	challengeID string
 	onFlags     FlagsFunc
-	deadWays    DeadWaysFunc
 
 	mu     sync.Mutex
 	proc   *pyKernelProc
 	nextID int
 }
 
-func NewPyREPLTool(workDir, proxyURL, socksURL string, targets []string, scope *firewall.Scope, filter *rtk.Filter, challengeID string, onFlags FlagsFunc) *PyREPLTool {
+func NewPyREPLTool(workDir, proxyURL, socksURL string, targets []string, filter *rtk.Filter, challengeID string, onFlags FlagsFunc) *PyREPLTool {
 	_ = os.MkdirAll(workDir, 0o755)
 	_ = os.MkdirAll(filepath.Join(workDir, ".tmp"), 0o755)
 	OwnDir(workDir)
@@ -198,14 +195,11 @@ func NewPyREPLTool(workDir, proxyURL, socksURL string, targets []string, scope *
 		proxyURL:    proxyURL,
 		socksURL:    socksURL,
 		targets:     cpTargets,
-		scope:       scope,
 		filter:      filter,
 		challengeID: challengeID,
 		onFlags:     onFlags,
 	}
 }
-
-func (p *PyREPLTool) SetDeadWays(fn DeadWaysFunc) { p.deadWays = fn }
 
 func (p *PyREPLTool) Def() llm.ToolDef {
 	return llm.ToolDef{
@@ -277,8 +271,8 @@ func (p *PyREPLTool) ensureKernelLocked(ctx context.Context) (*pyKernelProc, err
 	targetsJSON, _ := json.Marshal(p.targets)
 	env := ScopedEnv(p.workDir, p.proxyURL, p.socksURL)
 	env = append(env,
-		"HIVESTRIKE_WORK_DIR="+p.workDir,
-		"HIVESTRIKE_TARGETS="+string(targetsJSON),
+		"BLACKLANCE_WORK_DIR="+p.workDir,
+		"BLACKLANCE_TARGETS="+string(targetsJSON),
 	)
 	cmd.Env = env
 
@@ -362,14 +356,6 @@ func (p *PyREPLTool) Execute(ctx context.Context, argsJSON string) (string, erro
 	}
 	if strings.TrimSpace(in.Code) == "" && !in.Reset {
 		return "empty code", nil
-	}
-	if in.Code != "" {
-		if err := firewall.CheckCommandForChallenge(in.Code, p.scope, p.challengeID); err != nil {
-			return err.Error(), nil
-		}
-		if why := matchDeadWays(ctx, p.deadWays, in.Code); why != "" {
-			return "[HIVESTRIKE_CMD_GUARD: command not run. " + why + "]", nil
-		}
 	}
 
 	p.mu.Lock()
@@ -472,18 +458,13 @@ formatOut:
 		noteResourceExhaustion(p.challengeID)
 		raw += "\n[PLATFORM_WARNING: container process/thread limit exhausted (fork/EAGAIN); this is NOT a target failure — avoid spawning subprocesses or threads, reuse the persistent py_repl kernel]"
 	}
-	if p.scope != nil && p.challengeID != "" {
-		for _, m := range reObservedURLHost.FindAllStringSubmatch(raw, 32) {
-			p.scope.AddObservedHost(p.challengeID, m[1])
-		}
-	}
 	if p.filter == nil {
-		wrapped, _ := firewall.WrapUntrusted("py_repl", raw)
+		wrapped, _ := rtk.WrapUntrusted("py_repl", raw)
 		return wrapped, nil
 	}
 	res, err := p.filter.Process(ctx, p.challengeID, "py_repl", in.Code, raw)
 	if err != nil {
-		wrapped, _ := firewall.WrapUntrusted("py_repl", raw)
+		wrapped, _ := rtk.WrapUntrusted("py_repl", raw)
 		return wrapped, nil
 	}
 	if len(res.DetectedFlags) > 0 && p.onFlags != nil {
