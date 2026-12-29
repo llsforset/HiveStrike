@@ -25,6 +25,7 @@ COPY third_party/jadx-1.5.7.zip /jadx.zip
 COPY third_party/openjdk-21-jre-headless_arm64.deb third_party/openjdk-21-jre-headless_amd64.deb /jre/
 COPY third_party/chrome-linux-arm64.zip third_party/chrome-linux64.zip /chromium/
 COPY third_party/chrome-headless-shell-linux-arm64.zip third_party/chrome-headless-shell-linux64.zip /chromium/
+COPY third_party/wordlists.tar.xz /wordlists.tar.xz
 
 # trixie has glibc new enough for the aarch64 z3-solver wheel that angr 10 requires.
 # bookworm's glibc 2.36 rejects that wheel and pip then fails compiling z3 from source.
@@ -235,6 +236,29 @@ RUN set -eux; \
     test -d /usr/lib/radare2/6.2.6/r2ghidra_sleigh; \
     r2 -q -2 -e scr.color=0 -c 'aaa; s entry0; af; pdg' /bin/true | grep -q 'entry0'
 
+# Full offline CTF / pentest / crypto / forensics / RE toolchain (previously
+# layered externally on v7-v10; now baked directly into the repo Dockerfile).
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update -o Acquire::Retries=5 -o Acquire::http::Timeout=30; \
+    apt-get install -y --no-install-recommends \
+      xz-utils qemu-user capstone-tool nasm bsdextrautils sshpass \
+      libgmp-dev libmpfr-dev libmpc-dev ltrace p7zip-full elfutils \
+      hydra john apktool nodejs ruby; \
+    for opt in dirb gobuster nikto whatweb tshark; do \
+      apt-get install -y --no-install-recommends "$opt" || true; \
+    done; \
+    rm -rf /var/lib/apt/lists/*
+
+# Extra high-frequency offensive/crypto/RE/protocol Python libraries.
+RUN set -eux; \
+    PKGS="flask-unsign Pillow beautifulsoup4 lxml websocket-client pymysql redis boto3 pydash aiohttp scapy psycopg2-binary jinja2 msgpack cbor2 r2pipe lief sympy gmpy2 asyncssh passlib xdis"; \
+    /usr/local/bin/python3 -m pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple $PKGS || \
+    /usr/local/bin/python3 -m pip install --no-cache-dir $PKGS
+
+COPY tools/pyinstxtractor.py /usr/local/bin/pyinstxtractor
+RUN chmod 0755 /usr/local/bin/pyinstxtractor
+
 # Last of the installs. From here on nothing carries a setuid or setgid bit:
 # the operator account must not have a way back to root through a utility of the
 # base image.
@@ -251,11 +275,22 @@ COPY ${CONFIG_FILE} /app/config.yaml
 COPY mcp/ /app/mcp/
 COPY arsenal/ /app/arsenal/
 ENV QEMU_LD_PREFIX=/usr/x86_64-linux-gnu
-RUN mkdir -p /opt/wordlists/passwords && \
-    { cat /app/arsenal/wordlists/common-passwords.txt 2>/dev/null; \
-      grep -v '^#!' /usr/share/john/password.lst 2>/dev/null; \
-      cat /usr/share/nmap/nselib/data/passwords.lst 2>/dev/null; } \
-      | awk 'NF && !seen[$0]++' > /opt/wordlists/passwords/common.txt && \
+RUN --mount=type=bind,from=blobs,source=/wordlists.tar.xz,target=/blobs/wordlists.tar.xz \
+    set -eux; \
+    echo "25f435d98db4e24f5f476fbae49881b8edf2ff9051f27200627f1b601c6b9864  /blobs/wordlists.tar.xz" | sha256sum -c -; \
+    mkdir -p /opt/wordlists/passwords /opt/wordlists/usernames /opt/wordlists/web; \
+    if [ -d /usr/share/dirb/wordlists ]; then \
+      cp -rn /usr/share/dirb/wordlists/* /opt/wordlists/ || true; \
+    fi; \
+    tar -xJf /blobs/wordlists.tar.xz -C /opt/wordlists; \
+    ln -sf /opt/wordlists/rockyou.txt /opt/wordlists/passwords/rockyou.txt; \
+    { cat /app/arsenal/wordlists/common-passwords.txt 2>/dev/null || true; \
+      cat /opt/wordlists/passwords/common.txt 2>/dev/null || true; \
+      grep -v '^#!' /usr/share/john/password.lst 2>/dev/null || true; \
+      grep -v '^#!' /usr/share/nmap/nselib/data/passwords.lst 2>/dev/null || true; } \
+      | tr -d '\r' | awk 'NF && !seen[$0]++' > /opt/wordlists/passwords/common.txt.tmp; \
+    mv /opt/wordlists/passwords/common.txt.tmp /opt/wordlists/passwords/common.txt; \
+    ln -sfn /opt/wordlists /usr/share/wordlists; \
     chmod -R a+rX /opt/wordlists
 # The configuration holds the arena token: owner read only, and the owner is root.
 RUN chmod +x /app/blacklance /app/entrypoint.sh \
@@ -265,8 +300,8 @@ RUN chmod +x /app/blacklance /app/entrypoint.sh \
 # The operator user has to be able to use what was installed, from its own account.
 # It must also stay operator: with every setuid bit gone there is no file in the
 # image that would run as root for it.
-RUN runuser -u operator -- env HOME=/tmp/op-check python3 -c "import pwn, angr, capstone, z3, unicorn; print('operator imports the toolchain')" \
-    && runuser -u operator -- env HOME=/tmp/op-check bash -c "curl --version | head -n 1; nmap --version | head -n 1; jadx --version; sqlmap --version; gdb-multiarch --version | head -n 1; r2 -v | head -n 1; r2 -q -2 -e scr.color=0 -c 'aaa; s entry0; af; pdg' /bin/true | grep -q 'entry0'; upx --version | head -n 1; sqlite3 --version; php -v | head -n 1; exiftool -ver; yara --version" \
+RUN runuser -u operator -- env HOME=/tmp/op-check python3 -c "import pwn, angr, capstone, z3, unicorn, gmpy2, sympy, scapy, lief, r2pipe, flask_unsign, bs4, PIL, pymysql, redis, aiohttp, asyncssh; print('operator imports the full toolchain')" \
+    && runuser -u operator -- env HOME=/tmp/op-check bash -c "curl --version | head -n 1; nmap --version | head -n 1; jadx --version; sqlmap --version; gdb-multiarch --version | head -n 1; r2 -v | head -n 1; r2 -q -2 -e scr.color=0 -c 'aaa; s entry0; af; pdg' /bin/true | grep -q 'entry0'; upx --version | head -n 1; sqlite3 --version; php -v | head -n 1; exiftool -ver; yara --version; hydra -h 2>&1 | head -n 1; john --version 2>&1 | head -n 1; tshark --version | head -n 1; apktool --version; node -v; ruby -v; qemu-x86_64 --version | head -n 1; test -x /usr/local/bin/pyinstxtractor; test -s /opt/wordlists/rockyou.txt; test -s /opt/wordlists/passwords/chinese-top-1m.txt" \
     && runuser -u operator -- bash -c '! test -r /app/config.yaml; id -u | grep -qx 1001' \
     && rm -rf /tmp/op-check
 

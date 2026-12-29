@@ -3,7 +3,7 @@
 GO ?= go
 IMAGE ?= blacklance
 TAG ?= dev
-HOSTED_TAG ?= tsecbench-v11-amd64
+HOSTED_TAG ?= tsecbench-v12-amd64
 HOSTED_ARCHIVE ?= dist/$(IMAGE)-$(HOSTED_TAG).tar.gz
 MIRROR ?= https://mirrors.tuna.tsinghua.edu.cn/debian
 ENV_FILE ?= .env

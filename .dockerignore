@@ -23,3 +23,4 @@ third_party/*
 !third_party/chrome-linux-arm64.zip
 !third_party/chrome-headless-shell-linux64.zip
 !third_party/chrome-linux64.zip
+!third_party/wordlists.tar.xz
