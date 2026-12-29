@@ -151,6 +151,13 @@ type PlanRequest struct {
 	// StateDigest carries the latest synthesized living-state summary (<2.5K chars)
 	// so the planner sees a unified global picture even after hundreds of facts.
 	StateDigest string
+	// Pluggable non-CTF mission metadata (empty for CTF runs).
+	Phase       string
+	Round       int
+	PlannerTier string
+	MatrixHint  string
+	Checklist   []board.ChecklistItem
+	Deliverable *board.DeliverableVerdict
 }
 
 // PlanWithRoles is a plan with its lines.
@@ -314,10 +321,14 @@ func (p *ModelPlanner) Plan(ctx context.Context, req PlanRequest) (*PlanWithRole
 	// fast structural assignment: skip lengthy thinking chains so all 3 active
 	// challenges dispatch within seconds instead of stalling for a minute.
 	fastWave1 := !req.Council && !req.Dialectic && len(req.DeadEnds) == 0 && len(req.Operators) <= 1
+	tier := req.PlannerTier
+	if tier == "" {
+		tier = planTier
+	}
 	resp, err := p.completer.Complete(ctx, llm.CompletionRequest{
 		ChallengeID:     req.Challenge.ID,
 		OperatorID:      "commander",
-		Tier:            planTier,
+		Tier:            tier,
 		DisableThinking: fastWave1,
 		Messages: []llm.Message{
 			{Role: "system", Content: system},
@@ -337,7 +348,7 @@ func (p *ModelPlanner) Plan(ctx context.Context, req PlanRequest) (*PlanWithRole
 		retryResp, retryErr := p.completer.Complete(ctx, llm.CompletionRequest{
 			ChallengeID: req.Challenge.ID,
 			OperatorID:  "commander",
-			Tier:        planTier,
+			Tier:        tier,
 			Messages: []llm.Message{
 				{Role: "system", Content: system},
 				{Role: "user", Content: question + "\n\n[OUTPUT ONLY THE COMPACT JSON PLAN IMMEDIATELY]"},
@@ -420,6 +431,33 @@ func planUserPromptFor(req PlanRequest, noFlags bool) string {
 		}
 	}
 	fmt.Fprintf(&sb, "Stage: %s on the %s tier. At most %d operators in this plan.\n", req.Action, req.Tier, req.MaxOperators)
+	if req.Phase != "" {
+		fmt.Fprintf(&sb, "Mission Phase: %s (Round %d).\n", req.Phase, max(1, req.Round))
+	}
+	if strings.TrimSpace(req.MatrixHint) != "" {
+		fmt.Fprintf(&sb, "\n%s\n", strings.TrimSpace(req.MatrixHint))
+	}
+	if len(req.Checklist) > 0 {
+		sb.WriteString("\nCURRENT COVERAGE CHECKLIST (assign distinct pending items across parallel lanes; do not duplicate clean/finding items unless verifying):\n")
+		limit := len(req.Checklist)
+		if limit > 30 {
+			limit = 30
+		}
+		for _, it := range req.Checklist[:limit] {
+			fmt.Fprintf(&sb, "- [%s][%s] %s: %s\n", it.Status, it.Category, it.ItemKey, clipRunes(it.Title, 90))
+		}
+		if len(req.Checklist) > limit {
+			fmt.Fprintf(&sb, "- ... (%d more items)\n", len(req.Checklist)-limit)
+		}
+	}
+	if req.Deliverable != nil && req.Deliverable.LatestVersion > 0 {
+		fmt.Fprintf(&sb, "\nDELIVERABLE STATUS: latest=v%d status=%s (%s)\n", req.Deliverable.LatestVersion, req.Deliverable.Status, req.Deliverable.Reason)
+		for _, ck := range req.Deliverable.Checks {
+			if ck.Status == board.CheckFail || ck.Status == board.CheckStale {
+				fmt.Fprintf(&sb, "- [MUST FIX][%s] %s: %s\n", ck.Status, ck.Label, clipRunes(ck.Detail, 120))
+			}
+		}
+	}
 	if IsCoupledTransactionalWorkspace(req) {
 		nonScoutDone := 0
 		for _, r := range req.Operators {

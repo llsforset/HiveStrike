@@ -122,6 +122,7 @@ func OpenReadOnly(dbPath string) (*Board, error) {
 	}
 	b.legacySchema = !b.hasColumn(context.Background(), "challenges", "container_starts")
 	b.noTaskCols = !b.hasColumn(context.Background(), "challenges", "task_kind")
+	b.noWritePolicyCol = !b.hasColumn(context.Background(), "challenges", "write_policy")
 	return b, nil
 }
 

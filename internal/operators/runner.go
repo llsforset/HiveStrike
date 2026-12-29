@@ -22,6 +22,7 @@ import (
 	"github.com/llsforset/blacklance/internal/evolution"
 	"github.com/llsforset/blacklance/internal/llm"
 	"github.com/llsforset/blacklance/internal/mcp"
+	missionpkg "github.com/llsforset/blacklance/internal/mission"
 	"github.com/llsforset/blacklance/internal/observer"
 	"github.com/llsforset/blacklance/internal/rtk"
 	"github.com/llsforset/blacklance/internal/runtime"
@@ -287,6 +288,7 @@ type SquadRunner struct {
 	workRoot        string
 	proxyURL        string
 	socksURL        string
+	missionReg      *missionpkg.Registry
 	targetRunningFn func(challengeID string) bool
 	features        config.Features
 	maxOperators int
@@ -758,7 +760,26 @@ type waveState struct {
 	startedAt       time.Time
 	launched        int
 	baseSubstantive int
+	stragglerCap    time.Duration
 	reaped          bool
+}
+
+// SetMissionRegistry attaches the shared pluggable mission registry used to
+// resolve per-scenario toolsets, tier routing, and slice behavior.
+func (sr *SquadRunner) SetMissionRegistry(reg *missionpkg.Registry) {
+	sr.mu.Lock()
+	sr.missionReg = reg
+	sr.mu.Unlock()
+}
+
+func (sr *SquadRunner) missions() *missionpkg.Registry {
+	sr.mu.Lock()
+	reg := sr.missionReg
+	sr.mu.Unlock()
+	if reg != nil {
+		return reg
+	}
+	return missionpkg.DefaultRegistry()
 }
 
 // SetStragglerTimeout overrides the elapsed duration after which a lone
@@ -802,6 +823,7 @@ func (sr *SquadRunner) ReapStragglers(now time.Time) {
 	}
 	var cands []candidate
 	sr.mu.Lock()
+	manualCap := sr.stragglerCap
 	for chalID, w := range sr.waveOf {
 		runCnt := sr.running[chalID]
 		if runCnt == 0 {
@@ -812,7 +834,11 @@ func (sr *SquadRunner) ReapStragglers(now time.Time) {
 			continue
 		}
 		ranFor := now.Sub(w.startedAt)
-		if ranFor < timeout {
+		waveCap := timeout
+		if manualCap <= 0 && w.stragglerCap > waveCap {
+			waveCap = w.stragglerCap
+		}
+		if ranFor < waveCap {
 			continue
 		}
 		for opID, sess := range sr.sessions[chalID] {
@@ -1101,19 +1127,20 @@ func (sr *SquadRunner) SpawnForStage(ctx context.Context, ch board.Challenge, de
 		if plan == nil || len(plan.Roles) == 0 {
 			// Never planned: the old rules, by signals and roles alone.
 			sr.launchUnplanned(chalCtx, ch, dec, running)
-			sr.noteWaveLaunch(ch.ID, running)
+			sr.noteWaveLaunch(ch, running)
 			return nil
 		}
 		// A dual stage is the flagship escalation: the operators of the plan are
 		// spread over two model families, so two operators do not share a blind
 		// spot.
 		sr.launchPlan(chalCtx, ch, dec, plan, running, dec.Action == commander.ActionDualHetero)
-		sr.noteWaveLaunch(ch.ID, running)
+		sr.noteWaveLaunch(ch, running)
 	}
 	return nil
 }
 
-func (sr *SquadRunner) noteWaveLaunch(challengeID string, beforeRunning int) {
+func (sr *SquadRunner) noteWaveLaunch(ch board.Challenge, beforeRunning int) {
+	challengeID := ch.ID
 	if beforeRunning > 0 {
 		return
 	}
@@ -1126,6 +1153,13 @@ func (sr *SquadRunner) noteWaveLaunch(challengeID string, beforeRunning int) {
 		snap := sr.board.ProgressSnapshot(context.Background(), challengeID)
 		baseSub = snap.Flags + snap.Substantive
 	}
+	var waveCap time.Duration
+	if sr.noFlags && ch.TaskKind != "" && ch.TaskKind != board.TaskCTF {
+		conc := sr.missions().EffectiveConcurrency(ch.TaskKind)
+		if conc.SliceMode == missionpkg.SliceLongSession {
+			waveCap = 30 * time.Minute
+		}
+	}
 	sr.mu.Lock()
 	if sr.waveOf == nil {
 		sr.waveOf = make(map[string]waveState)
@@ -1134,6 +1168,7 @@ func (sr *SquadRunner) noteWaveLaunch(challengeID string, beforeRunning int) {
 		startedAt:       time.Now(),
 		launched:        afterRunning,
 		baseSubstantive: baseSub,
+		stragglerCap:    waveCap,
 	}
 	sr.mu.Unlock()
 }
@@ -2017,9 +2052,26 @@ func (sr *SquadRunner) runAssignment(ctx context.Context, ch board.Challenge, ro
 	}
 
 	taskKind := ch.EffectiveTaskKind(sr.noFlags)
+	nonCTFManaged := sr.noFlags && ch.TaskKind != "" && ch.TaskKind != board.TaskCTF
+	var missionPack missionpkg.Pack
+	if nonCTFManaged {
+		missionPack = sr.missions().Resolve(taskKind)
+		if missionPack.RoleBasedTier {
+			switch role {
+			case RoleScout:
+				tier = "fast"
+			case RoleVerifier, RoleNeuroSym:
+				tier = "reason"
+			default:
+				if tier == "" || tier == "fast" {
+					tier = "code"
+				}
+			}
+		}
+	}
 	var factsNow []board.Fact
 	var sigsNow []board.RankedSignal
-	if role != RoleScout && sr.board != nil && taskKind != board.TaskWorkflow {
+	if role != RoleScout && sr.board != nil && taskKind != board.TaskWorkflow && taskKind != board.TaskWorkbench {
 		factsNow, _ = sr.board.ListRecentFacts(ctx, ch.ID, 60)
 		sigsNow, _ = sr.board.ActiveSignals(ctx, ch.ID, time.Now(), 0.05)
 	}
@@ -2098,6 +2150,37 @@ func (sr *SquadRunner) runAssignment(ctx context.Context, ch board.Challenge, ro
 	// it. A operator that lost an output reads it back instead of searching the
 	// engine's files for it.
 	tools = append(tools, &readArtifactTool{board: sr.board, challenge: ch.ID, operatorID: operatorID})
+	hasDeliverables := false
+	hasDeliverableCheck := false
+	hasChecklist := false
+	if nonCTFManaged && sr.board != nil {
+		if missionPack.EnableDeliverables && role != RoleScout {
+			if !readOnly {
+				tools = append(tools, &deliverableCommitTool{
+					board:      sr.board,
+					challenge:  ch.ID,
+					operatorID: operatorID,
+					workDir:    workDir,
+				})
+				hasDeliverables = true
+			}
+			tools = append(tools, &deliverableCheckTool{
+				board:      sr.board,
+				challenge:  ch.ID,
+				operatorID: operatorID,
+				role:       string(role),
+			})
+			hasDeliverableCheck = true
+		}
+		if missionPack.EnableChecklist {
+			tools = append(tools, &checklistUpdateTool{
+				board:      sr.board,
+				challenge:  ch.ID,
+				operatorID: operatorID,
+			})
+			hasChecklist = true
+		}
+	}
 	// A operator that chooses its lead takes it with this tool. The lead is held
 	// from the moment it does, and the attempt on it is opened then, so the
 	// operator's try at it is counted from the operator's own beginning.
@@ -2163,7 +2246,7 @@ func (sr *SquadRunner) runAssignment(ctx context.Context, ch board.Challenge, ro
 			sr.observer.Forget(operatorID)
 		}
 	}()
-	isLocalWorkflow := local && taskKind == board.TaskWorkflow
+	isLocalWorkflow := local && (taskKind == board.TaskWorkflow || taskKind == board.TaskWorkbench || !taskKind.IsSecurityMode())
 	maxTurns := 36
 	if isLocalWorkflow {
 		maxTurns = 24
@@ -2216,8 +2299,12 @@ func (sr *SquadRunner) runAssignment(ctx context.Context, ch board.Challenge, ro
 		preConcludeNote = "Finish the read-only analysis NOW. Record every discovered rule, schema detail, sink, or state inventory via record_finding with its artifact_id, then conclude cleanly."
 	} else if role != RoleScout {
 		switch taskKind {
-		case board.TaskWorkflow:
-			preConcludeNote = "[EXECUTION & DELIVERABLE COMMIT CHECKPOINT — 8 TURNS REMAINING IN THIS WAVE] Stop exploratory file reading NOW! Run a deterministic script that applies verified updates cleanly (via any sanctioned CLI when present), writes/updates the complete required deliverable file(s) on disk, programmatically verifies output paths, headers/keys, totals, and invariants, and records your results via record_finding before concluding."
+		case board.TaskWorkflow, board.TaskWorkbench:
+			if hasDeliverables {
+				preConcludeNote = "[EXECUTION & DELIVERABLE COMMIT CHECKPOINT — 8 TURNS REMAINING IN THIS WAVE] Stop exploratory file reading NOW! Persist every required deliverable cleanly via deliverable_commit (writing into deliverables/vN/ without modifying original input files), verify automatic structural checks pass, and record summary facts via record_finding before concluding."
+			} else {
+				preConcludeNote = "[EXECUTION & DELIVERABLE COMMIT CHECKPOINT — 8 TURNS REMAINING IN THIS WAVE] Stop exploratory file reading NOW! Run a deterministic script that applies verified updates cleanly (via any sanctioned CLI when present), writes/updates the complete required deliverable file(s) on disk, programmatically verifies output paths, headers/keys, totals, and invariants, and records your results via record_finding before concluding."
+			}
 		case board.TaskAudit:
 			preConcludeNote = "[AUDIT EVIDENCE FLUSH CHECKPOINT — FINAL TURNS IN THIS WAVE] Stop broad file browsing and finalize your highest-confidence findings NOW! Verify dataflow/sanitizers, record every confirmed vulnerability or goal_met via record_finding (citing exact file:line, severity, and artifact_id), and document ruled-out paths as dead_ends."
 		case board.TaskPentest:
@@ -2273,14 +2360,18 @@ func (sr *SquadRunner) runAssignment(ctx context.Context, ch board.Challenge, ro
 		Tier:                tier,
 		PinnedProfileID: pinnedProfile,
 		SystemPrompt: BuildPromptWithOptions(role, PromptOptions{
-			TakesFlags:      !sr.noFlags,
-			TaskKind:        taskKind,
-			HasChat:         !sr.features.BoardSync || (role != RoleScout && role != RoleBlitz),
-			HasRebuttals:    sr.features.Rebuttals,
-			HasVotes:        sr.features.Votes,
-			HasBounties:     sr.features.Bounties,
-			HasRequestOp:    sr.features.RequestOperators,
-			HasVerification: sr.features.Verification,
+			TakesFlags:          !sr.noFlags,
+			TaskKind:            taskKind,
+			HasChat:             !sr.features.BoardSync || (role != RoleScout && role != RoleBlitz),
+			HasRebuttals:        sr.features.Rebuttals,
+			HasVotes:            sr.features.Votes,
+			HasBounties:         sr.features.Bounties,
+			HasRequestOp:        sr.features.RequestOperators,
+			HasVerification:     sr.features.Verification,
+			HasDeliverables:     hasDeliverables,
+			HasDeliverableCheck: hasDeliverableCheck,
+			HasChecklist:        hasChecklist,
+			ReadOnly:            readOnly,
 		}),
 		RunBudget: spec.RunBudget,
 		ConcludeBudget:      spec.ConcludeBudget,
@@ -2460,7 +2551,7 @@ func (sr *SquadRunner) runAssignment(ctx context.Context, ch board.Challenge, ro
 		}
 	}
 	apgNote := ""
-	if role != RoleScout && sr.board != nil && taskKind != board.TaskWorkflow {
+	if role != RoleScout && sr.board != nil && taskKind.IsSecurityMode() {
 		flagTot := 1
 		if !sr.noFlags && sr.flagProgressFn != nil {
 			_, flagTot = sr.flagProgressFn(ch.ID)

@@ -368,9 +368,51 @@ func (b *Board) RenderFocusedBoardUntrimmed(ctx context.Context, challengeID, fo
 		sb.WriteString(working)
 	}
 
+	b.appendNonCTFBoardSections(ctx, &sb, ch)
+
 	rendered := sb.String()
 	b.putFocusedCache(cacheKey, ch.BoardVersion, minute, rendered)
 	return rendered, nil
+}
+
+// appendNonCTFBoardSections surfaces live checklist coverage and versioned
+// deliverables for non-CTF tasks only. CTF tasks skip these queries completely
+// (zero overhead / zero prompt change).
+func (b *Board) appendNonCTFBoardSections(ctx context.Context, sb *strings.Builder, ch *Challenge) {
+	if ch == nil || ch.TaskKind == "" || ch.TaskKind == TaskCTF {
+		return
+	}
+	challengeID := ch.ID
+	if items, cerr := b.ListChecklist(ctx, challengeID); cerr == nil && len(items) > 0 {
+		sb.WriteString("\n### COVERAGE CHECKLIST\n")
+		limit := len(items)
+		if limit > 30 {
+			limit = 30
+		}
+		for _, it := range items[:limit] {
+			fmt.Fprintf(sb, "- [%s][%s] %s (%s)", it.Status, it.Category, it.ItemKey, clipRunes(it.Title, 90))
+			if it.OwnerOperator != "" {
+				fmt.Fprintf(sb, " owner=%s", it.OwnerOperator)
+			}
+			if it.EvidenceArtifactID != "" {
+				fmt.Fprintf(sb, " ev=%s", it.EvidenceArtifactID)
+			}
+			sb.WriteByte('\n')
+		}
+		if len(items) > limit {
+			fmt.Fprintf(sb, "- ... (%d more checklist items)\n", len(items)-limit)
+		}
+	}
+	if verdict, derr := b.EvaluateDeliverableAcceptance(ctx, challengeID); derr == nil && verdict.LatestVersion > 0 {
+		fmt.Fprintf(sb, "\n### DELIVERABLES (latest v%d · status=%s)\n", verdict.LatestVersion, verdict.Status)
+		for _, f := range verdict.Files {
+			fmt.Fprintf(sb, "- v%d `%s` (%s, %d bytes, sha256=%s) %s\n",
+				f.Version, f.LogicalName, f.RelPath, f.SizeBytes, clipRunes(f.SHA256, 12), clipRunes(f.ChangeSummary, 90))
+		}
+		for _, ck := range verdict.Checks {
+			fmt.Fprintf(sb, "  - [%s][%s] %s: %s\n", ck.Status, ck.Kind, ck.Label, clipRunes(ck.Detail, 110))
+		}
+	}
 }
 
 const maxFocusedCacheEntries = 256

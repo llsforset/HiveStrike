@@ -36,6 +36,12 @@ type StageDecision struct {
 	// MaxOperators overrides the static per-challenge cap when dynamic pool
 	// sizing is active (>0).
 	MaxOperators int
+	// Phase names the semantic work phase for non-CTF mission packs
+	// (e.g. "explore", "execute", "verify", "mapping", "wide_hunt", "verify_chain", "closure").
+	// Empty for CTF runs.
+	Phase string
+	// Round tracks the orthogonal escalation/revision round (1-indexed).
+	Round int
 }
 
 // ScoutWindow is the opening stretch of every challenge. It is measured in

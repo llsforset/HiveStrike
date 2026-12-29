@@ -249,3 +249,83 @@ func TestDynamicRangeSupportsWorkspaceAuditTargets(t *testing.T) {
 		t.Fatalf("expected 0 targets after removal, got %d", len(list))
 	}
 }
+
+func TestDeliverablesRequiredBeforeCompletionAndTaskRulesStayIsolated(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+
+	// P0-1: Even when every goal reports reached=true, a missing deliverable
+	// file MUST prevent Completed from becoming true.
+	r := NewEmpty("Workbench", func(_, _ string) (bool, error) { return true, nil })
+	r.AddRules([]string{"Workspace global rule: never upload external data."}, nil)
+
+	if err := r.AddTarget(Target{
+		ID:           "report-a",
+		Name:         "Monthly Report A",
+		Kind:         "spreadsheet", // custom pack slug preserved!
+		WorkspaceDir: dirA,
+		Deliverables: []string{"monthly.csv"},
+		Rules:        []string{"金额保留两位小数"},
+		Forbidden:    []string{"overwrite raw csv"},
+		Goals:        []Goal{{ID: "gen", Text: "Generate monthly.csv"}},
+	}); err != nil {
+		t.Fatalf("add report-a: %v", err)
+	}
+	if err := r.AddTarget(Target{
+		ID:           "report-b",
+		Name:         "Monthly Report B",
+		Kind:         "workbench",
+		WorkspaceDir: dirB,
+		Deliverables: []string{"summary.xlsx"},
+		Rules:        []string{"金额取整数"},
+		Goals:        []Goal{{ID: "gen", Text: "Generate summary.xlsx"}},
+	}); err != nil {
+		t.Fatalf("add report-b: %v", err)
+	}
+
+	list, err := r.List(context.Background())
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list: %v %v", list, err)
+	}
+	a, b := list[0], list[1]
+	if a.Completed {
+		t.Fatal("P0-1 regression: report-a marked completed while monthly.csv is missing")
+	}
+	if a.TaskKind != "spreadsheet" {
+		t.Fatalf("custom kind should be preserved, got %q", a.TaskKind)
+	}
+	if a.WritePolicy != WritePolicySingleWriter || b.WritePolicy != WritePolicySingleWriter {
+		t.Fatalf("expected explicit single-writer write_policy on deliverable tasks, got a=%q b=%q", a.WritePolicy, b.WritePolicy)
+	}
+	// P0-2: Per-task rules must never leak between Report A and Report B.
+	if !strings.Contains(a.Description, "金额保留两位小数") || strings.Contains(a.Description, "金额取整数") {
+		t.Fatalf("P0-2 regression in report-a description:\n%s", a.Description)
+	}
+	if !strings.Contains(b.Description, "金额取整数") || strings.Contains(b.Description, "金额保留两位小数") {
+		t.Fatalf("P0-2 regression in report-b description:\n%s", b.Description)
+	}
+	if !strings.Contains(a.Description, "Workspace global rule") || !strings.Contains(b.Description, "Workspace global rule") {
+		t.Fatalf("global rules should still appear on both targets")
+	}
+	if !strings.Contains(a.Description, "monthly.csv (MISSING)") {
+		t.Fatalf("expected MISSING deliverable status in description:\n%s", a.Description)
+	}
+
+	// Empty 0-byte file must STILL not count as complete.
+	outPath := dirA + "/monthly.csv"
+	if err := os.WriteFile(outPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := r.List(context.Background()); list[0].Completed {
+		t.Fatal("0-byte deliverable file must not mark target completed")
+	}
+
+	// Non-empty deliverable file satisfies completion.
+	if err := os.WriteFile(outPath, []byte("month,total\n2026-12,100.00\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	list, _ = r.List(context.Background())
+	if !list[0].Completed || !strings.Contains(list[0].Description, "monthly.csv (PRESENT)") {
+		t.Fatalf("expected report-a completed once monthly.csv exists: %+v", list[0])
+	}
+}

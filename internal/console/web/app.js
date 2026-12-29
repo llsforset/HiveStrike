@@ -124,6 +124,9 @@
     chatSessions: [],
     chatSessionID: "",
     chatDetail: null,
+    missions: null,
+    taskDeliverables: null,
+    taskChecklist: null,
     maskConfig: null,
     maskCatalog: null,
     maskHits: [],
@@ -437,7 +440,11 @@
         state.models = (data && data.models) || [];
         state.modelsCanControl = !!(data && data.can_control);
       } else if (v === "chat") {
-        const res = await getJSON("/api/chat/sessions");
+        const [res, mRes] = await Promise.all([
+          getJSON("/api/chat/sessions"),
+          getJSON("/api/missions").catch(() => null),
+        ]);
+        if (mRes) state.missions = mRes;
         state.chatAvailable = !!(res && res.available);
         state.chatCanLaunch = !!(res && res.can_launch);
         state.chatReason = (res && res.reason) || "";
@@ -451,6 +458,21 @@
           } catch (e) {
             state.chatDetail = null;
           }
+          const tid = state.chatDetail && state.chatDetail.session && state.chatDetail.session.task_id;
+          if (tid) {
+            const [dRes, cRes] = await Promise.all([
+              getJSON("/api/tasks/" + encodeURIComponent(tid) + "/deliverables").catch(() => null),
+              getJSON("/api/tasks/" + encodeURIComponent(tid) + "/checklist").catch(() => null),
+            ]);
+            state.taskDeliverables = dRes;
+            state.taskChecklist = cRes;
+          } else {
+            state.taskDeliverables = null;
+            state.taskChecklist = null;
+          }
+        } else {
+          state.taskDeliverables = null;
+          state.taskChecklist = null;
         }
       } else if (v === "mask") {
         const [cfgRes, hitsRes] = await Promise.all([
@@ -475,7 +497,12 @@
       } else if (v === "logs") {
         state.logs = await getJSON("/api/logs");
       } else if (v === "settings") {
-        state.range = await getJSON("/api/range");
+        const [rng, mRes] = await Promise.all([
+          getJSON("/api/range"),
+          getJSON("/api/missions").catch(() => null),
+        ]);
+        state.range = rng;
+        if (mRes) state.missions = mRes;
       } else if (v === "challenge" && state.challenge) {
         const reqs = [
           getJSON("/api/challenges/" + encodeURIComponent(state.challenge)),

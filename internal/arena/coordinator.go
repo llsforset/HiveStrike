@@ -279,7 +279,7 @@ func (c *Coordinator) store(ctx context.Context, chals []ChallengeInfo, _ []boar
 		}
 		if err := c.board.UpsertChallenge(ctx, board.Challenge{
 			ID: ci.ID, Title: ci.Title, Description: ci.Description, TargetEndpoints: endpoints,
-			TaskKind: board.TaskKind(ci.TaskKind), WorkspaceDir: ci.WorkspaceDir,
+			TaskKind: board.TaskKind(ci.TaskKind), WritePolicy: ci.WritePolicy, WorkspaceDir: ci.WorkspaceDir,
 			BasePoints: ci.Points, Difficulty: rangeDifficulty(ci.Difficulty),
 		}); err != nil {
 			c.logf("[range] could not store %s: %v", ci.ID, err)

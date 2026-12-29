@@ -796,6 +796,52 @@ table.sub-table tr:last-child td { border-bottom: 0; }
 .egress-kind-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 9px 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--sunken); flex-wrap: wrap; }
 .egress-kind-row select { min-width: 220px; }
 
+/* ------------------------------------------------------------ 场景包、阶段条与交付物验收 */
+.phase-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; }
+.phase-pill {
+  padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+  border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-3);
+}
+.phase-pill.done { border-color: var(--ok); color: var(--ok); }
+.phase-pill.active { border-color: var(--accent); background: var(--accent-soft, rgba(114, 137, 218, 0.14)); color: var(--ink); font-weight: 600; }
+
+.chat-review-wrap { padding: 0 14px 10px; display: flex; flex-direction: column; gap: 10px; }
+.dlv-card { border: 1px solid var(--line-strong); border-radius: 10px; background: var(--sunken); padding: 12px; }
+.dlv-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.dlv-ver-sel { font-size: 12px; padding: 4px 8px; }
+.dlv-files { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.dlv-file-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface);
+}
+.dlv-file-info { min-width: 0; font-size: 12.5px; }
+.dlv-preview {
+  margin: 8px 0; padding: 10px; max-height: 280px; overflow: auto;
+  border-radius: 8px; border: 1px solid var(--line); background: var(--surface);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-word;
+}
+.dlv-checks { display: flex; flex-direction: column; gap: 5px; margin: 8px 0; }
+.dlv-check-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
+.dlv-check-mark { font-weight: 700; width: 16px; text-align: center; }
+.dlv-check-mark.ok { color: var(--ok); }
+.dlv-check-mark.bad { color: var(--critical-ink, var(--critical)); }
+.dlv-check-mark.warn { color: var(--warn); }
+.dlv-check-label { font-weight: 500; }
+.dlv-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.dlv-feedback {
+  width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line-strong);
+  background: var(--surface); color: var(--ink); font-size: 12.5px; resize: vertical;
+}
+.chk-table-wrap { max-height: 260px; overflow: auto; margin-top: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+
+.mission-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; }
+.mission-card { border: 1px solid var(--line); border-radius: 10px; background: var(--sunken); padding: 12px; }
+.mission-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.mission-summary { font-size: 12px; line-height: 1.5; margin-bottom: 10px; }
+.mission-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.mission-form .field span { font-size: 11.5px; }
+.mission-form input, .mission-form select { font-size: 12.5px; padding: 5px 8px; }
+
 @media (max-width: 900px) {
   .chat-layout { grid-template-columns: minmax(0, 1fr); }
   .mask-rule-row { grid-template-columns: minmax(0, 1fr); }

@@ -84,6 +84,7 @@ func migrateExtensionTables(db *sql.DB) error {
 			id TEXT PRIMARY KEY,
 			title TEXT NOT NULL,
 			kind TEXT NOT NULL DEFAULT 'pentest',
+			write_policy TEXT NOT NULL DEFAULT '',
 			addresses_json TEXT NOT NULL DEFAULT '[]',
 			workspace_dir TEXT NOT NULL DEFAULT '',
 			role TEXT NOT NULL DEFAULT '',
@@ -116,6 +117,58 @@ func migrateExtensionTables(db *sql.DB) error {
 			FOREIGN KEY (session_id) REFERENCES user_chat_sessions(id) ON DELETE CASCADE
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_user_chat_messages_sess ON user_chat_messages(session_id, id ASC)`,
+		`CREATE TABLE IF NOT EXISTS task_deliverables (
+			id TEXT PRIMARY KEY,
+			challenge_id TEXT NOT NULL,
+			version INTEGER NOT NULL,
+			logical_name TEXT NOT NULL,
+			rel_path TEXT NOT NULL,
+			sha256 TEXT NOT NULL DEFAULT '',
+			size_bytes INTEGER NOT NULL DEFAULT 0,
+			change_summary TEXT NOT NULL DEFAULT '',
+			created_by_operator TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'checking',
+			created_at INTEGER NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_task_deliverables_chal_ver ON task_deliverables(challenge_id, version DESC)`,
+		`CREATE TABLE IF NOT EXISTS task_acceptance_checks (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			challenge_id TEXT NOT NULL,
+			deliverable_version INTEGER NOT NULL,
+			deliverable_sha256 TEXT NOT NULL DEFAULT '',
+			check_key TEXT NOT NULL,
+			label TEXT NOT NULL,
+			kind TEXT NOT NULL DEFAULT 'auto',
+			required INTEGER NOT NULL DEFAULT 1,
+			status TEXT NOT NULL DEFAULT 'pending_human',
+			detail TEXT NOT NULL DEFAULT '',
+			checker TEXT NOT NULL DEFAULT '',
+			checked_at INTEGER NOT NULL,
+			UNIQUE(challenge_id, deliverable_version, check_key)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_task_checks_chal_ver ON task_acceptance_checks(challenge_id, deliverable_version DESC)`,
+		`CREATE TABLE IF NOT EXISTS task_checklists (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			challenge_id TEXT NOT NULL,
+			item_key TEXT NOT NULL,
+			category TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			owner_operator TEXT NOT NULL DEFAULT '',
+			evidence_artifact_id TEXT NOT NULL DEFAULT '',
+			finding_fact_id TEXT NOT NULL DEFAULT '',
+			notes TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			UNIQUE(challenge_id, item_key)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_task_checklists_chal_status ON task_checklists(challenge_id, status, id ASC)`,
+		`CREATE TABLE IF NOT EXISTS task_runtime_state (
+			challenge_id TEXT PRIMARY KEY,
+			phase TEXT NOT NULL DEFAULT '',
+			round_num INTEGER NOT NULL DEFAULT 1,
+			updated_at INTEGER NOT NULL
+		)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {

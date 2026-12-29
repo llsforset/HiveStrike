@@ -45,6 +45,7 @@ func migrateSchema(db *sql.DB) error {
 		{"challenges", "reset_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"challenges", "park_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"challenges", "task_kind", "TEXT NOT NULL DEFAULT ''"},
+		{"challenges", "write_policy", "TEXT NOT NULL DEFAULT ''"},
 		{"challenges", "workspace_dir", "TEXT NOT NULL DEFAULT ''"},
 		{"plan_roles", "lane", "TEXT NOT NULL DEFAULT ''"},
 		{"plan_roles", "scope_key", "TEXT NOT NULL DEFAULT ''"},
@@ -73,7 +74,10 @@ func migrateSchema(db *sql.DB) error {
 	if err := migrateRunsSchema(db, addCol); err != nil {
 		return err
 	}
-	return migrateExtensionTables(db)
+	if err := migrateExtensionTables(db); err != nil {
+		return err
+	}
+	return addCol("manual_tasks", "write_policy", "TEXT NOT NULL DEFAULT ''")
 }
 
 func (b *Board) IncrementContainerStarts(ctx context.Context, challengeID string) error {

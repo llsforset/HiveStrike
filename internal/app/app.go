@@ -30,6 +30,7 @@ import (
 	"github.com/llsforset/blacklance/internal/llm"
 	"github.com/llsforset/blacklance/internal/masking"
 	"github.com/llsforset/blacklance/internal/mcp"
+	"github.com/llsforset/blacklance/internal/mission"
 	"github.com/llsforset/blacklance/internal/observer"
 	"github.com/llsforset/blacklance/internal/operators"
 	"github.com/llsforset/blacklance/internal/rtk"
@@ -115,6 +116,7 @@ type App struct {
 	start time.Time
 
 	board      *board.Board
+	missions   *mission.Registry
 	httpRelay  *egress.HTTPRelay
 	socksRelay *egress.SOCKSRelay
 	mcpMgr     *mcp.Manager
@@ -629,6 +631,7 @@ func Wire(opts Options) (*App, error) {
 		a.console.SetHistoryDir(filepath.Join(cfg.DataDir, "history"))
 		a.console.SetModelStore(&appModelStore{app: a})
 		a.console.SetChatTaskManager(newAppChatTaskManager(a))
+		a.console.SetMissionManager(newAppMissionManager(a))
 		if em, eerr := newAppEgressManager(a); eerr != nil {
 			logf("[egress] init warning: %v", eerr)
 		} else {
@@ -685,6 +688,9 @@ func Wire(opts Options) (*App, error) {
 	a.sealFile(opts.ConfigPath, a.cfg.TokenInFile)
 	a.sealCredentials(dbPath, dbPath+"-wal", dbPath+"-shm")
 
+	a.initMissionRegistry(context.Background())
+	a.spawner.SetMissionRegistry(a.missions)
+
 	a.commander = commander.New(b, a.arena, a.spawner, commander.CommanderConfig{
 		MaxConcurrentChallenges:  cfg.MaxConcurrentChallenges,
 		MaxScoutConcurrency:      cfg.MaxScoutConcurrency,
@@ -695,6 +701,10 @@ func Wire(opts Options) (*App, error) {
 		MaxOperatorsPerChallenge: cfg.EffectiveMaxOperatorsPerChallenge(),
 		ChallengeBudget:          cfg.ChallengeBudget,
 	})
+	a.commander.SetMissions(a.missions)
+	if err := a.missions.ValidateAll(a.commander.Policies().KnownNames()); err != nil {
+		return fail(fmt.Errorf("mission registry validation: %w", err))
+	}
 	if allow := cfg.EffectiveAllowlist(); len(allow) > 0 {
 		a.commander.SetAllowlist(allow)
 		a.logf("[commander] challenge allowlist active (%d): %s", len(allow), strings.Join(allow, ", "))

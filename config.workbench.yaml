@@ -1,0 +1,76 @@
+# BlackLance Everyday Workbench & Non-CTF Configuration.
+# Dedicated local config kept completely separate from competition config.tsecbench.yaml.
+#
+# Launch interactive UI:
+#   set -a && . ./.env && set +a
+#   ./blacklance -config ./config.workbench.yaml -mode ui -ui-translate -ui-listen 127.0.0.1:18080
+
+data_dir: ./data/non-ctf
+mcp_dir: ./mcp
+target: manual
+manual:
+  dynamic: true
+
+llm_gateway_url: https://modelservice.jdcloud.com/v1
+
+daily_run_duration: 24h
+plan_max_tokens: 131072
+exit_when_done: false
+
+max_concurrent_challenges: 4
+max_total_operators: 16
+min_operators_per_challenge: 1
+max_operators_per_challenge: 8
+max_scout_concurrency: 4
+peer_grace: 150s
+
+challenge_budget: 60m
+operator_budget_scale: 1.5
+operator_history_room: 734000
+challenge_token_cap: 800000000
+run_token_cap: 5000000000
+reason_token_budget_ratio: 0.50
+disk_min_free_mb: 1024
+
+operator_limits:
+  memory_mb: 4096
+  processes: 2048
+  file_mb: 512
+  cpu_sec: 3600
+
+max_notes: 5
+
+features:
+  verification: true
+  boardsync: true
+  rebuttals: true
+  disputes: true
+
+models:
+  - id: ds-flash
+    tier: fast
+    family: deepseek
+    model: jd/deepseek-v4.1-flash-1214
+    api_key_env: BLACKLANCE_MODEL_KEY
+    max_tokens: 1048576
+    context_window: 1048576
+    max_concurrency: 30
+    thinking_type: disabled
+  - id: ds-flash-code
+    tier: code
+    family: deepseek
+    model: jd/deepseek-v4.1-flash-1214
+    api_key_env: BLACKLANCE_MODEL_KEY
+    max_tokens: 1048576
+    context_window: 1048576
+    max_concurrency: 30
+    thinking_type: enabled
+  - id: ds-flash-reason
+    tier: reason
+    family: deepseek
+    model: jd/deepseek-v4.1-flash-1214
+    api_key_env: BLACKLANCE_MODEL_KEY
+    max_tokens: 1048576
+    context_window: 1048576
+    max_concurrency: 30
+    thinking_type: enabled

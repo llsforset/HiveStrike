@@ -596,14 +596,20 @@ var (
 )
 
 // IsCoupledTransactionalWorkspace detects local non-network workspaces where
-// mutations flow through a single shared transactional database / append-only
-// audit log (e.g. state.db + action_log/ask_log + single submission deliverable)
+// mutations flow through a single shared deliverable or transactional database
 // rather than independent source modules or multiple network endpoints.
-// On coupled transactional workspaces, parallel multi-writer or multi-analyst
-// fan-out multiplies context token burn by N without partitioning state; the
-// optimal multi-agent topology is a sequential Builder -> Independent Auditor/Fixer
-// pipeline (1 focused operator per wave with Council deliberation & wave handover).
+//
+// Explicit Challenge.WritePolicy == board.WritePolicySingleWriter always takes
+// precedence (protecting ordinary Excel/CSV/document tasks regardless of wording
+// or language); keyword matching remains strictly as a fallback for legacy
+// benchmarks that do not declare WritePolicy.
 func IsCoupledTransactionalWorkspace(req PlanRequest) bool {
+	if strings.EqualFold(strings.TrimSpace(req.Challenge.WritePolicy), board.WritePolicySingleWriter) {
+		return len(req.Requests) == 0
+	}
+	if strings.EqualFold(strings.TrimSpace(req.Challenge.WritePolicy), board.WritePolicyParallel) {
+		return false
+	}
 	if len(req.Challenge.TargetEndpoints) > 0 || len(req.Requests) > 0 {
 		return false
 	}

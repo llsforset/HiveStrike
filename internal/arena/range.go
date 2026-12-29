@@ -99,9 +99,12 @@ type ChallengeInfo struct {
 	// Endpoints holds the target addresses while the target runs; the
 	// coordinator writes them into the challenge row and the scope.
 	Endpoints []string
-	// TaskKind names the non-CTF task mode ("ctf", "pentest", "audit",
-	// "workflow") when the range distinguishes task types.
+	// TaskKind names the task mode or custom mission pack slug ("ctf",
+	// "pentest", "audit", "workflow", "workbench", etc.).
 	TaskKind string
+	// WritePolicy declares the explicit write concurrency policy for this task
+	// (e.g. "single_writer_copy_on_write" or "parallel_orthogonal").
+	WritePolicy string
 	// WorkspaceDir optionally points at an existing local directory (e.g. a
 	// source repo to audit or a local workflow folder).
 	WorkspaceDir string

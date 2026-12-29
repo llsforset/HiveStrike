@@ -31,3 +31,17 @@ func TestBuildDynamicTacticalCardsAttachesMatchingPlaybooks(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildDynamicTacticalCardsSkippedForNonSecurityOfficeTasks(t *testing.T) {
+	for _, kind := range []board.TaskKind{board.TaskWorkflow, board.TaskWorkbench, board.TaskKind("spreadsheet")} {
+		ch := board.Challenge{
+			ID:          "office-" + string(kind),
+			Title:       "Monthly SQL & Login Activity Report",
+			Description: "Summarize login counts and sql export tables from api/ logs into monthly.xlsx",
+			TaskKind:    kind,
+		}
+		if got := BuildDynamicTacticalCards(ch, nil, board.Signal{}, "Generate monthly.xlsx", 0); got != "" {
+			t.Fatalf("kind %q should never receive offensive tactical cards, got:\n%s", kind, got)
+		}
+	}
+}

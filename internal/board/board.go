@@ -42,8 +42,9 @@ type Board struct {
 
 	runMu        sync.RWMutex
 	currentRunID string
-	legacySchema bool
-	noTaskCols   bool
+	legacySchema     bool
+	noTaskCols       bool
+	noWritePolicyCol bool
 }
 
 type cachedDeadWays struct {
@@ -121,14 +122,15 @@ func (b *Board) UpsertChallenge(ctx context.Context, c Challenge) error {
 	// Only metadata moves on conflict, and only when it actually changed: a periodic
 	// re-sync must not bump the board version and invalidate every operator's cached view.
 	_, err := b.db.ExecContext(ctx, `
-		INSERT INTO challenges (id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status, base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, flag_submitted, task_kind, workspace_dir, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO challenges (id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status, base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, flag_submitted, task_kind, write_policy, workspace_dir, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			title=excluded.title, description=excluded.description,
 			target_endpoints_json=excluded.target_endpoints_json,
 			allowed_cidrs_json=excluded.allowed_cidrs_json,
 			base_points=excluded.base_points, hint_cost=excluded.hint_cost,
 			task_kind=CASE WHEN excluded.task_kind != '' THEN excluded.task_kind ELSE challenges.task_kind END,
+			write_policy=CASE WHEN excluded.write_policy != '' THEN excluded.write_policy ELSE challenges.write_policy END,
 			workspace_dir=CASE WHEN excluded.workspace_dir != '' THEN excluded.workspace_dir ELSE challenges.workspace_dir END,
 			board_version=challenges.board_version+1, updated_at=excluded.updated_at
 		WHERE challenges.title IS NOT excluded.title
@@ -138,28 +140,35 @@ func (b *Board) UpsertChallenge(ctx context.Context, c Challenge) error {
 		   OR challenges.base_points IS NOT excluded.base_points
 		   OR challenges.hint_cost IS NOT excluded.hint_cost
 		   OR (excluded.task_kind != '' AND challenges.task_kind IS NOT excluded.task_kind)
+		   OR (excluded.write_policy != '' AND challenges.write_policy IS NOT excluded.write_policy)
 		   OR (excluded.workspace_dir != '' AND challenges.workspace_dir IS NOT excluded.workspace_dir)
 	`, c.ID, c.Title, c.Description, string(epJSON), string(cidrJSON), string(c.Track), string(c.Difficulty),
-		string(c.Status), c.BasePoints, c.HintCost, boolToInt(c.HintUnlocked), c.FirstStartedAt, c.ElapsedSec, c.FlagSubmitted, string(c.TaskKind), c.WorkspaceDir, time.Now().Unix())
+		string(c.Status), c.BasePoints, c.HintCost, boolToInt(c.HintUnlocked), c.FirstStartedAt, c.ElapsedSec, c.FlagSubmitted, string(c.TaskKind), c.WritePolicy, c.WorkspaceDir, time.Now().Unix())
 	return err
 }
 
 const challengeSelect = `
 	SELECT id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status,
 	       base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, active_elapsed_sec, budget_bonus_sec,
-	       container_starts, reset_count, park_count, flag_submitted, board_version, task_kind, workspace_dir
+	       container_starts, reset_count, park_count, flag_submitted, board_version, task_kind, write_policy, workspace_dir
+	FROM challenges`
+
+const challengeSelectNoWritePolicy = `
+	SELECT id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status,
+	       base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, active_elapsed_sec, budget_bonus_sec,
+	       container_starts, reset_count, park_count, flag_submitted, board_version, task_kind, '', workspace_dir
 	FROM challenges`
 
 const challengeSelectNoTaskCols = `
 	SELECT id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status,
 	       base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, active_elapsed_sec, budget_bonus_sec,
-	       container_starts, reset_count, park_count, flag_submitted, board_version, '', ''
+	       container_starts, reset_count, park_count, flag_submitted, board_version, '', '', ''
 	FROM challenges`
 
 const challengeSelectLegacy = `
 	SELECT id, title, description, target_endpoints_json, allowed_cidrs_json, track, difficulty, status,
 	       base_points, hint_cost, hint_unlocked, first_started_at, elapsed_sec, active_elapsed_sec, budget_bonus_sec,
-	       0, 0, 0, flag_submitted, board_version, '', ''
+	       0, 0, 0, flag_submitted, board_version, '', '', ''
 	FROM challenges`
 
 func (b *Board) challengeSelectSQL() string {
@@ -168,6 +177,9 @@ func (b *Board) challengeSelectSQL() string {
 	}
 	if b.noTaskCols {
 		return challengeSelectNoTaskCols
+	}
+	if b.noWritePolicyCol {
+		return challengeSelectNoWritePolicy
 	}
 	return challengeSelect
 }
@@ -178,7 +190,7 @@ func scanChallenge(scan func(dest ...any) error) (Challenge, error) {
 	var hintUnlocked int
 	err := scan(&c.ID, &c.Title, &c.Description, &epJSON, &cidrJSON, &c.Track, &c.Difficulty, &c.Status,
 		&c.BasePoints, &c.HintCost, &hintUnlocked, &c.FirstStartedAt, &c.ElapsedSec, &c.ActiveElapsedSec, &c.BudgetBonusSec,
-		&c.ContainerStarts, &c.ResetCount, &c.ParkCount, &c.FlagSubmitted, &c.BoardVersion, &c.TaskKind, &c.WorkspaceDir)
+		&c.ContainerStarts, &c.ResetCount, &c.ParkCount, &c.FlagSubmitted, &c.BoardVersion, &c.TaskKind, &c.WritePolicy, &c.WorkspaceDir)
 	if err != nil {
 		return Challenge{}, err
 	}
@@ -839,6 +851,7 @@ func (b *Board) RenderCompactBoardUntrimmed(ctx context.Context, challengeID str
 		sb.WriteString("\n### OPERATORS WORKING NOW (who is on which lead)\n")
 		sb.WriteString(working)
 	}
+	b.appendNonCTFBoardSections(ctx, &sb, ch)
 
 	return sb.String(), nil
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -68,12 +70,29 @@ func (r *Range) Scope() *Scope {
 	}
 	for i, t := range r.scope.Targets {
 		t.Addresses = append([]string(nil), t.Addresses...)
+		t.Rules = append([]string(nil), t.Rules...)
+		t.Forbidden = append([]string(nil), t.Forbidden...)
 		t.Credentials = append([]string(nil), t.Credentials...)
 		t.Deliverables = append([]string(nil), t.Deliverables...)
 		t.Goals = append([]Goal(nil), t.Goals...)
 		cp.Targets[i] = t
 	}
 	return cp
+}
+
+// HasTarget reports whether target ID is currently registered in this range.
+func (r *Range) HasTarget(id string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.scope == nil {
+		return false
+	}
+	for _, t := range r.scope.Targets {
+		if t.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // AddTarget validates and registers a new dynamic target (or replaces an
@@ -100,12 +119,15 @@ func (r *Range) upsertTarget(t Target, replace bool) error {
 		t.Name = t.ID
 	}
 	t.Kind = strings.ToLower(strings.TrimSpace(t.Kind))
-	if t.Kind != "" && t.Kind != "pentest" && t.Kind != "audit" && t.Kind != "workflow" && t.Kind != "ctf" {
-		return fmt.Errorf("%s has unknown kind %q", t.ID, t.Kind)
+	if t.Kind != "" && !reSafeID.MatchString(t.Kind) {
+		return fmt.Errorf("%s has invalid kind %q", t.ID, t.Kind)
 	}
+	t.WritePolicy = strings.ToLower(strings.TrimSpace(t.WritePolicy))
 	t.Addresses = trimAll(t.Addresses)
 	t.WorkspaceDir = strings.TrimSpace(t.WorkspaceDir)
 	t.Role = strings.TrimSpace(t.Role)
+	t.Rules = trimAll(t.Rules)
+	t.Forbidden = trimAll(t.Forbidden)
 	t.Credentials = trimAll(t.Credentials)
 	t.Deliverables = trimAll(t.Deliverables)
 	if len(t.Addresses) == 0 && t.WorkspaceDir == "" {
@@ -212,10 +234,46 @@ func (r *Range) goalReached(target, goal string) bool {
 	return err == nil && ok
 }
 
+// CheckDeliverables verifies whether each declared deliverable file for t
+// currently exists on disk and is non-empty. Missing or empty files prevent a
+// target from being marked completed even if goals were reported reached.
+func CheckDeliverables(t Target) (present []string, missing []string) {
+	ws := strings.TrimSpace(t.WorkspaceDir)
+	for _, raw := range t.Deliverables {
+		d := strings.TrimSpace(raw)
+		if d == "" {
+			continue
+		}
+		var path string
+		if filepath.IsAbs(d) {
+			path = filepath.Clean(d)
+		} else if ws != "" {
+			cleaned := filepath.Clean(filepath.Join(ws, d))
+			rel, err := filepath.Rel(filepath.Clean(ws), cleaned)
+			if err != nil || strings.HasPrefix(rel, "..") {
+				missing = append(missing, d)
+				continue
+			}
+			path = cleaned
+		} else {
+			missing = append(missing, d)
+			continue
+		}
+		st, err := os.Stat(path)
+		if err != nil || st.IsDir() || st.Size() <= 0 {
+			missing = append(missing, d)
+			continue
+		}
+		present = append(present, d)
+	}
+	return present, missing
+}
+
 // List answers every target of the scope as a challenge: where it is, what it
 // is, and what is to be reached on it. A target with goals says how many of
 // them are reached; one with no goal says nothing of the kind and is never
-// complete on that ground.
+// complete on that ground. When deliverables are named, every deliverable must
+// exist and be non-empty on disk before Completed can become true.
 func (r *Range) List(context.Context) ([]arena.ChallengeInfo, error) {
 	sc := r.Scope()
 	out := make([]arena.ChallengeInfo, 0, len(sc.Targets))
@@ -226,17 +284,20 @@ func (r *Range) List(context.Context) ([]arena.ChallengeInfo, error) {
 				reached++
 			}
 		}
+		_, missingDeliverables := CheckDeliverables(t)
+		deliverablesOK := len(t.Deliverables) == 0 || len(missingDeliverables) == 0
 		out = append(out, arena.ChallengeInfo{
-			ID: t.ID, Title: t.Name, Description: r.descriptionFor(sc, t, reached),
+			ID: t.ID, Title: t.Name, Description: r.descriptionFor(sc, t, reached, missingDeliverables),
 			// The goals of a target are counted like the flags of a challenge:
 			// how many there are, and how many were reached. A target with no
 			// goal counts none, and is never complete on that ground.
 			FlagCount: len(t.Goals), FlagsAccepted: reached,
-			Completed: t.HasGoals() && reached == len(t.Goals),
+			Completed: t.HasGoals() && reached == len(t.Goals) && deliverablesOK,
 			// The addresses are always there: nobody starts the target.
 			State:        arena.ChRunning,
 			Endpoints:    append([]string{}, t.Addresses...),
 			TaskKind:     t.EffectiveKind(),
+			WritePolicy:  t.EffectiveWritePolicy(),
 			WorkspaceDir: t.WorkspaceDir,
 		})
 	}
@@ -245,11 +306,14 @@ func (r *Range) List(context.Context) ([]arena.ChallengeInfo, error) {
 
 // descriptionFor is what the operators and the commander read of a target: its
 // role, workspace, credentials/deliverables, goals and which of them are
-// reached, and the rules of the test and what is forbidden.
-func (r *Range) descriptionFor(sc *Scope, t Target, reached int) string {
+// reached, workspace-global rules, and strictly isolated task-specific rules.
+func (r *Range) descriptionFor(sc *Scope, t Target, reached int, missingDeliverables []string) string {
 	var sb strings.Builder
 	if t.Kind != "" {
 		fmt.Fprintf(&sb, "Task mode: %s\n", t.EffectiveKind())
+	}
+	if wp := t.EffectiveWritePolicy(); wp == WritePolicySingleWriter {
+		fmt.Fprintf(&sb, "Write policy: %s (preserve original input files; write output safely without concurrent writer races)\n", wp)
 	}
 	if t.Role != "" {
 		fmt.Fprintf(&sb, "Role of the target: %s\n", t.Role)
@@ -264,9 +328,17 @@ func (r *Range) descriptionFor(sc *Scope, t Target, reached int) string {
 		}
 	}
 	if len(t.Deliverables) > 0 {
+		missSet := make(map[string]bool, len(missingDeliverables))
+		for _, m := range missingDeliverables {
+			missSet[m] = true
+		}
 		sb.WriteString("Expected deliverables:\n")
 		for _, d := range t.Deliverables {
-			fmt.Fprintf(&sb, "- %s\n", d)
+			status := "PRESENT"
+			if missSet[d] {
+				status = "MISSING"
+			}
+			fmt.Fprintf(&sb, "- %s (%s)\n", d, status)
 		}
 	}
 	if t.HasGoals() {
@@ -287,9 +359,21 @@ func (r *Range) descriptionFor(sc *Scope, t Target, reached int) string {
 			fmt.Fprintf(&sb, "- %s\n", rule)
 		}
 	}
+	if len(t.Rules) > 0 {
+		sb.WriteString("Task-specific rules:\n")
+		for _, rule := range t.Rules {
+			fmt.Fprintf(&sb, "- %s\n", rule)
+		}
+	}
 	if len(sc.Forbidden) > 0 {
 		sb.WriteString("Forbidden on this test (never use, whatever the work calls for):\n")
 		for _, f := range sc.Forbidden {
+			fmt.Fprintf(&sb, "- %s\n", f)
+		}
+	}
+	if len(t.Forbidden) > 0 {
+		sb.WriteString("Task-specific forbidden techniques:\n")
+		for _, f := range t.Forbidden {
 			fmt.Fprintf(&sb, "- %s\n", f)
 		}
 	}

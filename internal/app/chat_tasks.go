@@ -17,6 +17,7 @@ import (
 	"github.com/llsforset/blacklance/internal/console"
 	"github.com/llsforset/blacklance/internal/llm"
 	"github.com/llsforset/blacklance/internal/manual"
+	"github.com/llsforset/blacklance/internal/mission"
 )
 
 type appChatTaskManager struct {
@@ -49,9 +50,6 @@ func (m *appChatTaskManager) restorePersistedTasks(ctx context.Context) {
 		if err := mr.UpsertTarget(t); err != nil {
 			continue
 		}
-		if len(r.Rules) > 0 || len(r.Forbidden) > 0 {
-			mr.AddRules(r.Rules, r.Forbidden)
-		}
 		restored++
 	}
 	if restored > 0 {
@@ -68,13 +66,44 @@ func manualTargetFromRow(r board.ManualTaskRow) manual.Target {
 		ID:           r.ID,
 		Name:         r.Title,
 		Kind:         r.Kind,
+		WritePolicy:  r.WritePolicy,
 		Addresses:    r.Addresses,
 		WorkspaceDir: r.WorkspaceDir,
 		Role:         r.Role,
+		Rules:        r.Rules,
+		Forbidden:    r.Forbidden,
 		Credentials:  r.Credentials,
 		Deliverables: r.Deliverables,
 		Goals:        goals,
 	}
+}
+
+// deriveSessionStatus returns one authoritative session status shared across
+// ListSessions, GetSession, and UI controls so list/detail/range never drift.
+func (m *appChatTaskManager) deriveSessionStatus(ctx context.Context, sess board.UserChatSession, ch *board.Challenge) string {
+	status := sess.Status
+	if sess.TaskID == "" {
+		return status
+	}
+	if ch != nil {
+		switch ch.Status {
+		case board.StatusSolved:
+			return "completed"
+		case board.StatusParked:
+			if m.app.board != nil {
+				if st, err := m.app.board.GetTaskPhase(ctx, ch.ID); err == nil && st.Phase == "awaiting_review" {
+					return "awaiting_review"
+				}
+			}
+			return "stopped"
+		}
+	}
+	if mr, ok := m.app.rng.(*manual.Range); ok && !mr.HasTarget(sess.TaskID) {
+		if status == "running" {
+			return "stopped"
+		}
+	}
+	return status
 }
 
 func (m *appChatTaskManager) CanLaunch() (bool, string) {
@@ -98,16 +127,11 @@ func (m *appChatTaskManager) ListSessions(ctx context.Context) ([]console.ChatSe
 				kind = d.Kind
 			}
 		}
-		status := r.Status
+		var ch *board.Challenge
 		if r.TaskID != "" {
-			if ch, err := m.app.board.GetChallenge(ctx, r.TaskID); err == nil && ch != nil {
-				if ch.Status == board.StatusSolved {
-					status = "completed"
-				} else if ch.Status == board.StatusParked && status == "running" {
-					status = "stopped"
-				}
-			}
+			ch, _ = m.app.board.GetChallenge(ctx, r.TaskID)
 		}
+		status := m.deriveSessionStatus(ctx, r, ch)
 		out = append(out, console.ChatSessionSummary{
 			ID:        r.ID,
 			Title:     r.Title,
@@ -126,9 +150,10 @@ func (m *appChatTaskManager) CreateSession(ctx context.Context, title string) (c
 		return console.ChatSessionDetail{}, err
 	}
 	welcome := "你好！告诉我你想开展的任务，我会自动整理成可执行方案供你确认后派发多干员协同执行：\n" +
-		"• 授权渗透测试：例如「帮我对 https://10.0.0.15:8443 做一次 Web 渗透，重点排查越权和文件上传，禁止 DoS」\n" +
-		"• 源码安全审计：例如「审计 /path/to/repo 目录下的 Java/Go 源码，排查鉴权绕过和 SQL 注入」\n" +
-		"• 本地工作流分析：例如「分析 /path/to/workspace 里的日志和数据库，输出时间线报告」"
+		"• 日常办公工作台：例如「把 /path/to/reports 目录的销售和退货表格汇总成 monthly.csv 和 summary.md，保留两位小数，不覆写原件」\n" +
+		"• 会议纪要与文档整理：例如「整理 /path/to/notes 目录的会议记录，输出 minutes.md 含决议与行动项，业务口径由我最终确认」\n" +
+		"• 授权安全评估：例如「对 https://10.0.0.15:8443 做授权安全评估，排查越权与输入校验，禁止 DoS」\n" +
+		"• 源码安全审计：例如「审计 /path/to/repo 目录下的后端源码，排查鉴权绕过和 SQL 构造缺陷」"
 	_, _ = m.app.board.AddChatMessage(ctx, board.UserChatMessage{
 		SessionID: sess.ID,
 		Role:      "assistant",
@@ -162,14 +187,13 @@ func (m *appChatTaskManager) GetSession(ctx context.Context, id string) (console
 			CreatedAt: msg.CreatedAt,
 		})
 	}
-	status := sess.Status
+	var ch *board.Challenge
 	var prog *console.ChatTaskProgress
 	if sess.TaskID != "" {
+		ch, _ = m.app.board.GetChallenge(ctx, sess.TaskID)
 		prog = m.taskProgress(ctx, sess.TaskID, draft)
-		if prog != nil && prog.Status == string(board.StatusSolved) {
-			status = "completed"
-		}
 	}
+	status := m.deriveSessionStatus(ctx, *sess, ch)
 	kind := ""
 	if draft != nil {
 		kind = draft.Kind
@@ -234,21 +258,88 @@ func (m *appChatTaskManager) taskProgress(ctx context.Context, taskID string, dr
 			reachedCount++
 		}
 	}
+	var presentDeliv, missingDeliv []string
+	if mr, ok := m.app.rng.(*manual.Range); ok {
+		if t, found := mr.Scope().Target(taskID); found && len(t.Deliverables) > 0 {
+			presentDeliv, missingDeliv = manual.CheckDeliverables(t)
+		}
+	} else if draft != nil && len(draft.Deliverables) > 0 {
+		presentDeliv, missingDeliv = manual.CheckDeliverables(manual.Target{
+			WorkspaceDir: ch.WorkspaceDir,
+			Deliverables: draft.Deliverables,
+		})
+	}
+	taskKind := ch.EffectiveTaskKind(true)
+	reg := m.app.missions
+	if reg == nil {
+		reg = mission.DefaultRegistry()
+	}
+	pack := reg.Resolve(taskKind)
+	conc := reg.EffectiveConcurrency(taskKind)
+	rtState, _ := m.app.board.GetTaskPhase(ctx, taskID)
+	phase := rtState.Phase
+	round := rtState.Round
+	if round <= 0 && ch.ParkCount >= 0 {
+		round = ch.ParkCount + 1
+	}
+	phaseLabel := phase
+	for _, ps := range pack.Phases {
+		if ps.ID == phase {
+			phaseLabel = ps.Label
+			break
+		}
+	}
+	var chkStatsPtr *board.ChecklistStats
+	if pack.EnableChecklist {
+		if st, cerr := m.app.board.ChecklistSummary(ctx, taskID); cerr == nil {
+			chkStatsPtr = &st
+		}
+	}
+	delivStatus := ""
+	latestVer := 0
+	passedAuto, failedAuto, pendingHuman := 0, 0, 0
+	if pack.EnableDeliverables {
+		if dv, derr := m.app.board.EvaluateDeliverableAcceptance(ctx, taskID); derr == nil {
+			delivStatus = dv.Status
+			latestVer = dv.LatestVersion
+			passedAuto = dv.PassedAuto
+			failedAuto = dv.FailedAuto
+			pendingHuman = dv.PendingHuman
+		}
+	}
+	toksTotal, costUSD, _ := m.app.board.ChallengeTokenTotals(ctx, taskID)
+
 	return &console.ChatTaskProgress{
-		TaskID:          ch.ID,
-		Title:           ch.Title,
-		Kind:            string(ch.EffectiveTaskKind(true)),
-		Status:          string(ch.Status),
-		Endpoints:       ch.TargetEndpoints,
-		WorkspaceDir:    ch.WorkspaceDir,
-		ActiveOperators: active,
-		TotalOperators:  len(runs),
-		FactsCount:      len(facts),
-		VulnsCount:      vulns,
-		GoalsReached:    reachedCount,
-		GoalsTotal:      goalsTotal,
-		DeadEndsCount:   len(deads),
-		Highlights:      highlights,
+		TaskID:              ch.ID,
+		Title:               ch.Title,
+		Kind:                string(taskKind),
+		WritePolicy:         ch.WritePolicy,
+		Status:              string(ch.Status),
+		Endpoints:           ch.TargetEndpoints,
+		WorkspaceDir:        ch.WorkspaceDir,
+		DeliverablesPresent: presentDeliv,
+		DeliverablesMissing: missingDeliv,
+		ActiveOperators:     active,
+		MaxOperatorsCap:     conc.MaxOperatorsPerTask,
+		TotalOperators:      len(runs),
+		Phase:               phase,
+		PhaseLabel:          phaseLabel,
+		Round:               round,
+		AcceptanceMode:      string(pack.AcceptanceMode),
+		DeliverableStatus:   delivStatus,
+		LatestVersion:       latestVer,
+		PassedAuto:          passedAuto,
+		FailedAuto:          failedAuto,
+		PendingHuman:        pendingHuman,
+		ChecklistStats:      chkStatsPtr,
+		TokensTotal:         toksTotal,
+		CostUSD:             costUSD,
+		FactsCount:          len(facts),
+		VulnsCount:          vulns,
+		GoalsReached:        reachedCount,
+		GoalsTotal:          goalsTotal,
+		DeadEndsCount:       len(deads),
+		Highlights:          highlights,
 	}
 }
 
@@ -437,7 +528,9 @@ func heuristicChatIntent(prev *console.ChatTaskDraft, text string) (string, *con
 		d.WorkspaceDir = strings.TrimSpace(m[1])
 	}
 	low := strings.ToLower(text)
-	if strings.Contains(text, "审计") || strings.Contains(low, "audit") || strings.Contains(text, "源码") || strings.Contains(low, "source") {
+	if strings.Contains(text, "月报") || strings.Contains(text, "报表") || strings.Contains(text, "会议纪要") || strings.Contains(text, "纪要") || strings.Contains(text, "文档整理") || strings.Contains(text, "汇总") || strings.Contains(low, "excel") || strings.Contains(low, ".xlsx") || strings.Contains(low, ".csv") || strings.Contains(low, "workbench") {
+		d.Kind = "workbench"
+	} else if strings.Contains(text, "审计") || strings.Contains(low, "audit") || strings.Contains(text, "源码") || strings.Contains(low, "source") {
 		d.Kind = "audit"
 	} else if strings.Contains(text, "工作流") || strings.Contains(text, "日志") || strings.Contains(low, "workflow") {
 		d.Kind = "workflow"
@@ -445,7 +538,7 @@ func heuristicChatIntent(prev *console.ChatTaskDraft, text string) (string, *con
 		if len(d.Addresses) > 0 {
 			d.Kind = "pentest"
 		} else if d.WorkspaceDir != "" {
-			d.Kind = "audit"
+			d.Kind = "workbench"
 		}
 	}
 	if strings.Contains(low, "dos") || strings.Contains(text, "拒绝服务") {
@@ -469,6 +562,8 @@ func heuristicChatIntent(prev *console.ChatTaskDraft, text string) (string, *con
 	}
 	if len(d.Goals) == 0 {
 		switch d.Kind {
+		case "workbench":
+			d.Goals = []console.ChatGoalDraft{{ID: "deliverable", Text: "完成本地资料整理与版本化交付物校验验收"}}
 		case "audit":
 			d.Goals = []console.ChatGoalDraft{{ID: "code-audit", Text: "排查源码高危安全漏洞并给出精确文件行号与证据"}}
 		case "workflow":
@@ -481,18 +576,30 @@ func heuristicChatIntent(prev *console.ChatTaskDraft, text string) (string, *con
 	return "我已根据你的描述整理出右侧/下方的任务草案。你可以直接微调目标地址、本地目录、任务类型、目标清单或禁止项，确认无误后点击「确认并启动小队」。", &d
 }
 
+var reKindSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+
 func normalizeDraft(d *console.ChatTaskDraft) {
 	d.Title = strings.TrimSpace(d.Title)
+	d.Addresses = cleanStrings(d.Addresses)
+	d.WorkspaceDir = strings.TrimSpace(d.WorkspaceDir)
+	d.Role = strings.TrimSpace(d.Role)
+	d.Rules = cleanStrings(d.Rules)
+	d.Forbidden = cleanStrings(d.Forbidden)
+	d.Credentials = cleanStrings(d.Credentials)
+	d.Deliverables = cleanStrings(d.Deliverables)
+	d.WritePolicy = strings.ToLower(strings.TrimSpace(d.WritePolicy))
 	d.Kind = strings.ToLower(strings.TrimSpace(d.Kind))
-	if d.Kind != "pentest" && d.Kind != "audit" && d.Kind != "workflow" {
-		if len(d.Addresses) == 0 && strings.TrimSpace(d.WorkspaceDir) != "" {
-			d.Kind = "audit"
+	if d.Kind == "" || !reKindSlug.MatchString(d.Kind) {
+		if len(d.Addresses) == 0 && d.WorkspaceDir != "" {
+			if len(d.Deliverables) > 0 {
+				d.Kind = "workflow"
+			} else {
+				d.Kind = "audit"
+			}
 		} else {
 			d.Kind = "pentest"
 		}
 	}
-	d.WorkspaceDir = strings.TrimSpace(d.WorkspaceDir)
-	d.Role = strings.TrimSpace(d.Role)
 	seenG := map[string]bool{}
 	var goals []console.ChatGoalDraft
 	for i, g := range d.Goals {
@@ -511,6 +618,23 @@ func normalizeDraft(d *console.ChatTaskDraft) {
 		goals = append(goals, console.ChatGoalDraft{ID: gid, Text: text})
 	}
 	d.Goals = goals
+}
+
+func cleanStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 func (m *appChatTaskManager) LaunchTask(ctx context.Context, id string, draft console.ChatTaskDraft) (console.ChatSessionDetail, error) {
@@ -557,20 +681,23 @@ func (m *appChatTaskManager) LaunchTask(ctx context.Context, id string, draft co
 	}
 
 	mr := m.app.rng.(*manual.Range)
-	if len(draft.Rules) > 0 || len(draft.Forbidden) > 0 {
-		mr.AddRules(draft.Rules, draft.Forbidden)
-	}
 	target := manual.Target{
 		ID:           taskID,
 		Name:         draft.Title,
 		Kind:         draft.Kind,
+		WritePolicy:  draft.WritePolicy,
 		Addresses:    draft.Addresses,
 		WorkspaceDir: draft.WorkspaceDir,
 		Role:         draft.Role,
+		Rules:        draft.Rules,
+		Forbidden:    draft.Forbidden,
 		Credentials:  draft.Credentials,
 		Deliverables: draft.Deliverables,
 		Goals:        goals,
 	}
+	effectiveWP := target.EffectiveWritePolicy()
+	target.WritePolicy = effectiveWP
+	draft.WritePolicy = effectiveWP
 	if err := mr.UpsertTarget(target); err != nil {
 		return console.ChatSessionDetail{}, err
 	}
@@ -578,6 +705,7 @@ func (m *appChatTaskManager) LaunchTask(ctx context.Context, id string, draft co
 		ID:           taskID,
 		Title:        draft.Title,
 		Kind:         draft.Kind,
+		WritePolicy:  effectiveWP,
 		Addresses:    draft.Addresses,
 		WorkspaceDir: draft.WorkspaceDir,
 		Role:         draft.Role,
@@ -597,6 +725,16 @@ func (m *appChatTaskManager) LaunchTask(ctx context.Context, id string, draft co
 	}
 	// Ensure the newly launched task is eligible even if previously parked.
 	_ = m.app.board.SetStatus(ctx, taskID, board.StatusPending)
+	reg := m.app.missions
+	if reg == nil {
+		reg = mission.DefaultRegistry()
+	}
+	pack := reg.Resolve(board.TaskKind(draft.Kind))
+	firstPhase := "explore"
+	if len(pack.Phases) > 0 {
+		firstPhase = pack.Phases[0].ID
+	}
+	_ = m.app.board.SetTaskPhase(ctx, taskID, firstPhase, 1)
 
 	draftJSON, _ := json.Marshal(draft)
 	sess.Title = draft.Title
@@ -622,6 +760,9 @@ func (m *appChatTaskManager) StopTask(ctx context.Context, id string) (console.C
 	if sess.TaskID == "" {
 		return console.ChatSessionDetail{}, errors.New("当前对话尚未启动任务")
 	}
+	if m.app.commander != nil {
+		m.app.commander.CancelPlan(sess.TaskID)
+	}
 	if m.app.spawner != nil {
 		m.app.spawner.WindDownChallenge(sess.TaskID)
 	}
@@ -638,6 +779,9 @@ func (m *appChatTaskManager) StopTask(ctx context.Context, id string) (console.C
 }
 
 func (m *appChatTaskManager) ResumeTask(ctx context.Context, id string) (console.ChatSessionDetail, error) {
+	if ok, why := m.CanLaunch(); !ok {
+		return console.ChatSessionDetail{}, errors.New(why)
+	}
 	sess, err := m.app.board.GetChatSession(ctx, id)
 	if err != nil {
 		return console.ChatSessionDetail{}, err
@@ -645,20 +789,77 @@ func (m *appChatTaskManager) ResumeTask(ctx context.Context, id string) (console
 	if sess.TaskID == "" {
 		return console.ChatSessionDetail{}, errors.New("当前对话尚未启动任务")
 	}
-	_ = m.app.board.UpdateManualTaskStatus(ctx, sess.TaskID, "active")
+	mr := m.app.rng.(*manual.Range)
+	ch, _ := m.app.board.GetChallenge(ctx, sess.TaskID)
+	// Idempotent guard: calling Resume twice on an already active, registered
+	// task returns its current state without duplicating work or log noise.
+	if mr.HasTarget(sess.TaskID) && ch != nil && ch.Status != board.StatusParked && ch.Status != board.StatusSolved && sess.Status == "running" {
+		return m.GetSession(ctx, sess.ID)
+	}
+	var target manual.Target
+	if row, rerr := m.app.board.GetManualTask(ctx, sess.TaskID); rerr == nil && row != nil {
+		target = manualTargetFromRow(*row)
+	} else if strings.TrimSpace(sess.DraftJSON) != "" {
+		var d console.ChatTaskDraft
+		if json.Unmarshal([]byte(sess.DraftJSON), &d) == nil {
+			normalizeDraft(&d)
+			goals := make([]manual.Goal, 0, len(d.Goals))
+			for _, g := range d.Goals {
+				goals = append(goals, manual.Goal{ID: g.ID, Text: g.Text})
+			}
+			target = manual.Target{
+				ID:           sess.TaskID,
+				Name:         d.Title,
+				Kind:         d.Kind,
+				WritePolicy:  d.WritePolicy,
+				Addresses:    d.Addresses,
+				WorkspaceDir: d.WorkspaceDir,
+				Role:         d.Role,
+				Rules:        d.Rules,
+				Forbidden:    d.Forbidden,
+				Credentials:  d.Credentials,
+				Deliverables: d.Deliverables,
+				Goals:        goals,
+			}
+		}
+	}
+	if target.ID == "" {
+		return console.ChatSessionDetail{}, fmt.Errorf("未找到任务 %s 的持久化定义，无法恢复执行", sess.TaskID)
+	}
+	if target.WorkspaceDir != "" {
+		st, serr := os.Stat(target.WorkspaceDir)
+		if serr != nil || !st.IsDir() {
+			return console.ChatSessionDetail{}, fmt.Errorf("无法恢复任务：本地目录不存在或不可访问（%s）", target.WorkspaceDir)
+		}
+	}
+	if m.app.commander != nil {
+		m.app.commander.CancelPlan(sess.TaskID)
+	}
+	if err := mr.UpsertTarget(target); err != nil {
+		return console.ChatSessionDetail{}, fmt.Errorf("重新注册任务失败：%w", err)
+	}
+	if err := m.app.board.UpdateManualTaskStatus(ctx, sess.TaskID, "active"); err != nil {
+		return console.ChatSessionDetail{}, err
+	}
+	if err := m.app.SyncChallenges(ctx); err != nil {
+		m.app.logf("[chat] sync after resume %s: %v", sess.TaskID, err)
+	}
 	_ = m.app.board.SetStatus(ctx, sess.TaskID, board.StatusSquad)
 	sess.Status = "running"
 	_ = m.app.board.UpdateChatSession(ctx, *sess)
 	_, _ = m.app.board.AddChatMessage(ctx, board.UserChatMessage{
 		SessionID: sess.ID,
 		Role:      "system",
-		Body:      fmt.Sprintf("已恢复任务 `%s`，总指挥将在下一个调度周期继续派发干员。", sess.TaskID),
+		Body:      fmt.Sprintf("已恢复任务 `%s` 并重新挂载至运行列表，总指挥将在下一个调度周期继续派发干员。", sess.TaskID),
 	})
 	return m.GetSession(ctx, sess.ID)
 }
 
 func (m *appChatTaskManager) DeleteSession(ctx context.Context, id string) error {
 	if sess, err := m.app.board.GetChatSession(ctx, id); err == nil && sess != nil && sess.TaskID != "" {
+		if m.app.commander != nil {
+			m.app.commander.CancelPlan(sess.TaskID)
+		}
 		if m.app.spawner != nil {
 			m.app.spawner.CancelChallenge(sess.TaskID)
 		}

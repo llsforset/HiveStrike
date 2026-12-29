@@ -165,10 +165,14 @@ func askProposal(ctx context.Context, completer Completer, req PlanRequest, role
 	if completer == nil {
 		return proposal{}
 	}
+	tier := req.PlannerTier
+	if tier == "" {
+		tier = planTier
+	}
 	resp, err := completer.Complete(ctx, llm.CompletionRequest{
 		ChallengeID:     req.Challenge.ID,
 		OperatorID:      "commander",
-		Tier:            planTier,
+		Tier:            tier,
 		PinnedProfileID: pinnedProfileID,
 		Messages: []llm.Message{
 			{Role: "system", Content: proposalQuestion(role, noFlags)},

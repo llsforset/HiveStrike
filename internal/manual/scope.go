@@ -34,39 +34,79 @@ type Scope struct {
 type Target struct {
 	ID   string
 	Name string
-	// Kind optionally selects the task mode: "pentest", "audit", or "workflow".
-	// Empty defaults to "pentest" when Addresses are set, or "audit" when only
-	// WorkspaceDir is provided.
+	// Kind optionally selects the task mode or custom mission pack slug
+	// (e.g. "workbench", "workflow", "pentest", "audit", or custom templates
+	// like "spreadsheet"). Empty defaults to "workflow" when WorkspaceDir +
+	// Deliverables are provided, "audit" when only WorkspaceDir is set, or
+	// "pentest" when network Addresses are provided.
 	Kind string
-	// Addresses are where the target is reached. The operators may reach these
-	// and nothing else. Optional when WorkspaceDir is set.
+	// WritePolicy explicitly declares how concurrent operators may write to
+	// shared local files/deliverables ("single_writer_copy_on_write" or
+	// "parallel_orthogonal"). Empty defaults based on Deliverables/WorkspaceDir.
+	WritePolicy string
+	// Addresses are where the target is reached. Optional when WorkspaceDir is set.
 	Addresses []string
 	// WorkspaceDir points at a local codebase or task workspace directory for
-	// source-audit or workflow tasks.
+	// workbench, document workflow, or source-audit tasks.
 	WorkspaceDir string
 	// Role is what the target is, as the operator described it.
 	Role string
+	// Rules are task-scoped instructions isolated strictly to this target
+	// (never merged into workspace-global Scope.Rules).
+	Rules []string
+	// Forbidden lists task-scoped prohibited actions isolated strictly to this target.
+	Forbidden []string
 	// Credentials holds optional pre-authorized test accounts/tokens supplied
 	// by the operator.
 	Credentials []string
-	// Deliverables lists optional expected output files/reports.
+	// Deliverables lists optional expected output files/reports. When non-empty,
+	// every named deliverable must exist and be non-empty on disk before the
+	// target can be marked completed.
 	Deliverables []string
 	// Goals are what is to be reached on the target. With goals, the target
-	// is done when every goal is reached; without, it is worked for as long
-	// as there is something new.
+	// is done when every goal is reached (and all Deliverables exist on disk);
+	// without, it is worked for as long as there is something new.
 	Goals []Goal
 }
 
-// EffectiveKind returns the target's normalized task kind.
+const (
+	WritePolicySingleWriter = "single_writer_copy_on_write"
+	WritePolicyParallel     = "parallel_orthogonal"
+)
+
+// EffectiveKind returns the target's normalized task kind, preserving any
+// valid custom mission pack slug.
 func (t Target) EffectiveKind() string {
-	switch strings.ToLower(strings.TrimSpace(t.Kind)) {
-	case "pentest", "audit", "workflow", "ctf":
-		return strings.ToLower(strings.TrimSpace(t.Kind))
+	if k := strings.ToLower(strings.TrimSpace(t.Kind)); k != "" && reSafeID.MatchString(k) {
+		return k
 	}
 	if len(t.Addresses) == 0 && strings.TrimSpace(t.WorkspaceDir) != "" {
+		if len(t.Deliverables) > 0 {
+			return "workflow"
+		}
 		return "audit"
 	}
 	return "pentest"
+}
+
+// EffectiveWritePolicy returns the target's explicit write concurrency policy,
+// defaulting to single-writer copy-on-write whenever local deliverables or a
+// non-audit local workspace is in play (never relying on prompt keyword guesses).
+func (t Target) EffectiveWritePolicy() string {
+	switch strings.ToLower(strings.TrimSpace(t.WritePolicy)) {
+	case WritePolicySingleWriter, "single_writer":
+		return WritePolicySingleWriter
+	case WritePolicyParallel, "parallel":
+		return WritePolicyParallel
+	}
+	kind := t.EffectiveKind()
+	if len(t.Deliverables) > 0 {
+		return WritePolicySingleWriter
+	}
+	if len(t.Addresses) == 0 && strings.TrimSpace(t.WorkspaceDir) != "" && kind != "audit" && kind != "ctf" && kind != "pentest" {
+		return WritePolicySingleWriter
+	}
+	return WritePolicyParallel
 }
 
 // Goal is one thing to reach on a target.
@@ -130,9 +170,12 @@ type fileTarget struct {
 	ID           string     `yaml:"id"`
 	Name         string     `yaml:"name"`
 	Kind         string     `yaml:"kind"`
+	WritePolicy  string     `yaml:"write_policy"`
 	Address      []string   `yaml:"address"`
 	WorkspaceDir string     `yaml:"workspace_dir"`
 	Role         string     `yaml:"role"`
+	Rules        []string   `yaml:"rules"`
+	Forbidden    []string   `yaml:"forbidden"`
 	Credentials  []string   `yaml:"credentials"`
 	Deliverables []string   `yaml:"deliverables"`
 	Goals        []fileGoal `yaml:"goals"`
@@ -166,14 +209,17 @@ func (f fileScope) scope() (*Scope, error) {
 		}
 		seenTarget[id] = true
 		kind := strings.ToLower(strings.TrimSpace(ft.Kind))
-		if kind != "" && kind != "pentest" && kind != "audit" && kind != "workflow" && kind != "ctf" {
-			return nil, fmt.Errorf("%s has unknown kind %q (must be pentest, audit, or workflow)", id, ft.Kind)
+		if kind != "" && !reSafeID.MatchString(kind) {
+			return nil, fmt.Errorf("%s has invalid kind %q (must match safe slug)", id, ft.Kind)
 		}
 		t := Target{
 			ID:           id,
 			Name:         strings.TrimSpace(ft.Name),
 			Kind:         kind,
+			WritePolicy:  strings.ToLower(strings.TrimSpace(ft.WritePolicy)),
 			Role:         strings.TrimSpace(ft.Role),
+			Rules:        trimAll(ft.Rules),
+			Forbidden:    trimAll(ft.Forbidden),
 			Addresses:    trimAll(ft.Address),
 			WorkspaceDir: strings.TrimSpace(ft.WorkspaceDir),
 			Credentials:  trimAll(ft.Credentials),

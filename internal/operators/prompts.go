@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/mission"
 )
 
 const sharedSafetyAndOutputContract = `
@@ -23,21 +24,28 @@ const (
 	bountyContractLine   = "   bounty: a lead you suspect and could not prove yourself. Put in it what the squad needs to take it: the suspicion as the title, the role that could prove it as payload {\"role\":\"exploit|neuro_sym|psych_redteam|pivot\"}, and the evidence it rests on as artifact_id. An operator of that role is sent at it until an operator works on it; the Commander sees the bounties nobody took.\n"
 	basedOnContractLine  = "   based_on lists the ids of the board records a fact, a signal or a dead end grew out of. Fill it when you built on something; never invent an id.\n"
 	deadEndsContractLine = "   dead_ends: matches holds key words identifying the tried approach (such as an endpoint or parameter) so peer operators can recognize it on the board.\n"
-	rebuttalContractLine = "   rebuttals: what you found to be wrong of what was said in the discussion room, each as an answer to the message (<channel>#<seq>, #<seq>, or msg_...) with what you tried. It is not counted against the limit on notes, and the operator that said it reads it before its next step. Leave it out when nothing said was wrong.\n"
+	rebuttalContractLine    = "   rebuttals: what you found to be wrong of what was said in the discussion room, each as an answer to the message (<channel>#<seq>, #<seq>, or msg_...) with what you tried. It is not counted against the limit on notes, and the operator that said it reads it before its next step. Leave it out when nothing said was wrong.\n"
+	deliverableContractLine = "   deliverable_commit: persist final output files via deliverable_commit into deliverables/vN/<logical_name> without modifying original workspace input files; set bundle_with_latest=true when committing multiple files to the same revision.\n"
+	delivCheckContractLine  = "   deliverable_check: record independent verification checks (pass | fail | pending_human) bound to the committed deliverable version SHA-256 without mutating files on disk.\n"
+	checklistContractLine   = "   checklist_update: maintain structured coverage checklist items (pending | testing | finding | clean | skipped); marking any item clean or finding requires a real evidence_artifact_id from this task.\n"
 )
 
 // PromptOptions configures which optional coordination/contract rules are
 // included in an operator's system prompt so disabled features do not burn
 // per-turn input tokens or confuse the model with unmounted tools.
 type PromptOptions struct {
-	TakesFlags      bool
-	TaskKind        board.TaskKind
-	HasChat         bool
-	HasRebuttals    bool
-	HasVotes        bool
-	HasBounties     bool
-	HasRequestOp    bool
-	HasVerification bool
+	TakesFlags          bool
+	TaskKind            board.TaskKind
+	HasChat             bool
+	HasRebuttals        bool
+	HasVotes            bool
+	HasBounties         bool
+	HasRequestOp        bool
+	HasVerification     bool
+	HasDeliverables     bool
+	HasDeliverableCheck bool
+	HasChecklist        bool
+	ReadOnly            bool
 }
 
 // The lines that differ between a range that takes flags and one that takes
@@ -112,15 +120,43 @@ func BuildPromptWithOptions(role OperatorRole, opts PromptOptions) string {
 	}
 	envRule := ctfEnvToolsRule
 	switch opts.TaskKind {
+	case board.TaskCTF:
+		envRule = ctfEnvToolsRule
 	case board.TaskPentest:
 		envRule = pentestEnvToolsRule
+		if opts.HasChecklist {
+			if p := mission.DefaultRegistry().Resolve(opts.TaskKind); p.EnvToolsRule != "" {
+				envRule = p.EnvToolsRule
+			}
+		}
 	case board.TaskAudit:
 		envRule = auditEnvToolsRule
+		if opts.HasChecklist {
+			if p := mission.DefaultRegistry().Resolve(opts.TaskKind); p.EnvToolsRule != "" {
+				envRule = p.EnvToolsRule
+			}
+		}
+	case board.TaskWorkbench:
+		envRule = workflowEnvToolsRule
+		if p := mission.DefaultRegistry().Resolve(opts.TaskKind); p.EnvToolsRule != "" {
+			envRule = p.EnvToolsRule
+		}
 	case board.TaskWorkflow:
 		envRule = workflowEnvToolsRule
+		if opts.HasDeliverables {
+			if p := mission.DefaultRegistry().Resolve(opts.TaskKind); p.EnvToolsRule != "" {
+				envRule = p.EnvToolsRule
+			}
+		}
 	default:
 		if !opts.TakesFlags {
-			envRule = pentestEnvToolsRule
+			if p := mission.DefaultRegistry().Resolve(opts.TaskKind); p.EnvToolsRule != "" && (opts.HasDeliverables || opts.HasChecklist) {
+				envRule = p.EnvToolsRule
+			} else if opts.TaskKind != "" && !opts.TaskKind.IsSecurityMode() {
+				envRule = workflowEnvToolsRule
+			} else {
+				envRule = pentestEnvToolsRule
+			}
 		}
 	}
 	factKinds := `service|endpoint|cred|vuln|` + kinds
@@ -154,6 +190,15 @@ func BuildPromptWithOptions(role OperatorRole, opts PromptOptions) string {
 	extraContract.WriteString(deadEndsContractLine)
 	if opts.HasRebuttals {
 		extraContract.WriteString(rebuttalContractLine)
+	}
+	if opts.HasDeliverables {
+		extraContract.WriteString(deliverableContractLine)
+	}
+	if opts.HasDeliverableCheck {
+		extraContract.WriteString(delivCheckContractLine)
+	}
+	if opts.HasChecklist {
+		extraContract.WriteString(checklistContractLine)
 	}
 
 	roomRule := ""
@@ -212,7 +257,7 @@ func roleFocusFor(role OperatorRole, taskKind board.TaskKind) string {
 		switch taskKind {
 		case board.TaskAudit:
 			return "ROLE: Recon Scout Operator (fast codebase & architecture mapping ONLY). Within 4-7 compact turns, map repository structure, languages/frameworks, HTTP/RPC entry points, auth middleware, and high-risk sinks, classify track & difficulty, call record_finding on key structural facts, and emit orthogonal module/sink signals for specialist auditors."
-		case board.TaskWorkflow:
+		case board.TaskWorkflow, board.TaskWorkbench:
 			return "ROLE: Recon Scout Operator (fast workspace mapping ONLY). Within 4-7 compact scripted turns, map the directory tree, local CLI --help commands, database schemas/row counts, and deliverable specifications, call record_finding on key structural facts, and conclude promptly with orthogonal signals without mutating workspace state."
 		default:
 			return "ROLE: Recon Scout Operator (fast structural recon ONLY). Within 4-7 compact scripted turns, map live service banners, HTTP routes/APIs, tech stack, auth mechanisms, or local workspace layout, classify track & difficulty, call record_finding on key structural facts, and conclude promptly with orthogonal signals so specialist operators get the token budget. Do NOT mutate target state or consume strike/lockout attempts during recon."

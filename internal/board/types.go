@@ -1,6 +1,9 @@
 package board
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type Track string
 
@@ -67,11 +70,28 @@ func DefaultHalfLifeSec(k SignalKind) float64 {
 type TaskKind string
 
 const (
-	TaskCTF      TaskKind = "ctf"
-	TaskPentest  TaskKind = "pentest"
-	TaskAudit    TaskKind = "audit"
-	TaskWorkflow TaskKind = "workflow"
+	TaskCTF       TaskKind = "ctf"
+	TaskPentest   TaskKind = "pentest"
+	TaskAudit     TaskKind = "audit"
+	TaskWorkflow  TaskKind = "workflow"
+	TaskWorkbench TaskKind = "workbench"
 )
+
+const (
+	WritePolicySingleWriter = "single_writer_copy_on_write"
+	WritePolicyParallel     = "parallel_orthogonal"
+)
+
+// IsSecurityMode reports whether this task kind belongs to offensive security
+// or security code-audit scenarios where security tactical playbooks apply.
+func (k TaskKind) IsSecurityMode() bool {
+	switch k {
+	case TaskCTF, TaskPentest, TaskAudit:
+		return true
+	default:
+		return false
+	}
+}
 
 type Challenge struct {
 	ID               string
@@ -80,6 +100,7 @@ type Challenge struct {
 	TargetEndpoints  []string
 	AllowedCIDRs     []string
 	TaskKind         TaskKind
+	WritePolicy      string
 	WorkspaceDir     string
 	Track            Track
 	Difficulty       Difficulty
@@ -98,13 +119,12 @@ type Challenge struct {
 	ParkCount        int
 }
 
-// EffectiveTaskKind returns the explicit TaskKind if set, otherwise infers the
-// mode from range flags and network targets so legacy CTF and manual configs
-// keep working with zero configuration changes.
+// EffectiveTaskKind returns the explicit TaskKind if set (preserving custom
+// mission pack slugs such as "workbench" or "spreadsheet"), otherwise infers
+// the mode from range flags and network targets so legacy configs keep working.
 func (c Challenge) EffectiveTaskKind(noFlags bool) TaskKind {
-	switch c.TaskKind {
-	case TaskCTF, TaskPentest, TaskAudit, TaskWorkflow:
-		return c.TaskKind
+	if k := TaskKind(strings.ToLower(strings.TrimSpace(string(c.TaskKind)))); k != "" {
+		return k
 	}
 	if !noFlags {
 		return TaskCTF
@@ -115,14 +135,21 @@ func (c Challenge) EffectiveTaskKind(noFlags bool) TaskKind {
 	return TaskWorkflow
 }
 
-// LocalWorkflow identifies file-based tasks. Manual ranges also set NoFlags,
-// but have target addresses. Pending targets can temporarily lack addresses.
+// LocalWorkflow identifies file-based / local workbench tasks. Security modes
+// with network endpoints or CTF flags return false; custom non-security local
+// templates without network addresses return true.
 func (c Challenge) LocalWorkflow(noFlags, startsTargets bool) bool {
-	if c.TaskKind == TaskWorkflow {
-		return true
-	}
-	if c.TaskKind == TaskPentest || c.TaskKind == TaskCTF {
-		return false
+	if c.TaskKind != "" {
+		k := TaskKind(strings.ToLower(strings.TrimSpace(string(c.TaskKind))))
+		if k == TaskWorkflow || k == TaskWorkbench {
+			return true
+		}
+		if k == TaskPentest || k == TaskCTF {
+			return false
+		}
+		if !k.IsSecurityMode() && len(c.TargetEndpoints) == 0 && len(c.AllowedCIDRs) == 0 {
+			return true
+		}
 	}
 	return noFlags && !startsTargets && len(c.TargetEndpoints) == 0 && len(c.AllowedCIDRs) == 0
 }

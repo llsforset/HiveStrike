@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS challenges (
     flag_submitted TEXT NOT NULL DEFAULT '',
     board_version INTEGER NOT NULL DEFAULT 1,
     task_kind TEXT NOT NULL DEFAULT '',
+    write_policy TEXT NOT NULL DEFAULT '',
     workspace_dir TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL
 );

@@ -13,6 +13,12 @@ import (
 // silos, every full-stack operator gets the exact domain guardrails needed for
 // the surfaces currently in play.
 func BuildDynamicTacticalCards(ch board.Challenge, facts []board.Fact, sig board.Signal, mission string, flagTotal int) string {
+	// Never inject offensive security tactical cards into non-security office,
+	// workbench, or general document workflow tasks (where words like "sql" or
+	// "login" refer to ordinary tables/logs rather than SQLi/PHP-FPM/flags).
+	if ch.TaskKind != "" && !ch.EffectiveTaskKind(false).IsSecurityMode() {
+		return ""
+	}
 	var corpus strings.Builder
 	corpus.WriteString(strings.ToLower(ch.Title + "\n" + ch.Description + "\n" + mission + "\n" + sig.Title + "\n" + sig.PayloadJSON))
 	for _, ep := range ch.TargetEndpoints {

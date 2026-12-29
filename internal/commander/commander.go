@@ -13,6 +13,7 @@ import (
 
 	"github.com/llsforset/blacklance/internal/arena"
 	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/mission"
 )
 
 type OperatorSpawner interface {
@@ -206,6 +207,133 @@ type Commander struct {
 	readyPlans    map[string]readyPlan
 	planReady     chan struct{}
 	planWG        sync.WaitGroup
+
+	// Pluggable scenario packs & scheduling policies (CTF defaults to CTFPolicy
+	// with zero behavioral change; non-CTF modes route to WorkbenchPolicy or
+	// EngagementPolicy dynamically per task).
+	missions *mission.Registry
+	policies *PolicyRegistry
+}
+
+// SetMissions installs a custom Mission Pack registry on this Commander.
+func (q *Commander) SetMissions(r *mission.Registry) {
+	q.mu.Lock()
+	q.missions = r
+	q.mu.Unlock()
+}
+
+// SetPolicies installs a custom SchedulePolicy registry on this Commander.
+func (q *Commander) SetPolicies(r *PolicyRegistry) {
+	q.mu.Lock()
+	q.policies = r
+	q.mu.Unlock()
+}
+
+// Missions returns the active mission pack registry (defaulting to mission.DefaultRegistry()).
+func (q *Commander) Missions() *mission.Registry {
+	q.mu.Lock()
+	r := q.missions
+	q.mu.Unlock()
+	if r != nil {
+		return r
+	}
+	return mission.DefaultRegistry()
+}
+
+// Policies returns the active SchedulePolicy registry (defaulting to DefaultPolicyRegistry()).
+func (q *Commander) Policies() *PolicyRegistry {
+	q.mu.Lock()
+	r := q.policies
+	q.mu.Unlock()
+	if r != nil {
+		return r
+	}
+	return DefaultPolicyRegistry()
+}
+
+// nonCTFPolicy resolves the pluggable mission Pack and SchedulePolicy for
+// non-CTF tasks. Returns ok=false for all CTF runs (q.takesFlags==true) and
+// legacy untagged tasks (TaskKind=="") so existing CTF & benchmark scheduling
+// runs untouched.
+func (q *Commander) nonCTFPolicy(c board.Challenge) (mission.Pack, SchedulePolicy, bool) {
+	if q.takesFlags {
+		return mission.Pack{}, nil, false
+	}
+	if c.TaskKind == "" || c.TaskKind == board.TaskCTF {
+		return mission.Pack{}, nil, false
+	}
+	pack := q.Missions().Resolve(c.TaskKind)
+	pol := q.Policies().ForPack(pack)
+	if pol == nil || pol.Name() == "ctf" {
+		return pack, pol, false
+	}
+	return pack, pol, true
+}
+
+func (q *Commander) buildTaskSnapshot(ctx context.Context, c board.Challenge, pack mission.Pack, elapsed time.Duration, now time.Time, waitingPeers, easyQueueEmpty bool, reasonShare float64) TaskSnapshot {
+	conc := q.Missions().EffectiveConcurrency(pack.Kind)
+	q.mu.Lock()
+	np := q.noProgress[c.ID]
+	noOut := q.visitNoOutputWaves[c.ID]
+	baseSub := q.visitBaseSubstantive[c.ID]
+	q.mu.Unlock()
+
+	runs, _ := q.board.OperatorRunsOf(ctx, c.ID)
+	completedOps := 0
+	activeOps := map[string]bool{}
+	for _, r := range runs {
+		if r.Outcome != "" {
+			completedOps++
+		} else {
+			activeOps[r.ID] = true
+		}
+	}
+	var chkStats board.ChecklistStats
+	if pack.EnableChecklist {
+		_, _ = q.board.ResetStaleTestingChecklist(ctx, c.ID, activeOps)
+		chkStats, _ = q.board.ChecklistSummary(ctx, c.ID)
+	}
+	var dlvVerdict board.DeliverableVerdict
+	if pack.EnableDeliverables {
+		dlvVerdict, _ = q.board.EvaluateDeliverableAcceptance(ctx, c.ID)
+	}
+	unver, _ := q.board.UnverifiedConclusions(ctx, c.ID)
+	rtState, _ := q.board.GetTaskPhase(ctx, c.ID)
+	round := rtState.Round
+	if round <= 0 {
+		round = c.ParkCount + 1
+	}
+	if round <= 0 {
+		round = 1
+	}
+	flagTaken, flagTotal := 0, 0
+	if q.flagProgressFn != nil {
+		flagTaken, flagTotal = q.flagProgressFn(c.ID)
+	}
+	return TaskSnapshot{
+		Challenge:       c,
+		Pack:            pack,
+		Concurrency:     conc,
+		Elapsed:         elapsed,
+		Now:             now,
+		RunningOps:      q.spawner.RunningOperators(c.ID),
+		CompletedOps:    completedOps,
+		NoProgress:      np,
+		NoOutputWaves:   noOut,
+		Round:           round,
+		Substantive:     q.substantiveScore(ctx, c.ID),
+		BaseSubst:       baseSub,
+		WaitingPeers:    waitingPeers,
+		EasyQueueEmpty:  easyQueueEmpty,
+		ReasonShare:     reasonShare,
+		ReasonCap:       q.cfg.ReasonBudgetRatio,
+		ChallengeBudget: q.cfg.ChallengeBudget,
+		FlagTaken:       flagTaken,
+		FlagTotal:       flagTotal,
+		Checklist:       chkStats,
+		Deliverable:     dlvVerdict,
+		UnverifiedCnt:   len(unver),
+	}
 }
 
 // SetAdaptiveDifficulty says whether the difficulty of a challenge is
@@ -969,6 +1097,11 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 		var parkedIdx []int
 		for i := range challenges {
 			if challenges[i].Status == board.StatusParked && !q.isCapped(challenges[i].ID) {
+				if _, _, ok := q.nonCTFPolicy(challenges[i]); ok && q.board != nil {
+					if st, err := q.board.GetTaskPhase(ctx, challenges[i].ID); err == nil && (st.Phase == "awaiting_review" || st.Phase == "accepted") {
+						continue
+					}
+				}
 				parkedIdx = append(parkedIdx, i)
 			}
 		}
@@ -1119,12 +1252,19 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 	_, batchModelPlans := q.planner.(*ModelPlanner)
 	workspaceBatch := len(challenges) > 0
 	freeWorkers := q.cfg.MaxTotalOperators
+	globalFreeWorkers := q.cfg.MaxTotalOperators
 	for _, c := range challenges {
+		runningC := q.spawner.RunningOperators(c.ID)
+		globalFreeWorkers -= runningC
 		if !c.LocalWorkflow(!q.takesFlags, q.startsTargets) {
 			workspaceBatch = false
-			break
 		}
-		freeWorkers -= q.spawner.RunningOperators(c.ID)
+		if workspaceBatch {
+			freeWorkers -= runningC
+		}
+	}
+	if globalFreeWorkers < 0 {
+		globalFreeWorkers = 0
 	}
 	type pendingDispatchItem struct {
 		c       board.Challenge
@@ -1303,116 +1443,179 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 		if !local || q.spawner.RunningOperators(c.ID) > 0 {
 			q.ensureVisitBaseline(ctx, c, now)
 		}
-		dec := q.decideStage(c, elapsed, easyQueueEmpty, reasonShare)
-		// Hard and multi-goal challenges skip blind single-agent Blitz and go
-		// straight into bounded, structured Striker squad waves.
-		if dec.Action == ActionBlitz && (c.Difficulty == board.DiffHard || q.flagCountOf(c.ID) > 1) {
-			dec = StageDecision{Action: ActionSquad, Tier: "code", Note: "hard or multi-goal challenge: skip blitz directly to planned squad"}
-		}
-		// Compute remaining active budget in the current slice so the spawner
-		// clamps new operators' RunBudget (leaving room for conclude before park).
-		parkAfter := ChallengeBudget(q.cfg.ChallengeBudget) + time.Duration(c.BudgetBonusSec)*time.Second
-		rem := parkAfter - elapsed
-		q.mu.Lock()
-		postHintStop := q.postHintStopSec[c.ID]
-		visitStart := q.visitStartSec[c.ID]
-		visitWall := q.visitWallStart[c.ID]
-		baseSub := q.visitBaseSubstantive[c.ID]
-		noOutWaves := q.visitNoOutputWaves[c.ID]
-		q.mu.Unlock()
-		pastPostHintSprint := postHintStop > 0 && c.ActiveElapsedSec >= postHintStop
-
-		// Output-Driven Milestone Lease Extension (dynamic pool mode): when a
-		// challenge achieves NEW substantive L2/L3 breakthroughs during the current
-		// visit, automatically grant +15m step extensions (up to a 60m continuous
-		// visit ceiling) as the slice nears completion so productive chains finish
-		// without cold restarts.
-		if q.stickyNoContender && !pastPostHintSprint && c.Status != board.StatusPending && c.Status != board.StatusScouting && dec.Action != ActionScout {
-			curVisitLease := parkAfter - time.Duration(visitStart)*time.Second
-			stepDur, maxVisitDur := q.milestoneExtensionParams(curVisitLease)
-			nearBoundary := rem < 6*time.Minute || dec.Action == ActionPark || (q.spawner.RunningOperators(c.ID) == 0 && rem < 9*time.Minute)
-			visitElapsed := time.Duration(c.ActiveElapsedSec-visitStart) * time.Second
-			if visitElapsed < 0 {
-				visitElapsed = 0
+		waitingPeers := q.hasAnyWaitingChallenge(challenges, c)
+		var dec StageDecision
+		var rem time.Duration
+		var parkAfter time.Duration
+		var pastPostHintSprint bool
+		var noOutWaves int
+		managedNonCTF := false
+		if pack, pol, ok := q.nonCTFPolicy(c); ok {
+			managedNonCTF = true
+			snap := q.buildTaskSnapshot(ctx, c, pack, elapsed, now, waitingPeers, easyQueueEmpty, reasonShare)
+			dec = pol.DecideStage(ctx, snap)
+			if dec.Phase != "" {
+				_ = q.board.SetTaskPhase(ctx, c.ID, dec.Phase, dec.Round)
 			}
-			if nearBoundary && visitElapsed < maxVisitDur {
-				curSub := q.substantiveScore(ctx, c.ID)
-				if curSub > baseSub {
-					baseEnd := parkAfter
-					if elapsed > baseEnd {
-						baseEnd = elapsed
-					}
-					visitCapEnd := time.Duration(visitStart)*time.Second + maxVisitDur
-					targetEnd := baseEnd + stepDur
-					if targetEnd > visitCapEnd {
-						targetEnd = visitCapEnd
-					}
-					if grant := targetEnd - parkAfter; grant >= time.Minute {
-						_ = q.board.AddBudgetBonus(ctx, c.ID, int64(grant.Seconds()))
-						c.BudgetBonusSec += int64(grant.Seconds())
-						parkAfter += grant
-						rem = parkAfter - elapsed
-						q.mu.Lock()
-						q.visitBaseSubstantive[c.ID] = curSub
-						q.visitMilestoneStep[c.ID]++
-						stepNum := q.visitMilestoneStep[c.ID]
-						q.visitNoOutputWaves[c.ID] = 0
-						baseSub = curSub
-						noOutWaves = 0
-						q.mu.Unlock()
-						dec = q.decideStage(c, elapsed, easyQueueEmpty, reasonShare)
-						if dec.Action == ActionBlitz && (c.Difficulty == board.DiffHard || q.flagCountOf(c.ID) > 1) {
-							dec = StageDecision{Action: ActionSquad, Tier: "code", Note: "milestone extended squad"}
-						}
-						log.Printf("[commander] %s substantive milestone #%d (L2/L3=%d): extending lease +%s (visit=%s/%s)",
-							c.ID, stepNum, curSub, grant, visitElapsed.Round(time.Second), maxVisitDur)
+			sliceAct, sliceWhy := pol.EvaluateSlice(ctx, snap)
+			switch sliceAct {
+			case SliceComplete:
+				q.CancelPlan(c.ID)
+				if wd, ok := q.spawner.(interface{ WindDownChallenge(string) }); ok {
+					wd.WindDownChallenge(c.ID)
+				} else {
+					q.spawner.CancelChallenge(c.ID)
+				}
+				_ = q.board.SetStatus(ctx, c.ID, board.StatusSolved)
+				if sliceWhy != "" && q.board != nil {
+					_, _, _ = q.board.PostMessage(ctx, board.ChatMessage{
+						Channel: c.ID, AuthorOperator: "coordinator", AuthorRole: "commander",
+						Kind: board.MsgNote, Body: "[TASK COMPLETED] " + sliceWhy,
+					})
+				}
+				log.Printf("[commander] %s completed via policy %s: %s", c.ID, pol.Name(), sliceWhy)
+				continue
+			case SliceAwait:
+				q.CancelPlan(c.ID)
+				if wd, ok := q.spawner.(interface{ WindDownChallenge(string) }); ok {
+					wd.WindDownChallenge(c.ID)
+				} else {
+					q.spawner.CancelChallenge(c.ID)
+				}
+				wasParked := c.Status == board.StatusParked
+				_ = q.board.SetStatus(ctx, c.ID, board.StatusParked)
+				if !wasParked && sliceWhy != "" && q.board != nil {
+					_, _, _ = q.board.PostMessage(ctx, board.ChatMessage{
+						Channel: c.ID, AuthorOperator: "coordinator", AuthorRole: "commander",
+						Kind: board.MsgNote, Body: "[AWAITING REVIEW] " + sliceWhy,
+					})
+				}
+				log.Printf("[commander] %s paused awaiting review via policy %s: %s", c.ID, pol.Name(), sliceWhy)
+				continue
+			case SliceRotate:
+				dec = StageDecision{Action: ActionPark, Tier: "fast", Phase: dec.Phase, Round: dec.Round, Note: sliceWhy}
+			default:
+				if qn := pol.ComputeQuota(ctx, snap, q.cfg); qn > 0 {
+					dec.MaxOperators = qn
+				}
+				if snap.Concurrency.MaxTaskDurationMin > 0 {
+					if r := time.Duration(snap.Concurrency.MaxTaskDurationMin)*time.Minute - elapsed; r > 0 {
+						rem = r
+						dec.Remaining = r
 					}
 				}
 			}
-		}
-
-		waitingPeers := q.hasAnyWaitingChallenge(challenges, c)
-		visitLease := parkAfter - time.Duration(visitStart)*time.Second
-		wallCapHit := q.stickyNoContender && waitingPeers && !visitWall.IsZero() &&
-			visitLease >= 5*time.Minute && now.Sub(visitWall) >= visitLease+6*time.Minute &&
-			c.Status != board.StatusPending && c.Status != board.StatusScouting && dec.Action != ActionScout &&
-			q.substantiveScore(ctx, c.ID) <= baseSub
-		if pastPostHintSprint {
-			dec = StageDecision{Action: ActionPark, Tier: "fast", Note: "post-hint sprint window exhausted; parking to stop loss"}
-		} else if wallCapHit {
-			dec = StageDecision{Action: ActionPark, Tier: "fast", Note: "visit wall-clock ceiling reached without substantive breakthrough; rotating slot"}
-		} else if !hasUntouchedPending && c.Status == board.StatusSquad && q.spawner.RunningOperators(c.ID) == 0 &&
-			noOutWaves >= 2 && waitingPeers {
-			// Pass-2 anti-starvation redline: 2 consecutive waves with zero new L2/L3
-			// substantive output unconditionally yield the slot to waiting challenges.
-			dec = StageDecision{Action: ActionPark, Tier: "fast", Note: "2 consecutive waves without substantive breakthrough; rotating slot"}
-		} else if q.stickyNoContender && c.Status != board.StatusPending && c.Status != board.StatusScouting &&
-			dec.Action != ActionScout && rem > 0 && rem < 4*time.Minute && !waitingPeers {
-			grant := q.giveBudgetFor(ctx, c)
-			c.BudgetBonusSec += int64(grant.Seconds())
-			parkAfter += grant
+		} else {
+			dec = q.decideStage(c, elapsed, easyQueueEmpty, reasonShare)
+			// Hard and multi-goal challenges skip blind single-agent Blitz and go
+			// straight into bounded, structured Striker squad waves.
+			if dec.Action == ActionBlitz && (c.Difficulty == board.DiffHard || q.flagCountOf(c.ID) > 1) {
+				dec = StageDecision{Action: ActionSquad, Tier: "code", Note: "hard or multi-goal challenge: skip blitz directly to planned squad"}
+			}
+			// Compute remaining active budget in the current slice so the spawner
+			// clamps new operators' RunBudget (leaving room for conclude before park).
+			parkAfter = ChallengeBudget(q.cfg.ChallengeBudget) + time.Duration(c.BudgetBonusSec)*time.Second
 			rem = parkAfter - elapsed
-			if noOutWaves >= 2 {
-				q.mu.Lock()
-				q.visitNoOutputWaves[c.ID] = 0
-				delete(q.met, c.ID)
-				q.mu.Unlock()
+			q.mu.Lock()
+			postHintStop := q.postHintStopSec[c.ID]
+			visitStart := q.visitStartSec[c.ID]
+			visitWall := q.visitWallStart[c.ID]
+			baseSub := q.visitBaseSubstantive[c.ID]
+			noOutWaves = q.visitNoOutputWaves[c.ID]
+			q.mu.Unlock()
+			pastPostHintSprint = postHintStop > 0 && c.ActiveElapsedSec >= postHintStop
+
+			// Output-Driven Milestone Lease Extension (dynamic pool mode): when a
+			// challenge achieves NEW substantive L2/L3 breakthroughs during the current
+			// visit, automatically grant +15m step extensions (up to a 60m continuous
+			// visit ceiling) as the slice nears completion so productive chains finish
+			// without cold restarts.
+			if q.stickyNoContender && !pastPostHintSprint && c.Status != board.StatusPending && c.Status != board.StatusScouting && dec.Action != ActionScout {
+				curVisitLease := parkAfter - time.Duration(visitStart)*time.Second
+				stepDur, maxVisitDur := q.milestoneExtensionParams(curVisitLease)
+				nearBoundary := rem < 6*time.Minute || dec.Action == ActionPark || (q.spawner.RunningOperators(c.ID) == 0 && rem < 9*time.Minute)
+				visitElapsed := time.Duration(c.ActiveElapsedSec-visitStart) * time.Second
+				if visitElapsed < 0 {
+					visitElapsed = 0
+				}
+				if nearBoundary && visitElapsed < maxVisitDur {
+					curSub := q.substantiveScore(ctx, c.ID)
+					if curSub > baseSub {
+						baseEnd := parkAfter
+						if elapsed > baseEnd {
+							baseEnd = elapsed
+						}
+						visitCapEnd := time.Duration(visitStart)*time.Second + maxVisitDur
+						targetEnd := baseEnd + stepDur
+						if targetEnd > visitCapEnd {
+							targetEnd = visitCapEnd
+						}
+						if grant := targetEnd - parkAfter; grant >= time.Minute {
+							_ = q.board.AddBudgetBonus(ctx, c.ID, int64(grant.Seconds()))
+							c.BudgetBonusSec += int64(grant.Seconds())
+							parkAfter += grant
+							rem = parkAfter - elapsed
+							q.mu.Lock()
+							q.visitBaseSubstantive[c.ID] = curSub
+							q.visitMilestoneStep[c.ID]++
+							stepNum := q.visitMilestoneStep[c.ID]
+							q.visitNoOutputWaves[c.ID] = 0
+							baseSub = curSub
+							noOutWaves = 0
+							q.mu.Unlock()
+							dec = q.decideStage(c, elapsed, easyQueueEmpty, reasonShare)
+							if dec.Action == ActionBlitz && (c.Difficulty == board.DiffHard || q.flagCountOf(c.ID) > 1) {
+								dec = StageDecision{Action: ActionSquad, Tier: "code", Note: "milestone extended squad"}
+							}
+							log.Printf("[commander] %s substantive milestone #%d (L2/L3=%d): extending lease +%s (visit=%s/%s)",
+								c.ID, stepNum, curSub, grant, visitElapsed.Round(time.Second), maxVisitDur)
+						}
+					}
+				}
 			}
-			log.Printf("[commander] %s keep-alive extend +%s (zero waiting peers in queue)", c.ID, grant)
-		}
-		// Mid-run Pass-2 smart hint check: when a challenge is idle between waves,
-		// has not unlocked a hint yet, and satisfies the configured hintGate (4-gate
-		// stagnation & difficulty floor), unlock the official hint immediately while
-		// the container is still warm rather than waiting hours for ActionPark.
-		if !hasUntouchedPending && !c.HintUnlocked && dec.Action != ActionScout && dec.Action != ActionPark &&
-			q.spawner.RunningOperators(c.ID) == 0 && q.hintGate != nil && q.arena != nil && q.hintGate(c.ID) {
-			if q.unlockAndApplyHint(ctx, &c, &dec, elapsed, now) {
-				parkAfter = ChallengeBudget(q.cfg.ChallengeBudget) + time.Duration(c.BudgetBonusSec)*time.Second
+
+			visitLease := parkAfter - time.Duration(visitStart)*time.Second
+			wallCapHit := q.stickyNoContender && waitingPeers && !visitWall.IsZero() &&
+				visitLease >= 5*time.Minute && now.Sub(visitWall) >= visitLease+6*time.Minute &&
+				c.Status != board.StatusPending && c.Status != board.StatusScouting && dec.Action != ActionScout &&
+				q.substantiveScore(ctx, c.ID) <= baseSub
+			if pastPostHintSprint {
+				dec = StageDecision{Action: ActionPark, Tier: "fast", Note: "post-hint sprint window exhausted; parking to stop loss"}
+			} else if wallCapHit {
+				dec = StageDecision{Action: ActionPark, Tier: "fast", Note: "visit wall-clock ceiling reached without substantive breakthrough; rotating slot"}
+			} else if !hasUntouchedPending && c.Status == board.StatusSquad && q.spawner.RunningOperators(c.ID) == 0 &&
+				noOutWaves >= 2 && waitingPeers {
+				// Pass-2 anti-starvation redline: 2 consecutive waves with zero new L2/L3
+				// substantive output unconditionally yield the slot to waiting challenges.
+				dec = StageDecision{Action: ActionPark, Tier: "fast", Note: "2 consecutive waves without substantive breakthrough; rotating slot"}
+			} else if q.stickyNoContender && c.Status != board.StatusPending && c.Status != board.StatusScouting &&
+				dec.Action != ActionScout && rem > 0 && rem < 4*time.Minute && !waitingPeers {
+				grant := q.giveBudgetFor(ctx, c)
+				c.BudgetBonusSec += int64(grant.Seconds())
+				parkAfter += grant
 				rem = parkAfter - elapsed
+				if noOutWaves >= 2 {
+					q.mu.Lock()
+					q.visitNoOutputWaves[c.ID] = 0
+					delete(q.met, c.ID)
+					q.mu.Unlock()
+				}
+				log.Printf("[commander] %s keep-alive extend +%s (zero waiting peers in queue)", c.ID, grant)
 			}
-		}
-		if rem > 0 {
-			dec.Remaining = rem
+			// Mid-run Pass-2 smart hint check: when a challenge is idle between waves,
+			// has not unlocked a hint yet, and satisfies the configured hintGate (4-gate
+			// stagnation & difficulty floor), unlock the official hint immediately while
+			// the container is still warm rather than waiting hours for ActionPark.
+			if !hasUntouchedPending && !c.HintUnlocked && dec.Action != ActionScout && dec.Action != ActionPark &&
+				q.spawner.RunningOperators(c.ID) == 0 && q.hintGate != nil && q.arena != nil && q.hintGate(c.ID) {
+				if q.unlockAndApplyHint(ctx, &c, &dec, elapsed, now) {
+					parkAfter = ChallengeBudget(q.cfg.ChallengeBudget) + time.Duration(c.BudgetBonusSec)*time.Second
+					rem = parkAfter - elapsed
+				}
+			}
+			if rem > 0 {
+				dec.Remaining = rem
+			}
 		}
 		// WFA-derived T-1m gentle wrap-up milestone: notify active operators once
 		// via a passive room note (delivered on their normal next turn, NEVER a
@@ -1659,7 +1862,7 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 		if !local && c.FirstStartedAt == 0 {
 			_, _ = q.board.DB().ExecContext(ctx, `UPDATE challenges SET first_started_at = ? WHERE id = ? AND first_started_at = 0`, now.Unix(), c.ID)
 		}
-		if quotas != nil {
+		if !managedNonCTF && quotas != nil {
 			if qn, ok := quotas[c.ID]; ok {
 				if qn <= 0 {
 					continue
@@ -1677,8 +1880,10 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 		if inReplay && dec.Action != ActionScout && dec.Action != ActionPark {
 			dec.MaxOperators = 1
 		}
-		if rem := ChallengeBudget(q.cfg.ChallengeBudget) + time.Duration(c.BudgetBonusSec)*time.Second - elapsed; rem > 0 {
-			dec.Remaining = rem
+		if !managedNonCTF {
+			if rem := ChallengeBudget(q.cfg.ChallengeBudget) + time.Duration(c.BudgetBonusSec)*time.Second - elapsed; rem > 0 {
+				dec.Remaining = rem
+			}
 		}
 		if q.dynamicPoolActive() && dec.Action == ActionBlitz {
 			stageRem := BlitzUntil(q.cfg.ChallengeBudget) - elapsed
@@ -1697,6 +1902,25 @@ func (q *Commander) tick(ctx context.Context, now time.Time, delta time.Duration
 				dec.MaxOperators = 1
 			}
 			freeWorkers -= max(0, dec.MaxOperators-running)
+		} else if managedNonCTF && q.cfg.MaxTotalOperators > 0 {
+			running := q.spawner.RunningOperators(c.ID)
+			if dec.Action == ActionScout || dec.Action == ActionBlitz {
+				dec.MaxOperators = 1
+			}
+			if dec.MaxOperators <= 0 {
+				dec.MaxOperators = 1
+			}
+			if running == 0 && globalFreeWorkers <= 0 {
+				continue
+			}
+			dec.MaxOperators = min(dec.MaxOperators, running+globalFreeWorkers)
+			if dec.MaxOperators < 1 {
+				dec.MaxOperators = 1
+			}
+			globalFreeWorkers -= max(0, dec.MaxOperators-running)
+			if globalFreeWorkers < 0 {
+				globalFreeWorkers = 0
+			}
 		}
 		it := pendingDispatchItem{c: c, dec: dec, elapsed: elapsed, room: room}
 		if !batchModelPlans {
@@ -2446,6 +2670,22 @@ func (q *Commander) planRequestWith(ctx context.Context, c board.Challenge, dec 
 	if q.disputes {
 		req.Help, req.Disputes = room.Requests, room.Disputes
 	}
+	requireVerify := false
+	if pack, pol, ok := q.nonCTFPolicy(c); ok {
+		snap := q.buildTaskSnapshot(ctx, c, pack, elapsed, time.Now(), false, true, 0)
+		req.Phase = dec.Phase
+		req.Round = dec.Round
+		req.PlannerTier = pol.SelectTier("planner", snap, dec)
+		req.MatrixHint = pack.PlannerMatrixHint
+		requireVerify = pol.RequireVerification(snap)
+		if pack.EnableChecklist {
+			req.Checklist, _ = q.board.ListChecklist(ctx, c.ID)
+		}
+		if pack.EnableDeliverables {
+			v := snap.Deliverable
+			req.Deliverable = &v
+		}
+	}
 	if q.flagProgressFn != nil {
 		req.FlagTaken, req.FlagTotal = q.flagProgressFn(c.ID)
 	} else {
@@ -2484,7 +2724,7 @@ func (q *Commander) planRequestWith(ctx context.Context, c board.Challenge, dec 
 			}
 		}
 	}
-	if q.verification {
+	if q.verification || requireVerify {
 		if unchecked, err := q.board.UnverifiedConclusions(ctx, c.ID); err == nil && len(unchecked) > maxUnchecked {
 			req.Unverified = unchecked[:maxUnchecked]
 		} else {

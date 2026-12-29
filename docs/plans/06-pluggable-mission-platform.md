@@ -1,6 +1,6 @@
 # BlackLance 通用多 Agent 底座与可插拔场景平台改造方案（v2.0）
 
-- **文档版本**：v2.0（已吸收外部架构评审意见与用户产品定位修订）
+- **文档版本**：v2.1（已吸收外部架构评审意见、用户产品定位修订及最新基线 `175130d` 适配）
 - **适用仓库**：`HiveStrike` (`github.com/llsforset/blacklance`)
 - **编写日期**：2026-12-29
 - **产品定位**：
@@ -26,6 +26,12 @@
    - 显式拆出「单任务/单空间并发模型（如 1 写 + 7 读 / 正交并行）」与「全局 API 护栏（`0` 表示不设额外总人数硬帽，仅受模型网关 `max_concurrency` 与 Token 上限约束）」，均支持通过前端控制台配置并持久化。
 5. **收紧可插拔与安全承诺**：
    - 全面清理 4 处写死的 `pentest|audit|workflow` 固定枚举；合并重复冲突的配置开关并引入启动期 `ValidateRegistry()` 自检；将 v1.0 的 `AllowAllGate` 改为 **Safe-by-Default（保留原件、仅写版本副本、默认关闭覆写与对外发布）**。
+6. **同步最新基线 `175130d` 变动适配（v2.1 新增）**：
+   - **已移除 `internal/firewall`**：不再依赖内置命令/Scope 拦截围栏（HTTP/SOCKS 已换为透传中继 `egress.HTTPRelay` / `egress.SOCKSRelay`）；办公工作台的「单写者互斥 + 不覆写原件 + 版本副本」改为**只读工具/目录隔离 + 受控交付提交工具（`deliverable_commit`）**保障；
+   - **异步非阻塞规划（`async_plan.go`）竞态防护**：`Stop / Resume / Delete / 退回修订 / 确认交付` 必须联动 `commander.CancelPlan(taskID)`，防止在途异步计划复活已停任务或覆盖新版本；
+   - **安全战术卡隔离（`playbooks.go`）**：`BuildDynamicTacticalCards` 仅对 `ctf / pentest / audit` 安全类场景启用，日常办公/文档任务跳过，杜绝 `sql/login` 等普通词汇误注入 SQLi/PHP-FPM/flag 提示词；
+   - **黑板缓存一致性**：新增的 `task_checklists` / `task_deliverables` / `task_acceptance_checks` 写入必须联动递增 `challenges.board_version`，与 `FocusedBoard` / `WideBoardTopology` 版本缓存保持一致；
+   - **配置分文件解耦**：日常工作台使用独立 `config.workbench.yaml`，与比赛用 `config.tsecbench.yaml` 物理分离。
 
 ---
 
@@ -46,7 +52,7 @@
 - **修复设计**：
   - `manual.Target` 新增任务级字段：`Rules []string`、`Forbidden []string`、`WritePolicy string`、`AcceptanceMode string`。
   - `Scope.Rules` / `Scope.Forbidden` 仅存放明确声明的**工作台全局公共规则**；`descriptionFor(sc, t, ...)` 分别清晰输出 `Workspace global rules`（若有）与 `Task-specific rules`（仅来自 `t.Rules`），`LaunchTask` / `restorePersistedTasks` 严禁把单任务规则写入 `sc.Rules`。
-  - 防火墙 `Scope.Forbid(...)` 若需任务级禁止正则，改为按 `challengeID` 隔离作用域（或明确区分全局禁止项与任务级禁止项）。
+  - 说明：因 `175130d` 已移除 `internal/firewall`，任务级 `Rules/Forbidden` 严格作为下发给对应任务干员与规划器的任务契约隔离，不再混入全局共享范围。
 
 ### P0-3 · 暂停、重启、恢复状态分裂与任务丢失
 - **现状源码**：[chat_tasks.go:L34-L59](../../internal/app/chat_tasks.go#L34-L59)、[L105-L113](../../internal/app/chat_tasks.go#L105-L113)、[L168-L175](../../internal/app/chat_tasks.go#L168-L175)、[L617-L658](../../internal/app/chat_tasks.go#L617-L658)、[chat.js:L375](../../internal/console/web/chat.js#L375)。
@@ -54,7 +60,8 @@
   - **缺陷 B**：`restorePersistedTasks` 仅重载 `status == "active"` 的任务；用户对重启前已停止的任务点「恢复执行」时，`ResumeTask` 仅改 DB 状态，未将该任务重新 `UpsertTarget` 进 `manual.Range`、未重新放行 `Scope`、未 `SyncChallenges`，导致 UI 显示运行中但底层任务列表根本不存在它。
 - **修复设计**：
   - 抽出单一状态派生函数 `deriveSessionStatus(sess, ch, activeInRange)`，被 `ListSessions`、`GetSession`、按钮展示共同调用，确保列表、详情、底层状态 100% 一致；若任务未在 `manual.Range` 中活跃，绝不渲染为 `running`。
-  - `ResumeTask` 必须幂等执行完整恢复链路：查 `manual_tasks` → 若已 `running` 直接返回当前状态（防连续两次点击重复派生）→ 校验 `WorkspaceDir` 仍可访问（失败则明确返回错误，不伪造 `running`）→ `mr.UpsertTarget(target)` → 开放 `Scope` → `SyncChallenges` → `SetStatus(StatusSquad)` → 更新 `manual_tasks` 与 `user_chat_sessions`。
+  - `ResumeTask` 必须幂等执行完整恢复链路：查 `manual_tasks` → 若已 `running` 且已在 `manual.Range` 中直接返回当前状态（防连续两次点击重复派生）→ 校验 `WorkspaceDir` 仍可访问（失败则明确返回错误，不伪造 `running`）→ 调用 `commander.CancelPlan(taskID)` 清理残留异步规划 → `mr.UpsertTarget(target)` → `SyncChallenges` → `SetStatus(StatusSquad)` → 更新 `manual_tasks` 与 `user_chat_sessions`。
+  - `StopTask` / `DeleteSession` / 人工退回修订同样必须调用 `commander.CancelPlan(taskID)`，避免后台异步规划完成后通过 `PlanReady()` 复活已停任务。
 
 ### P0-4 · 共享文件单写者保护依赖关键词猜测，普通办公文件无保护
 - **现状源码**：[quota.go:L606-L632](../../internal/commander/quota.go#L606-L632)。当前 `IsCoupledTransactionalWorkspace` 通过匹配描述里的 `.db / sqlite / action_log / submission/` 决定是否串行写者，普通中文描述“把两份 CSV 汇总为 `monthly.xlsx`”无法命中。
@@ -62,8 +69,9 @@
   - 废弃对本地文件写互斥的纯关键词猜测（仅作为旧 benchmark 兼容兜底），改为**显式写入模型 `WritePolicy`**：
     - `single_writer_readonly_peers`（**日常办公/文档工作台默认**）：同一工作空间同一时刻严格最多 **1 名主写者（Writer）**，其余干员为**只读协作者（Read-Only Analysts/Reviewers）**，只读工具/目录隔离，不得直接写入正式交付文件。
     - `parallel_orthogonal`（渗透/纯读源码审计默认）：无共享写文件竞争，按正交泳道并行。
-  - **版本化副本与乐观锁保护**：
-    - 所有办公交付文件默认输出到工作区受控交付目录（如 `deliverables/v1/monthly.xlsx`、`v2/monthly.xlsx`），**绝不直接覆写用户原始输入文件**。
+  - **物理隔离 + 版本化副本与乐观锁保护（适配无内置命令围栏架构）**：
+    - 只读协作者在工具层不挂载破坏性写工具，仅操作独立只读/临时视角；
+    - 所有办公交付文件默认输出到受控交付目录（如 `deliverables/v1/monthly.xlsx`、`v2/monthly.xlsx`），通过引擎侧受控提交工具落盘并计算 `sha256`，**绝不直接覆写用户原始输入文件**；
     - 前端/接口保存人工修订或元数据时携带 `expected_version`（乐观锁）；两个窗口基于同一旧版本保存时，后者返回 `409 Conflict` 并保留双方草稿，绝不静默覆盖。
 
 ---
@@ -91,7 +99,7 @@
 │  · internal/board      黑板DAG / 证据原件 / 覆盖清单 / 交付版本与验收表       │
 │  · internal/operators  主写+只读角色隔离 / 1M动态上下文 / 工具与安全策略门禁  │
 │  · internal/runtime    工具循环 / fitMaxTokens / 资源限制 / 进程回收          │
-│  · internal/firewall + masking + egress  Scope隔离 / 敏感词脱敏 / 跳板转发    │
+│  · internal/masking + egress             敏感词脱敏 / 透传跳板代理与命令转发 │
 │  · internal/console    工作台首页 / 交付物版本与验收 / 按场景并发热配置       │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -105,7 +113,7 @@ internal/board       (零项目内业务依赖：黑板 + task_checklists + task
    │      ▲
    ├── internal/commander  (依赖 board, arena, llm, mission：SchedulePolicy 及各内置策略)
    │      ▲
-   ├── internal/operators  (依赖 board, commander, mission, runtime, llm, firewall, mcp, rtk, arsenal)
+   ├── internal/operators  (依赖 board, commander, mission, runtime, llm, mcp, rtk, arsenal)
    │      ▲
    ├── internal/console    (依赖 board, egress, masking, mission 的公开只读/配置 DTO)
    │      ▲
@@ -242,7 +250,7 @@ type Pack struct {
 
 ### 4.4 交付物版本、单一验收账本与人工退回修订（办公底座核心）
 
-新增两张轻量扩展表（挂在 [masking_store.go](../../internal/board/masking_store.go) `migrateExtensionTables`，CTF 零访问）：
+新增两张轻量扩展表（挂在 [masking_store.go](../../internal/board/masking_store.go) `migrateExtensionTables`，CTF 零访问；所有写入均同步递增对应任务的 `board_version` 以保持 `FocusedBoard` / `WideBoardTopology` 缓存一致）：
 
 1. **`task_deliverables`（交付物版本表）**：
    - 字段：`id`、`challenge_id`、`version`（自增 `1, 2, 3...`）、`rel_path`（如 `deliverables/v3/monthly.xlsx`）、`logical_name`（如 `monthly.xlsx`）、`sha256`、`size_bytes`、`change_summary`、`created_by_operator`、`status`（`draft | checking | needs_revision | awaiting_review | accepted | superseded`）、`created_at`。
@@ -262,7 +270,7 @@ type Pack struct {
    - `POST /api/tasks/{id}/deliverables/{ver}/review`：
      - `action: "accept"`（带 `expected_version` 与 `expected_sha256`）：人工确认当前版本，通过后任务进入 `accepted`；
      - `action: "reject"`（带 `feedback` 修订意见）：将修订指令写入任务黑板与讨论室，递增轮次/版本，自动唤醒小队产出 `v(N+1)`；
-   - **安全默认（Safe by Default）**：在独立审批机制上线前，默认只允许在受控交付目录生成新版本副本，关闭覆写原件与对外发布；未来引入对外发布审批时，发布授权与文件验收分离记录，且绑定 `(version, sha256, expires_at)`，超时或文件变动自动失效。
+   - **安全默认（Safe by Default）**：办公任务默认只允许在受控交付目录生成新版本副本（`deliverables/vN/`），保留原始输入文件不被覆写（暂不引入复杂审批弹窗）。
 
 ---
 
@@ -306,9 +314,9 @@ type Pack struct {
 ### Phase 0：地基 P0 修复 + 去硬编码 + 仓库基线固化（最优先）
 - **改动范围**：
   - [internal/manual/scope.go](../../internal/manual/scope.go)、[internal/manual/range.go](../../internal/manual/range.go)：拆分 `Target.Rules` / `Target.Forbidden` 隔离每任务规则；修复 `Range.List` 在交付物缺失时误判完成。
-  - [internal/app/chat_tasks.go](../../internal/app/chat_tasks.go)、[internal/console/chat_api.go](../../internal/console/chat_api.go)：统一状态派生函数，修复 `Stop / 重启 / Resume` 重载 `manual.Range` + `Scope` + `SyncChallenges` 与幂等防重；清理 `normalizeDraft` 固定 3 枚举。
-  - [internal/commander/quota.go](../../internal/commander/quota.go)：将单写者保护升级为显式 `WritePolicy` 字段（保留原关键词判断仅作旧 benchmark 兼容）。
-  - 整理 Git 状态，将 `bench/collab/` 与既有稳定代码纳入版本控制基线。
+  - [internal/app/chat_tasks.go](../../internal/app/chat_tasks.go)、[internal/console/chat_api.go](../../internal/console/chat_api.go)：统一状态派生函数，修复 `Stop / 重启 / Resume` 重载 `manual.Range` + `SyncChallenges` + `CancelPlan` 与幂等防重；清理 `normalizeDraft` 固定 3 枚举。
+  - [internal/commander/quota.go](../../internal/commander/quota.go)、[internal/operators/playbooks.go](../../internal/operators/playbooks.go)：将单写者保护升级为显式 `WritePolicy` 字段（保留原关键词判断仅作旧 benchmark 兼容）；对非安全办公/工作流任务跳过安全战术卡 `BuildDynamicTacticalCards`。
+  - 基线已由 `175130d` 纳入 Git；新增独立 `config.workbench.yaml` 与比赛用 `config.tsecbench.yaml` 解耦。
 - **阶段验收标准（全部自动化单测 + `-race` 通过）**：
   1. 空目录要求生成 `monthly.csv` 且目标回调全绿时，任务绝不返回完成；
   2. 并行启动报表 A（“保留两位小数”）与报表 B（“取整数”），重启后双方描述与规则完全隔离；
@@ -334,8 +342,8 @@ type Pack struct {
 - **阶段验收标准**：
   - 端到端集成测试覆盖：单 URL Web 渗透按测绘攻击面展开并发（不再锁死 2 人）、强制触发独立 Verifier、`pentest` 与 `workbench` 混跑互不污染、CTF 零退化。
 
-### Phase 3（后续按需）：细粒度高危操作 / 对外发布实时审批弹窗
-- 在安全默认（仅写副本、禁止对外发布）基础上，扩展绑定 `(version, sha256, expires_at)` 的 UI 实时审批工作流，超时或文件变动后旧许可自动作废。
+### Phase 3（按需扩展）：个人模板复用与更多场景包
+- 按实际需要继续插拔扩展新日常模板（数据分析、代码开发、日志排障等）与个人常用任务预设模板，暂不引入高风险审批门禁弹窗。
 
 ---
 

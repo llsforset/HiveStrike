@@ -1,7 +1,7 @@
 /* 总览、题目列表、实时日志、运行设置四个基础页面。 */
 window.makeBasePages = function (k) {
   "use strict";
-  const { state, el, svgEl, num, compact, howLong, STATUS, DIFF, TRACK, rangePage } = k;
+  const { state, el, svgEl, num, compact, howLong, putJSON, schedule, toast, STATUS, DIFF, TRACK, rangePage } = k;
 
   function flagCount(c) {
     if (!c.flags) return "";
@@ -327,6 +327,10 @@ window.makeBasePages = function (k) {
   // ------------------------------------------------------------ 运行设置
   function settings(root) {
     if (!root) return;
+    if (typeof document !== "undefined" && document.activeElement && typeof root.contains === "function" && root.contains(document.activeElement)) {
+      const tag = document.activeElement.tagName;
+      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    }
     root.replaceChildren();
     const o = state.overview;
     const head = pageHead("运行设置", "页面外观与引擎实时读数。模型热更新请前往「模型配置」，白名单请在「遥测与历史」中调整。");
@@ -359,6 +363,127 @@ window.makeBasePages = function (k) {
     themeRow.appendChild(group);
     pageCard.appendChild(themeRow);
     root.appendChild(pageCard);
+
+    // -------------------------------------------------------- 场景包与并发策略
+    const missionsData = state.missions;
+    if (missionsData && Array.isArray(missionsData.packs) && missionsData.packs.length) {
+      const mCard = card("场景包与并发策略", missionsData.can_edit ? "按场景热生效 · 持久化到 SQLite" : "只读视图");
+      mCard.classList.add("settings-card");
+      const mBody = el("div", "card-pad");
+      const capHint = el("div", "muted",
+        "每个场景包拥有独立的默认并发口径与写入保护策略，保存后下一轮派发立即生效。" +
+        (missionsData.global_operator_cap > 0 ? (" 全局干员上限：" + missionsData.global_operator_cap + "，同时任务上限：" + (missionsData.max_concurrent_tasks || "—") + "。") : ""));
+      capHint.style.marginBottom = "12px";
+      mBody.appendChild(capHint);
+
+      const grid = el("div", "mission-grid");
+      for (const p of missionsData.packs) {
+        const eff = p.effective_concurrency || p.default_concurrency || {};
+        const def = p.default_concurrency || {};
+        const item = el("div", "mission-card");
+        const mHead = el("div", "mission-card-head");
+        const left = el("div", "btn-row");
+        left.append(
+          el("b", null, p.name || p.kind),
+          el("span", "chip violet", p.kind),
+          el("span", "chip", "策略: " + (p.policy_name || "default"))
+        );
+        if (p.active_operators > 0) left.appendChild(el("span", "chip going", "在途 " + p.active_operators));
+        mHead.appendChild(left);
+        item.appendChild(mHead);
+        if (p.summary) item.appendChild(el("div", "muted mission-summary", p.summary));
+
+        const form = el("div", "mission-form");
+        const mkNum = (lbl, val, minV, maxV) => {
+          const wrap = el("label", "field");
+          wrap.appendChild(el("span", null, lbl));
+          const inp = el("input");
+          inp.type = "number";
+          inp.min = String(minV);
+          inp.max = String(maxV);
+          inp.value = String(val == null ? minV : val);
+          inp.disabled = !missionsData.can_edit;
+          wrap.appendChild(inp);
+          form.appendChild(wrap);
+          return inp;
+        };
+        const mkSel = (lbl, val, opts) => {
+          const wrap = el("label", "field");
+          wrap.appendChild(el("span", null, lbl));
+          const sel = el("select");
+          for (const [v, text] of opts) {
+            const opt = el("option", null, text);
+            opt.value = v;
+            sel.appendChild(opt);
+          }
+          sel.value = val || opts[0][0];
+          sel.disabled = !missionsData.can_edit;
+          wrap.appendChild(sel);
+          form.appendChild(wrap);
+          return sel;
+        };
+
+        const inMaxOps = mkNum("单任务干员上限", eff.max_operators_per_task || 1, 1, 15);
+        const inWriters = mkNum("单任务主写者上限", eff.max_writers_per_task || 1, 1, 15);
+        const inTasks = mkNum("同场景并行任务数", eff.max_concurrent_tasks || 1, 1, 16);
+        const inDur = mkNum("最长时长（分钟）", eff.max_task_duration_min || 240, 10, 1440);
+        const selWrite = mkSel("写入保护模式", eff.write_policy || "single_writer_copy_on_write", [
+          ["single_writer_copy_on_write", "1主写+只读副本 (CoW)"],
+          ["parallel_orthogonal", "多路正交并行"],
+        ]);
+        const selSlice = mkSel("时间片模式", eff.slice_mode || "escalating_rounds", [
+          ["escalating_rounds", "4轮阶梯调度 (15/30/60/20m)"],
+          ["long_session", "长会话不断线"],
+        ]);
+        selWrite.addEventListener("change", () => {
+          if (selWrite.value === "single_writer_copy_on_write") inWriters.value = "1";
+        });
+        item.appendChild(form);
+
+        if (missionsData.can_edit && putJSON) {
+          const actRow = el("div", "btn-row");
+          actRow.style.marginTop = "10px";
+          actRow.style.justifyContent = "flex-end";
+          const resetBtn = el("button", "btn btn-small btn-ghost", "恢复默认");
+          resetBtn.type = "button";
+          resetBtn.addEventListener("click", async () => {
+            try {
+              await putJSON("/api/missions/" + encodeURIComponent(p.kind) + "/concurrency", def);
+              if (toast) toast("已恢复「" + (p.name || p.kind) + "」默认并发策略");
+              if (schedule) schedule();
+            } catch (e) {
+              if (toast) toast("恢复失败：" + (e.message || e), true);
+            }
+          });
+          const saveBtn = el("button", "btn btn-small btn-solid", "保存生效");
+          saveBtn.type = "button";
+          saveBtn.addEventListener("click", async () => {
+            const payload = {
+              max_operators_per_task: Number(inMaxOps.value) || 1,
+              max_writers_per_task: Number(inWriters.value) || 1,
+              max_concurrent_tasks: Number(inTasks.value) || 1,
+              global_operator_cap: eff.global_operator_cap || 0,
+              write_policy: selWrite.value,
+              slice_mode: selSlice.value,
+              max_task_duration_min: Number(inDur.value) || 240,
+            };
+            try {
+              await putJSON("/api/missions/" + encodeURIComponent(p.kind) + "/concurrency", payload);
+              if (toast) toast("已更新「" + (p.name || p.kind) + "」并发策略，下一轮派发立即生效");
+              if (schedule) schedule();
+            } catch (e) {
+              if (toast) toast("保存失败：" + (e.message || e), true);
+            }
+          });
+          actRow.append(resetBtn, saveBtn);
+          item.appendChild(actRow);
+        }
+        grid.appendChild(item);
+      }
+      mBody.appendChild(grid);
+      mCard.appendChild(mBody);
+      root.appendChild(mCard);
+    }
 
     const readCard = card("引擎读数", "实时同步");
     readCard.classList.add("settings-card");

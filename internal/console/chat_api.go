@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/llsforset/blacklance/internal/board"
 )
 
 // ChatGoalDraft is one editable target goal inside a chat task draft.
@@ -17,7 +19,8 @@ type ChatGoalDraft struct {
 // ChatTaskDraft is the structured non-CTF task proposal extracted from user chat.
 type ChatTaskDraft struct {
 	Title        string          `json:"title"`
-	Kind         string          `json:"kind"` // pentest | audit | workflow
+	Kind         string          `json:"kind"` // workbench | workflow | pentest | audit | custom slug
+	WritePolicy  string          `json:"write_policy,omitempty"`
 	Addresses    []string        `json:"addresses,omitempty"`
 	WorkspaceDir string          `json:"workspace_dir,omitempty"`
 	Role         string          `json:"role,omitempty"`
@@ -57,20 +60,36 @@ type ChatTaskFindingView struct {
 
 // ChatTaskProgress summarizes live squad execution for a launched chat task.
 type ChatTaskProgress struct {
-	TaskID          string                `json:"task_id"`
-	Title           string                `json:"title"`
-	Kind            string                `json:"kind"`
-	Status          string                `json:"status"`
-	Endpoints       []string              `json:"endpoints,omitempty"`
-	WorkspaceDir    string                `json:"workspace_dir,omitempty"`
-	ActiveOperators int                   `json:"active_operators"`
-	TotalOperators  int                   `json:"total_operators"`
-	FactsCount      int                   `json:"facts_count"`
-	VulnsCount      int                   `json:"vulns_count"`
-	GoalsReached    int                   `json:"goals_reached"`
-	GoalsTotal      int                   `json:"goals_total"`
-	DeadEndsCount   int                   `json:"dead_ends_count"`
-	Highlights      []ChatTaskFindingView `json:"highlights"`
+	TaskID              string                `json:"task_id"`
+	Title               string                `json:"title"`
+	Kind                string                `json:"kind"`
+	WritePolicy         string                `json:"write_policy,omitempty"`
+	Status              string                `json:"status"`
+	Endpoints           []string              `json:"endpoints,omitempty"`
+	WorkspaceDir        string                `json:"workspace_dir,omitempty"`
+	DeliverablesPresent []string              `json:"deliverables_present,omitempty"`
+	DeliverablesMissing []string              `json:"deliverables_missing,omitempty"`
+	ActiveOperators     int                   `json:"active_operators"`
+	MaxOperatorsCap     int                   `json:"max_operators_cap,omitempty"`
+	TotalOperators      int                   `json:"total_operators"`
+	Phase               string                `json:"phase,omitempty"`
+	PhaseLabel          string                `json:"phase_label,omitempty"`
+	Round               int                   `json:"round,omitempty"`
+	AcceptanceMode      string                `json:"acceptance_mode,omitempty"`
+	DeliverableStatus   string                `json:"deliverable_status,omitempty"`
+	LatestVersion       int                   `json:"latest_version,omitempty"`
+	PassedAuto          int                   `json:"passed_auto,omitempty"`
+	FailedAuto          int                   `json:"failed_auto,omitempty"`
+	PendingHuman        int                   `json:"pending_human,omitempty"`
+	ChecklistStats      *board.ChecklistStats `json:"checklist_stats,omitempty"`
+	TokensTotal         int64                 `json:"tokens_total,omitempty"`
+	CostUSD             float64               `json:"cost_usd,omitempty"`
+	FactsCount          int                   `json:"facts_count"`
+	VulnsCount          int                   `json:"vulns_count"`
+	GoalsReached        int                   `json:"goals_reached"`
+	GoalsTotal          int                   `json:"goals_total"`
+	DeadEndsCount       int                   `json:"dead_ends_count"`
+	Highlights          []ChatTaskFindingView `json:"highlights"`
 }
 
 // ChatSessionDetail is returned by GET /api/chat/sessions/{id}.
