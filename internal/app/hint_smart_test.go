@@ -1,109 +1,141 @@
 package app
 
 import (
+	"context"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/llsforset/blacklance/internal/board"
+	"github.com/llsforset/blacklance/internal/config"
 )
 
-func smartHintReady(n SmartHintNeed) bool {
-	ok, _ := SmartHintDecision(n)
-	return ok
+func TestSmartHintRequires60mCumulativeStallAndPass1(t *testing.T) {
+	if got := SmartHintStallBudget(25 * time.Minute); got != 60*time.Minute {
+		t.Fatalf("SmartHintStallBudget(25m) = %s, want 60m", got)
+	}
+	if got := SmartHintStallBudget(15 * time.Minute); got != 60*time.Minute {
+		t.Fatalf("SmartHintStallBudget(15m) = %s, want 60m", got)
+	}
+	if got := SmartHintStallBudget(5 * time.Minute); got != 15*time.Minute {
+		t.Fatalf("SmartHintStallBudget(5m) = %s, want 15m scaled", got)
+	}
+
+	// Below 60m cumulative stalled active time -> held.
+	under := SmartHintNeed{
+		ChallengeBudget: 25 * time.Minute,
+		ActiveElapsed:   90 * time.Minute,
+		StalledActive:   59*time.Minute + 59*time.Second,
+	}
+	if ok, reason := SmartHintDecision(under); ok || reason != "below_stalled_active_budget" {
+		t.Fatalf("under-60m decision = (%v, %q), want (false, below_stalled_active_budget)", ok, reason)
+	}
+
+	// Pass-1 zero-hint sweep still blocks even at >=60m stalled.
+	pass1 := under
+	pass1.StalledActive = 65 * time.Minute
+	pass1.HasUntouchedPending = true
+	if ok, reason := SmartHintDecision(pass1); ok || reason != "pass1_untouched_pending" {
+		t.Fatalf("pass1 decision = (%v, %q), want (false, pass1_untouched_pending)", ok, reason)
+	}
+
+	// Exactly 60m cumulative stalled active time after Pass 1 -> approved.
+	ready := under
+	ready.StalledActive = 60 * time.Minute
+	if ok, reason := SmartHintDecision(ready); !ok || reason != "ready_stalled_60m" {
+		t.Fatalf("60m stalled decision = (%v, %q), want (true, ready_stalled_60m)", ok, reason)
+	}
+
+	// Already unlocked or complete -> refused.
+	taken := ready
+	taken.Taken = true
+	if ok, reason := SmartHintDecision(taken); ok || reason != "already_unlocked" {
+		t.Fatalf("taken decision = (%v, %q), want (false, already_unlocked)", ok, reason)
+	}
+	done := ready
+	done.Complete = true
+	if ok, reason := SmartHintDecision(done); ok || reason != "already_complete" {
+		t.Fatalf("complete decision = (%v, %q), want (false, already_complete)", ok, reason)
+	}
 }
 
-func TestSmartHintReadyEnforcesAllFourTightGates(t *testing.T) {
-	base := SmartHintNeed{
-		ChallengeBudget:         24 * time.Minute,
-		ActiveElapsed:           26 * time.Minute,
-		StagnantSpecialistWaves: 2,
+func TestSmartHintStalledClockAcrossParkResumeAndDeduplicatedMilestones(t *testing.T) {
+	ctx := context.Background()
+	b, err := board.Open(filepath.Join(t.TempDir(), "lance.db"))
+	if err != nil {
+		t.Fatalf("open board: %v", err)
 	}
-	if !smartHintReady(base) {
-		t.Fatal("26m Easy/Medium challenge after Pass 1 with 2 stagnant waves and 0 breakthroughs should unlock hint")
+	t.Cleanup(func() { _ = b.Close() })
+
+	if err := b.UpsertChallenge(ctx, board.Challenge{
+		ID: "b-02", Title: "multi-flag intranet", Track: board.TrackIntranet, Difficulty: board.DiffHard,
+		Status: board.StatusSquad, BasePoints: 1200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, aid := range []string{"art_1", "art_2", "art_3"} {
+		_, _ = b.AddArtifact(ctx, board.Artifact{ID: aid, ChallengeID: "b-02", Kind: "command_output", FilePath: "/tmp/" + aid})
 	}
 
-	// Gate 1: Pass-1 zero-hint sweep blocks while untouched challenges remain.
-	g1 := base
-	g1.HasUntouchedPending = true
-	if smartHintReady(g1) {
-		t.Fatal("Gate 1 failed: must never unlock hints during Pass 1 while untouched challenges are pending")
+	a := &App{
+		board: b,
+		cfg:   &config.Config{ChallengeBudget: 25 * time.Minute},
 	}
 
-	// Gate 2: Hard / Multi-Flag challenges require >=40m free grind (35m must be refused).
-	g2 := base
-	g2.IsHardOrMultiFlag = true
-	g2.ActiveElapsed = 35 * time.Minute
-	if smartHintReady(g2) {
-		t.Fatal("Gate 2 failed: 35m Hard/Multi-Flag challenge must NOT unlock hint before 40m free grind floor")
+	// Round 1: 20m active, then valid credential milestone resets stalled clock to 0.
+	_ = b.AddActiveElapsed(ctx, "b-02", int64((20 * time.Minute).Seconds()))
+	if _, err := b.AddFact(ctx, board.Fact{
+		ChallengeID: "b-02", Kind: "cred", Title: "Valid admin login on portal",
+		Summary: "verified access", EvidenceArtifactID: "art_1", CreatorOperator: "op1",
+	}); err != nil {
+		t.Fatal(err)
 	}
-	g2.ActiveElapsed = 41 * time.Minute
-	if !smartHintReady(g2) {
-		t.Fatal("Gate 2 failed: 41m stagnant Hard/Multi-Flag challenge should pass 40m floor")
-	}
-
-	// Gate 3a: Progress Veto blocks when a breakthrough fact landed within last 15m.
-	g3a := g2
-	g3a.HasBreakthrough = true
-	g3a.SinceLastBreakthrough = 9 * time.Minute
-	if smartHintReady(g3a) {
-		t.Fatal("Gate 3a failed: recent breakthrough (<15m) must veto paid hint unlock")
+	need := a.smartHintNeedOf("b-02")
+	if need.StalledActive != 0 || need.MilestoneMask&board.MilestoneAuthAccess == 0 {
+		t.Fatalf("first AuthAccess milestone must reset stalled clock: %+v", need)
 	}
 
-	// Gate 3b: Progress Veto blocks if the latest completed wave produced a breakthrough.
-	g3b := g2
-	g3b.HasBreakthrough = true
-	g3b.SinceLastBreakthrough = 20 * time.Minute
-	g3b.LastWaveHadBreakthrough = true
-	if smartHintReady(g3b) {
-		t.Fatal("Gate 3b failed: breakthrough in latest wave must veto paid hint unlock")
+	// Next 35m active (e.g. 25m Round 1 remainder + parked while peers run + 10m Round 2):
+	// posting repeated same-stage creds & routine notes MUST NOT reset stalled clock.
+	_ = b.AddActiveElapsed(ctx, "b-02", int64((35 * time.Minute).Seconds()))
+	if _, err := b.AddFact(ctx, board.Fact{
+		ChallengeID: "b-02", Kind: "cred", Title: "Another user credential found",
+		Summary: "same auth stage", EvidenceArtifactID: "art_2", CreatorOperator: "op2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.AddFact(ctx, board.Fact{
+		ChallengeID: "b-02", Kind: "note", Title: "Sweep status update",
+		Summary: "still scanning", EvidenceArtifactID: "art_3", CreatorOperator: "op2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	need = a.smartHintNeedOf("b-02")
+	if need.StalledActive != 35*time.Minute {
+		t.Fatalf("repeated same-stage cred/note must not reset stalled clock: got %s, want 35m", need.StalledActive)
+	}
+	if ok, _ := SmartHintDecision(need); ok {
+		t.Fatalf("35m stalled must stay held")
 	}
 
-	// Gate 4: Must have >=2 stagnant specialist waves (1 wave is not enough).
-	g4 := g2
-	g4.StagnantSpecialistWaves = 1
-	if smartHintReady(g4) {
-		t.Fatal("Gate 4 failed: 1 specialist wave is insufficient; require >=2 stagnant specialist waves")
+	// Capturing a real distinct accepted flag resets stalled clock to 0.
+	_, _ = b.DB().ExecContext(ctx,
+		`INSERT INTO flag_ledger (flag_value, challenge_id, artifact_id, status, attempts, last_response, created_at, updated_at) VALUES ('flag{real1}', 'b-02', '', 'accepted', 1, 'correct', 100, 100)`)
+	need = a.smartHintNeedOf("b-02")
+	if need.StalledActive != 0 || need.FlagsTaken != 1 {
+		t.Fatalf("accepted flag must reset stalled clock: %+v", need)
 	}
 
-	// Multi-flag stuck after an old Flag-1 breakthrough (>15m ago + 2 stagnant waves) is approved.
-	multiStuck := g2
-	multiStuck.HasBreakthrough = true
-	multiStuck.SinceLastBreakthrough = 22 * time.Minute
-	multiStuck.StagnantSpecialistWaves = 2
-	if !smartHintReady(multiStuck) {
-		t.Fatal("Multi-flag challenge stuck 22m after Flag 1 with 2 stagnant waves should unlock hint")
+	// Accumulate 60m across two slices (25m + park + 35m) with duplicate flag & chatter -> unlocks!
+	_ = b.AddActiveElapsed(ctx, "b-02", int64((25 * time.Minute).Seconds()))
+	_, _ = b.DB().ExecContext(ctx,
+		`INSERT INTO flag_ledger (flag_value, challenge_id, artifact_id, status, attempts, last_response, created_at, updated_at) VALUES ('flag{dup1}', 'b-02', '', 'accepted', 1, 'duplicate', 200, 200)`)
+	_ = b.AddActiveElapsed(ctx, "b-02", int64((35 * time.Minute).Seconds()))
+	need = a.smartHintNeedOf("b-02")
+	if need.StalledActive != 60*time.Minute {
+		t.Fatalf("duplicate flag must not reset stalled clock: got %s, want 60m", need.StalledActive)
 	}
-
-	// 4-tier rotation alignment (Round 1 = 15m, Round 2 = 30m -> 45m):
-	// ChallengeBudget=15m must preserve the strict 24m (Easy/Med) and 40m (Hard) free grind floors.
-	if got := SmartHintFloor(15*time.Minute, false); got != 24*time.Minute {
-		t.Fatalf("SmartHintFloor(15m, easy/med) = %s, want 24m", got)
-	}
-	if got := SmartHintFloor(15*time.Minute, true); got != 40*time.Minute {
-		t.Fatalf("SmartHintFloor(15m, hard/multi) = %s, want 40m", got)
-	}
-	if got := SmartHintVetoWindow(15 * time.Minute); got != 15*time.Minute {
-		t.Fatalf("SmartHintVetoWindow(15m) = %s, want 15m", got)
-	}
-
-	// SmartHintDecision returns clear diagnostic reason strings for every gate.
-	if ok, reason := SmartHintDecision(g1); ok || reason != "pass1_untouched_pending" {
-		t.Fatalf("Gate 1 decision = (%v, %q), want (false, pass1_untouched_pending)", ok, reason)
-	}
-	if ok, reason := SmartHintDecision(g2); !ok || reason != "ready" {
-		t.Fatalf("Ready decision = (%v, %q), want (true, ready)", ok, reason)
-	}
-	g2Early := base
-	g2Early.IsHardOrMultiFlag = true
-	g2Early.ActiveElapsed = 35 * time.Minute
-	if ok, reason := SmartHintDecision(g2Early); ok || reason == "" {
-		t.Fatalf("Early hard decision = (%v, %q), want false with elapsed reason", ok, reason)
-	}
-	if ok, reason := SmartHintDecision(g3a); ok || reason == "" {
-		t.Fatalf("Recent breakthrough decision = (%v, %q), want false with reason", ok, reason)
-	}
-	if ok, reason := SmartHintDecision(g3b); ok || reason != "last_wave_had_breakthrough" {
-		t.Fatalf("Last-wave breakthrough decision = (%v, %q), want (false, last_wave_had_breakthrough)", ok, reason)
-	}
-	if ok, reason := SmartHintDecision(g4); ok || reason == "" {
-		t.Fatalf("Stagnant wave decision = (%v, %q), want false with reason", ok, reason)
+	if ok, reason := SmartHintDecision(need); !ok || reason != "ready_stalled_60m" {
+		t.Fatalf("60m cumulative stall across slices = (%v, %q), want (true, ready_stalled_60m)", ok, reason)
 	}
 }

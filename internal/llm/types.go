@@ -14,12 +14,19 @@ type ToolCall struct {
 	Arguments string `json:"arguments"`
 }
 
+// ImageBlock carries a base64-encoded image attached to a multimodal message.
+type ImageBlock struct {
+	MimeType string `json:"mime_type"`
+	Data     string `json:"data"`
+}
+
 // Message is one line of a conversation as it is sent to a model.
 type Message struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	Role       string       `json:"role"`
+	Content    string       `json:"content"`
+	Images     []ImageBlock `json:"images,omitempty"`
+	ToolCallID string       `json:"tool_call_id,omitempty"`
+	ToolCalls  []ToolCall   `json:"tool_calls,omitempty"`
 	// Reasoning is what a thinking model thought before it wrote an assistant
 	// message. A gateway of that kind refuses the next request unless it is
 	// sent back with the message, so it travels with the message: into the

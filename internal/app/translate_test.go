@@ -179,7 +179,7 @@ func TestServeViewIsReadOnlyAndPreservesRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, _ = ab.PostMessage(context.Background(), board.ChatMessage{Channel: board.GlobalChannel, AuthorOperator: "scout", Body: "hello archive"})
+	_, _ = ab.PostMessage(context.Background(), board.ChatMessage{Channel: board.GlobalChannel, AuthorOperator: "operator", Body: "hello archive"})
 	_ = ab.Close()
 
 	// Standalone mock translator.

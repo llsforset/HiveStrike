@@ -17,7 +17,6 @@ import (
 	"github.com/llsforset/blacklance/internal/console"
 	"github.com/llsforset/blacklance/internal/llm"
 	"github.com/llsforset/blacklance/internal/manual"
-	"github.com/llsforset/blacklance/internal/mission"
 )
 
 type appChatTaskManager struct {
@@ -90,11 +89,6 @@ func (m *appChatTaskManager) deriveSessionStatus(ctx context.Context, sess board
 		case board.StatusSolved:
 			return "completed"
 		case board.StatusParked:
-			if m.app.board != nil {
-				if st, err := m.app.board.GetTaskPhase(ctx, ch.ID); err == nil && st.Phase == "awaiting_review" {
-					return "awaiting_review"
-				}
-			}
 			return "stopped"
 		}
 	}
@@ -218,10 +212,9 @@ func (m *appChatTaskManager) taskProgress(ctx context.Context, taskID string, dr
 	if err != nil || ch == nil {
 		return nil
 	}
-	facts, _ := m.app.board.AllFacts(ctx, taskID)
-	deads, _ := m.app.board.AllDeadEnds(ctx, taskID)
+	facts, _ := m.app.board.ListFacts(ctx, taskID, 200)
+	attempts, _ := m.app.board.ListProbeAttempts(ctx, taskID, 50)
 	runs, _ := m.app.board.OperatorRunsOf(ctx, taskID)
-	goalsReached, _ := m.app.board.GoalsReached(ctx, taskID)
 	active := 0
 	if m.app.spawner != nil {
 		active = m.app.spawner.RunningOperators(taskID)
@@ -230,12 +223,10 @@ func (m *appChatTaskManager) taskProgress(ctx context.Context, taskID string, dr
 	highlights := make([]console.ChatTaskFindingView, 0, 8)
 	for i := len(facts) - 1; i >= 0; i-- {
 		f := facts[i]
-		if f.Kind == "vuln" || f.Kind == "cred" || f.Kind == "goal_met" {
-			if f.Kind == "vuln" {
-				vulns++
-			}
+		if f.Kind == "vuln" {
+			vulns++
 		}
-		if f.Kind == board.FactKindVerification || f.Kind == "origin" {
+		if f.Kind == "origin" {
 			continue
 		}
 		if len(highlights) < 8 {
@@ -248,92 +239,23 @@ func (m *appChatTaskManager) taskProgress(ctx context.Context, taskID string, dr
 			})
 		}
 	}
-	goalsTotal := 0
-	if draft != nil {
-		goalsTotal = len(draft.Goals)
-	}
-	reachedCount := 0
-	for _, g := range goalsReached {
-		if g.Checked || !m.app.cfg.Features.Verification {
-			reachedCount++
-		}
-	}
-	var presentDeliv, missingDeliv []string
-	if mr, ok := m.app.rng.(*manual.Range); ok {
-		if t, found := mr.Scope().Target(taskID); found && len(t.Deliverables) > 0 {
-			presentDeliv, missingDeliv = manual.CheckDeliverables(t)
-		}
-	} else if draft != nil && len(draft.Deliverables) > 0 {
-		presentDeliv, missingDeliv = manual.CheckDeliverables(manual.Target{
-			WorkspaceDir: ch.WorkspaceDir,
-			Deliverables: draft.Deliverables,
-		})
-	}
-	taskKind := ch.EffectiveTaskKind(true)
-	reg := m.app.missions
-	if reg == nil {
-		reg = mission.DefaultRegistry()
-	}
-	pack := reg.Resolve(taskKind)
-	conc := reg.EffectiveConcurrency(taskKind)
-	rtState, _ := m.app.board.GetTaskPhase(ctx, taskID)
-	phase := rtState.Phase
-	round := rtState.Round
-	if round <= 0 && ch.ParkCount >= 0 {
-		round = ch.ParkCount + 1
-	}
-	phaseLabel := pack.PhaseLabel(phase)
-	var chkStatsPtr *board.ChecklistStats
-	if pack.EnableChecklist {
-		if st, cerr := m.app.board.ChecklistSummary(ctx, taskID); cerr == nil {
-			chkStatsPtr = &st
-		}
-	}
-	delivStatus := ""
-	latestVer := 0
-	passedAuto, failedAuto, pendingHuman := 0, 0, 0
-	if pack.EnableDeliverables {
-		if dv, derr := m.app.board.EvaluateDeliverableAcceptance(ctx, taskID); derr == nil {
-			delivStatus = dv.Status
-			latestVer = dv.LatestVersion
-			passedAuto = dv.PassedAuto
-			failedAuto = dv.FailedAuto
-			pendingHuman = dv.PendingHuman
-		}
-	}
 	toksTotal, costUSD, _ := m.app.board.ChallengeTokenTotals(ctx, taskID)
-
 	return &console.ChatTaskProgress{
-		TaskID:              ch.ID,
-		Title:               ch.Title,
-		Kind:                string(taskKind),
-		WritePolicy:         ch.WritePolicy,
-		Status:              string(ch.Status),
-		Endpoints:           ch.TargetEndpoints,
-		WorkspaceDir:        ch.WorkspaceDir,
-		DeliverablesPresent: presentDeliv,
-		DeliverablesMissing: missingDeliv,
-		ActiveOperators:     active,
-		MaxOperatorsCap:     conc.MaxOperatorsPerTask,
-		TotalOperators:      len(runs),
-		Phase:               phase,
-		PhaseLabel:          phaseLabel,
-		Round:               round,
-		AcceptanceMode:      string(pack.AcceptanceMode),
-		DeliverableStatus:   delivStatus,
-		LatestVersion:       latestVer,
-		PassedAuto:          passedAuto,
-		FailedAuto:          failedAuto,
-		PendingHuman:        pendingHuman,
-		ChecklistStats:      chkStatsPtr,
-		TokensTotal:         toksTotal,
-		CostUSD:             costUSD,
-		FactsCount:          len(facts),
-		VulnsCount:          vulns,
-		GoalsReached:        reachedCount,
-		GoalsTotal:          goalsTotal,
-		DeadEndsCount:       len(deads),
-		Highlights:          highlights,
+		TaskID:          ch.ID,
+		Title:           ch.Title,
+		Kind:            string(board.TaskPentest),
+		Status:          string(ch.Status),
+		Endpoints:       ch.TargetEndpoints,
+		WorkspaceDir:    ch.WorkspaceDir,
+		ActiveOperators: active,
+		MaxOperatorsCap: m.app.cfg.EffectiveMaxOperatorsPerChallenge(),
+		TotalOperators:  len(runs),
+		TokensTotal:     toksTotal,
+		CostUSD:         costUSD,
+		FactsCount:      len(facts),
+		VulnsCount:      vulns,
+		DeadEndsCount:   len(attempts),
+		Highlights:      highlights,
 	}
 }
 
@@ -354,7 +276,7 @@ func (m *appChatTaskManager) SendMessage(ctx context.Context, id, text string) (
 	// If a task is already launched for this session, inject the user's message
 	// directly as a live directive into the running squad & discussion room.
 	if sess.TaskID != "" {
-		_, _, _ = m.app.board.PostMessage(ctx, board.ChatMessage{
+		_, _ = m.app.board.PostMessage(ctx, board.ChatMessage{
 			Channel:        sess.TaskID,
 			AuthorOperator: "operator",
 			AuthorRole:     "human",
@@ -555,12 +477,7 @@ func heuristicChatIntent(prev *console.ChatTaskDraft, text string) (string, *con
 		d.Role = text
 	}
 	if len(d.Goals) == 0 {
-		pack := mission.DefaultRegistry().Resolve(board.TaskKind(d.Kind))
-		if pack.DefaultGoalID != "" && pack.DefaultGoalText != "" {
-			d.Goals = []console.ChatGoalDraft{{ID: pack.DefaultGoalID, Text: pack.DefaultGoalText}}
-		} else {
-			d.Goals = []console.ChatGoalDraft{{ID: "task-goal", Text: "完成任务目标并留存核验证据"}}
-		}
+		d.Goals = []console.ChatGoalDraft{{ID: "pentest-goal", Text: "发现并验证授权范围内的安全漏洞，沉淀完整证据链报告"}}
 	}
 	normalizeDraft(&d)
 	return "我已根据你的描述整理出右侧/下方的任务草案。你可以直接微调目标地址、本地目录、任务类型、目标清单或禁止项，确认无误后点击「确认并启动小队」。", &d
@@ -578,18 +495,7 @@ func normalizeDraft(d *console.ChatTaskDraft) {
 	d.Credentials = cleanStrings(d.Credentials)
 	d.Deliverables = cleanStrings(d.Deliverables)
 	d.WritePolicy = strings.ToLower(strings.TrimSpace(d.WritePolicy))
-	d.Kind = strings.ToLower(strings.TrimSpace(d.Kind))
-	if d.Kind == "" || !reKindSlug.MatchString(d.Kind) {
-		if len(d.Addresses) == 0 && d.WorkspaceDir != "" {
-			if len(d.Deliverables) > 0 {
-				d.Kind = "workflow"
-			} else {
-				d.Kind = "audit"
-			}
-		} else {
-			d.Kind = "pentest"
-		}
-	}
+	d.Kind = string(board.TaskPentest)
 	seenG := map[string]bool{}
 	var goals []console.ChatGoalDraft
 	for i, g := range d.Goals {
@@ -715,16 +621,6 @@ func (m *appChatTaskManager) LaunchTask(ctx context.Context, id string, draft co
 	}
 	// Ensure the newly launched task is eligible even if previously parked.
 	_ = m.app.board.SetStatus(ctx, taskID, board.StatusPending)
-	reg := m.app.missions
-	if reg == nil {
-		reg = mission.DefaultRegistry()
-	}
-	pack := reg.Resolve(board.TaskKind(draft.Kind))
-	firstPhase := "explore"
-	if len(pack.Phases) > 0 {
-		firstPhase = pack.Phases[0].ID
-	}
-	_ = m.app.board.SetTaskPhase(ctx, taskID, firstPhase, 1)
 
 	draftJSON, _ := json.Marshal(draft)
 	sess.Title = draft.Title
@@ -749,9 +645,6 @@ func (m *appChatTaskManager) StopTask(ctx context.Context, id string) (console.C
 	}
 	if sess.TaskID == "" {
 		return console.ChatSessionDetail{}, errors.New("当前对话尚未启动任务")
-	}
-	if m.app.commander != nil {
-		m.app.commander.CancelPlan(sess.TaskID)
 	}
 	if m.app.spawner != nil {
 		m.app.spawner.WindDownChallenge(sess.TaskID)
@@ -822,9 +715,6 @@ func (m *appChatTaskManager) ResumeTask(ctx context.Context, id string) (console
 			return console.ChatSessionDetail{}, fmt.Errorf("无法恢复任务：本地目录不存在或不可访问（%s）", target.WorkspaceDir)
 		}
 	}
-	if m.app.commander != nil {
-		m.app.commander.CancelPlan(sess.TaskID)
-	}
 	if err := mr.UpsertTarget(target); err != nil {
 		return console.ChatSessionDetail{}, fmt.Errorf("重新注册任务失败：%w", err)
 	}
@@ -847,9 +737,6 @@ func (m *appChatTaskManager) ResumeTask(ctx context.Context, id string) (console
 
 func (m *appChatTaskManager) DeleteSession(ctx context.Context, id string) error {
 	if sess, err := m.app.board.GetChatSession(ctx, id); err == nil && sess != nil && sess.TaskID != "" {
-		if m.app.commander != nil {
-			m.app.commander.CancelPlan(sess.TaskID)
-		}
 		if m.app.spawner != nil {
 			m.app.spawner.CancelChallenge(sess.TaskID)
 		}
@@ -862,7 +749,7 @@ func (m *appChatTaskManager) DeleteSession(ctx context.Context, id string) error
 }
 
 func (m *appChatTaskManager) TaskReportMarkdown(ctx context.Context, taskID string) (string, error) {
-	return m.app.TargetReportMarkdown(ctx, taskID)
+	return m.app.targetReportMarkdown(ctx, taskID)
 }
 
 func appendUnique(list []string, val string) []string {

@@ -5,9 +5,11 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -30,7 +32,6 @@ import (
 	"github.com/llsforset/blacklance/internal/llm"
 	"github.com/llsforset/blacklance/internal/masking"
 	"github.com/llsforset/blacklance/internal/mcp"
-	"github.com/llsforset/blacklance/internal/mission"
 	"github.com/llsforset/blacklance/internal/observer"
 	"github.com/llsforset/blacklance/internal/operators"
 	"github.com/llsforset/blacklance/internal/rtk"
@@ -49,6 +50,9 @@ type Options struct {
 	// CatalogPath points at the offline exact-match catalog. Missing file: no
 	// arsenal_lookup tool.
 	CatalogPath string
+	// ExploitsPath points at the offline exploit index. Empty: exploits.yaml
+	// beside the catalog, when there is one. Missing file: lookups name no script.
+	ExploitsPath string
 	// Local runs against the built-in testbed instead of a platform.
 	Local bool
 	// Scripted runs on the built-in scripted model. It needs Local.
@@ -116,7 +120,6 @@ type App struct {
 	start time.Time
 
 	board      *board.Board
-	missions   *mission.Registry
 	httpRelay  *egress.HTTPRelay
 	socksRelay *egress.SOCKSRelay
 	mcpMgr     *mcp.Manager
@@ -542,6 +545,10 @@ func Wire(opts Options) (*App, error) {
 			logf("[arsenal] catalog not loaded (%v): no arsenal_lookup tool", err)
 		} else {
 			cat = loaded
+			// An index that names a script tells lookups which one and how it runs.
+			if ix, root := loadExploits(logf, catalogPath, opts.ExploitsPath); ix != nil {
+				cat.SetExploits(ix, root)
+			}
 			extraTools = append(extraTools, cat.LookupTool())
 		}
 	}
@@ -560,6 +567,7 @@ func Wire(opts Options) (*App, error) {
 	}
 	a.spawner.SetFeatures(cfg.Features)
 	a.spawner.SetMaxNotes(cfg.MaxNotes)
+	a.spawner.SetSkillPaths(resolveSkillPaths(opts, cfg))
 	// What a operator may spend is the base time of its role times this.
 	a.spawner.SetBudgetScale(cfg.OperatorBudgetScale)
 	// How much history one request of an operator carries at most.
@@ -568,17 +576,13 @@ func Wire(opts Options) (*App, error) {
 	// be read against the time it was sent with, and a challenge seen parked
 	// against the time it was given. A operator is bound by its time alone.
 	var budget strings.Builder
-	for _, role := range []operators.OperatorRole{operators.RoleScout, operators.RoleBlitz, operators.RoleExploit} {
+	for _, role := range []operators.OperatorRole{operators.RoleOperator, operators.RoleVerifier} {
 		spec := operators.BudgetFor(role, cfg.OperatorBudgetScale)
 		fmt.Fprintf(&budget, " %s %s,", role, spec.RunBudget)
 	}
-	planTimeout := cfg.PlanTimeout
-	if planTimeout <= 0 {
-		planTimeout = commander.PlanCallTimeout
-	}
-	logf("[blacklance] budgets: an operator is bound by its time alone and spends %v times the base time of its role (%s); one request of an operator carries at most %d tokens of history; a challenge is worked for %s before it is parked; a plan is waited for up to %s",
-		a.spawner.BudgetScale(), strings.TrimSuffix(budget.String(), ","), a.spawner.HistoryRoom(),
-		commander.ChallengeBudget(cfg.ChallengeBudget), planTimeout)
+	logf("[blacklance] budgets: unified operators (%s); history_room=%d; slice=%s",
+		strings.TrimSuffix(budget.String(), ","), a.spawner.HistoryRoom(),
+		commander.ChallengeBudget(cfg.ChallengeBudget))
 	// The caps are repeated here as they were read. Zero is a configuration
 	// built without Load, which has no cap (holdTokenCaps says the same).
 	switch {
@@ -631,7 +635,6 @@ func Wire(opts Options) (*App, error) {
 		a.console.SetHistoryDir(filepath.Join(cfg.DataDir, "history"))
 		a.console.SetModelStore(&appModelStore{app: a})
 		a.console.SetChatTaskManager(newAppChatTaskManager(a))
-		a.console.SetMissionManager(newAppMissionManager(a))
 		if em, eerr := newAppEgressManager(a); eerr != nil {
 			logf("[egress] init warning: %v", eerr)
 		} else {
@@ -688,23 +691,15 @@ func Wire(opts Options) (*App, error) {
 	a.sealFile(opts.ConfigPath, a.cfg.TokenInFile)
 	a.sealCredentials(dbPath, dbPath+"-wal", dbPath+"-shm")
 
-	a.initMissionRegistry(context.Background())
-	a.spawner.SetMissionRegistry(a.missions)
-
 	a.commander = commander.New(b, a.arena, a.spawner, commander.CommanderConfig{
 		MaxConcurrentChallenges:  cfg.MaxConcurrentChallenges,
-		MaxScoutConcurrency:      cfg.MaxScoutConcurrency,
 		ReasonBudgetRatio:        cfg.ReasonTokenBudgetRatio,
-		DisableFastPath:          !cfg.Features.FastPath,
 		MaxTotalOperators:        cfg.MaxTotalOperators,
 		MinOperatorsPerChallenge: cfg.MinOperatorsPerChallenge,
 		MaxOperatorsPerChallenge: cfg.EffectiveMaxOperatorsPerChallenge(),
 		ChallengeBudget:          cfg.ChallengeBudget,
 	})
-	a.commander.SetMissions(a.missions)
-	if err := a.missions.ValidateAll(a.commander.Policies().KnownNames()); err != nil {
-		return fail(fmt.Errorf("mission registry validation: %w", err))
-	}
+	a.commander.SetCompleter(a.router, a.router.DistinctPlanningProfiles())
 	if allow := cfg.EffectiveAllowlist(); len(allow) > 0 {
 		a.commander.SetAllowlist(allow)
 		a.logf("[commander] challenge allowlist active (%d): %s", len(allow), strings.Join(allow, ", "))
@@ -712,29 +707,6 @@ func Wire(opts Options) (*App, error) {
 	if cfg.PeerGrace > 0 {
 		a.commander.SetPeerGrace(cfg.PeerGrace)
 	}
-	// The commander asks a model how to divide the work of a squad stage. When no
-	// profile answers, or the answer is not usable, it divides by rule.
-	planner := commander.NewModelPlanner(a.router)
-	// How long the plan may be is the configuration's to say: a thinking
-	// model's reasoning counts toward it, and so does the time it takes.
-	planner.SetMaxTokens(cfg.PlanMaxTokens)
-	planner.SetTimeout(cfg.PlanTimeout)
-	a.commander.SetPlanner(planner)
-	// Plans name directions, and each operator chooses its lead, when the autonomy
-	// switch is on; the same switch is told to the operators below.
-	a.commander.SetAutonomy(cfg.Features.Autonomy)
-	// A operator may ask the commander for another operator; the commander answers in the room.
-	a.commander.SetRequestOperators(cfg.Features.RequestOperators)
-	// A conclusion no other operator checked may be checked by a operator of its own.
-	a.commander.SetVerification(cfg.Features.Verification)
-	// A bounty no operator took is a direction for the commander's next plan.
-	a.commander.SetBounties(cfg.Features.Bounties)
-	// The commander is told of the votes of the operators before it plans.
-	a.commander.SetVotes(cfg.Features.Votes)
-	// The commander reads what the room left open before it plans.
-	a.commander.SetDisputes(cfg.Features.Disputes)
-	// Deliberation council policy: adaptive stall-triggered heterogeneous mode
-	// ("auto") by default in live runs, classic "first" in scripted rehearsals.
 	councilMode := commander.CouncilAuto
 	rawMode := strings.ToLower(strings.TrimSpace(cfg.Features.CouncilMode))
 	switch {
@@ -746,14 +718,8 @@ func Wire(opts Options) (*App, error) {
 	a.commander.SetCouncilPolicy(councilMode, a.router.DistinctPlanningProfiles)
 	if councilMode == commander.CouncilAuto {
 		distinct := a.router.DistinctPlanningProfiles()
-		if len(distinct) < 2 {
-			a.logf("[commander] council mode=auto (%d distinct planning model configured -> bypassed on fresh waves; 2-seat dialectic on deep stall or 0-pt retry)", len(distinct))
-		} else {
-			a.logf("[commander] council mode=auto (armed with %d distinct planning models: %s)", len(distinct), strings.Join(distinct, ", "))
-		}
+		a.logf("[commander] council mode=auto (2-seat dialectic on deep stall or retry; %d distinct profile(s))", len(distinct))
 	}
-	// The difficulty of a challenge is corrected as the work goes.
-	a.commander.SetAdaptiveDifficulty(cfg.Features.Difficulty)
 	// On a range that takes no flag the commander's question says that a target
 	// is done by its goals.
 	if rng != nil && rng.Capabilities().NoFlags {
@@ -843,10 +809,6 @@ func Wire(opts Options) (*App, error) {
 			taken, total, _, _ := a.flagProgress(id)
 			return taken, total
 		})
-		a.commander.SetFlagCount(func(id string) int {
-			_, total, _, _ := a.flagProgress(id)
-			return total
-		})
 		a.commander.SetFlagProgress(func(id string) (int, int) {
 			taken, total, _, _ := a.flagProgress(id)
 			return taken, total
@@ -856,14 +818,32 @@ func Wire(opts Options) (*App, error) {
 		}
 	}
 	if cfg.Target == config.TargetTSecBench {
-		// A hint on this range costs score by a share the range does not
-		// name until the hint is read. The commander asks before it reads one.
-		a.commander.SetHintGate(a.hintGate(cfg))
+		allowHint := a.hintGate(cfg)
+		a.commander.SetHintGate(func(ctx context.Context, ch board.Challenge, _ time.Duration) error {
+			if !allowHint(ch.ID) || a.arena == nil {
+				return errors.New("hint gated")
+			}
+			hint, err := a.arena.UnlockHint(ctx, ch.ID)
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(hint) != "" {
+				_, _ = a.board.EmitSignal(ctx, board.Signal{
+					ChallengeID: ch.ID, Kind: board.SigHumanHint, Title: "PLATFORM_HINT: " + board.ClipRunes(hint, 160),
+					PayloadJSON: `{"hint":` + fmt.Sprintf("%q", hint) + `}`, PriorityBase: 10.0, HalfLifeSec: 14400, CreatorOperator: "platform",
+				})
+				a.board.BroadcastKeyAsset(ctx, ch.ID, "platform", "hint", hint, "")
+			}
+			return nil
+		})
 	}
 	if a.coord != nil {
 		// Before a challenge is parked, its target may be started again; once
 		// parked, its target is released so waiting challenges get the slot.
-		a.commander.SetResetter(a.coord.Reset)
+		a.commander.SetResetter(func(ctx context.Context, id string) error {
+			_, err := a.coord.Reset(ctx, id)
+			return err
+		})
 		a.commander.SetCanReset(a.coord.CanReset)
 		a.commander.SetReleaser(a.coord.Release)
 		if !opts.Local && !opts.Scripted {
@@ -880,6 +860,9 @@ func Wire(opts Options) (*App, error) {
 				}
 				return false
 			})
+			a.commander.SetTargetLatencyProbe(func(hctx context.Context, endpoints []string) (bool, time.Duration) {
+				return probeEndpointHealth(hctx, endpoints, 5*time.Second)
+			})
 		}
 	}
 	// While no profile can take a request the commander holds the ladder: operators
@@ -887,24 +870,9 @@ func Wire(opts Options) (*App, error) {
 	a.commander.SetHealthProbe(a.router.Available)
 
 	if cat != nil {
-		matcher := func(text string) string {
-			hits := cat.MatchText(text, 4)
-			if len(hits) == 0 {
-				return ""
-			}
-			var sb strings.Builder
-			for _, h := range hits {
-				tag := ""
-				if h.UnverifiedVersion {
-					tag = " [version unverified — confirm exact version first]"
-				}
-				fmt.Fprintf(&sb, "- [%s] %s (%s)%s: %s | verify: %s | oracle: %s\n",
-					h.ID, h.Product, strings.Join(h.Versions, ", "), tag, h.Pitfall, h.VerifyTemplate, h.SuccessOracle)
-			}
-			return sb.String()
-		}
-		a.commander.SetArsenalMatcher(matcher)
+		matcher := arsenalHints(cat)
 		if a.spawner != nil {
+			a.spawner.SetArsenalCatalog(cat)
 			a.spawner.SetArsenalMatcher(matcher)
 		}
 		if a.observer != nil {
@@ -1007,6 +975,109 @@ func anyTCPReady(endpoints []string, timeout time.Duration) bool {
 		}
 	}
 	return !checked
+}
+
+// probeEndpointHealth checks target liveness and measures application response
+// latency. For HTTP/HTTPS endpoints (or common web ports 80/443/8080/8000/3000/5000),
+// it performs a fast TCP dial followed by a lightweight HEAD / request so
+// saturated web worker pools (e.g. wedged php-fpm/gunicorn) are caught even
+// while the kernel still accepts TCP SYN backlog connections.
+func probeEndpointHealth(ctx context.Context, endpoints []string, timeout time.Duration) (bool, time.Duration) {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	checked := false
+	start := time.Now()
+	for _, ep := range endpoints {
+		ep = strings.TrimSpace(ep)
+		hostPort := ep
+		scheme := ""
+		if u, err := url.Parse(ep); err == nil && u.Host != "" && strings.Contains(ep, "://") {
+			scheme = strings.ToLower(u.Scheme)
+			hostPort = u.Host
+			if _, _, err := net.SplitHostPort(hostPort); err != nil {
+				switch scheme {
+				case "https":
+					hostPort = net.JoinHostPort(u.Hostname(), "443")
+				case "http":
+					hostPort = net.JoinHostPort(u.Hostname(), "80")
+				}
+			}
+		}
+		_, port, err := net.SplitHostPort(hostPort)
+		if err != nil {
+			continue
+		}
+		checked = true
+		pctx, cancel := context.WithTimeout(ctx, timeout)
+		epStart := time.Now()
+		d := net.Dialer{Timeout: timeout}
+		conn, derr := d.DialContext(pctx, "tcp", hostPort)
+		if derr != nil {
+			cancel()
+			continue
+		}
+		_ = conn.Close()
+
+		isWebPort := scheme == "http" || scheme == "https" ||
+			port == "80" || port == "443" || port == "8080" || port == "8000" || port == "3000" || port == "5000"
+		if !isWebPort {
+			cancel()
+			return true, time.Since(epStart)
+		}
+		probeScheme := scheme
+		if probeScheme == "" {
+			if port == "443" {
+				probeScheme = "https"
+			} else {
+				probeScheme = "http"
+			}
+		}
+		tr := &http.Transport{
+			DisableKeepAlives: true,
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		}
+		cli := &http.Client{
+			Transport: tr,
+			Timeout:   timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		req, rerr := http.NewRequestWithContext(pctx, http.MethodHead, probeScheme+"://"+hostPort+"/", nil)
+		if rerr != nil {
+			tr.CloseIdleConnections()
+			cancel()
+			return true, time.Since(epStart)
+		}
+		resp, herr := cli.Do(req)
+		elapsed := time.Since(epStart)
+		tr.CloseIdleConnections()
+		cancel()
+		if herr == nil && resp != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+			_ = resp.Body.Close()
+			return true, elapsed
+		}
+		// If TCP succeeded quickly and the error is only a non-HTTP protocol
+		// mismatch (not a timeout, EOF, or reset), treat the port as healthy.
+		if herr != nil {
+			low := strings.ToLower(herr.Error())
+			isLoadErr := errors.Is(herr, context.DeadlineExceeded) ||
+				errors.Is(herr, io.EOF) ||
+				strings.Contains(low, "timeout") ||
+				strings.Contains(low, "eof") ||
+				strings.Contains(low, "reset by peer") ||
+				strings.Contains(low, "connection refused")
+			if !isLoadErr {
+				return true, elapsed
+			}
+		}
+	}
+	if !checked {
+		return true, 0
+	}
+	return false, time.Since(start)
 }
 
 func describeModels(profiles []config.ModelProfile) string {
@@ -1306,7 +1377,7 @@ func (a *App) Tick(ctx context.Context, now time.Time, delta time.Duration) erro
 	if capErr := a.holdTokenCaps(ctx); capErr != nil {
 		a.logf("[blacklance] the token caps could not be read: %v", capErr)
 	}
-	err := a.commander.Tick(ctx, now, delta)
+	err := a.commander.Tick(ctx)
 	if summaryDue {
 		a.logf("[run] %s", a.summary())
 	}
@@ -1456,9 +1527,9 @@ func (a *App) summary() string {
 	if a.commander.Paused() {
 		state = "held (" + a.commander.WhyHeld() + ")"
 	}
-	return fmt.Sprintf("%s | %d challenges, %d solved | scouting=%d blitz=%d squad=%d parked=%d | operators active=%d done=%d panics=%d | tokens=%d",
-		state, len(chals), solved, counts[board.StatusScouting], counts[board.StatusBlitz], counts[board.StatusSquad],
-		counts[board.StatusParked], stats.Active, stats.Done, stats.Panics, total.Tokens)
+	return fmt.Sprintf("%s | %d challenges, %d solved | active=%d parked=%d | operators active=%d done=%d | tokens=%d",
+		state, len(chals), solved, counts[board.StatusSquad],
+		counts[board.StatusParked], stats.Active, stats.Done, total.Tokens)
 }
 
 // Run is the main loop until ctx ends or the duration runs out. It always ends
@@ -1560,9 +1631,6 @@ func (a *App) Run(ctx context.Context) error {
 		return a.Finish()
 	}
 
-	if a.commander != nil {
-		a.commander.SetAsyncPlanning(true)
-	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	last := time.Now()
@@ -1596,7 +1664,6 @@ func (a *App) Run(ctx context.Context) error {
 				a.logf("[blacklance] stopping: %v", ctx.Err())
 			}
 			return a.Finish()
-		case <-a.commander.PlanReady():
 		case <-ticker.C:
 		}
 	}
@@ -1615,17 +1682,9 @@ func (a *App) Finish() error {
 	a.mu.Unlock()
 
 	grace, cancelGrace := context.WithTimeout(context.Background(), shutdownGrace)
-	if a.commander != nil {
-		a.commander.CancelPlans()
-	}
 	a.spawner.CancelAll()
 	if err := a.spawner.WaitIdle(grace); err != nil {
 		a.logf("[blacklance] operators were still running after %s; continuing the shutdown", shutdownGrace)
-	}
-	if a.commander != nil {
-		if err := a.commander.WaitPlans(grace); err != nil {
-			a.logf("[blacklance] async planner still finishing after %s; continuing the shutdown", shutdownGrace)
-		}
 	}
 	cancelGrace()
 
@@ -1635,15 +1694,17 @@ func (a *App) Finish() error {
 	cancelFlush()
 
 	// The targets the range still runs for this engine are given back before
-	// anything is closed down: the last flag may have been sent a moment ago,
-	// and whether its challenge was solved or not, a target left running
-	// holds a slot that the next run needs.
-	if a.coord != nil {
+	// anything is closed down, unless BLACKLANCE_KEEP_TARGETS_ON_EXIT=1 is set
+	// for zero-downtime hot binary restarts (and the task has not finished).
+	keepOnExit := strings.TrimSpace(os.Getenv("BLACKLANCE_KEEP_TARGETS_ON_EXIT")) == "1"
+	if a.coord != nil && (!keepOnExit || a.coord.Over()) {
 		closeCtx, cancelClose := context.WithTimeout(context.Background(), 15*time.Second)
 		if err := a.coord.ReleaseAll(closeCtx); err != nil {
 			a.logf("[blacklance] WARNING: targets may still be running on the range: %v", err)
 		}
 		cancelClose()
+	} else if a.coord != nil && keepOnExit {
+		a.logf("[blacklance] BLACKLANCE_KEEP_TARGETS_ON_EXIT=1: leaving active range targets warm for hot restart")
 	}
 
 	report := a.Report()
@@ -1807,8 +1868,8 @@ func (a *App) Report() *Report {
 		if nFacts, err := a.board.CountFacts(ctx, c.ID); err == nil {
 			cr.Facts = int(nFacts)
 		}
-		if dead, err := a.board.CountDeadEnds(ctx, c.ID); err == nil {
-			cr.DeadEnds = int(dead)
+		if attempts, err := a.board.ListProbeAttempts(ctx, c.ID, 100); err == nil {
+			cr.DeadEnds = len(attempts)
 		}
 		// What each operator of the challenge was asked to carry, for the operators that
 		// are on the board for it. A operator of an earlier run is not named: its
@@ -1860,6 +1921,40 @@ func (a *App) Report() *Report {
 		r.Capped = "run"
 	}
 	return r
+}
+
+// resolveSkillPaths merges user-configured skill_paths with conventional local
+// skill roots (sibling skills/ beside catalog_path, ./skills, /app/skills).
+func resolveSkillPaths(opts Options, cfg *config.Config) []string {
+	var raw []string
+	if cfg != nil {
+		raw = append(raw, cfg.SkillPaths...)
+	}
+	if opts.CatalogPath != "" {
+		raw = append(raw, filepath.Join(filepath.Dir(filepath.Dir(opts.CatalogPath)), "skills"))
+	}
+	raw = append(raw, "skills", "/app/skills")
+
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			abs = filepath.Clean(p)
+		}
+		if seen[abs] {
+			continue
+		}
+		if fi, err := os.Stat(abs); err == nil && (fi.IsDir() || strings.HasSuffix(strings.ToLower(abs), ".md")) {
+			seen[abs] = true
+			out = append(out, abs)
+		}
+	}
+	return out
 }
 
 // maskFlag keeps a report printable: enough to recognise a flag, not enough to

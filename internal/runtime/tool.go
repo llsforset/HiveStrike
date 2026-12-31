@@ -3,8 +3,13 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"log"
 	"os"
 	"os/exec"
@@ -27,6 +32,19 @@ type Tool interface {
 	Def() llm.ToolDef
 	IsReadOnly() bool
 	Execute(ctx context.Context, argsJSON string) (string, error)
+}
+
+// ToolOutput is returned by RichTool implementations that can emit structured
+// multimodal attachments (e.g., images read by ReadFileTool) alongside text.
+type ToolOutput struct {
+	Text   string
+	Images []llm.ImageBlock
+}
+
+// RichTool is an optional extension of Tool for multimodal results.
+type RichTool interface {
+	Tool
+	ExecuteRich(ctx context.Context, argsJSON string) (ToolOutput, error)
 }
 
 // CommandForwardEnvFunc optionally returns extra environment overrides (PATH,
@@ -301,20 +319,29 @@ func (c *capBuffer) String() string {
 	return s
 }
 
-type ReadFileTool struct{ roots []string }
+type ReadFileTool struct {
+	roots         []string
+	visionEnabled bool
+}
 
 func NewReadFileTool(roots ...string) *ReadFileTool { return &ReadFileTool{roots: roots} }
+
+func NewReadFileToolWithVision(visionEnabled bool, roots ...string) *ReadFileTool {
+	return &ReadFileTool{roots: roots, visionEnabled: visionEnabled}
+}
 
 func (r *ReadFileTool) Def() llm.ToolDef {
 	return llm.ToolDef{
 		Name:        "read_file",
-		Description: "Read a local file inside the challenge workspace or artifact directory.",
+		Description: "Read a local file inside the challenge workspace, artifact directory, or loaded skill directory. Supports text files (with start_line/offset and max_lines/limit) and images (jpg, png, gif, webp, bmp).",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"path":       map[string]any{"type": "string"},
-				"start_line": map[string]any{"type": "integer"},
-				"max_lines":  map[string]any{"type": "integer"},
+				"start_line": map[string]any{"type": "integer", "description": "1-indexed line number to start from (alias: offset)."},
+				"max_lines":  map[string]any{"type": "integer", "description": "Maximum number of lines to read (alias: limit)."},
+				"offset":     map[string]any{"type": "integer", "description": "Alias for start_line (1-indexed)."},
+				"limit":      map[string]any{"type": "integer", "description": "Alias for max_lines."},
 			},
 			"required": []string{"path"},
 		},
@@ -323,35 +350,80 @@ func (r *ReadFileTool) Def() llm.ToolDef {
 
 func (r *ReadFileTool) IsReadOnly() bool { return true }
 
-func (r *ReadFileTool) Execute(_ context.Context, argsJSON string) (string, error) {
+func (r *ReadFileTool) Execute(ctx context.Context, argsJSON string) (string, error) {
+	out, err := r.ExecuteRich(ctx, argsJSON)
+	return out.Text, err
+}
+
+func (r *ReadFileTool) ExecuteRich(_ context.Context, argsJSON string) (ToolOutput, error) {
 	var in struct {
 		Path      string `json:"path"`
 		StartLine int    `json:"start_line"`
 		MaxLines  int    `json:"max_lines"`
+		Offset    int    `json:"offset"`
+		Limit     int    `json:"limit"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &in); err != nil {
-		return "", err
+		return ToolOutput{}, err
+	}
+	if in.StartLine <= 0 && in.Offset > 0 {
+		in.StartLine = in.Offset
+	}
+	if in.MaxLines <= 0 && in.Limit > 0 {
+		in.MaxLines = in.Limit
 	}
 	p := in.Path
 	if !filepath.IsAbs(p) && len(r.roots) > 0 {
 		p = filepath.Join(r.roots[0], p)
 	}
 	if !pathAllowed(p, r.roots) {
-		return "read rejected: path is outside the challenge workspace", nil
+		return ToolOutput{Text: "read rejected: path is outside the challenge workspace"}, nil
 	}
 	const maxReadFileBytes = 2 << 20
+	const maxReadImageBytes = 4 << 20
 	const maxReadLineRunes = 2000
-	if fi, err := os.Stat(p); err != nil {
-		return fmt.Sprintf("read error: %v", err), nil
-	} else if fi.Size() > maxReadFileBytes {
-		return fmt.Sprintf("(file is %d bytes, over %d-byte limit; inspect slices with bash using head/tail/sed/rg/strings)", fi.Size(), maxReadFileBytes), nil
+	fi, err := os.Stat(p)
+	if err != nil {
+		return ToolOutput{Text: fmt.Sprintf("read error: %v", err)}, nil
+	}
+
+	// Mirror Pi tools/read.ts: sniff supported image magic bytes before text/binary dispatch.
+	if mimeType, merr := DetectSupportedImageMimeTypeFromFile(p); merr == nil && mimeType != "" {
+		if fi.Size() > maxReadImageBytes {
+			return ToolOutput{Text: fmt.Sprintf("Read image file %s [%s] (%d bytes, exceeds %d-byte limit; inspect/resize with python Pillow in bash or py_repl)", in.Path, mimeType, fi.Size(), maxReadImageBytes)}, nil
+		}
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return ToolOutput{Text: fmt.Sprintf("read error: %v", rerr)}, nil
+		}
+		dims := ""
+		if cfg, _, derr := image.DecodeConfig(bytes.NewReader(raw)); derr == nil && cfg.Width > 0 && cfg.Height > 0 {
+			dims = fmt.Sprintf(", %dx%d", cfg.Width, cfg.Height)
+		}
+		note := fmt.Sprintf("Read image file %s [%s%s, %d bytes]", in.Path, mimeType, dims, len(raw))
+		if !r.visionEnabled {
+			return ToolOutput{
+				Text: note + " — current model profile does not enable vision input (set supports_vision: true to attach images); use python Pillow/OCR/exiftool in bash or py_repl if needed.",
+			}, nil
+		}
+		return ToolOutput{
+			Text: note,
+			Images: []llm.ImageBlock{{
+				MimeType: mimeType,
+				Data:     base64.StdEncoding.EncodeToString(raw),
+			}},
+		}, nil
+	}
+
+	if fi.Size() > maxReadFileBytes {
+		return ToolOutput{Text: fmt.Sprintf("(file is %d bytes, over %d-byte limit; inspect slices with bash using head/tail/sed/rg/strings)", fi.Size(), maxReadFileBytes)}, nil
 	}
 	raw, err := os.ReadFile(p)
 	if err != nil {
-		return fmt.Sprintf("read error: %v", err), nil
+		return ToolOutput{Text: fmt.Sprintf("read error: %v", err)}, nil
 	}
 	if bytes.Contains(raw, []byte{0}) {
-		return fmt.Sprintf("(binary file, %d bytes; use bash tools such as strings, file or xxd to inspect it)", len(raw)), nil
+		return ToolOutput{Text: fmt.Sprintf("(binary file, %d bytes; use bash tools such as strings, file or xxd to inspect it)", len(raw))}, nil
 	}
 	lines := strings.Split(string(raw), "\n")
 	start := in.StartLine - 1
@@ -359,7 +431,7 @@ func (r *ReadFileTool) Execute(_ context.Context, argsJSON string) (string, erro
 		start = 0
 	}
 	if start >= len(lines) {
-		return fmt.Sprintf("(EOF: the file has %d lines)", len(lines)), nil
+		return ToolOutput{Text: fmt.Sprintf("(EOF: the file has %d lines)", len(lines))}, nil
 	}
 	limit := in.MaxLines
 	if limit <= 0 || limit > 400 {
@@ -378,7 +450,7 @@ func (r *ReadFileTool) Execute(_ context.Context, argsJSON string) (string, erro
 		}
 	}
 	wrapped, _ := rtk.WrapUntrusted("read_file", fmt.Sprintf("[lines %d-%d of %d]\n", start+1, end, len(lines))+strings.Join(clipped, "\n"))
-	return wrapped, nil
+	return ToolOutput{Text: wrapped}, nil
 }
 
 type WriteFileTool struct{ roots []string }
@@ -420,14 +492,16 @@ func (w *WriteFileTool) Execute(_ context.Context, argsJSON string) (string, err
 	if len(in.Content) > 1<<20 {
 		return "write rejected: content exceeds 1MB", nil
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err.Error(), nil
-	}
-	if err := os.WriteFile(p, []byte(in.Content), 0o644); err != nil {
-		return err.Error(), nil
-	}
-	ownFile(p)
-	return "wrote " + p, nil
+	return withFileMutationLock(p, func() (string, error) {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return err.Error(), nil
+		}
+		if err := os.WriteFile(p, []byte(in.Content), 0o644); err != nil {
+			return err.Error(), nil
+		}
+		ownFile(p)
+		return "wrote " + p, nil
+	})
 }
 
 // pathAllowed keeps reads and writes inside the roots and away from engine

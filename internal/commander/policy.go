@@ -1,125 +1,46 @@
 package commander
 
-import (
-	"context"
-	"strings"
-	"sync"
-	"time"
+import "github.com/llsforset/blacklance/internal/board"
 
-	"github.com/llsforset/blacklance/internal/board"
-	"github.com/llsforset/blacklance/internal/mission"
-)
-
-// SliceAction tells Commander how to handle budget/convergence boundaries for one task.
-type SliceAction int
+// SecurityMode strictly enumerates the platform's two supported modes.
+type SecurityMode string
 
 const (
-	SliceContinue SliceAction = iota // Keep running in-place without tearing down background procs
-	SliceRotate                      // Yield slot (Park) cleanly to waiting peers
-	SliceComplete                    // Mark task completed cleanly (acceptance/coverage converged)
-	SliceAwait                       // Pause smoothly waiting for human review/confirmation
+	ModeCTF     SecurityMode = "ctf"
+	ModePentest SecurityMode = "pentest"
 )
 
-// TaskSnapshot is the immutable per-tick view passed to a SchedulePolicy.
-type TaskSnapshot struct {
-	Challenge       board.Challenge
-	Pack            mission.Pack
-	Concurrency     mission.ConcurrencyPolicy
-	Elapsed         time.Duration
-	RunningOps      int
-	CompletedOps    int
-	NoProgress      int
-	NoOutputWaves   int
-	Round           int
-	WaitingPeers    bool
-	EasyQueueEmpty  bool
-	ReasonShare     float64
-	ReasonCap       float64
-	ChallengeBudget time.Duration
-	Checklist       board.ChecklistStats
-	Deliverable     board.DeliverableVerdict
-	UnverifiedCnt   int
+// ModePolicy encapsulates the only 4 behavioral differences between CTF batch
+// mode and Pentest engagement mode so the core loop has zero ad-hoc branching.
+type ModePolicy struct {
+	Mode              SecurityMode
+	MaxChallenges     int
+	UsesTimeSlices    bool
+	EnableTaskVault   bool
+	RequireHITL       bool
+	PentestSafeChecks bool
 }
 
-// SchedulePolicy is the pluggable orchestration brain for a family of mission packs.
-type SchedulePolicy interface {
-	Name() string
-	DecideStage(ctx context.Context, st TaskSnapshot) StageDecision
-	ComputeQuota(ctx context.Context, st TaskSnapshot, cfg CommanderConfig) int
-	SelectTier(role string, st TaskSnapshot, dec StageDecision) string
-	EvaluateSlice(ctx context.Context, st TaskSnapshot) (SliceAction, string)
-	RequireVerification(st TaskSnapshot) bool
-}
-
-// PolicyRegistry maps policy names ("ctf", "workbench", "engagement", or custom)
-// to SchedulePolicy implementations.
-type PolicyRegistry struct {
-	mu       sync.RWMutex
-	policies map[string]SchedulePolicy
-}
-
-// NewPolicyRegistry constructs an empty PolicyRegistry.
-func NewPolicyRegistry() *PolicyRegistry {
-	return &PolicyRegistry{policies: make(map[string]SchedulePolicy)}
-}
-
-// Register installs or replaces a SchedulePolicy by its canonical lowercase name.
-func (r *PolicyRegistry) Register(p SchedulePolicy) {
-	if p == nil {
-		return
-	}
-	name := strings.ToLower(strings.TrimSpace(p.Name()))
-	if name == "" {
-		return
-	}
-	r.mu.Lock()
-	r.policies[name] = p
-	r.mu.Unlock()
-}
-
-// Get retrieves a policy by name.
-func (r *PolicyRegistry) Get(name string) (SchedulePolicy, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	p, ok := r.policies[strings.ToLower(strings.TrimSpace(name))]
-	return p, ok
-}
-
-// ForPack resolves the SchedulePolicy bound to pack, falling back to CTFPolicy
-// for CTF or WorkbenchPolicy for unknown non-CTF packs.
-func (r *PolicyRegistry) ForPack(pack mission.Pack) SchedulePolicy {
-	if p, ok := r.Get(pack.PolicyName); ok {
-		return p
-	}
-	if pack.Kind == board.TaskCTF {
-		if p, ok := r.Get("ctf"); ok {
-			return p
+func PolicyFor(kind board.TaskKind, defaultMaxChal int) ModePolicy {
+	if kind == board.TaskPentest {
+		return ModePolicy{
+			Mode:              ModePentest,
+			MaxChallenges:     1,
+			UsesTimeSlices:    false,
+			EnableTaskVault:   true,
+			RequireHITL:       true,
+			PentestSafeChecks: true,
 		}
-		return CTFPolicy{}
 	}
-	if p, ok := r.Get("workbench"); ok {
-		return p
+	if defaultMaxChal <= 0 {
+		defaultMaxChal = 3
 	}
-	return WorkbenchPolicy{}
-}
-
-// KnownNames returns a set of registered policy names for startup ValidateAll.
-func (r *PolicyRegistry) KnownNames() map[string]bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make(map[string]bool, len(r.policies))
-	for k := range r.policies {
-		out[k] = true
+	return ModePolicy{
+		Mode:              ModeCTF,
+		MaxChallenges:     defaultMaxChal,
+		UsesTimeSlices:    true,
+		EnableTaskVault:   false,
+		RequireHITL:       false,
+		PentestSafeChecks: false,
 	}
-	return out
-}
-
-// DefaultPolicyRegistry returns a PolicyRegistry preloaded with the three
-// built-in orchestration policies: ctf, workbench, and engagement.
-func DefaultPolicyRegistry() *PolicyRegistry {
-	r := NewPolicyRegistry()
-	r.Register(CTFPolicy{})
-	r.Register(WorkbenchPolicy{})
-	r.Register(EngagementPolicy{})
-	return r
 }

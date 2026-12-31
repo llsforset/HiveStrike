@@ -234,7 +234,7 @@ func readConversation(req chatRequest) conversation {
 		switch m.Role {
 		case "system":
 			c.scout = c.scout || strings.Contains(m.Content, "Recon Scout Operator")
-			c.observer = c.observer || strings.Contains(m.Content, "Observer") || strings.Contains(m.Content, "You watch one operator of the BLACKLANCE")
+			c.observer = c.observer || strings.Contains(m.Content, "Observer") || strings.Contains(m.Content, "L2 Inspector") || strings.Contains(m.Content, "You watch one operator of the BLACKLANCE")
 			c.commander = c.commander || strings.Contains(m.Content, "You are the Commander of BLACKLANCE")
 			// The commander holds a meeting before the first plan of a challenge and
 			// asks operators of different roles how they would go on. The question is
@@ -279,7 +279,7 @@ func readConversation(req chatRequest) conversation {
 }
 
 var (
-	reChallenge = regexp.MustCompile(`## CHALLENGE (\S+) `)
+	reChallenge = regexp.MustCompile(`## (?:CHALLENGE|WORKSPACE) (\S+) `)
 	reBase      = regexp.MustCompile(`(https?://127\.0\.0\.1:\d+)/?`)
 	reService   = regexp.MustCompile(`nc://127\.0\.0\.1:(\d+)`)
 	reAPIPort   = regexp.MustCompile(`127\.0\.0\.1:(\d+)["/]`)

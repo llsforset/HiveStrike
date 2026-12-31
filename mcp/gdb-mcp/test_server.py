@@ -29,6 +29,20 @@ def test_tools_list_and_cyclic_offset():
         data = json.loads(gen["result"]["content"][0]["text"])
         assert data["offset"] == 4
         assert len(data["pattern"]) == 128
+
+        # Leading '*' on hex breakpoints (standard GDB syntax like *0x47d12c)
+        # must pass breakpoint validation rather than returning invalid syntax.
+        bp_check = rpc(
+            proc,
+            3,
+            "tools/call",
+            {
+                "name": "gdb_run_snapshot",
+                "arguments": {"path": str(SERVER), "breakpoint": "*0x47d12c"},
+            },
+        )
+        bp_data = json.loads(bp_check["result"]["content"][0]["text"])
+        assert bp_data.get("error") != "invalid breakpoint syntax", f"unexpected syntax error: {bp_data}"
     finally:
         proc.terminate()
         proc.wait(timeout=3)

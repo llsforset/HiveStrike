@@ -2,301 +2,117 @@ package operators
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/llsforset/blacklance/internal/arena"
+	"github.com/llsforset/blacklance/internal/arsenal"
 	"github.com/llsforset/blacklance/internal/board"
-	"github.com/llsforset/blacklance/internal/commander"
-	"github.com/llsforset/blacklance/internal/config"
-	"github.com/llsforset/blacklance/internal/llm"
-	"github.com/llsforset/blacklance/internal/rtk"
-	"github.com/llsforset/blacklance/internal/validator"
 )
 
-type countingArena struct {
-	submits int
-	flag    string
+func openOpBoard(t *testing.T) *board.Board {
+	t.Helper()
+	b, err := board.Open(filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	_ = b.UpsertChallenge(context.Background(), board.Challenge{
+		ID: "c01", Title: "PHP Web App", Description: "Linux nginx php-fpm /upload",
+		TargetEndpoints: []string{"http://10.0.1.5:8080"}, Track: board.TrackWeb,
+	})
+	return b
 }
 
-func (a *countingArena) ListChallenges(context.Context) ([]board.Challenge, error) { return nil, nil }
-func (a *countingArena) SubmitFlag(_ context.Context, _, flag string) (bool, string, error) {
-	a.submits++
-	a.flag = flag
-	return flag == "flag{e2e_local_ok}", "ok", nil
-}
-func (a *countingArena) UnlockHint(context.Context, string) (string, error) { return "", nil }
-func (a *countingArena) PollOperatorMessages(context.Context) ([]arena.OperatorMessage, error) {
-	return nil, nil
-}
-
-// A operator is never sent at a challenge that has no target to work on. On a
-// range that starts its targets the address exists only once the target is
-// running. In the first real run two scouts were sent before their target
-// was started; each was told "Targets: " and nothing else, and spent its
-// eight turns looking for a target on the engine's own machine.
-//
-// The commander asks for the target before it sends a operator (commander.SetStartsTargets).
-// This is the last fence behind it: the runner itself sends no operator of a range
-// that starts targets at a challenge whose target is not running, whoever
-// asks and for whatever reason.
-func TestNoOperatorIsSentAtAChallengeWhoseTargetIsNotRunning(t *testing.T) {
-	// asked is how many times the model was called. It is written from the
-	// server's goroutine and read from the test's.
-	var mu sync.Mutex
-	asked := 0
-	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		asked++
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
-	}))
-	defer llmSrv.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	root := t.TempDir()
-	b, err := board.Open(filepath.Join(root, "lance.db"))
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	defer b.Close()
-	// The challenge as the range lists it before its target is started:
-	// no address.
-	ch := board.Challenge{ID: "a-05", Title: "unclassified", Status: board.StatusPending, BasePoints: 100}
-	if err := b.UpsertChallenge(ctx, ch); err != nil {
-		t.Fatalf("upsert: %v", err)
-	}
-	var targetStarted atomic.Bool
-	var logged strings.Builder
-	router := llm.NewRouter([]config.ModelProfile{{ID: "fake", Tier: "fast", Model: "fake-model", BaseURL: llmSrv.URL}}, nil)
-	runner := NewSquadRunner(b, router, rtk.NewFilter(b, filepath.Join(root, "artifacts"), 4000), nil, validator.New(b, arena.NewFlagLedger(b, &countingArena{})), nil, nil, filepath.Join(root, "work"), "", "", 1)
-	runner.SetStartsTargets(true)
-	runner.SetTargetRunning(func(id string) bool { return id == "a-05" && targetStarted.Load() })
-	runner.SetLogf(func(format string, args ...any) { fmt.Fprintf(&logged, format, args...) })
-
-	for i := 0; i < 6; i++ {
-		for _, action := range []string{"scout", "blitz"} {
-			if err := runner.SpawnForStage(ctx, ch, commander.StageDecision{Action: commander.StageAction(action), Tier: "fast"}); err != nil {
-				t.Fatalf("spawn %s: %v", action, err)
-			}
-		}
-	}
-	if err := runner.WaitIdle(ctx); err != nil {
-		t.Fatalf("wait: %v", err)
-	}
-	mu.Lock()
-	askedBefore := asked
-	mu.Unlock()
-	runs, err := b.OperatorRunsOf(ctx, "a-05")
-	if err != nil {
-		t.Fatalf("operator runs: %v", err)
-	}
-	if len(runs) != 0 || askedBefore != 0 {
-		t.Fatalf("no operator may be sent at a challenge whose target is not running: %d operators were started and the model was asked %d times", len(runs), askedBefore)
-	}
-	if n := strings.Count(logged.String(), "a-05 has no target to work on"); n != 1 {
-		t.Fatalf("the refusal is written to the log once, however many times a operator is asked for, got %d times:\n%s", n, logged.String())
+func TestRecordFindingVaultAutoMatchesArsenalAndRejectsCrossScopeCTF(t *testing.T) {
+	ctx := context.Background()
+	b := openOpBoard(t)
+	cat := &arsenal.Catalog{
+		Entries: []arsenal.Entry{
+			{
+				ID:          "CVE-2024-4577",
+				Product:     "PHP-CGI",
+				Aliases:     []string{"php", "php-cgi"},
+				Versions:    []string{"8.1"},
+				Fingerprint: "Windows PHP-CGI XAMPP",
+				Pitfall:     "Windows only",
+			},
+			{
+				ID:          "CVE-2024-9999",
+				Product:     "Nginx",
+				Aliases:     []string{"nginx"},
+				Versions:    []string{">=1.20,<1.25"},
+				Fingerprint: "Nginx reverse proxy",
+			},
+		},
 	}
 
-	// The target is started: its address is on the board and in the scope.
-	// The same scout goes out now.
-	started, err := b.GetChallenge(ctx, "a-05")
+	tool := &recordFindingTool{
+		board:      b,
+		challenge:  "c01",
+		operatorID: "operator-1",
+		role:       RoleOperator,
+		mode:       board.TaskCTF,
+		arsenalCat: cat,
+	}
+
+	// Attempt to write task-scoped Vault item in CTF mode -> forced to workspace scope!
+	// And Nginx 1.24.0 Linux PHP-FPM must match CVE-2024-9999 while pruning Windows PHP-CGI CVE-2024-4577.
+	out, err := tool.Execute(ctx, `{
+		"kind": "service",
+		"scope": "task",
+		"target": "10.0.1.5:8080",
+		"title": "Linux nginx 1.24.0 php-fpm",
+		"summary": "Server: nginx/1.24.0 on Ubuntu Linux with PHP-FPM"
+	}`)
 	if err != nil {
-		t.Fatalf("get: %v", err)
+		t.Fatalf("Execute: %v", err)
 	}
-	started.TargetEndpoints = []string{"10.0.167.224:80"}
-	if err := b.SetTargetEndpoints(ctx, "a-05", started.TargetEndpoints); err != nil {
-		t.Fatalf("set endpoints: %v", err)
+	if !strings.Contains(out, "scope=workspace") {
+		t.Fatalf("CTF mode must force workspace Vault scope, got: %s", out)
 	}
-	targetStarted.Store(true)
-	if err := runner.SpawnForStage(ctx, *started, commander.StageDecision{Action: commander.ActionScout, Tier: "fast"}); err != nil {
-		t.Fatalf("spawn after the start: %v", err)
+	if !strings.Contains(out, "CVE-2024-9999") || strings.Contains(out, "CVE-2024-4577") {
+		t.Fatalf("expected Nginx match and Windows PHP-CGI prune, got: %s", out)
 	}
-	if err := runner.WaitIdle(ctx); err != nil {
-		t.Fatalf("wait: %v", err)
-	}
-	runs, err = b.OperatorRunsOf(ctx, "a-05")
-	if err != nil {
-		t.Fatalf("operator runs after the start: %v", err)
-	}
-	mu.Lock()
-	askedAfter := asked
-	mu.Unlock()
-	if len(runs) != 1 || askedAfter == 0 {
-		t.Fatalf("once its target runs, a scout of the challenge is sent: %d operators were started and the model was asked %d times", len(runs), askedAfter)
+	sigs, _ := b.ActiveSignals(ctx, "c01", time.Now(), 0)
+	if len(sigs) != 1 || sigs[0].Kind != board.SigCVECandidate {
+		t.Fatalf("expected 1 auto-injected cve_candidate signal, got %+v", sigs)
 	}
 }
 
-func TestBlitzSolvesLocalTargetOnce(t *testing.T) {
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "flag{e2e_local_ok}\n")
-	}))
-	defer target.Close()
-	targetURL, err := url.Parse(target.URL)
-	if err != nil {
-		t.Fatalf("target url: %v", err)
+func TestOnDemandMCPSelectionAndCheckpointHandover(t *testing.T) {
+	ctx := context.Background()
+	b := openOpBoard(t)
+
+	// Binary challenge selects re-mcp + gdb-mcp only (not browser-mcp).
+	binMCPs := SelectOnDemandMCPs(board.Challenge{
+		ID: "bin1", Title: "Reverse ELF", Description: "Analyze stripped ELF binary", Track: board.TrackBinary,
+	}, "", nil)
+	joined := strings.Join(binMCPs, ",")
+	if !strings.Contains(joined, "re-mcp") || !strings.Contains(joined, "gdb-mcp") || strings.Contains(joined, "browser-mcp") {
+		t.Fatalf("unexpected binary MCP selection: %v", binMCPs)
 	}
 
-	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{
-			"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"curl -fsS %s\"}"}}]},"finish_reason":"tool_calls"}],
-			"usage":{"prompt_tokens":12,"completion_tokens":8}
-		}`, target.URL)
-	}))
-	defer llmSrv.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	root := t.TempDir()
-	b, err := board.Open(filepath.Join(root, "lance.db"))
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	defer b.Close()
-	ch := board.Challenge{
-		ID: "e2e", Title: "local", Description: "read the flag",
-		TargetEndpoints: []string{target.URL}, AllowedCIDRs: []string{targetURL.Hostname() + "/32"},
-		Track: board.TrackWeb, Difficulty: board.DiffEasy, Status: board.StatusBlitz, BasePoints: 100,
-	}
-	if err := b.UpsertChallenge(ctx, ch); err != nil {
-		t.Fatalf("upsert: %v", err)
+	// SPA web challenge selects browser-mcp only.
+	spaMCPs := SelectOnDemandMCPs(board.Challenge{
+		ID: "web1", Title: "React Portal", Description: "Next.js webpack bundle.js SPA", Track: board.TrackWeb,
+	}, "", nil)
+	if len(spaMCPs) != 1 || spaMCPs[0] != "browser-mcp" {
+		t.Fatalf("unexpected SPA MCP selection: %v", spaMCPs)
 	}
 
-	arenaFake := &countingArena{}
-	router := llm.NewRouter([]config.ModelProfile{{
-		ID: "fake", Tier: "fast", Model: "fake-model", BaseURL: llmSrv.URL,
-	}}, nil)
-	filter := rtk.NewFilter(b, filepath.Join(root, "artifacts"), 4000)
-	val := validator.New(b, arena.NewFlagLedger(b, arenaFake))
-	runner := NewSquadRunner(b, router, filter, nil, val, nil, nil, filepath.Join(root, "work"), "", "", 1)
-	if err := runner.SpawnForStage(ctx, ch, commander.StageDecision{Action: commander.ActionBlitz, Tier: "fast"}); err != nil {
-		t.Fatalf("spawn: %v", err)
+	// Deterministic CHECKPOINT.md write & read.
+	workDir := t.TempDir()
+	_, _ = b.UpsertVaultItem(ctx, board.VaultItem{
+		Scope: board.VaultScopeWorkspace, WorkspaceID: "c01", Kind: "cred",
+		Target: "10.0.1.5:8080", Title: "admin:s3cr3t verified", Status: board.VaultStatusVerified,
+	})
+	if err := WriteCheckpoint(ctx, b, workDir, "c01", board.TaskCTF, "slice_rotate"); err != nil {
+		t.Fatalf("WriteCheckpoint: %v", err)
 	}
-
-	deadline := time.Now().Add(15 * time.Second)
-	var got *board.Challenge
-	for time.Now().Before(deadline) {
-		got, err = b.GetChallenge(ctx, "e2e")
-		if err == nil && got.Status == board.StatusSolved {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if got == nil || got.Status != board.StatusSolved || got.FlagSubmitted != "flag{e2e_local_ok}" {
-		t.Fatalf("challenge not solved: %+v err=%v", got, err)
-	}
-	if arenaFake.submits != 1 || arenaFake.flag != "flag{e2e_local_ok}" {
-		t.Fatalf("flag submit count=%d flag=%q", arenaFake.submits, arenaFake.flag)
-	}
-}
-
-// A operator runs on the budget of its role as the squad scaled it, and not on
-// the base budget of the registry. A fake model asks for one tool after
-// another and never reports, so the operator ends on its turns: how many it ran
-// is the turn limit it was sent with. At the default scale a blitz operator has
-// twice the turns it had at first (twenty-eight), which on a real target it
-// used up while it was still working through what it had found.
-// A operator is bound by its time alone. It used to be stopped by its number of
-// turns, which was the base of its role times the budget scale: in the second
-// real run the scout ended on its sixteenth turn with half its time left,
-// and each blitz operator on its fifty-sixth. Here the model asks for its tool
-// ninety times, more turns than a blitz operator was ever given, and the operator must
-// get through all of them and end on its own last word. The line it leaves
-// on names its time, which is still the base of its role times the scale,
-// and no number of turns.
-func TestAOperatorRunsOnTheScaledTimeOfItsRole(t *testing.T) {
-	for _, c := range []struct {
-		name     string
-		scale    float64
-		wantLine string
-	}{
-		{"the default scale", 0, "budget=18m0s"},
-		{"the scale the squad had at first", 1, "budget=9m0s"},
-		{"a scale of three", 3, "budget=27m0s"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			var calls sync.Map
-			llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var req struct {
-					Stream bool `json:"stream"`
-				}
-				_ = json.NewDecoder(r.Body).Decode(&req)
-				n, _ := calls.LoadOrStore("n", new(int32))
-				w.Header().Set("Content-Type", "application/json")
-				// Ninety tool calls, more turns than a blitz operator was ever given
-				// (28 at a scale of one, 84 at three), then its last word.
-				if atomic.AddInt32(n.(*int32), 1) > 90 {
-					fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"{\"track\":\"web\",\"difficulty\":\"easy\",\"facts\":[],\"signals\":[],\"dead_ends\":[],\"flags\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
-					return
-				}
-				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"board_read","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
-			}))
-			defer llmSrv.Close()
-
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			root := t.TempDir()
-			b, err := board.Open(filepath.Join(root, "lance.db"))
-			if err != nil {
-				t.Fatalf("open: %v", err)
-			}
-			defer b.Close()
-			// The challenge as a range that lists its addresses holds it:
-			// the operator is sent without a gate.
-			ch := board.Challenge{
-				ID: "turns", Title: "local", Description: "read the board",
-				TargetEndpoints: []string{"127.0.0.1:9"}, AllowedCIDRs: []string{"127.0.0.1/32"},
-				Track: board.TrackWeb, Difficulty: board.DiffEasy, Status: board.StatusBlitz, BasePoints: 100,
-			}
-			if err := b.UpsertChallenge(ctx, ch); err != nil {
-				t.Fatalf("upsert: %v", err)
-			}
-			var logged strings.Builder
-			router := llm.NewRouter([]config.ModelProfile{{ID: "fake", Tier: "fast", Model: "fake-model", BaseURL: llmSrv.URL}}, nil)
-			runner := NewSquadRunner(b, router, rtk.NewFilter(b, filepath.Join(root, "artifacts"), 4000), nil, validator.New(b, arena.NewFlagLedger(b, &countingArena{})), nil, nil, filepath.Join(root, "work"), "", "", 1)
-			runner.SetBudgetScale(c.scale)
-			runner.SetLogf(func(format string, args ...any) { fmt.Fprintf(&logged, format, args...) })
-			if err := runner.SpawnForStage(ctx, ch, commander.StageDecision{Action: commander.ActionBlitz, Tier: "fast"}); err != nil {
-				t.Fatalf("spawn: %v", err)
-			}
-			if err := runner.WaitIdle(ctx); err != nil {
-				t.Fatalf("wait: %v", err)
-			}
-			// The operator got through all ninety calls, and its last word is the
-			// ninety-first turn: no number of turns stopped it, and it ended
-			// on its own last word and not on its time.
-			runs, err := b.OperatorRunsOf(ctx, "turns")
-			if err != nil || len(runs) != 1 || runs[0].Turns != 91 || runs[0].Outcome != "completed" {
-				t.Fatalf("the board must hold one run of 91 turns that completed, got %+v (err %v)", runs, err)
-			}
-			if !strings.Contains(logged.String(), "reason=completed") {
-				t.Fatalf("the operator did not end on its own last word:\n%s", logged.String())
-			}
-			// The line the operator left on names its time, and no number of turns.
-			start := ""
-			for _, line := range strings.Split(logged.String(), "\n") {
-				if strings.Contains(line, "[operator] start") {
-					start = line
-				}
-			}
-			if !strings.Contains(start, c.wantLine) {
-				t.Fatalf("the start line of the operator does not say %s:\n%s", c.wantLine, start)
-			}
-			if strings.Contains(start, "max_turns") {
-				t.Fatalf("a operator is bound by its time alone; its start line still speaks of turns:\n%s", start)
-			}
-		})
+	cp := ReadCheckpoint(workDir)
+	if !strings.Contains(cp, "SHIFT CHECKPOINT") || !strings.Contains(cp, "admin:s3cr3t") {
+		t.Fatalf("unexpected checkpoint content: %q", cp)
 	}
 }

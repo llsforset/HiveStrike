@@ -238,3 +238,70 @@ func TestTarget14OSSCatalogAndIPv4Guard(t *testing.T) {
 		}
 	}
 }
+
+// A product whose name is short is still a product. A challenge that says it
+// runs Vite or PHP, without a version, must be told which CVEs may apply, with
+// the version marked as unconfirmed; before, a name under five letters was
+// passed over unless a version stood right beside it, and these CVEs never
+// reached the planner at all.
+func TestMatchTextNamesTheCVEsOfAShortProductName(t *testing.T) {
+	cat, err := LoadCatalog(filepath.Join("..", "..", "arsenal", "catalog.yaml"))
+	if err != nil {
+		t.Fatalf("LoadCatalog: %v", err)
+	}
+	cases := []struct {
+		text   string
+		wantID string
+	}{
+		{"The target is a Vite development server.", "VITE-CVE-2025-30208"},
+		{"The target is a Vite development server.", "VITE-CVE-2026-140097"},
+		{"A web page served by PHP.", "PHP-CVE-2024-4577"},
+		{"Apache Solr is exposed on the target.", "SOLR-CVE-2024-45216"},
+		{"The site is built with Nuxt.", "NUXT-CVE-2026-71320"},
+	}
+	for _, tc := range cases {
+		hits := cat.MatchText(tc.text, 12)
+		found, marked := false, false
+		for _, h := range hits {
+			if h.ID == tc.wantID {
+				found = true
+				// The version was not seen: the planner and the operator are told so.
+				marked = h.UnverifiedVersion
+			}
+		}
+		if !found {
+			var ids []string
+			for _, h := range hits {
+				ids = append(ids, h.ID)
+			}
+			t.Errorf("MatchText(%q) = [%s], want %s among the hits", tc.text, strings.Join(ids, ", "), tc.wantID)
+			continue
+		}
+		if !marked {
+			t.Errorf("MatchText(%q): %s was hit without a version and must say the version is unverified", tc.text, tc.wantID)
+		}
+	}
+}
+
+// A short name that is also an ordinary word is not taken for the product
+// unless a version stands beside it: "ray" in a description is more often
+// light than a job scheduler, and a wrong hint costs a operator a turn.
+func TestMatchTextDoesNotTakeAnOrdinaryWordForAShortProductName(t *testing.T) {
+	cat, err := LoadCatalog(filepath.Join("..", "..", "arsenal", "catalog.yaml"))
+	if err != nil {
+		t.Fatalf("LoadCatalog: %v", err)
+	}
+	for _, text := range []string{
+		"The flag is hidden somewhere in the ray of light.",
+		"Read the next page of the manual.",
+		"Clone the git repository and read it.",
+		"Install the package with pip and run it.",
+		"The ad banner links to the admin page.",
+	} {
+		for _, h := range cat.MatchText(text, 12) {
+			if strings.Contains(strings.ToUpper(h.ID), "CVE-") {
+				t.Errorf("MatchText(%q) offered %s: an ordinary word is not a product", text, h.ID)
+			}
+		}
+	}
+}

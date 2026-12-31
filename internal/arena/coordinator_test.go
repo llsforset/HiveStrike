@@ -504,3 +504,32 @@ func TestTakeoverRepopulatesHostsWhenBoardAlreadyHasEndpoints(t *testing.T) {
 		t.Fatalf("takeover must repopulate in-memory SetHosts even when board already persists endpoints")
 	}
 }
+
+func TestFlushStartsQueuedChallengesInFIFOOrder(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, 1)
+	for _, id := range []string{"c1", "e-first", "m-second", "h-third"} {
+		f.r.add(id)
+	}
+	f.bringUp(t)
+	if _, err := f.c.EnsureStarted(ctx, "c1"); err != nil {
+		t.Fatalf("start c1: %v", err)
+	}
+	// Queue three waiting challenges in strict priority order while the single slot is occupied.
+	for _, id := range []string{"e-first", "m-second", "h-third"} {
+		if _, err := f.c.EnsureStarted(ctx, id); !errors.Is(err, ErrQueueFull) {
+			t.Fatalf("queue %s: got %v, want ErrQueueFull", id, err)
+		}
+	}
+	if err := f.c.Release(ctx, "c1"); err != nil {
+		t.Fatalf("release c1: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := f.c.Flush(ctx); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	started, _ := f.c.Started()
+	if len(started) != 1 || started[0] != "e-first" {
+		t.Fatalf("Flush must start queued challenges in FIFO order (e-first), got %v", started)
+	}
+}

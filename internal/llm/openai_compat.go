@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -21,15 +22,59 @@ import (
 )
 
 type apiError struct {
-	StatusCode     int
-	Body           string
-	QuotaExhausted bool
-	Retryable      bool
-	Committed      bool
+	StatusCode      int
+	Body            string
+	QuotaExhausted  bool
+	Retryable       bool
+	Committed       bool
+	MinuteRateLimit bool
+	RetryAfter      time.Duration
 }
 
 func (e *apiError) Error() string {
 	return fmt.Sprintf("llm status=%d quota=%v retryable=%v committed=%v body=%s", e.StatusCode, e.QuotaExhausted, e.Retryable, e.Committed, e.Body)
+}
+
+func isMinuteRateLimit(status int, body string, retryAfter time.Duration) bool {
+	if status != http.StatusTooManyRequests {
+		return false
+	}
+	if retryAfter > 0 {
+		return true
+	}
+	low := strings.ToLower(body)
+	for _, kw := range []string{
+		"tokens limit for minute", "requests limit for minute", "token limit",
+		"rate_limit", "too many requests", "tpm", "rpm", "访问限制",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseRetryAfter(val string) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(val); err == nil && secs > 0 {
+		d := time.Duration(secs) * time.Second
+		if d > 60*time.Second {
+			d = 60 * time.Second
+		}
+		return d
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		if d := time.Until(t); d > 0 {
+			if d > 60*time.Second {
+				d = 60 * time.Second
+			}
+			return d
+		}
+	}
+	return 0
 }
 
 func isQuotaExhausted(status int, body string) bool {
@@ -153,7 +198,16 @@ func callOpenAICompatWithKey(ctx context.Context, hc *http.Client, p config.Mode
 		rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		q := isQuotaExhausted(resp.StatusCode, string(rawBody))
 		retryable := !q && (resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode >= 500)
-		return nil, &apiError{StatusCode: resp.StatusCode, Body: string(rawBody), QuotaExhausted: q, Retryable: retryable}
+		ra := parseRetryAfter(resp.Header.Get("Retry-After"))
+		minRL := !q && isMinuteRateLimit(resp.StatusCode, string(rawBody), ra)
+		return nil, &apiError{
+			StatusCode:      resp.StatusCode,
+			Body:            string(rawBody),
+			QuotaExhausted:  q,
+			Retryable:       retryable,
+			MinuteRateLimit: minRL,
+			RetryAfter:      ra,
+		}
 	}
 	masking.RestoreResponse(resp)
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
@@ -415,7 +469,28 @@ func encodeMessagesFor(msgs []Message, keepReasoning bool) []map[string]any {
 	}
 	out := make([]map[string]any, 0, len(msgs))
 	for i, m := range msgs {
-		obj := map[string]any{"role": m.Role, "content": m.Content}
+		var contentVal any = m.Content
+		if len(m.Images) > 0 {
+			parts := make([]map[string]any, 0, len(m.Images)+1)
+			if m.Content != "" {
+				parts = append(parts, map[string]any{"type": "text", "text": m.Content})
+			}
+			for _, img := range m.Images {
+				if img.MimeType == "" || img.Data == "" {
+					continue
+				}
+				parts = append(parts, map[string]any{
+					"type": "image_url",
+					"image_url": map[string]any{
+						"url": "data:" + img.MimeType + ";base64," + img.Data,
+					},
+				})
+			}
+			if len(parts) > 0 {
+				contentVal = parts
+			}
+		}
+		obj := map[string]any{"role": m.Role, "content": contentVal}
 		if keepReasoning && m.Reasoning != "" && i > lastUser {
 			obj["reasoning_content"] = m.Reasoning
 		}
@@ -459,6 +534,10 @@ func EstimateTokens(msgs []Message, tools []ToolDef) int {
 	total := 0
 	for i, m := range msgs {
 		total += 8 + estimateString(m.Content)
+		// Match Pi compaction.ts ESTIMATED_IMAGE_CHARS (4800 chars ≈ 1200 tokens per image).
+		if len(m.Images) > 0 {
+			total += len(m.Images) * 1200
+		}
 		if i > lastUser {
 			total += estimateString(m.Reasoning)
 		}

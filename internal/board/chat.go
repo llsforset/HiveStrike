@@ -2,8 +2,6 @@ package board
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -12,318 +10,160 @@ import (
 	"time"
 )
 
-// The global discussion channel is named by this; a challenge channel by the
-// challenge id.
 const GlobalChannel = "global"
 
-// Message kinds.
 const (
-	// MsgFinding: a milestone worth telling the others about.
-	MsgFinding = "finding"
-	// MsgHelp: a operator asks the room for help and keeps working until an answer
-	// reaches it.
-	MsgHelp = "help"
-	// MsgReply: an answer to a help request or to a message.
-	MsgReply = "reply"
-	// MsgPlan: the commander's division of labour, written at the opening of a stage.
-	MsgPlan = "plan"
-	// MsgNote: an operator's own words.
-	MsgNote = "note"
-	// MsgSystem: the engine's own line (a flag accepted, a operator stopped).
-	MsgSystem = "system"
+	MsgNote      = "note"
+	MsgKeyAsset  = "key_asset"
+	MsgPeer      = "peer"
+	MsgCommander = "commander"
+	MsgCouncil   = "council"
+	MsgReply     = "reply"
 )
 
-// Help request states.
-const (
-	HelpOpen           = "open"
-	HelpCommanderNoted = "commander_noted"
-	HelpAnswered       = "answered"
-	HelpClosed         = "closed"
-)
-
-// ChatMessage is one line of a discussion room.
 type ChatMessage struct {
-	Channel        string      `json:"channel"`
-	Seq            int64       `json:"seq"`
-	ID             string      `json:"id"`
-	AuthorOperator string      `json:"author_operator"`
-	AuthorRole     string      `json:"author_role"`
-	Kind           string      `json:"kind"`
-	Body           string      `json:"body"`
-	ReplyTo        string      `json:"reply_to"`
-	BasedOn        []RecordRef `json:"based_on"`
-	ArtifactID     string      `json:"artifact_id"`
-	RelayOf        string      `json:"relay_of"`
-	CreatedAt      int64       `json:"created_at"`
+	Channel        string `json:"channel"`
+	Seq            int64  `json:"seq"`
+	ID             string `json:"id"`
+	AuthorOperator string `json:"author_operator"`
+	AuthorRole     string `json:"author_role"`
+	Kind           string `json:"kind"`
+	Body           string `json:"body"`
+	ReplyTo        string `json:"reply_to"`
+	ArtifactID     string `json:"artifact_id"`
+	CreatedAt      int64  `json:"created_at"`
 }
 
-// Ref is the name of a message inside its channel: "<channel>#<seq>".
 func (m ChatMessage) Ref() string { return m.Channel + "#" + strconv.FormatInt(m.Seq, 10) }
 
-// ErrInvalidReplyTarget is returned when reply_to does not match any message
-// in the same channel (by msg_... id, channel#seq ref, or #seq shorthand).
-var ErrInvalidReplyTarget = errors.New("reply_to does not match any message in this channel")
-
-// Errors a sender can be told.
-var (
-	ErrDuplicateMessage = errors.New("the same message was already posted in this room")
-	ErrEmptyMessage     = errors.New("the message is empty")
-)
+var ErrDuplicateMessage = errors.New("duplicate message")
 
 var reBlank = regexp.MustCompile(`[^0-9A-Za-z\p{L}]+`)
 
-// DedupKey reduces a body to the letters and digits that carry its meaning, in
-// lower case. Two messages with one key say the same thing, whatever their
-// spacing and punctuation.
 func DedupKey(body string) string {
-	key := reBlank.ReplaceAllString(strings.ToLower(body), "")
-	return clipRunes(key, 500)
+	return strings.ToLower(strings.TrimSpace(reBlank.ReplaceAllString(body, " ")))
 }
 
-// PostMessage writes one message into a channel. It refuses an empty body and
-// one that was already posted in the same channel (ErrDuplicateMessage), so a
-// room never says the same thing twice whoever sends it.
-//
-// based_on are records the message says it rests on. Those that exist on the
-// challenge become links from the message to the record (the message builds on
-// the record); those that do not are dropped and returned. A reply is joined to
-// the message it answers when that is a message of the same channel, and to
-// nothing otherwise. The global channel is no challenge's own: a message there
-// rests on no record and every reference is returned as dropped.
-func (b *Board) PostMessage(ctx context.Context, m ChatMessage) (posted ChatMessage, dropped []RecordRef, err error) {
-	body := strings.TrimSpace(m.Body)
-	if body == "" {
-		return m, nil, ErrEmptyMessage
+// PostMessage appends one lightweight peer pulse or [KEY ASSET] notification.
+func (b *Board) PostMessage(ctx context.Context, m ChatMessage) (ChatMessage, error) {
+	m.Channel = strings.TrimSpace(m.Channel)
+	m.Body = strings.TrimSpace(m.Body)
+	if m.Channel == "" || m.Body == "" {
+		return ChatMessage{}, errors.New("chat: channel and body are required")
 	}
-	if m.Channel == "" {
-		m.Channel = GlobalChannel
+	if m.Kind == "" {
+		m.Kind = MsgNote
 	}
-	// A channel is named after a challenge. A name that is no challenge has no
-	// room, and a line posted there would be read by nobody.
-	if m.Channel != GlobalChannel {
-		if _, err := b.GetChallenge(ctx, m.Channel); err != nil {
-			return m, nil, fmt.Errorf("no room %q: %w", m.Channel, err)
-		}
-	}
-	key := DedupKey(body)
-	tx, err := b.db.BeginTx(ctx, nil)
-	if err != nil {
-		return m, nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var seq int64
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM chat_messages WHERE channel = ?`, m.Channel).Scan(&seq); err != nil {
-		return m, nil, err
-	}
-	// The check and the insert sit in one transaction on one connection, so two
-	// operators posting one line at the same moment cannot both pass it.
-	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chat_messages WHERE channel = ? AND dedup_key = ?`, m.Channel, key).Scan(&n); err != nil {
-		return m, nil, err
-	}
-	if n > 0 {
-		return m, nil, ErrDuplicateMessage
-	}
-	challengeID := m.Channel
-	refs := m.BasedOn
-	if m.Channel == GlobalChannel {
-		// The global channel joins no records: what is said there is for every
-		// challenge, and a record belongs to one.
-		challengeID = ""
-		dropped = append(dropped, refs...)
-		refs = nil
-	}
-	for _, r := range refs {
-		ok, err := recordExistsTx(ctx, tx, r.Kind, r.ID, challengeID)
-		if err != nil {
-			return m, nil, err
-		}
-		if !ok {
-			dropped = append(dropped, r)
-			continue
-		}
-	}
-	kept := refs[:0:0]
-	for _, r := range refs {
-		if !containsRef(dropped, r) {
-			kept = append(kept, r)
-		}
-	}
-	m.BasedOn = kept
-	refsJSON, _ := json.Marshal(kept)
 	if m.ID == "" {
 		m.ID = newID("msg")
 	}
-	m.ReplyTo = strings.TrimSpace(m.ReplyTo)
 	if m.CreatedAt == 0 {
 		m.CreatedAt = time.Now().Unix()
 	}
-	m.Seq = seq + 1
-	m.Body = clipRunes(body, 4000)
-	// Resolve reply_to: accept msg_... id, "<channel>#<seq>" ref, or "#<seq>"
-	// shorthand (also plain integer seq). Return an explicit error if the caller
-	// passed a non-empty reply_to that cannot be resolved, instead of silently
-	// clearing it into an orphaned reply.
-	if m.ReplyTo != "" {
-		raw := m.ReplyTo
-		resolved, rerr := resolveMessageRef(ctx, tx, m.Channel, raw)
-		if rerr != nil {
-			return m, nil, rerr
-		}
-		if resolved == "" {
-			return m, nil, fmt.Errorf("%w: %q", ErrInvalidReplyTarget, raw)
-		}
-		m.ReplyTo = resolved
+	dkey := DedupKey(m.Body)
+	runID := b.CurrentRunID()
+
+	tx, err := b.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ChatMessage{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO chat_messages (channel, seq, id, author_operator, author_role, kind, body, reply_to, based_on_json, artifact_id, relay_of, dedup_key, created_at, run_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.Channel, m.Seq, m.ID, clipRunes(m.AuthorOperator, 80), m.AuthorRole, m.Kind, m.Body, m.ReplyTo, string(refsJSON), m.ArtifactID, m.RelayOf, key, m.CreatedAt, b.CurrentRunID()); err != nil {
-		return m, nil, err
-	}
-	for _, r := range kept {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO links (src_kind, src_id, dst_kind, dst_id, kind, challenge_id, evidence, created_at)
-			VALUES (?, ?, 'chat', ?, 'based_on', ?, 'based_on in a chat message', ?)`, r.Kind, r.ID, m.ID, challengeID, m.CreatedAt); err != nil {
-			return m, nil, err
+	defer func() { _ = tx.Rollback() }()
+
+	if dkey != "" {
+		var existing int
+		_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chat_messages WHERE channel=? AND dedup_key=?`, m.Channel, dkey).Scan(&existing)
+		if existing > 0 {
+			return ChatMessage{}, ErrDuplicateMessage
 		}
 	}
-	if m.ReplyTo != "" && challengeID != "" {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO links (src_kind, src_id, dst_kind, dst_id, kind, challenge_id, evidence, created_at)
-			VALUES ('chat', ?, 'chat', ?, 'replies', ?, 'reply_to in a chat message', ?)`, m.ReplyTo, m.ID, challengeID, m.CreatedAt); err != nil {
-			return m, nil, err
-		}
+	var maxSeq int64
+	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM chat_messages WHERE channel=?`, m.Channel).Scan(&maxSeq)
+	m.Seq = maxSeq + 1
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO chat_messages (channel, seq, id, author_operator, author_role, kind, body, reply_to, artifact_id, dedup_key, run_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.Channel, m.Seq, m.ID, m.AuthorOperator, m.AuthorRole, m.Kind,
+		clipRunes(m.Body, 1200), m.ReplyTo, m.ArtifactID, dkey, runID, m.CreatedAt)
+	if err != nil {
+		return ChatMessage{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		return m, nil, err
+		return ChatMessage{}, err
 	}
-	// The room is part of what the board shows a operator, so a new line ends the
-	// life of the cached view like any other write.
-	if challengeID != "" {
-		b.bumpVersion(ctx, challengeID)
-	}
-	if m.Kind == MsgHelp {
-		_ = b.OpenHelp(ctx, m)
-	}
-	return m, dropped, nil
+	return m, nil
 }
 
-type rowQuerier interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+// BroadcastKeyAsset emits a concise [KEY ASSET] pulse into a challenge channel
+// so sibling operators immediately learn about new credentials, footholds, or
+// verified pivots without polling full chat history.
+func (b *Board) BroadcastKeyAsset(ctx context.Context, challengeID, operatorID, kind, title, artifactID string) {
+	body := fmt.Sprintf("[KEY ASSET][%s] %s", kind, clipRunes(title, 180))
+	if artifactID != "" {
+		body += " (art=" + artifactID + ")"
+	}
+	_, _ = b.PostMessage(ctx, ChatMessage{
+		Channel:        challengeID,
+		AuthorOperator: operatorID,
+		Kind:           MsgKeyAsset,
+		Body:           body,
+		ArtifactID:     artifactID,
+	})
 }
 
-// resolveMessageRef resolves a message reference within channel. It accepts an
-// exact msg_... id, "<channel>#<seq>", "#<seq>", or a bare positive integer seq.
-// Returns ("", nil) when no matching message exists in channel.
-func resolveMessageRef(ctx context.Context, q rowQuerier, channel, raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", nil
-	}
-	var resolved string
-	err := q.QueryRowContext(ctx, `SELECT id FROM chat_messages WHERE id = ? AND channel = ?`, raw, channel).Scan(&resolved)
-	if err == nil {
-		return resolved, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return "", err
-	}
-	seqStr := raw
-	if strings.HasPrefix(raw, channel+"#") {
-		seqStr = strings.TrimPrefix(raw, channel+"#")
-	} else if strings.HasPrefix(raw, "#") {
-		seqStr = strings.TrimPrefix(raw, "#")
-	}
-	if seqNum, perr := strconv.ParseInt(seqStr, 10, 64); perr == nil && seqNum > 0 {
-		err = q.QueryRowContext(ctx, `SELECT id FROM chat_messages WHERE channel = ? AND seq = ?`, channel, seqNum).Scan(&resolved)
-		if err == nil {
-			return resolved, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return "", err
-		}
-	}
-	return "", nil
+const chatSelect = `SELECT channel, seq, id, author_operator, author_role, kind, body, reply_to, artifact_id, created_at FROM chat_messages`
+
+func scanChat(scan func(dest ...any) error) (ChatMessage, error) {
+	var m ChatMessage
+	err := scan(&m.Channel, &m.Seq, &m.ID, &m.AuthorOperator, &m.AuthorRole, &m.Kind, &m.Body, &m.ReplyTo, &m.ArtifactID, &m.CreatedAt)
+	return m, err
 }
 
-// ResolveMessage resolves msg_..., "<channel>#<seq>", "#<seq>", or bare seq
-// inside channel and returns the full ChatMessage.
-func (b *Board) ResolveMessage(ctx context.Context, channel, raw string) (*ChatMessage, error) {
-	id, err := resolveMessageRef(ctx, b.db, channel, raw)
+func (b *Board) MessagesOf(ctx context.Context, channel string, after int64) ([]ChatMessage, error) {
+	rows, err := b.db.QueryContext(ctx, chatSelect+` WHERE channel=? AND seq>? ORDER BY seq ASC LIMIT 200`, channel, after)
 	if err != nil {
 		return nil, err
 	}
-	if id == "" {
-		return nil, fmt.Errorf("%w: %q", ErrInvalidReplyTarget, raw)
-	}
-	return b.Message(ctx, id)
-}
-
-func recordExistsTx(ctx context.Context, tx *sql.Tx, kind, id, challengeID string) (bool, error) {
-	if id == "" || challengeID == "" {
-		return false, nil
-	}
-	var n int
-	var err error
-	switch kind {
-	case RecFact:
-		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM facts WHERE id = ? AND challenge_id = ?`, id, challengeID).Scan(&n)
-	case RecSignal:
-		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM signals WHERE id = ? AND challenge_id = ?`, id, challengeID).Scan(&n)
-	case RecDead:
-		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM dead_ends WHERE id = ? AND challenge_id = ?`, id, challengeID).Scan(&n)
-	case RecChat:
-		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM chat_messages WHERE id = ? AND channel = ?`, id, challengeID).Scan(&n)
-	}
-	return n > 0, err
-}
-
-func containsRef(list []RecordRef, r RecordRef) bool {
-	for _, x := range list {
-		if x == r {
-			return true
+	defer rows.Close()
+	var out []ChatMessage
+	for rows.Next() {
+		m, err := scanChat(rows.Scan)
+		if err != nil {
+			return nil, err
 		}
+		out = append(out, m)
 	}
-	return false
+	return out, rows.Err()
 }
 
-// OpenHelp opens a help request for a message that asks for help.
-func (b *Board) OpenHelp(ctx context.Context, m ChatMessage) error {
-	_, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO help_requests (message_id, channel, operator_id, status, reply_count, created_at, updated_at)
-		VALUES (?, ?, ?, 'open', 0, ?, ?)`, m.ID, m.Channel, m.AuthorOperator, m.CreatedAt, time.Now().Unix())
-	return err
+// UnreadFor returns only recent unread peer pulses and [KEY ASSET] broadcasts
+// for operatorID on challengeID (capped to 6 latest items to prevent flood).
+func (b *Board) UnreadFor(ctx context.Context, operatorID, challengeID string) ([]ChatMessage, error) {
+	rows, err := b.db.QueryContext(ctx, chatSelect+`
+		WHERE channel IN (?, ?)
+		  AND author_operator != ?
+		  AND id NOT IN (SELECT message_id FROM chat_reads WHERE operator_id = ?)
+		ORDER BY created_at DESC, seq DESC LIMIT 6`,
+		challengeID, GlobalChannel, operatorID, operatorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ChatMessage
+	for rows.Next() {
+		m, err := scanChat(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	// Reverse to chronological order.
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, rows.Err()
 }
 
-// NoteCommanderAck records that the commander acknowledged a help request without
-// claiming a peer operator already answered it, preventing repeated boilerplate
-// replies while keeping peer answers clearly distinguished.
-func (b *Board) NoteCommanderAck(ctx context.Context, messageID string) error {
-	_, err := b.db.ExecContext(ctx, `UPDATE help_requests SET
-		status = CASE WHEN status = 'open' THEN ? ELSE status END, updated_at = ? WHERE message_id = ?`,
-		HelpCommanderNoted, time.Now().Unix(), messageID)
-	return err
-}
-
-// NoteHelpReply counts a reply under its request and marks it answered.
-func (b *Board) NoteHelpReply(ctx context.Context, messageID string) error {
-	_, err := b.db.ExecContext(ctx, `UPDATE help_requests SET reply_count = reply_count + 1,
-		status = CASE WHEN status IN ('open', 'commander_noted') THEN 'answered' ELSE status END, updated_at = ? WHERE message_id = ?`,
-		time.Now().Unix(), messageID)
-	return err
-}
-
-// CloseHelpOf closes every open request of one operator, when the operator leaves.
-func (b *Board) CloseHelpOf(ctx context.Context, operatorID string) error {
-	_, err := b.db.ExecContext(ctx, `UPDATE help_requests SET status = 'closed', updated_at = ? WHERE operator_id = ? AND status IN ('open', 'answered', 'commander_noted')`, time.Now().Unix(), operatorID)
-	return err
-}
-
-// MarkOperatorRead records that a operator has been handed a message, so it is not told
-// the same line twice.
-func (b *Board) MarkOperatorRead(ctx context.Context, operatorID, messageID string) error {
-	_, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (operator_id, message_id) VALUES (?, ?)`, operatorID, messageID)
-	return err
-}
-
-// MarkOperatorReadBatch records multiple delivered message ids as read by operatorID.
 func (b *Board) MarkOperatorReadBatch(ctx context.Context, operatorID string, ids []string) error {
 	if len(ids) == 0 {
 		return nil
@@ -333,139 +173,22 @@ func (b *Board) MarkOperatorReadBatch(ctx context.Context, operatorID string, id
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO chat_reads (operator_id, message_id) VALUES (?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
 	for _, id := range ids {
-		if id == "" {
-			continue
-		}
-		if _, err := stmt.ExecContext(ctx, operatorID, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (operator_id, message_id) VALUES (?, ?)`, operatorID, id); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-// IsRebuttal reports whether messageID was explicitly recorded as a rebuttal.
-func (b *Board) IsRebuttal(ctx context.Context, messageID string) bool {
-	if messageID == "" {
-		return false
-	}
-	var n int
-	_ = b.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM rebuttals WHERE message_id = ?`, messageID).Scan(&n)
-	return n > 0
-}
-
-// ThreadDepth returns how many reply hops separate msgID from its root message
-// inside channel (0 for a top-level message).
-func (b *Board) ThreadDepth(ctx context.Context, channel, msgID string) int {
-	depth := 0
-	cur := strings.TrimSpace(msgID)
-	seen := map[string]bool{}
-	for cur != "" && depth < 16 {
-		if seen[cur] {
-			break
-		}
-		seen[cur] = true
-		var parent string
-		if err := b.db.QueryRowContext(ctx, `SELECT reply_to FROM chat_messages WHERE id = ? AND channel = ?`, cur, channel).Scan(&parent); err != nil || parent == "" {
-			break
-		}
-		depth++
-		cur = parent
-	}
-	return depth
-}
-
-// MarkAllReadFor seeds a newly spawned operator's read cursor to cover every
-// existing non-directed message in the room. Being mentioned does not
-// imply the operator has seen the message in the truncated snapshot.
-// Keep the latest ten global broadcasts unread as well.
 func (b *Board) MarkAllReadFor(ctx context.Context, operatorID, challengeID string) error {
-	if _, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (operator_id, message_id)
-		SELECT ?, id FROM chat_messages WHERE channel = ?
-        AND instr(lower(body), '@' || lower(?)) = 0`, operatorID, challengeID, operatorID); err != nil {
-		return err
-	}
-	_, err := b.db.ExecContext(ctx, `INSERT OR IGNORE INTO chat_reads (operator_id, message_id)
-		SELECT ?, id FROM chat_messages
-		WHERE channel = ?
-		  AND id NOT IN (SELECT id FROM chat_messages WHERE channel = ? ORDER BY seq DESC LIMIT 10)`,
-		operatorID, GlobalChannel, GlobalChannel)
+	_, err := b.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO chat_reads (operator_id, message_id)
+		SELECT ?, id FROM chat_messages WHERE channel IN (?, ?)`,
+		operatorID, challengeID, GlobalChannel)
 	return err
 }
 
-// Message is one message by id.
-func (b *Board) Message(ctx context.Context, id string) (*ChatMessage, error) {
-	m, err := scanMessage(b.db.QueryRowContext(ctx, messageSelect+` WHERE id = ?`, id).Scan)
-	if err != nil {
-		return nil, err
-	}
-	return &m, nil
-}
-
-// MessagesOf returns a channel's messages from seq after onwards, oldest first.
-// after 0 is the whole channel.
-func (b *Board) MessagesOf(ctx context.Context, channel string, after int64) ([]ChatMessage, error) {
-	rows, err := b.db.QueryContext(ctx, messageSelect+` WHERE channel = ? AND seq > ? ORDER BY seq ASC`, channel, after)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []ChatMessage
-	for rows.Next() {
-		m, err := scanMessage(rows.Scan)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
-}
-
-const messageSelect = `SELECT channel, seq, id, author_operator, author_role, kind, body, reply_to, based_on_json, artifact_id, relay_of, created_at FROM chat_messages`
-
-func scanMessage(scan func(dest ...any) error) (ChatMessage, error) {
-	var m ChatMessage
-	var refs string
-	err := scan(&m.Channel, &m.Seq, &m.ID, &m.AuthorOperator, &m.AuthorRole, &m.Kind, &m.Body, &m.ReplyTo, &refs, &m.ArtifactID, &m.RelayOf, &m.CreatedAt)
-	if err != nil {
-		return m, err
-	}
-	_ = json.Unmarshal([]byte(refs), &m.BasedOn)
-	return m, nil
-}
-
-// UnreadFor returns the messages of two channels that a operator has not been
-// handed yet: its challenge's and the global one. A reply to its own help
-// request comes first, whatever channel it is in.
-func (b *Board) UnreadFor(ctx context.Context, operatorID, challengeID string) ([]ChatMessage, error) {
-	rows, err := b.db.QueryContext(ctx, `SELECT m.channel, m.seq, m.id, m.author_operator, m.author_role, m.kind, m.body, m.reply_to, m.based_on_json, m.artifact_id, m.relay_of, m.created_at
-		FROM chat_messages m
-		WHERE m.channel IN (?, ?)
-		  AND NOT EXISTS (SELECT 1 FROM chat_reads r WHERE r.operator_id = ? AND r.message_id = m.id)
-		  AND m.author_operator <> ?
-		ORDER BY m.created_at ASC, m.channel ASC, m.seq ASC`, challengeID, GlobalChannel, operatorID, operatorID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []ChatMessage
-	for rows.Next() {
-		m, err := scanMessage(rows.Scan)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
-}
-
-// Channels is the list of channels that hold at least one message, with how
-// many each holds.
 func (b *Board) Channels(ctx context.Context) (map[string]int, error) {
 	rows, err := b.db.QueryContext(ctx, `SELECT channel, COUNT(*) FROM chat_messages GROUP BY channel`)
 	if err != nil {
@@ -476,72 +199,15 @@ func (b *Board) Channels(ctx context.Context) (map[string]int, error) {
 	for rows.Next() {
 		var ch string
 		var n int
-		if err := rows.Scan(&ch, &n); err != nil {
-			return nil, err
+		if err := rows.Scan(&ch, &n); err == nil {
+			out[ch] = n
 		}
-		out[ch] = n
 	}
 	return out, rows.Err()
 }
 
-// HelpRequests lists help requests by state.
-func (b *Board) HelpRequests(ctx context.Context, status string) ([]HelpRequest, error) {
-	rows, err := b.db.QueryContext(ctx, helpSelect+` WHERE status = ? ORDER BY created_at ASC`, status)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []HelpRequest
-	for rows.Next() {
-		h, err := scanHelp(rows.Scan)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, h)
-	}
-	return out, rows.Err()
-}
-
-// AllHelpRequests is every help request of the board, whatever its state,
-// oldest first. HelpRequests asks for one state; this is what a page lists.
-func (b *Board) AllHelpRequests(ctx context.Context) ([]HelpRequest, error) {
-	rows, err := b.db.QueryContext(ctx, helpSelect+` ORDER BY created_at ASC, rowid ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []HelpRequest
-	for rows.Next() {
-		h, err := scanHelp(rows.Scan)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, h)
-	}
-	return out, rows.Err()
-}
-
-// HelpRequest is one help request and how it stands.
-type HelpRequest struct {
-	MessageID  string `json:"message_id"`
-	Channel    string `json:"channel"`
-	OperatorID string `json:"operator_id"`
-	Status     string `json:"status"`
-	ReplyCount int    `json:"reply_count"`
-	CreatedAt  int64  `json:"created_at"`
-}
-
-const helpSelect = `SELECT message_id, channel, operator_id, status, reply_count, created_at FROM help_requests`
-
-func scanHelp(scan func(dest ...any) error) (HelpRequest, error) {
-	var h HelpRequest
-	err := scan(&h.MessageID, &h.Channel, &h.OperatorID, &h.Status, &h.ReplyCount, &h.CreatedAt)
-	return h, err
-}
-
-// SolvedChallenges is the list of challenges that carry an accepted flag.
 func (b *Board) SolvedChallenges(ctx context.Context) ([]string, error) {
-	rows, err := b.db.QueryContext(ctx, `SELECT id FROM challenges WHERE status = 'solved' ORDER BY id`)
+	rows, err := b.db.QueryContext(ctx, `SELECT id FROM challenges WHERE status='solved' ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -549,10 +215,9 @@ func (b *Board) SolvedChallenges(ctx context.Context) ([]string, error) {
 	var out []string
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+		if err := rows.Scan(&id); err == nil {
+			out = append(out, id)
 		}
-		out = append(out, id)
 	}
 	return out, rows.Err()
 }

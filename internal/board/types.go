@@ -30,12 +30,10 @@ const (
 type ChallengeStatus string
 
 const (
-	StatusPending  ChallengeStatus = "pending"
-	StatusScouting ChallengeStatus = "scouting"
-	StatusBlitz    ChallengeStatus = "blitz"
-	StatusSquad    ChallengeStatus = "squad"
-	StatusParked   ChallengeStatus = "parked"
-	StatusSolved   ChallengeStatus = "solved"
+	StatusPending ChallengeStatus = "pending"
+	StatusSquad   ChallengeStatus = "squad"
+	StatusParked  ChallengeStatus = "parked"
+	StatusSolved  ChallengeStatus = "solved"
 )
 
 type SignalKind string
@@ -43,12 +41,14 @@ type SignalKind string
 const (
 	SigAttackSurface SignalKind = "attack_surface"
 	SigVulnLead      SignalKind = "vuln_lead"
+	SigCVECandidate  SignalKind = "cve_candidate"
 	SigCredential    SignalKind = "credential"
 	SigShellSession  SignalKind = "shell_session"
 	SigInternalNet   SignalKind = "internal_net"
 	SigBinarySample  SignalKind = "binary_sample"
 	SigSourceRepo    SignalKind = "source_repo"
 	SigAIAgentTarget SignalKind = "ai_agent_target"
+	SigCouncilAngle  SignalKind = "council_angle"
 	SigHumanHint     SignalKind = "human_hint"
 )
 
@@ -56,7 +56,7 @@ func DefaultHalfLifeSec(k SignalKind) float64 {
 	switch k {
 	case SigShellSession:
 		return 1800
-	case SigVulnLead, SigAIAgentTarget:
+	case SigVulnLead, SigCVECandidate, SigCouncilAngle, SigAIAgentTarget:
 		return 3600
 	case SigCredential, SigInternalNet:
 		return 5400
@@ -67,29 +67,27 @@ func DefaultHalfLifeSec(k SignalKind) float64 {
 	}
 }
 
+// TaskKind restricts the platform strictly to two security modes:
+// "ctf" (competitive batch challenges) and "pentest" (black-box, intranet, or
+// white-box source/binary security assessments).
 type TaskKind string
 
 const (
-	TaskCTF       TaskKind = "ctf"
-	TaskPentest   TaskKind = "pentest"
-	TaskAudit     TaskKind = "audit"
-	TaskWorkflow  TaskKind = "workflow"
-	TaskWorkbench TaskKind = "workbench"
+	TaskCTF     TaskKind = "ctf"
+	TaskPentest TaskKind = "pentest"
 )
 
-const (
-	WritePolicySingleWriter = "single_writer_copy_on_write"
-	WritePolicyParallel     = "parallel_orthogonal"
-)
-
-// IsSecurityMode reports whether this task kind belongs to offensive security
-// or security code-audit scenarios where security tactical playbooks apply.
-func (k TaskKind) IsSecurityMode() bool {
-	switch k {
-	case TaskCTF, TaskPentest, TaskAudit:
-		return true
+func NormalizeTaskKind(raw string, noFlags bool) TaskKind {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "pentest", "audit", "whitebox", "intranet":
+		return TaskPentest
+	case "ctf":
+		return TaskCTF
 	default:
-		return false
+		if noFlags {
+			return TaskPentest
+		}
+		return TaskCTF
 	}
 }
 
@@ -100,7 +98,6 @@ type Challenge struct {
 	TargetEndpoints  []string
 	AllowedCIDRs     []string
 	TaskKind         TaskKind
-	WritePolicy      string
 	WorkspaceDir     string
 	Track            Track
 	Difficulty       Difficulty
@@ -117,41 +114,13 @@ type Challenge struct {
 	ContainerStarts  int
 	ResetCount       int
 	ParkCount        int
+	StalledActiveSec int64
+	MilestoneMask    int64
+	MilestoneFlags   int
 }
 
-// EffectiveTaskKind returns the explicit TaskKind if set (preserving custom
-// mission pack slugs such as "workbench" or "spreadsheet"), otherwise infers
-// the mode from range flags and network targets so legacy configs keep working.
 func (c Challenge) EffectiveTaskKind(noFlags bool) TaskKind {
-	if k := TaskKind(strings.ToLower(strings.TrimSpace(string(c.TaskKind)))); k != "" {
-		return k
-	}
-	if !noFlags {
-		return TaskCTF
-	}
-	if len(c.TargetEndpoints) > 0 || len(c.AllowedCIDRs) > 0 {
-		return TaskPentest
-	}
-	return TaskWorkflow
-}
-
-// LocalWorkflow identifies file-based / local workbench tasks. Security modes
-// with network endpoints or CTF flags return false; custom non-security local
-// templates without network addresses return true.
-func (c Challenge) LocalWorkflow(noFlags, startsTargets bool) bool {
-	if c.TaskKind != "" {
-		k := TaskKind(strings.ToLower(strings.TrimSpace(string(c.TaskKind))))
-		if k == TaskWorkflow || k == TaskWorkbench {
-			return true
-		}
-		if k == TaskPentest || k == TaskCTF {
-			return false
-		}
-		if !k.IsSecurityMode() && len(c.TargetEndpoints) == 0 && len(c.AllowedCIDRs) == 0 {
-			return true
-		}
-	}
-	return noFlags && !startsTargets && len(c.TargetEndpoints) == 0 && len(c.AllowedCIDRs) == 0
+	return NormalizeTaskKind(string(c.TaskKind), noFlags)
 }
 
 type Artifact struct {
@@ -164,12 +133,19 @@ type Artifact struct {
 	CreatedAt   time.Time
 }
 
+// Fact unifies verified security findings and mechanisms (stored in `facts`).
 type Fact struct {
 	ID                 string
 	ChallengeID        string
 	Kind               string
 	Title              string
 	Summary            string
+	Target             string
+	VulnClass          string
+	Severity           string // critical|high|medium|low|info
+	ReproSteps         string
+	VerificationStatus string // unverified|verified|refuted
+	VerifiedBy         string
 	EvidenceArtifactID string
 	CreatorOperator    string
 	CreatedAt          time.Time
@@ -179,6 +155,7 @@ type Signal struct {
 	ID                 string
 	ChallengeID        string
 	Kind               SignalKind
+	Target             string
 	Title              string
 	PayloadJSON        string
 	EvidenceArtifactID string
@@ -194,26 +171,6 @@ type RankedSignal struct {
 	EffectiveWeight float64
 }
 
-type DeadEnd struct {
-	ID              string
-	ChallengeID     string
-	Fingerprint     string
-	Reason          string
-	CreatorOperator string
-	CreatedAt       time.Time
-}
-
-type CampaignMemory struct {
-	ID           string
-	Track        Track
-	FamilyTag    string
-	Fingerprint  string
-	WinningChain string
-	Pitfalls     string
-	SuccessCount int
-	UpdatedAt    time.Time
-}
-
 type TokenUsageEntry struct {
 	ChallengeID      string
 	OperatorID       string
@@ -222,4 +179,96 @@ type TokenUsageEntry struct {
 	PromptTokens     int
 	CompletionTokens int
 	CostUSD          float64
+}
+
+type TierTokens struct {
+	Prompt     int64
+	Completion int64
+	Total      int64
+	Tokens     int64
+	Calls      int
+	CostUSD    float64
+}
+
+type LedgerFloor struct {
+	ID    int64
+	Token int64
+}
+
+type ProgressSnapshot struct {
+	Flags       int
+	Substantive int
+	TotalFacts  int
+	Signals     int
+}
+
+const (
+	MilestoneAuthAccess   int64 = 1 << 0
+	MilestoneExecFoothold int64 = 1 << 1
+	MilestoneVulnProof    int64 = 1 << 2
+	MilestoneOther        int64 = 1 << 3
+)
+
+type OperatorRun struct {
+	ID          string `json:"id"`
+	ChallengeID string `json:"challenge_id"`
+	Role        string `json:"role"`
+	Tier        string `json:"tier"`
+	ProfileID   string `json:"profile_id"`
+	StartedAt   int64  `json:"started_at"`
+	EndedAt     int64  `json:"ended_at"`
+	Mission     string `json:"mission"`
+	Claimed     string `json:"claimed"`
+	Outcome     string `json:"outcome"`
+	Turns       int    `json:"turns"`
+}
+
+type OperatorCall struct {
+	OperatorID string `json:"operator_id"`
+	Idx        int    `json:"idx"`
+	Turn       int    `json:"turn"`
+	Tool       string `json:"tool"`
+	Arguments  string `json:"arguments"`
+	Result     string `json:"result"`
+	At         int64  `json:"at"`
+}
+
+type GraphCall struct {
+	Idx       int    `json:"idx"`
+	Turn      int    `json:"turn"`
+	Tool      string `json:"tool"`
+	Arguments string `json:"arguments"`
+	Result    string `json:"result"`
+	At        int64  `json:"at"`
+	Refused   bool   `json:"refused"`
+	Cancelled bool   `json:"cancelled"`
+}
+
+func GraphCallOf(c OperatorCall) GraphCall {
+	low := strings.ToLower(c.Result)
+	return GraphCall{
+		Idx: c.Idx, Turn: c.Turn, Tool: c.Tool, Arguments: c.Arguments, Result: c.Result, At: c.At,
+		Refused:   strings.Contains(low, "refused") || strings.Contains(low, "blocked"),
+		Cancelled: strings.Contains(low, "context canceled") || strings.Contains(low, "cancelled"),
+	}
+}
+
+type OperatorLook struct {
+	ID          int64  `json:"id"`
+	OperatorID  string `json:"operator_id"`
+	ChallengeID string `json:"challenge_id"`
+	At          int64  `json:"at"`
+	Ran         string `json:"ran"`
+	By          string `json:"by"`
+	Action      string `json:"action"`
+	Working     string `json:"working"`
+	Reason      string `json:"reason"`
+}
+
+type Carried struct {
+	Requests int64 `json:"requests"`
+	Prompt   int64 `json:"prompt"`
+	Output   int64 `json:"output"`
+	Input    int64 `json:"input"`
+	Largest  int64 `json:"largest"`
 }

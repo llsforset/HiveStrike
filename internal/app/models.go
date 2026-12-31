@@ -103,10 +103,18 @@ func (s *appModelStore) applyAndPersist(profiles []config.ModelProfile, keyUpdat
 
 	s.app.mu.Lock()
 	s.app.cfg.Models = append([]config.ModelProfile(nil), profiles...)
+	configuredRoom := s.app.cfg.OperatorHistoryRoom
 	s.app.mu.Unlock()
 	if s.app.spawner != nil && maxWindow > 0 {
-		if targetRoom := maxWindow * 7 / 10; targetRoom > s.app.spawner.HistoryRoom() {
+		windowCap := maxWindow * 7 / 10
+		if configuredRoom > 0 && configuredRoom != config.DefaultOperatorHistoryRoom {
+			targetRoom := configuredRoom
+			if targetRoom > windowCap {
+				targetRoom = windowCap
+			}
 			s.app.spawner.SetHistoryRoom(targetRoom)
+		} else if windowCap > s.app.spawner.HistoryRoom() {
+			s.app.spawner.SetHistoryRoom(windowCap)
 		}
 	}
 

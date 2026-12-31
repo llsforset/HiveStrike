@@ -291,3 +291,68 @@ for line in sys.stdin:
 		t.Fatalf("expected singleflight to spawn exactly 1 discovery process for %d concurrent callers, got %d", workers, spawns)
 	}
 }
+
+func TestRPCWaiterCancelDoesNotKillActivePeerAndAllServersIsolated(t *testing.T) {
+	pyServer := `
+import sys, json, time
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    args = req.get("params", {}).get("arguments", {})
+    delay = float(args.get("delay", 0))
+    if delay > 0:
+        time.sleep(delay)
+    res = {"content": [{"type": "text", "text": f"done:{rid}"}]}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+    sys.stdout.flush()
+`
+	mgr := NewManager(map[string]ServerSpec{
+		"ast-audit-mcp": {Command: "python3", Args: []string{"-u", "-c", pyServer}},
+	})
+	defer mgr.Close()
+
+	// 1. ast-audit-mcp is now isolated per challenge.
+	tA := mgr.DeferredToolsInDir(nil, nil, "chal-a", "", "", nil)
+	tB := mgr.DeferredToolsInDir(nil, nil, "chal-b", "", "", nil)
+	if _, err := tA[1].Execute(context.Background(), `{"server":"ast-audit-mcp","tool":"scan","arguments":{}}`); err != nil {
+		t.Fatalf("chal-a call: %v", err)
+	}
+	if _, err := tB[1].Execute(context.Background(), `{"server":"ast-audit-mcp","tool":"scan","arguments":{}}`); err != nil {
+		t.Fatalf("chal-b call: %v", err)
+	}
+	if got := mgr.ActiveCount(); got != 2 {
+		t.Fatalf("expected ast-audit-mcp to be isolated per challenge (2 instances), got %d", got)
+	}
+
+	// 2. While caller 1 holds the RPC turn (350ms), caller 2 waits and cancels at 60ms.
+	// Caller 2 must return promptly (~60ms) WITHOUT killing caller 1's active RPC or process.
+	c1Done := make(chan string, 1)
+	go func() {
+		out, _ := tA[1].Execute(context.Background(), `{"server":"ast-audit-mcp","tool":"scan","arguments":{"delay":0.35}}`)
+		c1Done <- out
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	t0 := time.Now()
+	out2, err2 := tA[1].Execute(waitCtx, `{"server":"ast-audit-mcp","tool":"scan","arguments":{}}`)
+	elapsed := time.Since(t0)
+	if err2 != nil {
+		t.Fatalf("unexpected hard error from cancelled waiter: %v", err2)
+	}
+	if elapsed > 220*time.Millisecond {
+		t.Fatalf("queued waiter should unblock on ctx cancel promptly, took %s", elapsed)
+	}
+	if !strings.Contains(out2, "cancelled") && !strings.Contains(out2, "deadline") {
+		t.Fatalf("expected cancellation message for queued waiter, got %q", out2)
+	}
+
+	out1 := <-c1Done
+	if !strings.Contains(out1, "done:") {
+		t.Fatalf("active peer RPC must survive queued waiter cancellation, got %q", out1)
+	}
+	if got := mgr.ActiveCount(); got != 2 {
+		t.Fatalf("server instance must remain alive after queued waiter cancellation, active=%d", got)
+	}
+}

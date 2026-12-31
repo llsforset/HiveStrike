@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +18,22 @@ import (
 
 	"github.com/llsforset/blacklance/internal/runtime"
 )
+
+// rpcWaitError wraps a context cancellation or deadline that fired while
+// waiting to acquire the server's RPC turn — before any request was sent to
+// the subprocess — so callers know NOT to kill a healthy server actively
+// serving a peer operator.
+type rpcWaitError struct{ err error }
+
+func (e rpcWaitError) Error() string {
+	return fmt.Sprintf("mcp rpc cancelled while waiting for server slot: %v", e.err)
+}
+func (e rpcWaitError) Unwrap() error { return e.err }
+
+func isRPCWaitErr(err error) bool {
+	var we rpcWaitError
+	return errors.As(err, &we)
+}
 
 // defaultMCPHome is where the servers keep their caches and state. It is also
 // their HOME, so nothing of the engine user is reachable through it.
@@ -32,14 +49,14 @@ type ServerSpec struct {
 }
 
 type StdioClient struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	reader *bufio.Reader
-	mu     sync.Mutex
-	nextID atomic.Int64
-	done   chan struct{}
-	waitMu sync.Mutex
-	err    error
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	reader  *bufio.Reader
+	rpcLock chan struct{}
+	nextID  atomic.Int64
+	done    chan struct{}
+	waitMu  sync.Mutex
+	err     error
 }
 
 func (c *StdioClient) Exited() bool {
@@ -92,7 +109,13 @@ func StartStdio(spec ServerSpec) (*StdioClient, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	cl := &StdioClient{cmd: cmd, stdin: stdin, reader: bufio.NewReader(stdout), done: make(chan struct{})}
+	cl := &StdioClient{
+		cmd:     cmd,
+		stdin:   stdin,
+		reader:  bufio.NewReader(stdout),
+		rpcLock: make(chan struct{}, 1),
+		done:    make(chan struct{}),
+	}
 	go func() {
 		werr := cmd.Wait()
 		cl.waitMu.Lock()
@@ -115,14 +138,31 @@ func scopedServerEnv(home, proxyURL string) []string {
 	return env
 }
 
+func (c *StdioClient) acquireRPC(ctx context.Context) (func(), error) {
+	if c.rpcLock == nil {
+		return func() {}, nil
+	}
+	select {
+	case c.rpcLock <- struct{}{}:
+		return func() { <-c.rpcLock }, nil
+	case <-c.done:
+		return nil, fmt.Errorf("mcp server process exited")
+	case <-ctx.Done():
+		return nil, rpcWaitError{err: ctx.Err()}
+	}
+}
+
 func (c *StdioClient) RPC(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 90*time.Second)
 		defer cancel()
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	release, err := c.acquireRPC(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	id := c.nextID.Add(1)
 	req := map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}
 	line, err := json.Marshal(req)

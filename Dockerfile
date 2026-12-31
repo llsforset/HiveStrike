@@ -274,6 +274,7 @@ COPY entrypoint.sh /app/entrypoint.sh
 COPY ${CONFIG_FILE} /app/config.yaml
 COPY mcp/ /app/mcp/
 COPY arsenal/ /app/arsenal/
+COPY skills/ /app/skills/
 ENV QEMU_LD_PREFIX=/usr/x86_64-linux-gnu
 RUN --mount=type=bind,from=blobs,source=/wordlists.tar.xz,target=/blobs/wordlists.tar.xz \
     set -eux; \

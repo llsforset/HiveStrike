@@ -28,73 +28,44 @@ func lastResort(n hintNeed) bool {
 	return float64(n.elapsed) >= float64(n.deadline)*hintLateShare
 }
 
-// SmartHintNeed captures the four-gate per-challenge stagnation state for
-// config.HintsSmart ("smart"):
-//  1. Pass-1 Zero-Hint Sweep: HasUntouchedPending must be false (all challenges
-//     have been tried for free at least once before spending hint deductions).
-//  2. Difficulty & Multi-Flag Free Grind Floor: >=24m active elapsed on Easy/Medium
-//     single-flag challenges; >=40m active elapsed on Hard / Multi-Flag / RE /
-//     Source / Intranet challenges (scaled down proportionally when ChallengeBudget < 20m).
-//  3. Progress Veto: if any substantive breakthrough fact (cred/vuln/foothold/pivot/loot/flag)
-//     was discovered recently (within 15m, or during the latest specialist wave),
-//     veto opening the hint so slow-but-progressing Hard solves finish at 100% points.
-//  4. Two-Stagnant-Wave Gate: at least 2 non-scout specialist waves must have
-//     completed since the last substantive breakthrough without advancing.
+// SmartHintNeed captures per-challenge stagnation state for config.HintsSmart ("smart"):
+//  1. Pass-1 Zero-Hint Sweep: HasUntouchedPending must be false (every challenge
+//     gets its free initial attempt before any paid hint is unlocked).
+//  2. Cumulative 60-Minute No-Breakthrough Clock: StalledActive accumulates ONLY
+//     while this challenge has running operators (automatically paused when
+//     parked during multi-challenge rotation) and resets to 0 ONLY on a genuine
+//     deduplicated milestone (new distinct accepted flag or first achievement of
+//     a new attack stage: AuthAccess / ExecFoothold / FileOrSource / PivotInternal).
+//     Routine notes, dead-ends, duplicate flags, and repeated same-stage findings
+//     never reset StalledActive. Once StalledActive >= 60m, unlock the hint.
 type SmartHintNeed struct {
-	Taken                   bool
-	Complete                bool
-	HasUntouchedPending     bool
-	IsHardOrMultiFlag       bool
-	ChallengeBudget         time.Duration
-	ActiveElapsed           time.Duration
-	HasBreakthrough         bool
-	SinceLastBreakthrough   time.Duration
-	LastWaveHadBreakthrough bool
-	StagnantSpecialistWaves int
+	Taken               bool
+	Complete            bool
+	HasUntouchedPending bool
+	ChallengeBudget     time.Duration
+	ActiveElapsed       time.Duration
+	StalledActive       time.Duration
+	MilestoneMask       int64
+	FlagTotal           int
+	FlagsTaken          int
 }
 
-// SmartHintFloor returns the minimum free active-elapsed grind duration before
-// a hint can be considered under HintsSmart. Preserves the full 24m/40m free
-// grind bar for standard 4-tier budgets (Round 1 = 15m, Round 2 = 30m -> 45m),
-// scaling down proportionally only for tiny <12m benchmark/test budgets.
-func SmartHintFloor(baseBudget time.Duration, isHardOrMultiFlag bool) time.Duration {
-	if baseBudget <= 0 {
-		baseBudget = 24 * time.Minute
-	}
-	if baseBudget < 12*time.Minute {
-		if isHardOrMultiFlag {
-			return baseBudget * 5 / 3
-		}
-		return baseBudget
-	}
-	if isHardOrMultiFlag {
-		hardFloor := baseBudget * 5 / 3
-		if hardFloor < 40*time.Minute {
-			hardFloor = 40 * time.Minute
-		}
-		return hardFloor
-	}
-	if baseBudget < 24*time.Minute {
-		return 24 * time.Minute
-	}
-	return baseBudget
-}
-
-// SmartHintVetoWindow returns how recently a substantive breakthrough fact must
-// have landed to veto unlocking a paid platform hint.
-func SmartHintVetoWindow(baseBudget time.Duration) time.Duration {
+// SmartHintStallBudget returns the cumulative active time without a genuine
+// deduplicated breakthrough required before unlocking a paid platform hint.
+// Standard runs use 60m; tiny (<12m) test budgets scale proportionally.
+func SmartHintStallBudget(baseBudget time.Duration) time.Duration {
 	if baseBudget <= 0 || baseBudget >= 12*time.Minute {
-		return 15 * time.Minute
+		return 60 * time.Minute
 	}
-	w := baseBudget * 5 / 8
-	if w < time.Minute {
-		w = time.Minute
+	w := baseBudget * 3
+	if w < 2*time.Minute {
+		w = 2 * time.Minute
 	}
 	return w
 }
 
-// SmartHintDecision evaluates all four gates of HintsSmart and returns a
-// concise diagnostic reason code when held so runs remain observable.
+// SmartHintDecision evaluates the cumulative-stall smart hint policy and
+// returns a concise diagnostic reason code so runs remain observable.
 func SmartHintDecision(n SmartHintNeed) (bool, string) {
 	if n.Taken {
 		return false, "already_unlocked"
@@ -105,20 +76,11 @@ func SmartHintDecision(n SmartHintNeed) (bool, string) {
 	if n.HasUntouchedPending {
 		return false, "pass1_untouched_pending"
 	}
-	floor := SmartHintFloor(n.ChallengeBudget, n.IsHardOrMultiFlag)
-	if n.ActiveElapsed < floor {
-		return false, "below_free_grind_floor"
+	budget := SmartHintStallBudget(n.ChallengeBudget)
+	if n.StalledActive < budget {
+		return false, "below_stalled_active_budget"
 	}
-	if n.LastWaveHadBreakthrough {
-		return false, "last_wave_had_breakthrough"
-	}
-	if n.StagnantSpecialistWaves < 2 {
-		return false, "waiting_stagnant_waves"
-	}
-	if n.HasBreakthrough && n.SinceLastBreakthrough < SmartHintVetoWindow(n.ChallengeBudget) {
-		return false, "recent_breakthrough_veto"
-	}
-	return true, "ready"
+	return true, "ready_stalled_60m"
 }
 
 // hintGate builds the Commander hint authorization callback for TSecBench.
@@ -136,20 +98,24 @@ func (a *App) hintGate(cfg *config.Config) func(challengeID string) bool {
 		return func(id string) bool {
 			n := a.smartHintNeedOf(id)
 			ok, reason := SmartHintDecision(n)
-			if !ok && !n.Taken && !n.Complete && n.ActiveElapsed >= 20*time.Minute && a.logf != nil {
+			budget := SmartHintStallBudget(n.ChallengeBudget)
+			if ok && a.logf != nil {
+				a.logf("[hint] %s approved: %s (stalled=%s/%s active=%s flags=%d/%d milestones=0x%x)",
+					id, reason, n.StalledActive.Round(time.Second), budget, n.ActiveElapsed.Round(time.Second),
+					n.FlagsTaken, max(n.FlagTotal, 1), n.MilestoneMask)
+			} else if !ok && !n.Taken && !n.Complete && n.StalledActive >= 15*time.Minute && a.logf != nil {
 				now := time.Now()
 				mu.Lock()
 				prev := lastLog[id]
-				shouldLog := prev.reason != reason || now.Sub(prev.at) >= 2*time.Minute
+				shouldLog := prev.reason != reason || now.Sub(prev.at) >= 5*time.Minute
 				if shouldLog {
 					lastLog[id] = logState{reason: reason, at: now}
 				}
 				mu.Unlock()
 				if shouldLog {
-					floor := SmartHintFloor(n.ChallengeBudget, n.IsHardOrMultiFlag)
-					a.logf("[hint] %s held: %s (elapsed=%s floor=%s stagnant_waves=%d last_wave_break=%v since_break=%s)",
-						id, reason, n.ActiveElapsed.Round(time.Second), floor, n.StagnantSpecialistWaves,
-						n.LastWaveHadBreakthrough, n.SinceLastBreakthrough.Round(time.Second))
+					a.logf("[hint] %s held: %s (stalled=%s/%s active=%s flags=%d/%d milestones=0x%x)",
+						id, reason, n.StalledActive.Round(time.Second), budget, n.ActiveElapsed.Round(time.Second),
+						n.FlagsTaken, max(n.FlagTotal, 1), n.MilestoneMask)
 				}
 			}
 			return ok
@@ -163,12 +129,12 @@ func (a *App) hintGate(cfg *config.Config) func(challengeID string) bool {
 
 func (a *App) smartHintNeedOf(id string) SmartHintNeed {
 	ctx := context.Background()
-	now := time.Now()
 	n := SmartHintNeed{ChallengeBudget: a.cfg.ChallengeBudget}
 	if a.commander != nil {
-		n.HasUntouchedPending = a.commander.HasUntouchedPending()
+		n.HasUntouchedPending = a.commander.HasUntouchedPending(ctx)
 	}
 	flagTotal := 1
+	platformFlags := 0
 	if a.coord != nil {
 		if ci, listed := a.coord.Progress(id); listed {
 			if ci.Completed {
@@ -177,47 +143,26 @@ func (a *App) smartHintNeedOf(id string) SmartHintNeed {
 			if ci.FlagCount > flagTotal {
 				flagTotal = ci.FlagCount
 			}
-		}
-	}
-	if ch, err := a.board.GetChallenge(ctx, id); err == nil && ch != nil {
-		n.Taken = ch.HintUnlocked
-		if ch.Status == board.StatusSolved {
-			n.Complete = true
-		}
-		n.ActiveElapsed = time.Duration(ch.ActiveElapsedSec) * time.Second
-		n.IsHardOrMultiFlag = ch.Difficulty == board.DiffHard ||
-			flagTotal > 1 ||
-			ch.Track == board.TrackBinary ||
-			ch.Track == board.TrackSource ||
-			ch.Track == board.TrackIntranet ||
-			ch.Track == board.TrackFullChain
-	}
-
-	lastBreakAt := a.board.LatestSubstantiveAt(ctx, id)
-	if !lastBreakAt.IsZero() {
-		n.HasBreakthrough = true
-		if now.After(lastBreakAt) {
-			n.SinceLastBreakthrough = now.Sub(lastBreakAt)
-		}
-	}
-
-	if runs, err := a.board.OperatorRunsOf(ctx, id); err == nil {
-		var latestEnded board.OperatorRun
-		hasEnded := false
-		for _, r := range runs {
-			if r.Role == "scout" || r.Outcome == "" || r.Outcome == "cancelled" || r.EndedAt <= 0 {
-				continue
-			}
-			if !hasEnded || r.EndedAt >= latestEnded.EndedAt {
-				latestEnded = r
-				hasEnded = true
-			}
-			if lastBreakAt.IsZero() || r.StartedAt >= lastBreakAt.Unix() {
-				n.StagnantSpecialistWaves++
+			if ci.FlagsAccepted > platformFlags {
+				platformFlags = ci.FlagsAccepted
 			}
 		}
-		if hasEnded && !lastBreakAt.IsZero() && lastBreakAt.Unix() >= latestEnded.StartedAt {
-			n.LastWaveHadBreakthrough = true
+	}
+	n.FlagTotal = flagTotal
+	if a.board != nil {
+		a.board.SyncMilestoneProgress(ctx, id)
+		n.FlagsTaken, _ = a.board.AcceptedFlagCount(ctx, id)
+		if platformFlags > n.FlagsTaken {
+			n.FlagsTaken = platformFlags
+		}
+		if ch, err := a.board.GetChallenge(ctx, id); err == nil && ch != nil {
+			n.Taken = ch.HintUnlocked
+			if ch.Status == board.StatusSolved {
+				n.Complete = true
+			}
+			n.ActiveElapsed = time.Duration(ch.ActiveElapsedSec) * time.Second
+			n.StalledActive = time.Duration(ch.StalledActiveSec) * time.Second
+			n.MilestoneMask = ch.MilestoneMask
 		}
 	}
 	return n

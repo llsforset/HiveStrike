@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -53,11 +52,15 @@ type RunResult struct {
 	Nudges    int
 	// LostAnswers counts requests sent again because the stream broke on the
 	// way; Truncations counts answers cut off at max_tokens.
-	LostAnswers  int
-	Truncations  int
-	TimedOut     bool
-	Concluded    bool
-	TerminatedBy string
+	LostAnswers    int
+	Truncations    int
+	Compactions    int
+	LLMCompactions int
+	BranchRewinds  int
+	Extensions     int
+	TimedOut       bool
+	Concluded      bool
+	TerminatedBy   string
 }
 
 // toolCallKeep is how much of a tool result the engine keeps for each call
@@ -112,6 +115,22 @@ type SessionConfig struct {
 	// exits cleanly into the ConcludeBudget wrap-up so a runaway worker cannot
 	// spin 300+ turns burning tokens.
 	MaxTurns int
+	// OnBreakthroughCheck, when non-nil, is invoked after each completed tool
+	// turn (while the run timer is still live). Returning positive extraTurns
+	// and/or extraBudget extends this session's turn cap and run deadline in
+	// place so an operator riding a verified breakthrough finishes cleanly.
+	OnBreakthroughCheck func(turn int, elapsed time.Duration) (extraTurns int, extraBudget time.Duration)
+	// CompactionTargetTokens optionally caps the post-compaction total token
+	// target (head + tools + summary + kept tail) when > 0 and below the
+	// default 48% room hysteresis watermark (e.g. 256K -> ~60K on deep CTF runs).
+	CompactionTargetTokens int
+	// CompactionKeepRounds optionally sets the max recent assistant turns kept
+	// verbatim during compaction (0 uses the default compactRounds = 4).
+	CompactionKeepRounds int
+	// PinnedContext, when non-nil, supplies a compact pinned block (such as
+	// verified Vault credentials, hosts, and footholds) appended to compaction
+	// summaries so critical state survives long-session context compaction.
+	PinnedContext func() string
 	// CheckpointEvery injects a concise hypothesis-review prompt every N turns
 	// (0 = off) to raise reasoning density per tool call.
 	CheckpointEvery int
@@ -133,19 +152,42 @@ type SessionConfig struct {
 	// tool_choice="none" during the conclude turn so token #0 of the prompt
 	// prefix stays byte-identical for KV-cache reuse.
 	PreserveToolPrefix bool
+	// CompactionCompleter, when non-nil, enables Pi-style LLM-driven structured
+	// context compaction and branch summarization (falling back cleanly to
+	// deterministic compaction if the summarization call fails or is truncated).
+	CompactionCompleter Completer
+	// CompactionTier selects the router tier used by CompactionCompleter (default "fast").
+	CompactionTier string
+	// CompactionCustomInstructions appends optional domain focus to Pi's compaction prompt.
+	CompactionCustomInstructions string
+	// VisionEnabled allows RichTool image attachments (e.g. PNG/JPEG from read_file)
+	// to be sent to the model as multimodal image_url blocks.
+	VisionEnabled bool
+}
+
+type rewindRequest struct {
+	targetID string
+	reason   string
 }
 
 type Session struct {
-	cfg           SessionConfig
-	toolMap       map[string]Tool
-	mu            sync.Mutex
-	steerQ        []string
-	traces        []TraceEvent
-	messages      []llm.Message
-	nudges        int
-	warmContinues int
-	lostAnswers   int
-	truncations   int
+	cfg            SessionConfig
+	toolMap        map[string]Tool
+	mu             sync.Mutex
+	steerQ         []string
+	rewindQ        *rewindRequest
+	traces         []TraceEvent
+	tree           *SessionTree
+	messages       []llm.Message
+	msgEntryIDs    []string
+	checkpoints    []string
+	nudges         int
+	warmContinues  int
+	lostAnswers    int
+	truncations    int
+	compactions    int
+	llmCompactions int
+	branchRewinds  int
 	initSized      bool
 	transcriptFile *os.File
 	softStop       chan struct{}
@@ -191,7 +233,67 @@ func NewSession(cfg SessionConfig) *Session {
 	for _, t := range cfg.Tools {
 		tm[t.Def().Name] = t
 	}
-	return &Session{cfg: cfg, toolMap: tm, softStop: make(chan struct{})}
+	return &Session{cfg: cfg, toolMap: tm, tree: NewSessionTree(), softStop: make(chan struct{})}
+}
+
+// LeafID returns the current active entry ID in the append-only session tree.
+func (s *Session) LeafID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tree == nil {
+		return ""
+	}
+	return s.tree.LeafID()
+}
+
+// MarkCheckpoint records the current session tree leaf as a safe rewind point
+// and returns its entry ID.
+func (s *Session) MarkCheckpoint() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tree == nil {
+		return ""
+	}
+	id := s.tree.LeafID()
+	if id != "" && (len(s.checkpoints) == 0 || s.checkpoints[len(s.checkpoints)-1] != id) {
+		s.checkpoints = append(s.checkpoints, id)
+	}
+	return id
+}
+
+// Checkpoints returns a copy of recorded checkpoint entry IDs (oldest first).
+func (s *Session) Checkpoints() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := make([]string, len(s.checkpoints))
+	copy(cp, s.checkpoints)
+	return cp
+}
+
+// RequestRewind queues a Pi-style branch rewind to targetEntryID (or the latest
+// safe checkpoint when targetEntryID is empty) before the next model turn.
+func (s *Session) RequestRewind(targetEntryID, reason string) {
+	s.mu.Lock()
+	s.rewindQ = &rewindRequest{targetID: targetEntryID, reason: reason}
+	s.mu.Unlock()
+}
+
+func (s *Session) popRewind() *rewindRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	req := s.rewindQ
+	s.rewindQ = nil
+	return req
+}
+
+// TreeEntries returns a defensive snapshot of the append-only session tree.
+func (s *Session) TreeEntries() []SessionEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tree == nil {
+		return nil
+	}
+	return s.tree.Entries()
 }
 
 // SoftStop ends the active tool-execution loop while keeping the parent context
@@ -236,27 +338,24 @@ func (s *Session) RecentTrace(n int) []TraceEvent {
 }
 
 func (s *Session) loadTranscript() {
+	if s.tree == nil {
+		s.tree = NewSessionTree()
+	}
 	if s.cfg.TranscriptPath == "" {
 		return
 	}
-	f, err := os.Open(s.cfg.TranscriptPath)
-	if err != nil {
+	if err := s.tree.LoadFromFile(s.cfg.TranscriptPath); err != nil {
 		return
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	for sc.Scan() {
-		var m llm.Message
-		if err := json.Unmarshal(sc.Bytes(), &m); err == nil {
-			s.messages = append(s.messages, m)
-		}
-	}
+	s.rebuildMessagesFromTree()
 	if n := len(s.messages); n > 0 && s.messages[n-1].Role == "assistant" && len(s.messages[n-1].ToolCalls) > 0 {
 		for _, tc := range s.messages[n-1].ToolCalls {
-			s.messages = append(s.messages, llm.Message{
+			msg := llm.Message{
 				Role: "tool", ToolCallID: tc.ID, Content: "[INTERRUPTED BEFORE TOOL RESULT]",
-			})
+			}
+			entry := s.tree.AppendMessage(msg)
+			s.messages = append(s.messages, msg)
+			s.msgEntryIDs = append(s.msgEntryIDs, entry.ID)
 		}
 	}
 }
@@ -268,8 +367,7 @@ func (s *Session) closeTranscript() {
 	}
 }
 
-func (s *Session) appendMsg(m llm.Message) {
-	s.messages = append(s.messages, m)
+func (s *Session) writeTranscriptEntry(e SessionEntry) {
 	if s.cfg.TranscriptPath == "" {
 		return
 	}
@@ -285,8 +383,75 @@ func (s *Session) appendMsg(m llm.Message) {
 		}
 		s.transcriptFile = f
 	}
-	b, _ := json.Marshal(m)
+	b, _ := json.Marshal(e)
 	_, _ = s.transcriptFile.Write(append(b, '\n'))
+}
+
+func (s *Session) rebuildMessagesFromTree() {
+	if s.tree == nil {
+		s.tree = NewSessionTree()
+	}
+	s.messages, s.msgEntryIDs = s.tree.BuildMessages("")
+}
+
+func (s *Session) appendMsg(m llm.Message) {
+	if s.tree == nil {
+		s.tree = NewSessionTree()
+	}
+	entry := s.tree.AppendMessage(m)
+	s.messages = append(s.messages, m)
+	s.msgEntryIDs = append(s.msgEntryIDs, entry.ID)
+	s.writeTranscriptEntry(entry)
+}
+
+// BranchWithSummary rewinds the active session leaf to targetEntryID, summarizes
+// the abandoned branch using Pi's branch-summarization flow, persists an
+// append-only branch_summary entry, and rebuilds active context messages.
+func (s *Session) BranchWithSummary(ctx context.Context, targetEntryID, reason string) (bool, string) {
+	if s.tree == nil {
+		return false, ""
+	}
+	oldLeaf := s.tree.LeafID()
+	if oldLeaf == "" {
+		return false, ""
+	}
+	if targetEntryID == "" {
+		s.mu.Lock()
+		for i := len(s.checkpoints) - 1; i >= 0; i-- {
+			if s.checkpoints[i] != oldLeaf {
+				targetEntryID = s.checkpoints[i]
+				break
+			}
+		}
+		s.mu.Unlock()
+	}
+	if targetEntryID == "" || targetEntryID == oldLeaf {
+		return false, ""
+	}
+	if _, ok := s.tree.GetEntry(targetEntryID); !ok {
+		return false, ""
+	}
+	abandoned, _ := s.tree.CollectEntriesForBranchSummary(oldLeaf, targetEntryID)
+	if len(abandoned) == 0 {
+		return false, ""
+	}
+	window := s.cfg.ContextWindow
+	if window <= 0 {
+		window = 128000
+	}
+	tokenBudget := window - 16384
+	if tokenBudget < 4000 {
+		tokenBudget = 4000
+	}
+	summary, details := generateBranchSummary(ctx, s.cfg, abandoned, tokenBudget, reason)
+	entry, ok := s.tree.AppendBranchSummary(targetEntryID, oldLeaf, summary, details)
+	if !ok {
+		return false, ""
+	}
+	s.writeTranscriptEntry(entry)
+	s.rebuildMessagesFromTree()
+	s.branchRewinds++
+	return true, summary
 }
 
 func (s *Session) toolDefs(excludeBash bool) []llm.ToolDef {
@@ -326,15 +491,30 @@ func (s *Session) toolDefs(excludeBash bool) []llm.ToolDef {
 // smaller number.
 const HistoryRoom = 48_000
 
-// compactIfNeeded folds older turns into one summary once the history is
-// larger than the operator's room, or than 70% of the model's context window
-// when that is smaller. The mission prompt and the last compactTail messages
-// stay verbatim, and an earlier summary is carried over instead of being cut.
+// compactIfNeeded folds older turns into a Pi-style compaction entry once the
+// history exceeds the operator's room, or 70% of the model's context window
+// when that is smaller. The system prompt, mission, and recent turns stay
+// verbatim, while original entries remain intact in the append-only session tree.
 func (s *Session) compactIfNeeded() {
-	s.compactWithGrace(0)
+	s.compactWithGrace(context.Background(), 0)
 }
 
-func (s *Session) compactWithGrace(graceTokens int) {
+func (s *Session) ensureTreeSynced() {
+	if s.tree == nil {
+		s.tree = NewSessionTree()
+	}
+	if len(s.messages) > 0 && len(s.msgEntryIDs) != len(s.messages) {
+		s.tree = NewSessionTree()
+		s.msgEntryIDs = make([]string, 0, len(s.messages))
+		for _, m := range s.messages {
+			e := s.tree.AppendMessage(m)
+			s.msgEntryIDs = append(s.msgEntryIDs, e.ID)
+		}
+	}
+}
+
+func (s *Session) compactWithGrace(ctx context.Context, graceTokens int) {
+	s.ensureTreeSynced()
 	window := s.cfg.ContextWindow
 	if window <= 0 {
 		window = 128000
@@ -373,6 +553,9 @@ func (s *Session) compactWithGrace(graceTokens int) {
 				s.messages[1].Content = string(r[:head]) +
 					"\n... [initial board snapshot compacted to fit history_room; call board_read(section=...) as needed] ...\n" +
 					string(r[len(r)-tail:])
+				if len(s.msgEntryIDs) > 1 {
+					s.tree.UpdateMessageContent(s.msgEntryIDs[1], s.messages[1].Content)
+				}
 			}
 		}
 	}
@@ -380,17 +563,18 @@ func (s *Session) compactWithGrace(graceTokens int) {
 	if hardCap := window * 85 / 100; trigger > hardCap {
 		trigger = hardCap
 	}
-	if llm.EstimateTokens(s.messages, s.toolDefs(false)) < trigger {
+	estTokens := llm.EstimateTokens(s.messages, s.toolDefs(false))
+	if estTokens < trigger {
 		return
 	}
 	keep := 1
 	if len(s.messages) > 1 && s.messages[1].Role == "user" {
 		keep = 2 // system prompt and the mission
 	}
-	if len(s.messages) <= keep+compactTail {
+	if len(s.messages) <= keep+2 {
 		return
 	}
-	tailStart := s.roundStart(keep)
+
 	// True total-size hysteresis low-watermark: account for head + tool schema +
 	// compacted summary overhead so post-compaction TOTAL request tokens always
 	// drop into <=48% of room (reclaiming >=50% fresh append-only KV-cache runway
@@ -406,41 +590,45 @@ func (s *Session) compactWithGrace(graceTokens int) {
 		summaryCap = 500
 	}
 	headOverhead := llm.EstimateTokens(s.messages[:keep], s.toolDefs(false)) + summaryCap/3
-	tailBudget := room*48/100 - headOverhead
-	if maxTail := room * 38 / 100; tailBudget > maxTail {
-		tailBudget = maxTail
+	targetTotal := room * 48 / 100
+	if s.cfg.CompactionTargetTokens > 0 && s.cfg.CompactionTargetTokens < targetTotal {
+		targetTotal = s.cfg.CompactionTargetTokens
 	}
-	if minTail := room * 16 / 100; tailBudget < minTail {
-		tailBudget = minTail
-	}
-	for tailStart < len(s.messages)-2 && llm.EstimateTokens(s.messages[tailStart:], nil) > tailBudget {
-		tailStart++
-	}
-	// The tail must not open on a tool result whose request was folded away.
-	for tailStart < len(s.messages) && s.messages[tailStart].Role == "tool" {
-		tailStart++
-	}
-	var carried, digest strings.Builder
-	for _, m := range s.messages[keep:tailStart] {
-		if strings.HasPrefix(m.Content, summaryHeader) {
-			carried.WriteString(strings.TrimPrefix(m.Content, summaryHeader))
-			continue
+	tailBudget := targetTotal - headOverhead
+	if s.cfg.CompactionTargetTokens > 0 {
+		if maxTail := targetTotal * 75 / 100; tailBudget > maxTail {
+			tailBudget = maxTail
 		}
-		switch m.Role {
-		case "assistant":
-			digest.WriteString("- assistant said: " + clipLine(m.Content, 400) + "\n")
-			for _, tc := range m.ToolCalls {
-				digest.WriteString("  ran " + tc.Name + "(" + clipLine(tc.Arguments, 240) + ")\n")
-			}
-		case "tool":
-			digest.WriteString("- result: " + summarizeToolResult(m.Content) + "\n")
-		default:
-			digest.WriteString("- " + m.Role + ": " + clipLine(m.Content, 300) + "\n")
+		if minTail := targetTotal * 25 / 100; tailBudget < minTail {
+			tailBudget = minTail
+		}
+	} else {
+		if maxTail := room * 38 / 100; tailBudget > maxTail {
+			tailBudget = maxTail
+		}
+		if minTail := room * 16 / 100; tailBudget < minTail {
+			tailBudget = minTail
 		}
 	}
-	summary := clipRunes(summaryHeader+clipRunes(carried.String(), summaryCap/2)+digest.String(), summaryCap)
-	head := append([]llm.Message(nil), s.messages[:keep]...)
-	s.messages = append(append(head, llm.Message{Role: "user", Content: summary}), s.messages[tailStart:]...)
+
+	ctxEntries := s.tree.BuildContextEntries("")
+	keepRounds := s.cfg.CompactionKeepRounds
+	prep, ok := prepareCompactionFromContextWithRounds(ctxEntries, keep, tailBudget, keepRounds, estTokens)
+	if !ok && tailBudget > 1000 {
+		prep, ok = prepareCompactionFromContextWithRounds(ctxEntries, keep, tailBudget/2, keepRounds, estTokens)
+	}
+	if !ok {
+		return
+	}
+
+	summary, details, usedLLM := runCompaction(ctx, s.cfg, prep, summaryCap)
+	compEntry := s.tree.AppendCompaction(summary, prep.firstKeptEntryID, prep.tokensBefore, details)
+	s.writeTranscriptEntry(compEntry)
+	s.rebuildMessagesFromTree()
+	s.compactions++
+	if usedLLM {
+		s.llmCompactions++
+	}
 }
 
 // roundStart is where the last compactRounds assistant turns begin. Four short
@@ -504,9 +692,22 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 	} else {
 		s.appendMsg(llm.Message{Role: "user", Content: "[RESUMED AFTER CHECKPOINT]\n" + initialPrompt})
 	}
+	s.MarkCheckpoint()
 
-	runCtx, cancel := context.WithTimeout(ctx, s.cfg.RunBudget)
+	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	loopStart := time.Now()
+	var (
+		budgetMu       sync.Mutex
+		budgetDeadline = loopStart.Add(s.cfg.RunBudget)
+		budgetTimer    *time.Timer
+	)
+	if s.cfg.RunBudget > 0 {
+		budgetTimer = time.AfterFunc(s.cfg.RunBudget, cancel)
+		defer budgetTimer.Stop()
+	} else {
+		cancel()
+	}
 	if s.softStop != nil {
 		go func() {
 			select {
@@ -518,26 +719,30 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 	}
 
 	res := RunResult{}
-	loopStart := time.Now()
+	maxTurns := s.cfg.MaxTurns
 	for turn := 1; ; turn++ {
 		if ctx.Err() != nil {
 			res.TerminatedBy = "cancelled"
 			return res, ctx.Err()
 		}
-		if runCtx.Err() != nil || (s.cfg.MaxTurns > 0 && turn > s.cfg.MaxTurns) {
+		if runCtx.Err() != nil || (maxTurns > 0 && turn > maxTurns) {
 			res.TimedOut = true
 			break
+		}
+		if req := s.popRewind(); req != nil {
+			s.BranchWithSummary(runCtx, req.targetID, req.reason)
+			res.BranchRewinds = s.branchRewinds
 		}
 		if steer, ok := s.drainSteer(); ok {
 			s.appendTurnNote("[OBSERVER_STEER]\n" + steer)
 		}
 		flushLead := 4
-		if s.cfg.MaxTurns >= 30 {
+		if maxTurns >= 30 {
 			flushLead = 6
-		} else if s.cfg.MaxTurns >= 16 {
+		} else if maxTurns >= 16 {
 			flushLead = 8
 		}
-		if s.cfg.PreConcludeNote != "" && s.cfg.MaxTurns >= 10 && turn == s.cfg.MaxTurns-flushLead {
+		if s.cfg.PreConcludeNote != "" && maxTurns >= 10 && turn == maxTurns-flushLead {
 			s.appendTurnNote(s.cfg.PreConcludeNote)
 		} else if s.cfg.CheckpointEvery > 0 && turn > 1 && (turn-1)%s.cfg.CheckpointEvery == 0 {
 			s.appendTurnNote("[HYPOTHESIS CHECKPOINT] Pause before your next bash call: review your latest artifact (read_artifact) or board_read, state (1) what is proven vs disproven, (2) your highest-value remaining hypothesis, and (3) one decisive scripted experiment instead of micro-probing.")
@@ -560,7 +765,9 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 				s.appendTurnNote(inbox)
 			}
 		}
-		s.compactIfNeeded()
+		s.compactWithGrace(runCtx, 0)
+		res.Compactions = s.compactions
+		res.LLMCompactions = s.llmCompactions
 		resp, err := s.complete(runCtx, true)
 		res.LostAnswers = s.lostAnswers
 		if err != nil {
@@ -625,14 +832,46 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 			continue
 		}
 		results := s.executeToolBatch(runCtx, turn, resp.ToolCalls)
+		var attachedImages []llm.ImageBlock
 		for i, tc := range resp.ToolCalls {
-			s.appendMsg(llm.Message{Role: "tool", ToolCallID: tc.ID, Content: results[i]})
+			s.appendMsg(llm.Message{Role: "tool", ToolCallID: tc.ID, Content: results[i].Text})
+			if s.cfg.VisionEnabled && len(results[i].Images) > 0 {
+				attachedImages = append(attachedImages, results[i].Images...)
+			}
+		}
+		if len(attachedImages) > 0 {
+			s.appendMsg(llm.Message{
+				Role:    "user",
+				Content: "[IMAGE ATTACHMENT] Attached image(s) returned by the read tool above.",
+				Images:  attachedImages,
+			})
+		}
+		// Record a clean tree checkpoint every 4 completed tool turns so an
+		// external supervisor or branch rewind can roll back to a recent healthy state.
+		if turn%4 == 0 {
+			s.MarkCheckpoint()
 		}
 		if s.cfg.OnTurnComplete != nil {
 			// The whole trace, oldest first: the observer keeps the last of it
 			// for the model. It used to be given eight calls, which is less
 			// than a rule about repeats needs when a operator pages or reads.
 			s.cfg.OnTurnComplete(turn, s.RecentTrace(0))
+		}
+		if s.cfg.OnBreakthroughCheck != nil && runCtx.Err() == nil {
+			if extraTurns, extraBudget := s.cfg.OnBreakthroughCheck(turn, time.Since(loopStart)); extraTurns > 0 || extraBudget > 0 {
+				if extraTurns > 0 && maxTurns > 0 {
+					maxTurns += extraTurns
+				}
+				if extraBudget > 0 && budgetTimer != nil {
+					budgetMu.Lock()
+					budgetDeadline = budgetDeadline.Add(extraBudget)
+					if rem := time.Until(budgetDeadline); rem > 0 {
+						budgetTimer.Reset(rem)
+					}
+					budgetMu.Unlock()
+				}
+				res.Extensions++
+			}
 		}
 	}
 
@@ -649,7 +888,9 @@ func (s *Session) Run(ctx context.Context, initialPrompt string) (RunResult, err
 	// Allow a brief grace buffer on the single final conclude request so a turn
 	// that just nudged over HistoryRoom keeps its hot KV-cache and verbatim
 	// findings instead of triggering a destructive compaction right before JSON output.
-	s.compactWithGrace(3500)
+	s.compactWithGrace(concludeCtx, 3500)
+	res.Compactions = s.compactions
+	res.LLMCompactions = s.llmCompactions
 	concludePrompt := "[BUDGET EXHAUSTED — CONCLUDE PHASE]\n" +
 		"Execution tools are now disabled. Output strict JSON summarizing confirmed facts, hot signals, dead_ends, and any verbatim flag." +
 		concludeNote(s.cfg.ConcludeNote)
@@ -744,6 +985,9 @@ func (s *Session) appendTruncated(resp *llm.CompletionResponse) {
 func (s *Session) appendUserMsg(content string) {
 	if n := len(s.messages); n > 2 && s.messages[n-1].Role == "user" {
 		s.messages[n-1].Content += "\n\n" + content
+		if len(s.msgEntryIDs) == n && s.tree != nil {
+			s.tree.UpdateMessageContent(s.msgEntryIDs[n-1], s.messages[n-1].Content)
+		}
 		return
 	}
 	s.appendMsg(llm.Message{Role: "user", Content: content})
@@ -758,14 +1002,17 @@ func (s *Session) appendTurnNote(content string) {
 	if s.cfg.ThinkingPrefixCache {
 		if n := len(s.messages); n > 2 && s.messages[n-1].Role == "tool" {
 			s.messages[n-1].Content += "\n\n" + content
+			if len(s.msgEntryIDs) == n && s.tree != nil {
+				s.tree.UpdateMessageContent(s.msgEntryIDs[n-1], s.messages[n-1].Content)
+			}
 			return
 		}
 	}
 	s.appendUserMsg(content)
 }
 
-func (s *Session) executeToolBatch(ctx context.Context, turn int, calls []llm.ToolCall) []string {
-	out := make([]string, len(calls))
+func (s *Session) executeToolBatch(ctx context.Context, turn int, calls []llm.ToolCall) []ToolOutput {
+	out := make([]ToolOutput, len(calls))
 	allReadOnly := true
 	for _, tc := range calls {
 		t, ok := s.toolMap[tc.Name]
@@ -777,20 +1024,28 @@ func (s *Session) executeToolBatch(ctx context.Context, turn int, calls []llm.To
 	runOne := func(idx int, tc llm.ToolCall) {
 		t, ok := s.toolMap[tc.Name]
 		if !ok {
-			out[idx] = fmt.Sprintf("unknown tool: %s", tc.Name)
+			out[idx] = ToolOutput{Text: fmt.Sprintf("unknown tool: %s", tc.Name)}
 			return
 		}
-		res, err := t.Execute(ctx, tc.Arguments)
+		var res ToolOutput
+		var err error
+		if rt, ok := t.(RichTool); ok {
+			res, err = rt.ExecuteRich(ctx, tc.Arguments)
+		} else {
+			var txt string
+			txt, err = t.Execute(ctx, tc.Arguments)
+			res = ToolOutput{Text: txt}
+		}
 		if err != nil {
-			res = fmt.Sprintf("tool error: %v", err)
+			res = ToolOutput{Text: fmt.Sprintf("tool error: %v", err)}
 		}
 		out[idx] = res
-		ev := TraceEvent{Turn: turn, ToolName: tc.Name, Arguments: tc.Arguments, Summary: clipRunes(res, 200), At: time.Now()}
+		ev := TraceEvent{Turn: turn, ToolName: tc.Name, Arguments: tc.Arguments, Summary: clipRunes(res.Text, 200), At: time.Now()}
 		s.mu.Lock()
 		s.traces = append(s.traces, ev)
 		s.mu.Unlock()
 		if s.cfg.OnToolCall != nil {
-			s.cfg.OnToolCall(TraceEvent{Turn: turn, ToolName: tc.Name, Arguments: tc.Arguments, Summary: clipRunes(res, toolCallKeep), At: ev.At})
+			s.cfg.OnToolCall(TraceEvent{Turn: turn, ToolName: tc.Name, Arguments: tc.Arguments, Summary: clipRunes(res.Text, toolCallKeep), At: ev.At})
 		}
 	}
 	if allReadOnly && len(calls) > 1 {

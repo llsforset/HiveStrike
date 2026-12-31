@@ -89,13 +89,13 @@ func manualRange(cfg *config.Config, b *board.Board) (arena.Range, error) {
 // its evidence, is then all there is, and it counts.
 func goalReader(b *board.Board, verifiedOnly bool) manual.Reached {
 	return func(target, goal string) (bool, error) {
-		goals, err := b.GoalsReached(context.Background(), target)
+		facts, err := b.ListFacts(context.Background(), target, 200)
 		if err != nil {
 			return false, err
 		}
-		for _, g := range goals {
-			if g.ID == goal {
-				return g.Checked || !verifiedOnly, nil
+		for _, f := range facts {
+			if f.Kind == "goal_met" && strings.Contains(f.Title, goal) {
+				return !verifiedOnly || f.VerificationStatus == "verified", nil
 			}
 		}
 		return false, nil

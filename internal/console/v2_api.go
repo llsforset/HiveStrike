@@ -141,17 +141,9 @@ func (c *Console) apiRunRooms(w http.ResponseWriter, r *http.Request) {
 		Lines   int    `json:"messages"`
 		Open    int    `json:"help_open"`
 	}
-	openByCh := map[string]int{}
-	if target == c.board && (scopedID == "" || scopedID == c.board.CurrentRunID()) {
-		if open, err := c.unclosedHelp(ctx); err == nil {
-			for _, h := range open {
-				openByCh[h.Channel]++
-			}
-		}
-	}
 	out := make([]room, 0, len(channels))
 	for ch, n := range channels {
-		out = append(out, room{Channel: ch, Lines: n, Open: openByCh[ch]})
+		out = append(out, room{Channel: ch, Lines: n})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Channel == board.GlobalChannel {
@@ -184,24 +176,14 @@ func (c *Console) apiRunRoom(w http.ResponseWriter, r *http.Request) {
 	for _, m := range msgs {
 		views = append(views, messageView{
 			ID: m.ID, Ref: m.Ref(), Seq: m.Seq, Author: m.AuthorOperator, Role: m.AuthorRole, Kind: m.Kind,
-			Body: c.quietWithExtra(m.Body, extraFlags), ReplyTo: m.ReplyTo, ArtifactID: m.ArtifactID, BasedOn: m.BasedOn, At: m.CreatedAt,
+			Body: c.quietWithExtra(m.Body, extraFlags), ReplyTo: m.ReplyTo, ArtifactID: m.ArtifactID, At: m.CreatedAt,
 		})
 	}
 	writeJSON(w, roomView{Channel: channel, Messages: views})
 }
 
 func (c *Console) apiChallengeGraph(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	q := r.URL.Query()
-	includeReads := q.Get("reads") == "1" || strings.EqualFold(q.Get("reads"), "true")
-	includeCalls := q.Get("calls") == "1" || strings.EqualFold(q.Get("calls"), "true")
-	g, err := c.board.GraphFor(r.Context(), id, includeReads, includeCalls)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	c.quietGraph(g)
-	writeJSON(w, g)
+	writeJSON(w, map[string]any{"challenge_id": r.PathValue("id"), "nodes": []any{}, "edges": []any{}, "operators": []any{}})
 }
 
 func (c *Console) apiOperatorCalls(w http.ResponseWriter, r *http.Request) {

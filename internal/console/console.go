@@ -54,9 +54,6 @@ type Console struct {
 	egress EgressManager
 	// chat provides interactive non-CTF chat task launching when wired.
 	chat ChatTaskManager
-	// missions provides pluggable scenario packs, per-pack concurrency editing,
-	// deliverable review, and coverage checklist inspection when wired.
-	missions MissionManager
 	// translator provides cached LLM-backed EN/ZH chat translation when wired.
 	translator Translator
 	// dedupHits reports live semantic bash-dedup cache hits when wired.
@@ -126,10 +123,6 @@ func (c *Console) SetEgressManager(m EgressManager) { c.egress = m }
 // SetChatTaskManager attaches the interactive non-CTF chat task launcher.
 func (c *Console) SetChatTaskManager(m ChatTaskManager) { c.chat = m }
 
-// SetMissionManager attaches the pluggable mission pack, concurrency config,
-// and deliverable/checklist manager.
-func (c *Console) SetMissionManager(m MissionManager) { c.missions = m }
-
 // SetTranslator attaches the fast-tier batch translator for EN/ZH room toggle.
 func (c *Console) SetTranslator(t Translator) { c.translator = t }
 
@@ -193,7 +186,6 @@ func (c *Console) reads() []readRoute {
 		{"GET /api/egress/profiles", c.apiEgressProfilesList},
 		{"GET /api/egress/command-lists", c.apiEgressCommandListsGet},
 		{"GET /api/chat/sessions", c.apiChatSessionsList},
-		{"GET /api/missions", c.apiMissionsList},
 	}
 }
 
@@ -256,11 +248,6 @@ func (c *Console) Handler() http.Handler {
 	mux.HandleFunc("POST /api/chat/sessions/{id}/resume", c.apiChatSessionResume)
 	mux.HandleFunc("DELETE /api/chat/sessions/{id}", c.apiChatSessionDelete)
 	mux.HandleFunc("GET /api/tasks/{id}/report.md", c.apiTaskReportMarkdown)
-	mux.HandleFunc("PUT /api/missions/{kind}/concurrency", c.apiMissionConcurrencyPut)
-	mux.HandleFunc("GET /api/tasks/{id}/deliverables", c.apiTaskDeliverablesGet)
-	mux.HandleFunc("GET /api/tasks/{id}/deliverables/{ver}/file", c.apiTaskDeliverableFileGet)
-	mux.HandleFunc("POST /api/tasks/{id}/deliverables/{ver}/review", c.apiTaskDeliverableReviewPost)
-	mux.HandleFunc("GET /api/tasks/{id}/checklist", c.apiTaskChecklistGet)
 
 	return headers(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A file of the page is told by its handler being registered for

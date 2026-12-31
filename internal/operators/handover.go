@@ -2,81 +2,66 @@ package operators
 
 import (
 	"context"
-	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/llsforset/blacklance/internal/board"
 )
 
-// How a operator that ends hands its work over.
+const checkpointFilename = "CHECKPOINT.md"
 
-// Stuck and NextStep are what a operator says in its final report of where it is
-// stuck and what it advises as the next step. A operator that ends leaves them so
-// that the operator that takes its place does not begin again: what it was in the
-// middle of is not among the facts, the leads and the dead ends.
-type operatorHandover struct {
-	Stuck    string `json:"stuck"`
-	NextStep string `json:"next_step"`
-}
-
-// maxHandoverRunes is how much of each of the two is said in the room.
-const maxHandoverRunes = 600
-
-// postHandover says in the room where a operator that ended was stuck and what it
-// advises as the next step. It is said under the operator's own name and rests on
-// the lead the operator held, so that the operators that go by that lead read it, and
-// the commander sees it with the lead. A report that says neither says nothing.
-func (sr *SquadRunner) postHandover(ctx context.Context, ch board.Challenge, operatorID, role, lead, report string) {
-	var h operatorHandover
-	jsonStr := extractJSON(report)
-	if jsonStr == "" {
-		return
+// WriteCheckpoint deterministically persists workspace/CHECKPOINT.md from
+// Vault + Findings + Attempts + open Intel signals so the next wave or next
+// pentest shift resumes cleanly with zero historical context bloat.
+func WriteCheckpoint(ctx context.Context, b *board.Board, workDir, challengeID string, mode board.TaskKind, reason string) error {
+	if b == nil || strings.TrimSpace(workDir) == "" {
+		return nil
 	}
-	if err := json.Unmarshal([]byte(jsonStr), &h); err != nil {
-		return
-	}
-	stuck, next := strings.TrimSpace(h.Stuck), strings.TrimSpace(h.NextStep)
-	if stuck == "" && next == "" {
-		return
-	}
-	body := handoverText(stuck, next)
-	if flagIn(body) {
-		sr.logf("[chat] %s does not say in the room where it is stuck: the words carry a flag", operatorID)
-		return
-	}
-	msg := board.ChatMessage{
-		Channel: ch.ID, AuthorOperator: operatorID, AuthorRole: role, Kind: board.MsgFinding, Body: body,
-	}
-	if lead != "" {
-		msg.BasedOn = []board.RecordRef{{Kind: board.RecSignal, ID: lead}}
-	}
-	if _, _, err := sr.board.PostMessage(ctx, msg); err != nil {
-		if err != board.ErrDuplicateMessage {
-			sr.logf("[chat] the handover of %s was not said in the room: %v", operatorID, err)
-		}
-		return
-	}
-	sr.logf("[chat] %s handed its work over: %s", operatorID, clip(board.FirstLine(body), 160))
-}
-
-// concludeNoteOfOperator is what the squad adds to the request for a operator's last
-// report when its time runs out: the handover, which the runtime knows
-// nothing of.
-func concludeNoteOfOperator() string {
-	return "Say too, in \"stuck\", where you are stuck, and in \"next_step\", what you advise the operator that takes your place to try."
-}
-
-// handoverText is what one handover says.
-func handoverText(stuck, next string) string {
 	var sb strings.Builder
-	if stuck != "" {
-		sb.WriteString("I am stopping here, stuck: " + clip(stuck, maxHandoverRunes) + ".")
+	fmt.Fprintf(&sb, "# SHIFT CHECKPOINT (%s)\n", challengeID)
+	fmt.Fprintf(&sb, "Generated: %s | Reason: %s\n\n", time.Now().UTC().Format(time.RFC3339), reason)
+	if vault := b.RenderVaultSection(ctx, "global", challengeID, mode == board.TaskPentest); vault != "" {
+		sb.WriteString(vault)
 	}
-	if next != "" {
-		if sb.Len() > 0 {
-			sb.WriteString(" ")
+	if facts, err := b.ListFacts(ctx, challengeID, 20); err == nil && len(facts) > 0 {
+		sb.WriteString("### VERIFIED FINDINGS\n")
+		for _, f := range facts {
+			fmt.Fprintf(&sb, "- [%s][%s] %s — %s (art=%s)\n", f.ID, f.Kind, board.ClipRunes(f.Title, 110), board.ClipRunes(f.Summary, 160), f.EvidenceArtifactID)
 		}
-		sb.WriteString("What I advise as the next step: " + clip(next, maxHandoverRunes) + ".")
+		sb.WriteString("\n")
 	}
-	return sb.String()
+	if sigs, err := b.ActiveSignals(ctx, challengeID, time.Now(), 0.25); err == nil && len(sigs) > 0 {
+		sb.WriteString("### OPEN INTEL LEADS FOR NEXT SHIFT\n")
+		for i, s := range sigs {
+			if i >= 12 {
+				break
+			}
+			fmt.Fprintf(&sb, "- [%s][%s w=%.2f] @%s %s\n", s.ID, s.Kind, s.EffectiveWeight, s.Target, board.ClipRunes(s.Title, 120))
+		}
+		sb.WriteString("\n")
+	}
+	if att := b.RenderAttemptsSection(ctx, challengeID, 12); att != "" {
+		sb.WriteString(att)
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return err
+	}
+	path := filepath.Join(workDir, checkpointFilename)
+	return os.WriteFile(path, []byte(sb.String()), 0o644)
+}
+
+// ReadCheckpoint returns any prior workspace/CHECKPOINT.md (clipped cleanly) so
+// incoming operators resume seamlessly after slice rotation or shift handover.
+func ReadCheckpoint(workDir string) string {
+	if strings.TrimSpace(workDir) == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(workDir, checkpointFilename))
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	return board.ClipRunes(string(data), 3500)
 }

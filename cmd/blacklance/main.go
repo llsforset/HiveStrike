@@ -46,6 +46,7 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	cfgPath := flag.String("config", "/app/config.yaml", "YAML configuration")
 	catalogPath := flag.String("catalog", "/app/arsenal/catalog.yaml", "offline exact-match catalog (missing file: no arsenal_lookup tool)")
+	exploitsPath := flag.String("exploits", "", "offline exploit index (default: exploits.yaml beside -catalog; missing file: lookups name no script)")
 	mcpDir := flag.String("mcp-dir", "", "directory of <name>/server.py MCP servers (default: mcp_dir from the YAML)")
 	dataDir := flag.String("data", "", "blackboard and workspaces (default: data_dir from the YAML; a scratch directory with -local)")
 	local := flag.Bool("local", false, "fight the built-in testbed instead of a platform")
@@ -207,7 +208,7 @@ func main() {
 	}
 
 	engine, err := app.Wire(app.Options{
-		Config: cfg, ConfigPath: *cfgPath, CatalogPath: *catalogPath,
+		Config: cfg, ConfigPath: *cfgPath, CatalogPath: *catalogPath, ExploitsPath: *exploitsPath,
 		Local: *local, Scripted: *scripted, TickInterval: *tick, ReportPath: *reportPath, UntilSolved: *untilSolved,
 		Console: *mode == "ui", ConsoleAddr: *uiListen, ConsolePassword: uiPassword,
 		ConsoleTranslate: enableTranslate, TranslateStandalone: translateStandalone, CheckOnly: *check, StuckAfter: *stuck,

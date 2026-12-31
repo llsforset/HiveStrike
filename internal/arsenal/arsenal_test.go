@@ -183,3 +183,38 @@ func TestCatalogCommandsParse(t *testing.T) {
 		}
 	}
 }
+
+func TestMatchExactByEntryAndCVEID(t *testing.T) {
+	cat := &Catalog{
+		Entries: []Entry{
+			{
+				ID:             "REACT-CVE-2025-55182",
+				Product:        "React",
+				Aliases:        []string{"react-server-dom-webpack"},
+				Versions:       []string{">=19.0.0,<19.2.1"},
+				VerifyTemplate: "true",
+				SuccessOracle:  "ok",
+			},
+			{
+				ID:             "NEXTJS-CVE-2025-55182",
+				Product:        "Next.js",
+				Aliases:        []string{"nextjs"},
+				Versions:       []string{">=15.0.0,<15.5.7"},
+				VerifyTemplate: "true",
+				SuccessOracle:  "ok",
+			},
+		},
+	}
+	if got := cat.MatchExact("REACT-CVE-2025-55182", ""); len(got) != 1 || got[0].ID != "REACT-CVE-2025-55182" {
+		t.Fatalf("exact entry ID lookup failed: %+v", got)
+	}
+	if got := cat.MatchExact("NEXTJS-CVE-2025-55182", ""); len(got) != 1 || got[0].ID != "NEXTJS-CVE-2025-55182" {
+		t.Fatalf("exact nextjs entry ID lookup failed: %+v", got)
+	}
+	if got := cat.MatchExact("CVE-2025-55182", ""); len(got) != 2 {
+		t.Fatalf("bare CVE ID lookup should return both matching entries, got %d: %+v", len(got), got)
+	}
+	if got := cat.MatchExact("react CVE-2025-55182", ""); len(got) != 1 || got[0].ID != "REACT-CVE-2025-55182" {
+		t.Fatalf("product-prefixed CVE lookup should prefer React entry, got %+v", got)
+	}
+}

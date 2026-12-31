@@ -215,18 +215,18 @@ func (r *Report) Markdown() string {
 		fmt.Fprintf(&b, "%d flags are still on the ledger without an answer. They are retried on later ticks and after a restart.\n", r.Flags.Waiting)
 	}
 
-	fmt.Fprintf(&b, "\n## Squad\n\nOperators launched: %d · finished: %d · panics recovered: %d\n", launched(r.Runner.Launched), r.Runner.Done, r.Runner.Panics)
+	fmt.Fprintf(&b, "\n## Squad\n\nOperators launched: %d · finished: %d\n", launched(r.Runner.Launched), r.Runner.Done)
 	if len(r.Runner.Launched) > 0 {
 		var parts []string
-		for _, role := range []string{"scout", "blitz", "striker", "exploit", "neuro_sym", "psych_redteam", "pivot", "verifier"} {
+		for _, role := range []string{"operator", "verifier"} {
 			if n := r.Runner.Launched[role]; n > 0 {
 				parts = append(parts, fmt.Sprintf("%s %d", role, n))
 			}
 		}
 		fmt.Fprintf(&b, "By role: %s\n", strings.Join(parts, ", "))
 	}
-	fmt.Fprintf(&b, "Observer: %d steers, %d help requests posted for a looping operator, %d kills · blackboard: %d facts, %d signals, %d dead ends, %d playbooks\n",
-		r.ObserverSteers, r.ObserverAsks, r.ObserverKills, r.Board["facts"], r.Board["signals"], r.Board["dead_ends"], r.Board["campaign_memory"])
+	fmt.Fprintf(&b, "Inspector: %d steers, %d kills · blackboard: %d vault items, %d findings, %d signals, %d attempts\n",
+		r.ObserverSteers, r.ObserverKills, r.Board["vault_items"], r.Board["facts"], r.Board["signals"], r.Board["attempts"])
 	fmt.Fprintf(&b, "Platform syncs: %d (%d failed)\n", r.Syncs, r.SyncErrors)
 
 	if len(r.Warnings) > 0 {

@@ -203,20 +203,47 @@ func RestoreResponse(resp *http.Response) {
 	if header == nil {
 		header = make(http.Header)
 	}
+	var closeOnce sync.Once
+	closeSrc := func() error {
+		var err error
+		closeOnce.Do(func() { err = src.Close() })
+		return err
+	}
 	go func() {
 		w := redact.NewWriter(&bodyWriter{header: header, dst: pw})
 		_, err := io.Copy(w, src)
 		w.Finish()
-		_ = src.Close()
+		_ = closeSrc()
 		if err != nil {
 			_ = pw.CloseWithError(err)
 			return
 		}
 		_ = pw.Close()
 	}()
-	resp.Body = pr
+	resp.Body = &restoreReadCloser{pr: pr, closeSrc: closeSrc}
 	resp.ContentLength = -1
 	resp.Header.Del("Content-Length")
+}
+
+// restoreReadCloser closes both the pipe reader and the underlying upstream
+// HTTP response body so an early return (e.g. SSE idle timeout) never leaves
+// the background restore goroutine blocked in src.Read().
+type restoreReadCloser struct {
+	pr       *io.PipeReader
+	closeSrc func() error
+}
+
+func (r *restoreReadCloser) Read(p []byte) (int, error) {
+	return r.pr.Read(p)
+}
+
+func (r *restoreReadCloser) Close() error {
+	err1 := r.pr.Close()
+	err2 := r.closeSrc()
+	if err1 != nil {
+		return err1
+	}
+	return err2
 }
 
 type bodyWriter struct {

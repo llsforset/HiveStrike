@@ -126,18 +126,10 @@ func (c *Console) apiOverview(w http.ResponseWriter, r *http.Request) {
 		apiError(w, err)
 		return
 	}
-	v.Tokens = total.Tokens
+	v.Tokens = total.Total
 	for tier, t := range byTier {
-		v.ByTier[tier] = t.Tokens
+		v.ByTier[tier] = t.Total
 	}
-	// A request someone answered but the operator that asked has not taken up yet
-	// is still standing.
-	open, err := c.unclosedHelp(ctx)
-	if err != nil {
-		apiError(w, err)
-		return
-	}
-	v.Help = len(open)
 	rooms, err := c.board.Channels(ctx)
 	if err != nil {
 		apiError(w, err)
@@ -184,14 +176,8 @@ func (c *Console) apiChallenges(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
-func (c *Console) apiGraph(w http.ResponseWriter, r *http.Request) {
-	g, err := c.board.Graph(r.Context())
-	if err != nil {
-		apiError(w, err)
-		return
-	}
-	c.quietGraph(g)
-	writeJSON(w, g)
+func (c *Console) apiGraph(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, map[string]any{"nodes": []any{}, "edges": []any{}, "operators": []any{}, "challenges": []any{}})
 }
 
 // apiLogs is the last lines of the engine's log. A line can carry a flag, as
@@ -258,7 +244,7 @@ func (c *Console) quiet(text string) string {
 			text = strings.ReplaceAll(text, flag, "[flag]")
 		}
 	}
-	return board.RedactFlags(rePageFlag.ReplaceAllString(text, "[flag]"))
+	return c.board.RedactFlags(rePageFlag.ReplaceAllString(text, "[flag]"))
 }
 
 // knownFlags is what the board holds as flags, longest first, read once a
@@ -279,43 +265,6 @@ func (c *Console) knownFlags() []string {
 	sort.Slice(flags, func(i, j int) bool { return len(flags[i]) > len(flags[j]) })
 	c.flags = flags
 	return flags
-}
-
-// quietGraph takes the flags out of a graph before it leaves.
-func (c *Console) quietGraph(g *board.Graph) {
-	if g == nil {
-		return
-	}
-	for i := range g.Nodes {
-		n := &g.Nodes[i]
-		n.Label = c.quiet(n.Label)
-		// The detail of a card is an object whose string values are shown as
-		// text; one by one they are made quiet, and the object is written back.
-		if len(n.Detail) != 0 {
-			var d map[string]any
-			if json.Unmarshal(n.Detail, &d) == nil {
-				for k, v := range d {
-					if s, ok := v.(string); ok {
-						d[k] = c.quiet(s)
-					}
-				}
-				if raw, err := json.Marshal(d); err == nil {
-					n.Detail = raw
-				}
-			}
-		}
-	}
-	for i := range g.Operators {
-		gb := &g.Operators[i]
-		for j := range gb.Calls {
-			gb.Calls[j].Arguments = c.quiet(gb.Calls[j].Arguments)
-			gb.Calls[j].Result = c.quiet(gb.Calls[j].Result)
-		}
-	}
-	for i := range g.Challenges {
-		g.Challenges[i].Title = c.quiet(g.Challenges[i].Title)
-		g.Challenges[i].Description = c.quiet(g.Challenges[i].Description)
-	}
 }
 
 // ---- one challenge
@@ -401,54 +350,26 @@ type operatorView struct {
 	Tokens  int64 `json:"tokens"`
 	Refused int   `json:"refused"`
 	Stopped bool  `json:"stopped"`
-	// Running says whether the engine has the operator at work now: a run whose
-	// row is open can be one the engine lost count of.
-	Running bool              `json:"running"`
-	Calls   []board.GraphCall `json:"calls"`
-	// Read is what the board told the operator when it left.
-	Read []board.RecordRef `json:"read"`
-	// Looks are the looks the observer took at the operator, oldest first: what it
-	// was seen doing and what was done about it.
-	Looks []board.OperatorLook `json:"looks"`
-	// Carried says what the requests of the operator were made of. It is nil for a
-	// operator that asked its model nothing.
-	Carried *board.Carried `json:"carried,omitempty"`
+	Running bool                 `json:"running"`
+	Calls   []board.GraphCall    `json:"calls"`
+	Looks   []board.OperatorLook `json:"looks"`
+	Carried *board.Carried       `json:"carried,omitempty"`
 }
 
 // messageView is one line of a room as the page shows it.
 type messageView struct {
-	// ID is the id the board knows the message by. The relations between
-	// the records of a challenge name a message by it, so the page needs
-	// it to say which message a relation starts or ends at.
-	ID         string            `json:"id"`
-	Ref        string            `json:"ref"`
-	Seq        int64             `json:"seq"`
-	Author     string            `json:"author"`
-	Role       string            `json:"role,omitempty"`
-	Kind       string            `json:"kind"`
-	Body       string            `json:"body"`
-	ReplyTo    string            `json:"reply_to,omitempty"`
-	ArtifactID string            `json:"artifact_id,omitempty"`
-	BasedOn    []board.RecordRef `json:"based_on,omitempty"`
-	At         int64             `json:"at"`
+	ID         string `json:"id"`
+	Ref        string `json:"ref"`
+	Seq        int64  `json:"seq"`
+	Author     string `json:"author"`
+	Role       string `json:"role,omitempty"`
+	Kind       string `json:"kind"`
+	Body       string `json:"body"`
+	ReplyTo    string `json:"reply_to,omitempty"`
+	ArtifactID string `json:"artifact_id,omitempty"`
+	At         int64  `json:"at"`
 }
 
-// planView is the plan in use for a challenge.
-type planView struct {
-	ID     string `json:"id"`
-	Action string `json:"action"`
-	Tier   string `json:"tier"`
-	// Source is "model" when the commander thought the plan out, "rule" when the
-	// ladder's rules made it.
-	Source    string           `json:"source"`
-	Rationale string           `json:"rationale"`
-	Roles     []board.PlanRole `json:"roles"`
-	Division  []string         `json:"division"`
-	At        int64            `json:"at"`
-}
-
-// artifactView is a kept output as the page shows it: where to find it on the
-// board, not where its file lies.
 type artifactView struct {
 	ID   string `json:"id"`
 	Kind string `json:"kind"`
@@ -458,17 +379,17 @@ type artifactView struct {
 }
 
 type challengeDetailView struct {
-	Challenge challengeView  `json:"challenge"`
-	Facts     []factView     `json:"facts"`
-	Signals   []signalView   `json:"signals"`
-	DeadEnds  []deadView     `json:"dead_ends"`
-	Operators []operatorView `json:"operators"`
-	Room      []messageView  `json:"room"`
-	Plan      *planView      `json:"plan"`
-	Links     []board.Link   `json:"links"`
-	Artifacts []artifactView `json:"artifacts"`
-	// Help is how many open help requests the challenge has.
-	Help int `json:"help_open"`
+	Challenge challengeView        `json:"challenge"`
+	Vault     []board.VaultItem    `json:"vault"`
+	Facts     []factView           `json:"facts"`
+	Signals   []signalView         `json:"signals"`
+	DeadEnds  []deadView           `json:"dead_ends"`
+	Attempts  []board.ProbeAttempt `json:"attempts"`
+	Operators []operatorView       `json:"operators"`
+	Room      []messageView        `json:"room"`
+	Links     []any                `json:"links"`
+	Artifacts []artifactView       `json:"artifacts"`
+	Help      int                  `json:"help_open"`
 }
 
 // leaseHolders is the operator behind each signal lease of one challenge that has
@@ -514,10 +435,14 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 	if err != nil {
 		return nil, err
 	}
-	// Every list is there, empty or not: a page reads d.operators.length before it
-	// looks at what is in it.
-	d := &challengeDetailView{Challenge: c.viewWithRange(ctx, *ch), Facts: []factView{}, Signals: []signalView{}, DeadEnds: []deadView{},
-		Operators: []operatorView{}, Room: []messageView{}, Links: []board.Link{}, Artifacts: []artifactView{}}
+	d := &challengeDetailView{
+		Challenge: c.viewWithRange(ctx, *ch), Vault: []board.VaultItem{}, Facts: []factView{}, Signals: []signalView{},
+		DeadEnds: []deadView{}, Attempts: []board.ProbeAttempt{}, Operators: []operatorView{}, Room: []messageView{},
+		Links: []any{}, Artifacts: []artifactView{},
+	}
+	if vitems, err := c.board.ListVaultItems(ctx, "global", id, ch.TaskKind == board.TaskPentest, 32); err == nil {
+		d.Vault = vitems
+	}
 	running := c.running(ctx)
 	facts, err := c.board.ListRecentFacts(ctx, id, 200)
 	if err != nil {
@@ -545,35 +470,15 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 			Weight: s.EffectiveWeight, Resolved: s.Resolved, Creator: s.CreatorOperator, Artifact: s.EvidenceArtifactID,
 			At: s.CreatedAt.Unix(), HeldBy: holders[s.ID],
 		}
-		// What role a bounty takes, when it names one of the squad.
-		sv.Takes = board.BountyTakes(string(s.Kind), s.PayloadJSON)
-		// How the operators voted on the lead, when any did.
-		if v, err := c.board.VotesOf(ctx, s.ChallengeID, board.RecordRef{Kind: board.RecSignal, ID: s.ID}); err != nil {
-			return nil, err
-		} else if v.Questions+v.Confirms > 0 {
-			sv.Votes = &votesView{Questions: v.Questions, Confirms: v.Confirms}
-		}
-		// How the lead was tried, when it was. What was said of how it went
-		// was written by a operator, so a flag is taken out of it.
-		if h, err := c.board.SignalHistory(ctx, s.ID); err != nil {
-			return nil, err
-		} else if h.Tries > 0 {
-			tv := &triesView{Tries: h.Tries, Open: h.Open, Failed: h.Failed, Worked: h.Worked, Ways: []string{}, LastSaid: c.quiet(h.LastNote)}
-			for _, way := range h.FailedApproaches {
-				tv.Ways = append(tv.Ways, c.quiet(way))
-			}
-			sv.Tries = tv
-		}
 		d.Signals = append(d.Signals, sv)
 	}
-	deads, err := c.board.ListDeadEnds(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	for _, x := range deads {
-		d.DeadEnds = append(d.DeadEnds, deadView{
-			ID: x.ID, Fingerprint: x.Fingerprint, Reason: c.quiet(x.Reason), Creator: x.CreatorOperator, At: x.CreatedAt.Unix(),
-		})
+	if attempts, err := c.board.ListProbeAttempts(ctx, id, 50); err == nil {
+		d.Attempts = attempts
+		for _, a := range attempts {
+			d.DeadEnds = append(d.DeadEnds, deadView{
+				ID: a.ID, Fingerprint: c.quiet(a.Action), Reason: c.quiet(a.Observed), Creator: a.OperatorID, At: a.CreatedAt,
+			})
+		}
 	}
 	arts, err := c.board.ListArtifacts(ctx, id, 200)
 	if err != nil {
@@ -591,36 +496,19 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 		if err != nil {
 			return nil, err
 		}
-		reads, err := c.board.OperatorReads(ctx, run.ID)
-		if err != nil {
-			return nil, err
-		}
 		bv := operatorView{
 			ID: run.ID, Role: run.Role, Tier: run.Tier, Mission: c.quiet(run.Mission), Claimed: run.Claimed,
 			Outcome: run.Outcome, Turns: run.Turns, Started: run.StartedAt, Ended: run.EndedAt,
-			Running: run.EndedAt == 0 || running[run.ID], Read: reads,
+			Running: run.EndedAt == 0 || running[run.ID],
 		}
-		bv.Tokens, err = c.board.OperatorTokenTotal(ctx, run.ID)
-		if err != nil {
-			return nil, err
-		}
-		// What the observer saw the operator doing and did about it. The words
-		// are a model's or a operator's, so a flag is taken out of them.
-		looks, err := c.board.OperatorLooksOf(ctx, run.ID)
-		if err != nil {
-			return nil, err
-		}
+		bv.Tokens, _ = c.board.OperatorTokenTotal(ctx, run.ID)
+		looks, _ := c.board.OperatorLooksOf(ctx, run.ID)
 		bv.Looks = []board.OperatorLook{}
 		for _, l := range looks {
 			l.Working, l.Reason = c.quiet(l.Working), c.quiet(l.Reason)
 			bv.Looks = append(bv.Looks, l)
 		}
-		// What the requests of the operator carried.
-		carried, err := c.board.OperatorCarried(ctx, run.ID)
-		if err != nil {
-			return nil, err
-		}
-		if carried.Requests > 0 {
+		if carried, err := c.board.OperatorCarried(ctx, run.ID); err == nil && carried.Requests > 0 {
 			bv.Carried = &carried
 		}
 		for _, call := range calls {
@@ -646,30 +534,6 @@ func (c *Console) challengeDetail(ctx context.Context, id string) (*challengeDet
 		return nil, err
 	}
 	d.Room = c.messageViews(room)
-	if p, roles, err := c.board.LatestPlan(ctx, id); err != nil {
-		return nil, err
-	} else if p != nil {
-		d.Plan = &planView{
-			ID: p.ID, Action: p.Action, Tier: p.Tier, Source: p.Source, Rationale: c.quiet(p.Rationale),
-			Roles: roles, Division: p.Division, At: p.CreatedAt,
-		}
-	}
-	// The list is kept as it was made, empty and not null, when the challenge
-	// holds no link: a page reads links.length.
-	if links, err := c.board.ListLinks(ctx, id); err != nil {
-		return nil, err
-	} else if len(links) > 0 {
-		d.Links = links
-	}
-	open, err := c.unclosedHelp(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, h := range open {
-		if h.Channel == id {
-			d.Help++
-		}
-	}
 	return d, nil
 }
 
@@ -722,7 +586,7 @@ func (c *Console) messageViews(msgs []board.ChatMessage) []messageView {
 	for _, m := range msgs {
 		out = append(out, messageView{
 			ID: m.ID, Ref: m.Ref(), Seq: m.Seq, Author: m.AuthorOperator, Role: m.AuthorRole, Kind: m.Kind,
-			Body: c.quiet(m.Body), ReplyTo: m.ReplyTo, ArtifactID: m.ArtifactID, BasedOn: m.BasedOn, At: m.CreatedAt,
+			Body: c.quiet(m.Body), ReplyTo: m.ReplyTo, ArtifactID: m.ArtifactID, At: m.CreatedAt,
 		})
 	}
 	return out
@@ -754,16 +618,9 @@ func (c *Console) apiRoom(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, roomView{Channel: channel, Messages: c.messageViews(msgs)})
 }
 
-// apiRooms is the list of rooms, with how many lines each holds and how many
-// help requests stand open in it.
 func (c *Console) apiRooms(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	channels, err := c.board.Channels(ctx)
-	if err != nil {
-		apiError(w, err)
-		return
-	}
-	open, err := c.unclosedHelp(ctx)
 	if err != nil {
 		apiError(w, err)
 		return
@@ -775,64 +632,12 @@ func (c *Console) apiRooms(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]room, 0, len(channels))
 	for channel, n := range channels {
-		rr := room{Channel: channel, Lines: n}
-		for _, h := range open {
-			if h.Channel == channel {
-				rr.Open++
-			}
-		}
-		out = append(out, rr)
+		out = append(out, room{Channel: channel, Lines: n})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Channel < out[j].Channel })
 	writeJSON(w, out)
 }
 
-// ---- help requests
-
-// helpView is one help request as the page shows it: who asked, where, what
-// it asked and how it stands.
-type helpView struct {
-	Message  string `json:"message"`
-	Channel  string `json:"channel"`
-	Operator string `json:"operator"`
-	Status   string `json:"status"`
-	Replies  int    `json:"replies"`
-	Body     string `json:"body"`
-	ReplyTo  string `json:"reply_to,omitempty"`
-	At       int64  `json:"at"`
-}
-
-// unclosedHelp is every help request that still stands: one nobody has
-// answered, and one that was answered but not yet taken up by the operator that
-// asked.
-func (c *Console) unclosedHelp(ctx context.Context) ([]board.HelpRequest, error) {
-	open, err := c.board.HelpRequests(ctx, board.HelpOpen)
-	if err != nil {
-		return nil, err
-	}
-	answered, err := c.board.HelpRequests(ctx, board.HelpAnswered)
-	if err != nil {
-		return nil, err
-	}
-	return append(open, answered...), nil
-}
-
-// apiHelp is every help request of the board.
-func (c *Console) apiHelp(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	rows, err := c.board.AllHelpRequests(ctx)
-	if err != nil {
-		apiError(w, err)
-		return
-	}
-	out := make([]helpView, 0, len(rows))
-	for _, h := range rows {
-		hv := helpView{Message: h.MessageID, Channel: h.Channel, Operator: h.OperatorID, Status: h.Status, Replies: h.ReplyCount, At: h.CreatedAt}
-		if m, err := c.board.Message(ctx, h.MessageID); err == nil && m != nil {
-			hv.Body = c.quiet(m.Body)
-			hv.ReplyTo = m.ReplyTo
-		}
-		out = append(out, hv)
-	}
-	writeJSON(w, out)
+func (c *Console) apiHelp(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, []any{})
 }

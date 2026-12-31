@@ -6,8 +6,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-
-	"github.com/llsforset/blacklance/internal/board"
 )
 
 // ChatGoalDraft is one editable target goal inside a chat task draft.
@@ -81,7 +79,6 @@ type ChatTaskProgress struct {
 	PassedAuto          int                   `json:"passed_auto,omitempty"`
 	FailedAuto          int                   `json:"failed_auto,omitempty"`
 	PendingHuman        int                   `json:"pending_human,omitempty"`
-	ChecklistStats      *board.ChecklistStats `json:"checklist_stats,omitempty"`
 	TokensTotal         int64                 `json:"tokens_total,omitempty"`
 	CostUSD             float64               `json:"cost_usd,omitempty"`
 	FactsCount          int                   `json:"facts_count"`

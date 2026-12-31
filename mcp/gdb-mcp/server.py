@@ -106,9 +106,11 @@ def tool_gdb_run_snapshot(args: dict) -> dict:
     if not gdb_bin:
         return {"error": "gdb not installed in container"}
     stdin_hex = args.get("stdin_hex", "")
-    bp = args.get("breakpoint", "")
-    if bp and not re.match(r"^(0x[0-9a-fA-F]+|[A-Za-z0-9_+.]+)$", bp):
+    bp = str(args.get("breakpoint", "")).strip()
+    if bp and not re.match(r"^(\*?0x[0-9a-fA-F]+|[A-Za-z0-9_+.]+)$", bp):
         return {"error": "invalid breakpoint syntax"}
+    if bp.startswith("*"):
+        bp = bp[1:]
     info = tool_inspect_binary({"path": str(p)}).get("file", "")
     stack_cmd = "x/16wx $sp" if "32-bit" in info else "x/16gx $sp"
     in_path = CACHE_DIR / f"stdin_{os.getpid()}.bin"
@@ -149,7 +151,7 @@ def tool_cyclic_find_offset(args: dict) -> dict:
 TOOLS = [
     {"name": "inspect_binary", "description": "Cached file type, mitigations, and defined symbols.", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
     {"name": "disasm_function", "description": "Disassemble one symbol.", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "function": {"type": "string"}}, "required": ["path", "function"]}},
-    {"name": "gdb_run_snapshot", "description": "Run under GDB and return registers, backtrace, disassembly, and stack in one call.", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "stdin_hex": {"type": "string"}, "breakpoint": {"type": "string"}, "timeout_sec": {"type": "integer"}}, "required": ["path"]}},
+    {"name": "gdb_run_snapshot", "description": "Run under GDB and return registers, backtrace, disassembly, and stack in one call.", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "stdin_hex": {"type": "string"}, "breakpoint": {"type": "string", "description": "Hex address (e.g. 0x401234 or *0x401234) or symbol name (e.g. main)."}, "timeout_sec": {"type": "integer"}}, "required": ["path"]}},
     {"name": "cyclic_find_offset", "description": "Cyclic pattern and 4-byte subsequence offset.", "inputSchema": {"type": "object", "properties": {"length": {"type": "integer"}, "subseq": {"type": "string"}}}},
 ]
 HANDLERS = {

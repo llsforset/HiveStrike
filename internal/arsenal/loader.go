@@ -17,20 +17,28 @@ import (
 // Entry is one verification: how to tell a product and its exact version
 // apart. It carries no exploitation steps.
 type Entry struct {
-	ID             string   `yaml:"id" json:"id"`
-	Product        string   `yaml:"product" json:"product"`
-	Aliases        []string `yaml:"aliases,omitempty" json:"aliases,omitempty"`
-	Versions       []string `yaml:"versions" json:"versions"`
-	AutoHint       bool     `yaml:"auto_hint,omitempty" json:"auto_hint,omitempty"`
-	Fingerprint    string   `yaml:"fingerprint" json:"fingerprint"`
+	ID                string   `yaml:"id" json:"id"`
+	Product           string   `yaml:"product" json:"product"`
+	Aliases           []string `yaml:"aliases,omitempty" json:"aliases,omitempty"`
+	Versions          []string `yaml:"versions" json:"versions"`
+	AutoHint          bool     `yaml:"auto_hint,omitempty" json:"auto_hint,omitempty"`
+	Fingerprint       string   `yaml:"fingerprint" json:"fingerprint"`
 	VerifyTemplate    string   `yaml:"verify_template" json:"verify_template"`
 	SuccessOracle     string   `yaml:"success_oracle" json:"success_oracle"`
 	Pitfall           string   `yaml:"pitfall" json:"pitfall"`
+	AuthLevel         string   `yaml:"auth_level,omitempty" json:"auth_level,omitempty"` // none|user|admin
+	RiskLevel         string   `yaml:"risk_level,omitempty" json:"risk_level,omitempty"` // safe_check|intrusive|destructive
+	Tags              []string `yaml:"tags,omitempty" json:"tags,omitempty"`
 	UnverifiedVersion bool     `yaml:"-" json:"unverified_version,omitempty"`
 }
 
 type Catalog struct {
 	Entries []Entry `yaml:"entries"`
+	// exploits is the offline exploit index and exploitsRoot the directory its
+	// scripts are in, both set by SetExploits before the engine runs and only
+	// read afterwards. A lookup that reaches a CVE with a script carries it.
+	exploits     *ExploitIndex
+	exploitsRoot string
 }
 
 // MaxEntryRunes is the size bound of one entry, so a hit stays a short read.
@@ -229,13 +237,63 @@ func semverInRange(obs, expr string) bool {
 	return obs != ""
 }
 
+var reCVEQuery = regexp.MustCompile(`(?i)\bCVE-\d{4}-\d{4,}\b`)
+
 // MatchExact returns the entries of a product whose version list covers the
-// observed version. An empty version matches version-discovery entries of the
-// product: that is the call for "how do I find out the version of this thing".
+// observed version. It also accepts an exact catalog entry ID or CVE ID in the
+// product field (e.g. "CVE-2025-55182" or "REACT-CVE-2025-55182"). An empty
+// version matches version-discovery and advisory entries of the product.
 // When a version is supplied, up to 2 version-confirming entries and up to 3
 // matching CVE advisory entries are returned (at most 5 total, staying concise).
 func (c *Catalog) MatchExact(product, version string) []Entry {
-	prod := c.resolveProduct(normalizeProduct(product))
+	rawProd := strings.TrimSpace(product)
+	if rawProd == "" {
+		return nil
+	}
+	// 1. Direct lookup by entry ID or embedded CVE ID (operators frequently copy
+	// an injected advisory ID such as "REACT-CVE-2025-55182" or "CVE-2025-55182").
+	normRaw := normalizeProduct(rawProd)
+	upperRaw := strings.ToUpper(rawProd)
+	cveTok := strings.ToUpper(reCVEQuery.FindString(rawProd))
+	var idExact, cveIDHits []Entry
+	for _, e := range c.Entries {
+		if strings.EqualFold(e.ID, rawProd) || (normRaw != "" && normalizeProduct(e.ID) == normRaw) {
+			idExact = append(idExact, e)
+			continue
+		}
+		if cveTok != "" && (strings.Contains(strings.ToUpper(e.ID), cveTok) || strings.Contains(strings.ToUpper(e.Pitfall), cveTok)) {
+			cveIDHits = append(cveIDHits, e)
+		}
+	}
+	if len(idExact) > 0 {
+		if len(idExact) > 5 {
+			idExact = idExact[:5]
+		}
+		return idExact
+	}
+	if len(cveIDHits) > 0 {
+		// If the query carried a product prefix alongside the CVE token (e.g.
+		// "REACT-CVE-2025-55182"), prefer entries whose product/alias matches first.
+		prefixPart := strings.TrimSpace(strings.ReplaceAll(upperRaw, cveTok, ""))
+		if normPrefix := normalizeProduct(prefixPart); normPrefix != "" {
+			resolvedPrefix := c.resolveProduct(normPrefix)
+			var preferred []Entry
+			for _, e := range cveIDHits {
+				if normalizeProduct(e.Product) == resolvedPrefix {
+					preferred = append(preferred, e)
+				}
+			}
+			if len(preferred) > 0 {
+				cveIDHits = preferred
+			}
+		}
+		if len(cveIDHits) > 5 {
+			cveIDHits = cveIDHits[:5]
+		}
+		return cveIDHits
+	}
+
+	prod := c.resolveProduct(normRaw)
 	if prod == "" {
 		return nil
 	}
@@ -322,10 +380,14 @@ func (c *Catalog) MatchText(text string, limit int) []Entry {
 		"apache": true, "nginx": true, "mysql": true, "redis": true, "docker": true,
 		"linux": true, "python": true, "nodejs": true,
 	}
+	prof := InferAssetProfile(text, false)
 	// Collect candidate product keywords (length >= 4, or exact distinct tokens like n8n/php/dify).
 	for _, e := range c.Entries {
 		isCVE := strings.Contains(strings.ToUpper(e.ID+" "+e.Pitfall), "CVE-")
 		if !isCVE && !e.AutoHint {
+			continue
+		}
+		if conflictsWithProfile(e, prof) {
 			continue
 		}
 		isWildcard := len(e.Versions) == 1 && strings.TrimSpace(e.Versions[0]) == "*"
@@ -348,7 +410,7 @@ func (c *Catalog) MatchText(text string, limit int) []Entry {
 				matched = true
 				break
 			}
-			if len(needle) >= 5 && !genericWords[needle] {
+			if nameIsDistinct(needle, genericWords) {
 				matchedUnambiguousName = true
 			}
 			// Inspect a window around the product mention for a version string.
@@ -497,12 +559,13 @@ type lookupTool struct{ cat *Catalog }
 func (t *lookupTool) Def() llm.ToolDef {
 	return llm.ToolDef{
 		Name:        "arsenal_lookup",
-		Description: "Offline catalog of how to confirm the exact version of a product. Pass product and version for a hit, or product alone to get the ways to find the version. Returns NO_EXACT_MATCH when nothing matches.",
+		Description: "Offline M:N security catalog matching target component, version, fingerprint, OS/runtime, or CVE ID into Tier-1 strong matches, Tier-2 suspected/unverified-version leads, and Tier-3 MCP/Skill recommendations. Pass product+version, fingerprint/banner text, or a CVE/entry ID whenever a framework, CMS, middleware, or service is identified. Returns NO_EXACT_MATCH when nothing matches.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"product": map[string]any{"type": "string", "description": "Name as seen on the target, e.g. nginx, Apache Tomcat, spring-boot."},
-				"version": map[string]any{"type": "string", "description": "Observed version. Optional: leave it out when the version is still unknown."},
+				"product":     map[string]any{"type": "string", "description": "Product name as seen on the target (e.g. nginx, Apache Tomcat, next.js, hugegraph) or a catalog/CVE ID (e.g. CVE-2025-55182)."},
+				"version":     map[string]any{"type": "string", "description": "Observed version. Optional: leave it out when the version is unknown or querying by CVE/entry ID."},
+				"fingerprint": map[string]any{"type": "string", "description": "Optional raw banner, HTTP headers, OS/runtime note (e.g. 'Linux nginx/1.10.3 PHP/5.6.40 php-fpm'), or feature text for M:N conflict-pruned 3-tier matching."},
 			},
 			"required": []string{"product"},
 		},
@@ -513,11 +576,26 @@ func (t *lookupTool) IsReadOnly() bool { return true }
 
 func (t *lookupTool) Execute(_ context.Context, argsJSON string) (string, error) {
 	var in struct {
-		Product string `json:"product"`
-		Version string `json:"version"`
+		Product     string `json:"product"`
+		Version     string `json:"version"`
+		Fingerprint string `json:"fingerprint"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &in); err != nil {
 		return "", err
+	}
+	if fp := strings.TrimSpace(in.Fingerprint); fp != "" {
+		raw := strings.TrimSpace(in.Product + " " + in.Version + " " + fp)
+		tiered := t.cat.MatchTiered(InferAssetProfile(raw, false), 5)
+		if len(tiered) > 0 {
+			var out bytes.Buffer
+			enc := json.NewEncoder(&out)
+			enc.SetEscapeHTML(false)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(tiered); err != nil {
+				return "", err
+			}
+			return out.String(), nil
+		}
 	}
 	hits := t.cat.MatchExact(in.Product, strings.TrimSpace(in.Version))
 	if len(hits) == 0 {
@@ -529,7 +607,7 @@ func (t *lookupTool) Execute(_ context.Context, argsJSON string) (string, error)
 	enc := json.NewEncoder(&out)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(hits); err != nil {
+	if err := enc.Encode(t.cat.answerOf(hits, in.Product)); err != nil {
 		return "", err
 	}
 	return out.String(), nil

@@ -58,7 +58,7 @@ func (o *operator) Hint(challengeID, text string) error {
 	// the second), and so they are one lead on the board: a operator that reads the
 	// hint twice gains nothing, and a board with the same lead twice sends
 	// two operators at it.
-	_, _, err := o.app.board.PostMessage(ctx, board.ChatMessage{
+	_, err := o.app.board.PostMessage(ctx, board.ChatMessage{
 		Channel: challengeID, AuthorOperator: "operator", AuthorRole: "operator", Kind: board.MsgNote, Body: text,
 	})
 	if errors.Is(err, board.ErrDuplicateMessage) {
@@ -96,9 +96,6 @@ func (o *operator) Redispatch(challengeID string) error {
 	}
 	if ch.Status == board.StatusSolved {
 		return console.Refused("这道题已经解出，不再派遣")
-	}
-	if o.app.commander != nil {
-		o.app.commander.CancelPlan(challengeID)
 	}
 	stopped := o.app.spawner.Redispatch(challengeID)
 	// A challenge that was parked is given time to work in, as the endgame
@@ -148,14 +145,11 @@ func (o *operator) SayIn(channel, text, replyTo string) error {
 	if replyTo != "" {
 		kind = board.MsgReply
 	}
-	_, _, err := o.app.board.PostMessage(ctx, board.ChatMessage{
+	_, err := o.app.board.PostMessage(ctx, board.ChatMessage{
 		Channel: channel, AuthorOperator: "operator", AuthorRole: "operator", Kind: kind, Body: text, ReplyTo: replyTo,
 	})
 	if errors.Is(err, board.ErrDuplicateMessage) {
 		return console.Refused("这句话已经发过了")
-	}
-	if errors.Is(err, board.ErrInvalidReplyTarget) {
-		return console.Refused("要回复的消息不在该频道中")
 	}
 	if err != nil {
 		return fmt.Errorf("write the operator's line into %s: %w", channel, err)

@@ -33,6 +33,13 @@ type Router struct {
 	streaks  map[string]int
 	sems     map[string]chan struct{}
 	apiKeys  map[string]string // optional in-memory/UI key overrides by profile ID
+
+	// Strictly per-challenge 429 pacing & AIMD concurrency state so one heavy
+	// challenge hitting minute TPM limits never throttles other challenges.
+	chalPacing       map[string]*chalPacingState
+	minuteRLSchedule []time.Duration // optional test override
+	chalPaceWindow   time.Duration   // optional test override
+	chalStaggerStep  time.Duration   // optional test override
 }
 
 func NewRouter(profiles []config.ModelProfile, recorder TokenRecorder) *Router {
@@ -259,6 +266,19 @@ func (r *Router) TierUsesThinking(tier, pinnedProfileID string) bool {
 		strings.TrimSpace(p.ReasoningEffort) != ""
 }
 
+// TierSupportsVision reports whether the primary candidate profile for (tier,
+// pinnedProfileID) declares multimodal image input support.
+func (r *Router) TierSupportsVision(tier, pinnedProfileID string) bool {
+	if r == nil {
+		return false
+	}
+	cands := r.candidates(CompletionRequest{Tier: tier, PinnedProfileID: pinnedProfileID})
+	if len(cands) == 0 {
+		return false
+	}
+	return cands[0].SupportsVision
+}
+
 // Available reports whether a operator can be sent right now. It is what the
 // commander asks before it decides, and while it is false the commander holds the
 // ladder: operators sent into an outage only burn every challenge's active budget.
@@ -379,11 +399,20 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (*Completi
 		return nil, err
 	}
 	var lastErr error
+	rateLimitedModels := make(map[string]bool)
 	for _, p := range cands {
 		if r.inCooldown(p.ID) {
 			continue
 		}
-		for attempt := 0; attempt < 3; attempt++ {
+		modelKey := CanonicalModelKey(p.Model)
+		if modelKey != "" && rateLimitedModels[modelKey] {
+			continue
+		}
+		maxAttempts := 3
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			if err := r.waitChallengePacing(ctx, req.ChallengeID); err != nil {
+				return nil, err
+			}
 			rel, err := r.acquire(ctx, p)
 			if err != nil {
 				return nil, err
@@ -423,6 +452,28 @@ func (r *Router) Complete(ctx context.Context, req CompletionRequest) (*Completi
 				// 400 is a malformed request; do not cascade across lower tiers
 				// or trip their cooldown streaks.
 				return nil, fmt.Errorf("%w: %w", ErrExhausted, lastErr)
+			}
+			if ok && ae.MinuteRateLimit {
+				// Minute-window TPM/RPM 429: apply strictly per-challenge pacing
+				// and cross-window exponential backoff without tripping the global
+				// 2-minute profile circuit breaker for other challenges.
+				r.noteChallengeRateLimit(req.ChallengeID, p.ID, ae.RetryAfter)
+				if maxAttempts < 5 {
+					maxAttempts = 5
+				}
+				if attempt < maxAttempts-1 {
+					wait := r.rateLimitBackoffDelay(attempt, ae.RetryAfter)
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(wait):
+					}
+					continue
+				}
+				if modelKey != "" {
+					rateLimitedModels[modelKey] = true
+				}
+				break
 			}
 			if ok && ae.Retryable && attempt < 2 {
 				select {

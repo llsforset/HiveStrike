@@ -67,8 +67,12 @@ type Coordinator struct {
 	// and has not released.
 	started map[string]bool
 	// want is the set of challenges that asked for a target and are waiting
-	// for one: a slot, or a start that has not succeeded yet.
-	want map[string]bool
+	// for one: a slot, or a start that has not succeeded yet. wantOrder tracks
+	// FIFO priority order so Flush starts waiting challenges strictly in the
+	// Commander's priority order rather than Go map iteration order.
+	want      map[string]bool
+	wantOrder map[string]uint64
+	wantSeq   uint64
 	// nextTry is when a failed start or stop is made again.
 	nextTry map[string]time.Time
 	// lastErr is the error of the last failed call, per challenge.
@@ -94,7 +98,7 @@ func NewCoordinator(rng Range, b *board.Board) *Coordinator {
 	}
 	return &Coordinator{
 		rng: rng, board: b,
-		started: map[string]bool{}, want: map[string]bool{}, nextTry: map[string]time.Time{},
+		started: map[string]bool{}, want: map[string]bool{}, wantOrder: map[string]uint64{}, nextTry: map[string]time.Time{},
 		lastErr: map[string]error{}, pendingStop: map[string]bool{}, info: map[string]ChallengeInfo{},
 		resets: map[string]int{}, inFlight: map[string]bool{},
 	}
@@ -226,6 +230,7 @@ func (c *Coordinator) Sync(ctx context.Context) error {
 				// The range started it, or this process did before a restart.
 				c.started[id] = true
 				delete(c.want, id)
+		delete(c.wantOrder, id)
 				delete(c.nextTry, id)
 				delete(c.lastErr, id)
 				c.logf("[range] %s is %s on the range; taking it over", id, ci.State)
@@ -246,11 +251,11 @@ func (c *Coordinator) Sync(ctx context.Context) error {
 						// Notify currently running operators in the challenge room immediately
 						// when a live target rotates ports/addresses (e.g. mid-run reset) so
 						// they never waste turns sleeping or port-scanning stale hosts.
-						_, _, _ = c.board.PostMessage(context.WithoutCancel(ctx), board.ChatMessage{
+						_, _ = c.board.PostMessage(context.WithoutCancel(ctx), board.ChatMessage{
 							Channel:        id,
 							AuthorOperator: "commander",
 							AuthorRole:     "system",
-							Kind:           board.MsgSystem,
+							Kind:           board.MsgCommander,
 							Body:           fmt.Sprintf("TARGET ENDPOINTS UPDATED by range: %s (previous endpoint(s) %s closed after reset/rotation; replay proven primitives against the new endpoint immediately).", strings.Join(ci.Endpoints, ", "), strings.Join(prevAddrs, ", ")),
 						})
 					}
@@ -279,7 +284,7 @@ func (c *Coordinator) store(ctx context.Context, chals []ChallengeInfo, _ []boar
 		}
 		if err := c.board.UpsertChallenge(ctx, board.Challenge{
 			ID: ci.ID, Title: ci.Title, Description: ci.Description, TargetEndpoints: endpoints,
-			TaskKind: board.TaskKind(ci.TaskKind), WritePolicy: ci.WritePolicy, WorkspaceDir: ci.WorkspaceDir,
+			TaskKind: board.NormalizeTaskKind(ci.TaskKind, false), WorkspaceDir: ci.WorkspaceDir,
 			BasePoints: ci.Points, Difficulty: rangeDifficulty(ci.Difficulty),
 		}); err != nil {
 			c.logf("[range] could not store %s: %v", ci.ID, err)
@@ -384,7 +389,11 @@ func (c *Coordinator) EnsureStarted(ctx context.Context, id string) ([]string, e
 		addrs, err := c.rng.StartChallenge(ctx, id)
 		return c.afterStart(ctx, id, addrs, err)
 	}
-	c.want[id] = true
+	if !c.want[id] {
+		c.want[id] = true
+		c.wantSeq++
+		c.wantOrder[id] = c.wantSeq
+	}
 	if c.inFlight[id] {
 		c.mu.Unlock()
 		return nil, errors.New("target container start in flight")
@@ -431,6 +440,7 @@ func (c *Coordinator) afterStart(ctx context.Context, id string, addrs []string,
 		wasStarted := c.started[id]
 		c.started[id] = true
 		delete(c.want, id)
+		delete(c.wantOrder, id)
 		c.setHosts(id, addrs)
 		_ = c.board.SetTargetEndpoints(context.WithoutCancel(ctx), id, addrs)
 		if len(addrs) == 0 {
@@ -505,6 +515,7 @@ func (c *Coordinator) Release(ctx context.Context, id string) error {
 			// Nothing to close on this range: the slot is not held either.
 			delete(c.started, id)
 			delete(c.want, id)
+		delete(c.wantOrder, id)
 			return nil
 		}
 		c.pendingStop[id] = true
@@ -568,6 +579,7 @@ func (c *Coordinator) ReleaseAll(ctx context.Context) error {
 				c.mu.Lock()
 				c.started = map[string]bool{}
 				c.want = map[string]bool{}
+				c.wantOrder = map[string]uint64{}
 				c.pendingStop = map[string]bool{}
 				c.mu.Unlock()
 				return nil
@@ -688,14 +700,33 @@ func (c *Coordinator) Flush(ctx context.Context) error {
 		queue = append(queue, pending{id, false})
 		queued[id] = true
 	}
-	if c.slotsLocked() > 0 {
+	if slots := c.slotsLocked(); slots > 0 {
+		var wantIDs []string
 		for id := range c.want {
 			if c.started[id] || c.inFlight[id] || queued[id] {
+				continue
+			}
+			if ci, ok := c.info[id]; ok && ci.Completed {
+				delete(c.want, id)
+				delete(c.wantOrder, id)
 				continue
 			}
 			if t, ok := c.nextTry[id]; ok && now.Before(t) {
 				continue
 			}
+			wantIDs = append(wantIDs, id)
+		}
+		sort.Slice(wantIDs, func(i, j int) bool {
+			oi, oj := c.wantOrder[wantIDs[i]], c.wantOrder[wantIDs[j]]
+			if oi != oj {
+				return oi < oj
+			}
+			return wantIDs[i] < wantIDs[j]
+		})
+		if len(wantIDs) > slots {
+			wantIDs = wantIDs[:slots]
+		}
+		for _, id := range wantIDs {
 			queue = append(queue, pending{id, false})
 			queued[id] = true
 		}

@@ -184,3 +184,40 @@ func extractPlaceholder(s, kind string) string {
 	}
 	return s[i : i+j+2]
 }
+
+type blockingReadCloser struct {
+	closed chan struct{}
+}
+
+func (b *blockingReadCloser) Read(p []byte) (int, error) {
+	<-b.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (b *blockingReadCloser) Close() error {
+	select {
+	case <-b.closed:
+	default:
+		close(b.closed)
+	}
+	return nil
+}
+
+func TestRestoreResponseCloseUnblocksUpstreamRead(t *testing.T) {
+	restoreArmed.Store(true)
+	src := &blockingReadCloser{closed: make(chan struct{})}
+	resp := &http.Response{
+		StatusCode: 200,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       src,
+	}
+	RestoreResponse(resp)
+	if err := resp.Body.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-src.closed:
+	default:
+		t.Fatal("closing restored response body must also close underlying src to prevent goroutine leak")
+	}
+}

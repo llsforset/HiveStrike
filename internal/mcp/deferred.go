@@ -32,10 +32,17 @@ type discoverCall struct {
 	err  error
 }
 
+type startCall struct {
+	done chan struct{}
+	err  error
+}
+
 type Manager struct {
 	specs          map[string]ServerSpec
 	mu             sync.Mutex
 	clients        map[string]*managedClient
+	starting       map[string]*startCall
+	chalGen        map[string]uint64
 	listCache      map[string]string
 	schemaCache    map[string][]llm.ToolDef
 	discovering    map[string]*discoverCall
@@ -51,6 +58,8 @@ func NewManager(specs map[string]ServerSpec) *Manager {
 	return &Manager{
 		specs:          specs,
 		clients:        make(map[string]*managedClient),
+		starting:       make(map[string]*startCall),
+		chalGen:        make(map[string]uint64),
 		listCache:      make(map[string]string),
 		schemaCache:    make(map[string][]llm.ToolDef),
 		discovering:    make(map[string]*discoverCall),
@@ -70,9 +79,10 @@ func (m *Manager) SetIdleTTL(defaultTTL, browserTTL time.Duration) {
 }
 
 func clientKey(challengeID, name string) string {
-	// Isolate stateful per-challenge MCP servers so one operator's cancellation
-	// or completion never wipes another challenge's session or leaks proxy scope.
-	if challengeID != "" && (name == "gdb-mcp" || name == "re-mcp" || name == "redteam-mcp" || name == "browser-mcp") {
+	// Isolate every MCP server per challenge when challengeID is present so one
+	// challenge's cancellation, idle timeout, workspace path, or restart never
+	// interferes with another challenge.
+	if challengeID != "" {
 		return challengeID + ":" + name
 	}
 	return name
@@ -154,54 +164,101 @@ func (m *Manager) drop(key string, expected *StdioClient) {
 }
 
 // acquire gets or lazily starts the MCP server and increments its in-flight
-// count so the idle reaper never closes an active RPC mid-call.
-func (m *Manager) acquire(challengeID, name, workDir, proxyURL string) (*StdioClient, string, func(), error) {
+// count so the idle reaper never closes an active RPC mid-call. Subprocess
+// startup runs outside m.mu with per-key singleflight so slow forks never block
+// unrelated challenges and concurrent callers never spawn duplicate servers.
+func (m *Manager) acquire(ctx context.Context, challengeID, name, workDir, proxyURL string) (*StdioClient, string, func(), error) {
 	key := clientKey(challengeID, name)
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return nil, key, nil, fmt.Errorf("mcp manager closed")
-	}
-	if mc, ok := m.clients[key]; ok {
-		if mc.client.Exited() {
-			delete(m.clients, key)
-		} else {
-			mc.inFlight++
-			mc.lastUsed = time.Now()
-			c := mc.client
+	for {
+		m.mu.Lock()
+		if m.closed {
 			m.mu.Unlock()
-			return c, key, m.releaseFn(key, c), nil
+			return nil, key, nil, fmt.Errorf("mcp manager closed")
 		}
-	}
-	spec, ok := m.specs[name]
-	if !ok {
+		if mc, ok := m.clients[key]; ok {
+			if mc.client.Exited() {
+				delete(m.clients, key)
+			} else {
+				mc.inFlight++
+				mc.lastUsed = time.Now()
+				c := mc.client
+				m.mu.Unlock()
+				return c, key, m.releaseFn(key, c), nil
+			}
+		}
+		if sc, inFlight := m.starting[key]; inFlight {
+			m.mu.Unlock()
+			select {
+			case <-sc.done:
+				if sc.err != nil {
+					return nil, key, nil, sc.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, key, nil, ctx.Err()
+			}
+		}
+		spec, ok := m.specs[name]
+		if !ok {
+			m.mu.Unlock()
+			return nil, key, nil, fmt.Errorf("unknown mcp server %q", name)
+		}
+		// Run per-challenge MCP servers directly inside the operator-owned challenge
+		// workspace so relative paths and caches (e.g. .web_surface.json) land in
+		// workDir rather than root-owned /app.
+		if workDir != "" && key != name {
+			spec.WorkDir = workDir
+		}
+		// Only network-capable MCP servers receive the configured egress proxy URL.
+		if name == "browser-mcp" && proxyURL != "" {
+			spec.ProxyURL = proxyURL
+		}
+		if m.starting == nil {
+			m.starting = make(map[string]*startCall)
+		}
+		sc := &startCall{done: make(chan struct{})}
+		m.starting[key] = sc
+		var gen uint64
+		if challengeID != "" {
+			gen = m.chalGen[challengeID]
+		}
 		m.mu.Unlock()
-		return nil, key, nil, fmt.Errorf("unknown mcp server %q", name)
-	}
-	// Run per-challenge MCP servers directly inside the operator-owned challenge
-	// workspace so relative paths and caches (e.g. .web_surface.json) land in
-	// workDir rather than root-owned /app.
-	if workDir != "" && key != name {
-		spec.WorkDir = workDir
-	}
-	// Only network-capable MCP servers receive the configured egress proxy URL.
-	if name == "browser-mcp" && proxyURL != "" {
-		spec.ProxyURL = proxyURL
-	}
-	c, err := StartStdio(spec)
-	if err != nil {
+
+		c, err := StartStdio(spec)
+
+		m.mu.Lock()
+		delete(m.starting, key)
+		if err != nil {
+			m.mu.Unlock()
+			sc.err = err
+			close(sc.done)
+			return nil, key, nil, err
+		}
+		if m.closed {
+			m.mu.Unlock()
+			_ = c.Close()
+			sc.err = fmt.Errorf("mcp manager closed")
+			close(sc.done)
+			return nil, key, nil, sc.err
+		}
+		if challengeID != "" && m.chalGen[challengeID] != gen {
+			m.mu.Unlock()
+			_ = c.Close()
+			sc.err = fmt.Errorf("mcp challenge %s closed during startup", challengeID)
+			close(sc.done)
+			return nil, key, nil, sc.err
+		}
+		m.clients[key] = &managedClient{
+			client:   c,
+			server:   name,
+			lastUsed: time.Now(),
+			inFlight: 1,
+		}
+		m.ensureReaperLocked()
 		m.mu.Unlock()
-		return nil, key, nil, err
+		close(sc.done)
+		return c, key, m.releaseFn(key, c), nil
 	}
-	m.clients[key] = &managedClient{
-		client:   c,
-		server:   name,
-		lastUsed: time.Now(),
-		inFlight: 1,
-	}
-	m.ensureReaperLocked()
-	m.mu.Unlock()
-	return c, key, m.releaseFn(key, c), nil
 }
 
 func (m *Manager) releaseFn(key string, c *StdioClient) func() {
@@ -230,6 +287,10 @@ func (m *Manager) CloseChallenge(challengeID string) {
 	prefix := challengeID + ":"
 	var closing []*StdioClient
 	m.mu.Lock()
+	if m.chalGen == nil {
+		m.chalGen = make(map[string]uint64)
+	}
+	m.chalGen[challengeID]++
 	for k, mc := range m.clients {
 		if strings.HasPrefix(k, prefix) {
 			closing = append(closing, mc.client)
@@ -502,14 +563,16 @@ func (t *directMCPTool) Execute(ctx context.Context, argsJSON string) (string, e
 			return fmt.Sprintf("invalid %s arguments: %v", t.def.Name, err), nil
 		}
 	}
-	c, key, release, err := t.mgr.acquire(t.challengeID, t.server, t.workDir, t.proxyURL)
+	c, key, release, err := t.mgr.acquire(ctx, t.challengeID, t.server, t.workDir, t.proxyURL)
 	if err != nil {
 		return err.Error(), nil
 	}
 	raw, err := c.RPC(ctx, "tools/call", map[string]any{"name": t.origName, "arguments": args})
 	release()
 	if err != nil {
-		t.mgr.drop(key, c)
+		if !isRPCWaitErr(err) {
+			t.mgr.drop(key, c)
+		}
 		return err.Error(), nil
 	}
 	if t.filter == nil || t.challengeID == "" {
@@ -560,14 +623,16 @@ func (s *searchTool) Execute(ctx context.Context, argsJSON string) (string, erro
 	if ok {
 		return cached, nil
 	}
-	c, key, release, err := s.mgr.acquire(s.challengeID, in.Server, s.workDir, s.proxyURL)
+	c, key, release, err := s.mgr.acquire(ctx, s.challengeID, in.Server, s.workDir, s.proxyURL)
 	if err != nil {
 		return err.Error(), nil
 	}
 	res, err := c.RPC(ctx, "tools/list", map[string]any{})
 	release()
 	if err != nil {
-		s.mgr.drop(key, c)
+		if !isRPCWaitErr(err) {
+			s.mgr.drop(key, c)
+		}
 		return err.Error(), nil
 	}
 	wrapped, _ := rtk.WrapUntrusted("mcp:list:"+in.Server, string(res))
@@ -617,14 +682,16 @@ func (t *callTool) Execute(ctx context.Context, argsJSON string) (string, error)
 	if t.allow != nil && !t.allow[in.Server] {
 		return fmt.Sprintf("mcp server %q is not assigned to this operator profile", in.Server), nil
 	}
-	c, key, release, err := t.mgr.acquire(t.challengeID, in.Server, t.workDir, t.proxyURL)
+	c, key, release, err := t.mgr.acquire(ctx, t.challengeID, in.Server, t.workDir, t.proxyURL)
 	if err != nil {
 		return err.Error(), nil
 	}
 	raw, err := c.RPC(ctx, "tools/call", map[string]any{"name": in.Tool, "arguments": in.Arguments})
 	release()
 	if err != nil {
-		t.mgr.drop(key, c)
+		if !isRPCWaitErr(err) {
+			t.mgr.drop(key, c)
+		}
 		return err.Error(), nil
 	}
 	if t.filter == nil || t.challengeID == "" {

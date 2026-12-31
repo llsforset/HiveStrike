@@ -34,6 +34,9 @@ type ModelProfile struct {
 	// StreamUsage asks the gateway for a usage block in the SSE stream.
 	// Turn it on only for gateways that accept OpenAI stream_options.
 	StreamUsage bool `yaml:"stream_usage"`
+	// SupportsVision declares that this model accepts OpenAI multimodal
+	// image_url content parts (e.g. PNG/JPEG attachments from read_file).
+	SupportsVision bool `yaml:"supports_vision"`
 }
 
 type Features struct {
@@ -103,10 +106,14 @@ type Features struct {
 	// DAG news, key-asset breakthroughs, operator hints, direct replies, and
 	// explicit @operator/@lane mentions.
 	BoardSync bool `yaml:"boardsync"`
+	// LLMCompaction enables Pi-style LLM-driven structured context compaction
+	// and branch summarization (falling back cleanly to deterministic compaction
+	// when disabled or if a summarization call fails).
+	LLMCompaction bool `yaml:"llm_compaction"`
 }
 
 func DefaultFeatures() Features {
-	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestOperators: true, Verification: true, Bounties: true, Votes: true, Disputes: true, Difficulty: true, Council: true}
+	return Features{RTK: true, Observer: true, FastPath: true, DeadEnds: true, Arsenal: true, BoardRead: true, ClaimOrder: true, Rebuttals: true, Autonomy: true, RequestOperators: true, Verification: true, Bounties: true, Votes: true, Disputes: true, Difficulty: true, Council: true, LLMCompaction: true}
 }
 
 type Config struct {
@@ -117,6 +124,9 @@ type Config struct {
 	// MCPDir holds the MCP servers. Missing directory: the deferred MCP tools
 	// are simply not offered.
 	MCPDir string `yaml:"mcp_dir"`
+	// SkillPaths lists optional directories or markdown files scanned for
+	// Pi-style Agent Skills (SKILL.md) exposed via progressive disclosure.
+	SkillPaths []string `yaml:"skill_paths"`
 	// AutoSubmitFlags turns the capture path on: a flag seen in any tool output
 	// is submitted at once. nil means on.
 	AutoSubmitFlags   *bool         `yaml:"auto_submit_flags"`
@@ -409,6 +419,8 @@ func Load(yamlPath string) (*Config, error) {
 				cfg.Features.Difficulty = false
 			case "boardsync":
 				cfg.Features.BoardSync = false
+			case "llmcompaction", "llm_compaction":
+				cfg.Features.LLMCompaction = false
 			}
 		}
 	}

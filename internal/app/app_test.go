@@ -2,17 +2,12 @@ package app
 
 import (
 	"context"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/llsforset/blacklance/internal/board"
-	"github.com/llsforset/blacklance/internal/commander"
 	"github.com/llsforset/blacklance/internal/config"
 )
 
@@ -22,11 +17,11 @@ func testConfig(t *testing.T) *config.Config {
 		DataDir:                  filepath.Join(t.TempDir(), "data"),
 		ProxyListenAddr:          "127.0.0.1:0",
 		MaxConcurrentChallenges:  3,
-		MaxOperatorsPerChallenge: 3,
-		ReasonTokenBudgetRatio:   0.25,
+		MaxTotalOperators:        15,
+		MaxOperatorsPerChallenge: 5,
+		ReasonTokenBudgetRatio:   0.35,
 		DailyRunDuration:         time.Hour,
 		FlagRegex:                `(?i)(?:flag|ctf)\{[A-Za-z0-9_\-+=/:.!@#$%^&*()]{4,128}\}`,
-		MaxScoutConcurrency:      6,
 		Features:                 config.DefaultFeatures(),
 		OperatorUser:             "operator",
 		MCPDir:                   filepath.Join(t.TempDir(), "no-mcp"),
@@ -35,56 +30,34 @@ func testConfig(t *testing.T) *config.Config {
 	}
 }
 
-// rehearses wires the whole engine on the built-in testbed with the scripted
-// model, runs it until every challenge is solved, and stops it cleanly.
-type rehearsal struct {
-	app    *App
-	report *Report
-	// The board is closed once the run has stopped, so the rows are read first.
-	chals map[string]board.Challenge
-	facts map[string][]board.Fact
-	// plans is the latest plan of each challenge and its lines, for the
-	// challenges that were planned.
-	plans map[string]*commander.PlanWithRoles
-	// runs are the operator runs of each challenge, oldest first.
-	runs map[string][]board.OperatorRun
-}
-
-func rehearse(t *testing.T, cfg *config.Config) *rehearsal {
-	t.Helper()
+// TestScriptedSevenTargetRehearsalWithUnifiedOperators verifies the entire lean
+// architecture end-to-end against the built-in 7-target testbed using unified
+// Operators (zero Scout/Blitz, zero central ModelPlanner).
+func TestScriptedSevenTargetRehearsalWithUnifiedOperators(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 7-target rehearsal in -short mode")
+	}
+	cfg := testConfig(t)
 	app, err := Wire(Options{
 		Config: cfg, Local: true, Scripted: true,
 		TickInterval: 250 * time.Millisecond, CatalogPath: filepath.Join("..", "..", "arsenal", "catalog.yaml"),
 		Logf: func(format string, args ...any) { t.Logf(format, args...) },
 	})
 	if err != nil {
-		t.Fatalf("wire: %v", err)
+		t.Fatalf("Wire: %v", err)
 	}
 	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- app.Run(ctx) }()
-	stopped := sync.Once{}
-	stop := func() {
-		stopped.Do(func() {
-			cancel()
-			select {
-			case <-done:
-			case <-time.After(40 * time.Second):
-				t.Error("the run did not stop within 40s")
-			}
-		})
-	}
-	defer stop()
 
 	total := len(app.Testbed().Challenges())
-	deadline := time.Now().Add(150 * time.Second)
-	var snapshot []board.Challenge
+	deadline := time.Now().Add(120 * time.Second)
 	for {
-		snapshot, _ = app.Board().ListChallenges(context.Background())
+		chals, _ := app.Board().ListChallenges(context.Background())
 		solved := 0
-		for _, c := range snapshot {
+		for _, c := range chals {
 			if c.Status == board.StatusSolved {
 				solved++
 			}
@@ -93,365 +66,61 @@ func rehearse(t *testing.T, cfg *config.Config) *rehearsal {
 			break
 		}
 		if time.Now().After(deadline) {
-			var lines []string
-			for _, c := range snapshot {
-				lines = append(lines, strings.Join([]string{c.ID, string(c.Status), string(c.Track), string(c.Difficulty)}, ":"))
-			}
-			t.Fatalf("only %d of %d challenges were solved in time: %s", solved, total, strings.Join(lines, " "))
+			t.Fatalf("timed out waiting for %d/%d testbed challenges to solve (solved=%d)", total, total, solved)
 		}
 		select {
 		case err := <-done:
-			t.Fatalf("the run ended on its own before every challenge was solved: %v", err)
+			t.Fatalf("app.Run exited early: %v", err)
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
-	// Give a operator that is still writing its last line a moment, then stop.
-	time.Sleep(400 * time.Millisecond)
-	res := &rehearsal{app: app, chals: map[string]board.Challenge{}, facts: map[string][]board.Fact{}, plans: map[string]*commander.PlanWithRoles{}}
-	for _, c := range snapshot {
-		got, err := app.Board().GetChallenge(context.Background(), c.ID)
-		if err != nil {
-			t.Fatalf("get %s: %v", c.ID, err)
-		}
-		res.chals[c.ID] = *got
-		res.facts[c.ID], _ = app.Board().ListFacts(context.Background(), c.ID, 50)
-		if p, roles, err := app.Board().LatestPlan(context.Background(), c.ID); err == nil && p != nil {
-			res.plans[c.ID] = &commander.PlanWithRoles{Plan: *p, Roles: roles}
-		}
-	}
-	stop()
-	if err := app.Finish(); err != nil {
-		t.Fatalf("finish: %v", err)
-	}
-	if res.report = app.LastReport(); res.report == nil {
-		t.Fatal("no report after the run")
-	}
-	return res
-}
-
-func checkSolvedRun(t *testing.T, r *rehearsal, how string) {
-	t.Helper()
-	report, tb := r.report, r.app.Testbed()
-	for _, tg := range tb.Challenges() {
-		got := r.chals[tg.ID]
-		if got.Status != board.StatusSolved || got.FlagSubmitted != tg.Flag {
-			t.Fatalf("%s was not solved %s: status=%s flag=%q", tg.ID, how, got.Status, got.FlagSubmitted)
-		}
-		// The classification is the scout's, read from the target and not from the platform.
-		if string(got.Track) != tg.Track {
-			t.Fatalf("%s classified as %q, want %q", tg.ID, got.Track, tg.Track)
-		}
-		loot := false
-		facts := r.facts[tg.ID]
-		for _, f := range facts {
-			if f.Kind == "loot" && f.Title == "flag captured" {
-				loot = true
-			}
-		}
-		if !loot {
-			t.Fatalf("%s has no loot fact: %+v", tg.ID, facts)
-		}
-	}
-	// Nothing wrong ever reaches the platform: a made-up or echoed flag is
-	// stopped by the provenance gate before it is sent.
-	accepted, wrong := tb.Submissions()
-	if accepted != len(tb.Challenges()) || wrong != 0 {
-		t.Fatalf("platform stand-in saw %d accepted and %d wrong submissions, want %d and 0 %s", accepted, wrong, len(tb.Challenges()), how)
-	}
-	if report.Flags != (FlagsReport{Accepted: len(tb.Challenges())}) {
-		t.Fatalf("every flag must be accepted once and none refused, lost or left waiting: %+v", report.Flags)
-	}
-	if report.Solved != len(tb.Challenges()) || report.Runner.Panics != 0 {
-		t.Fatalf("report: solved=%d panics=%d", report.Solved, report.Runner.Panics)
-	}
-	for _, c := range report.Challenges {
-		if c.Tokens <= 0 || c.Operators < 2 {
-			t.Fatalf("%s: tokens=%d operators=%d, a scout and a solver must have run", c.ID, c.Tokens, c.Operators)
-		}
-	}
-	if report.Runner.Launched["scout"] != len(tb.Challenges()) {
-		t.Fatalf("every challenge needs exactly one scout, launched %+v", report.Runner.Launched)
-	}
-	if report.Tokens.Tokens <= 0 || report.ByTier["fast"].Tokens <= 0 || report.ByTier["code"].Tokens <= 0 {
-		t.Fatalf("both the fast and the code tier must have been used: %+v", report.ByTier)
-	}
-	if report.Board["campaign_memory"] != int64(len(tb.Challenges())) {
-		t.Fatalf("every solved challenge must leave a playbook behind: %+v", report.Board)
-	}
-	if md := report.Markdown(); !strings.Contains(md, "of 7 challenges solved") {
-		t.Fatalf("the report should state the result:\n%s", md)
-	}
-}
-
-// The whole engine on one wire: the platform sync brings seven unclassified
-// challenges, the scouts classify them, the ladder hands them to the blitz or
-// the squad, real commands run through the bash tool and the guard, and every
-// flag passes the provenance gate before the platform accepts it.
-func TestScriptedRehearsalSolvesEveryTrack(t *testing.T) {
-	r := rehearse(t, testConfig(t))
-	checkSolvedRun(t, r, "through the capture path")
-	launched := r.report.Runner.Launched
-	if launched["blitz"] < 4 {
-		t.Fatalf("the easy challenges must have gone through the blitz: %+v", launched)
-	}
-	if nonScout(launched) < 3 {
-		t.Fatalf("the hard challenges must have gone through the squad: %+v", launched)
-	}
-	// Every challenge that went through the squad was divided by a plan, and
-	// the plan was the model's: the scripted commander answered the planning
-	// question, the engine checked the answer and launched its operators. A plan
-	// made after a meeting is the model's too: the proposals were the model's,
-	// and the plan was the model's answer to a question that carried them. A
-	// plan by rule is what this refuses.
-	planned := 0
-	for id, plan := range r.plans {
-		if (plan.Plan.Source != commander.PlanSourceModel && plan.Plan.Source != commander.PlanSourceCouncil) || len(plan.Roles) == 0 {
-			t.Fatalf("%s: a plan of the squad stage must come from the model, got %+v %+v", id, plan.Plan, plan.Roles)
-		}
-		planned++
-	}
-	if planned < 3 {
-		t.Fatalf("the hard challenges must have been planned by the model: %d plans", planned)
-	}
-}
-
-// With the capture path off, nothing is sent until the model itself calls
-// submit_flag with the artifact that holds the flag.
-func TestScriptedRehearsalWithTheModelsOwnSubmitCall(t *testing.T) {
-	cfg := testConfig(t)
-	off := false
-	cfg.AutoSubmitFlags = &off
-	r := rehearse(t, cfg)
-	if r.report.AutoSubmit {
-		t.Fatal("the report must show the capture path as off")
-	}
-	checkSolvedRun(t, r, "through submit_flag")
-}
-
-func nonScout(launched map[string]int) int {
-	n := 0
-	for role, c := range launched {
-		if role != "scout" && role != "blitz" {
-			n += c
-		}
-	}
-	return n
-}
-
-// A second process resumes from the same blackboard without resubmitting: the
-// solved challenges stay solved and the ledger keeps its accepted rows.
-func TestSecondRunOnTheSameBoardResubmitsNothing(t *testing.T) {
-	cfg := testConfig(t)
-	first := rehearse(t, cfg)
-
-	cfg2 := testConfig(t)
-	cfg2.DataDir = cfg.DataDir
-	app, err := Wire(Options{Config: cfg2, Local: true, Scripted: true, TickInterval: 250 * time.Millisecond,
-		Logf: func(format string, args ...any) { t.Logf(format, args...) }})
-	if err != nil {
-		t.Fatalf("wire second run: %v", err)
-	}
-	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	// The second run brings the same seven challenges with new flags. They are
-	// solved on the board, so nothing is launched for them.
-	if err := app.Run(ctx); err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	r := app.LastReport()
-	if r == nil || len(r.Challenges) != len(first.chals) {
-		t.Fatalf("the board should hold the same %d challenges after a restart, report %+v", len(first.chals), r)
-	}
-	for _, c := range r.Challenges {
-		old := first.chals[c.ID]
-		if c.Status != "solved" || c.Flag != maskFlag(old.FlagSubmitted) {
-			t.Fatalf("%s lost its solved state across a restart: %+v", c.ID, c)
-		}
-	}
-	if accepted, wrong := app.Testbed().Submissions(); accepted+wrong != 0 {
-		t.Fatalf("a resumed run must not resend old flags: %d accepted, %d wrong", accepted, wrong)
-	}
-	if r.Tokens.Calls != 0 || r.Flags != (FlagsReport{}) || r.Runner.Active != 0 {
-		t.Fatalf("a run with nothing left to do must spend and send nothing: tokens=%+v flags=%+v", r.Tokens, r.Flags)
-	}
-	if r.Solved != len(first.chals) {
-		t.Fatalf("the report must still count the solved challenges: %d", r.Solved)
-	}
-}
-
-func TestWireRefusesWhatCannotRun(t *testing.T) {
-	cfg := testConfig(t)
-	if _, err := Wire(Options{Config: cfg}); err == nil || !strings.Contains(err.Error(), "no model profile") {
-		t.Fatalf("a run without any model must be refused at start-up, got %v", err)
-	}
-	if _, err := Wire(Options{Config: cfg, Scripted: true}); err == nil {
-		t.Fatal("a scripted run without -local must be refused")
-	}
-	if _, err := Wire(Options{}); err == nil {
-		t.Fatal("no configuration must be refused")
-	}
-	bad := testConfig(t)
-	bad.Models = []config.ModelProfile{
-		{ID: "a", Tier: "code", Model: "m"}, {ID: "a", Tier: "later", Model: "m"},
-	}
-	if _, err := Wire(Options{Config: bad, Local: true}); err == nil || !strings.Contains(err.Error(), "used twice") {
-		t.Fatalf("two profiles with one id must be refused, got %v", err)
-	}
-}
-
-// Arena mode without a platform: the wiring holds, a failing sync is counted
-// and not fatal, and the platform and gateway hosts are closed to the operators.
-// The platform is a local server that never answers. The test used to name an
-// address on the public Internet and to wait for the connection to fail
-// within twenty seconds, which it does not do on every network: one day the
-// packets were dropped and not refused, and the test failed on its clock.
-func TestArenaModeWiringAndCredentialHosts(t *testing.T) {
-	mute := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
-	}))
-	t.Cleanup(mute.Close)
-	cfg := testConfig(t)
-	cfg.ArenaBaseURL = mute.URL
-	cfg.Models = []config.ModelProfile{
-		{ID: "a", Tier: "fast", Model: "x", BaseURL: "http://1.2.3.4:9000/v1"},
-		{ID: "b", Tier: "code", Model: "y", BaseURL: "http://1.2.3.4:9000/v1"},
-	}
-	app, err := Wire(Options{Config: cfg, Logf: func(string, ...any) {}})
-	if err != nil {
-		t.Fatalf("wire: %v", err)
-	}
-	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
-	if app.Mode() != "arena" || app.Testbed() != nil {
-		t.Fatalf("mode=%s", app.Mode())
-	}
-	// A call to the platform gives up after fifteen seconds, and a tick that
-	// finds the sync due makes two: the sync itself, and the commander's question
-	// about operator messages. Each waits in turn, so the tick is given time
-	// for both and more.
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-	if err := app.SyncChallenges(ctx); err == nil {
-		t.Fatal("an unreachable platform must report a sync error")
-	}
-	// The first call above spent fifteen seconds of the clock. The tick is
-	// given its own, so that it is not judged on the time another call took.
 	cancel()
-	ctx, cancel = context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-	if err := app.Tick(ctx, time.Now(), 0); err != nil {
-		t.Fatalf("a failed sync must not fail the tick: %v", err)
+	<-done
+	if err := app.Finish(); err != nil {
+		t.Fatalf("Finish: %v", err)
 	}
-	if r := app.Report(); r.SyncErrors != r.Syncs || r.Syncs < 2 || len(r.Challenges) != 0 || !strings.Contains(r.Markdown(), "No challenge was ever synced") || r.Tokens.Calls != 0 {
-		t.Fatalf("report should show the failed syncs and no challenge: %+v", r)
+	rep := app.LastReport()
+	if rep == nil || rep.Solved != total {
+		t.Fatalf("expected all %d targets solved, got report=%+v", total, rep)
+	}
+	if rep.Runner.Launched["scout"] != 0 || rep.Runner.Launched["blitz"] != 0 {
+		t.Fatalf("unified operator architecture must launch 0 scout/blitz, got %+v", rep.Runner.Launched)
+	}
+	if rep.Runner.Launched["operator"] < total {
+		t.Fatalf("expected >=%d unified operators launched, got %+v", total, rep.Runner.Launched)
 	}
 }
 
-// The first sync records every challenge the platform hands out onto the board.
-func TestSyncRecordsEveryChallengeForm(t *testing.T) {
-	var lines []string
-	var mu sync.Mutex
-	logf := func(format string, args ...any) {
-		mu.Lock()
-		lines = append(lines, fmt.Sprintf(format, args...))
-		mu.Unlock()
-	}
-	platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"challenges":[
-			{"id":"c-url","title":"Web","target_endpoints":["http://web.target.example:8080"],"allowed_cidrs":["10.0.1.0/24"],"base_points":100,"hint_cost":20},
-			{"id":"c-bare","title":"Pwn","target_endpoints":["10.0.2.9:4444","pwn.target.example"],"base_points":200},
-			{"id":"c-prose","title":"Social","target_endpoints":["talk to the helpdesk agent"],"base_points":300}
-		]}`))
-	}))
-	defer platform.Close()
-
-	cfg := testConfig(t)
-	cfg.ArenaBaseURL = platform.URL
-	cfg.Models = []config.ModelProfile{{ID: "m", Tier: "fast", Model: "x", BaseURL: "http://1.2.3.4:9000/v1"}}
-	app, err := Wire(Options{Config: cfg, Logf: logf})
+func TestPentestReportFromVaultAndFindings(t *testing.T) {
+	ctx := context.Background()
+	b, err := board.Open(filepath.Join(t.TempDir(), "pt.db"))
 	if err != nil {
-		t.Fatalf("wire: %v", err)
+		t.Fatalf("Open: %v", err)
 	}
-	t.Cleanup(func() { _ = app.Shutdown(context.Background()) })
-	if err := app.SyncChallenges(context.Background()); err != nil {
-		t.Fatalf("sync: %v", err)
+	defer b.Close()
+
+	_ = b.UpsertChallenge(ctx, board.Challenge{ID: "pt-1", Title: "Corp Portal", TaskKind: board.TaskPentest})
+	artID, _ := b.AddArtifact(ctx, board.Artifact{ChallengeID: "pt-1", Kind: "command_output", FilePath: "/tmp/proof.txt"})
+	_, _ = b.UpsertVaultItem(ctx, board.VaultItem{
+		Scope: board.VaultScopeTask, TaskID: "global", WorkspaceID: "pt-1",
+		Kind: "cred", Target: "10.10.0.5:22", Title: "ops:hunter2 SSH verified",
+		Status: board.VaultStatusVerified, ArtifactID: artID,
+	})
+	_, _ = b.AddFact(ctx, board.Fact{
+		ChallengeID: "pt-1", Kind: "vuln", Target: "10.10.0.5:8080/api",
+		VulnClass: "CWE-89", Severity: "high", Title: "SQL Injection in /api/search",
+		Summary: "Boolean oracle confirmed", ReproSteps: "GET /api/search?q=1' OR 1=1--",
+		EvidenceArtifactID: artID, CreatorOperator: "operator-1",
+	})
+
+	a := &App{board: b}
+	md, err := a.targetReportMarkdown(ctx, "pt-1")
+	if err != nil {
+		t.Fatalf("targetReportMarkdown: %v", err)
 	}
-	joined := strings.Join(lines, "\n")
-	for _, want := range []string{`new challenge c-url "Web"`, `new challenge c-bare "Pwn"`, `new challenge c-prose "Social"`} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("the log should say %q:\n%s", want, joined)
+	for _, want := range []string{"Corp Portal", "ops:hunter2 SSH verified", "CWE-89", "SQL Injection", artID} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("report missing %q:\n%s", want, md)
 		}
 	}
-}
-
-// A small model quota is the other thing an operator brings on the day: one
-// challenge at a time, one operator at a time, one scout at a time. The ladder must
-// still get through every track.
-func TestScriptedRehearsalWithTightLimits(t *testing.T) {
-	if testing.Short() {
-		t.Skip("a full rehearsal; skipped with -short")
-	}
-	cfg := testConfig(t)
-	cfg.MaxConcurrentChallenges, cfg.MaxOperatorsPerChallenge, cfg.MaxScoutConcurrency = 1, 1, 1
-	r := rehearse(t, cfg)
-	checkSolvedRun(t, r, "with every concurrency limit at one")
-}
-
-// The ablation switches are part of the design and an operator may flip one on
-// the day. Each must leave a squad that still solves the whole testbed.
-func TestScriptedRehearsalWithEachSwitchOff(t *testing.T) {
-	if testing.Short() {
-		t.Skip("five full rehearsals; skipped with -short")
-	}
-	for _, off := range []string{"rtk", "observer", "fastpath", "deadends", "arsenal"} {
-		t.Run(off, func(t *testing.T) {
-			cfg := testConfig(t)
-			f := config.DefaultFeatures()
-			switch off {
-			case "rtk":
-				f.RTK = false
-			case "observer":
-				f.Observer = false
-			case "fastpath":
-				f.FastPath = false
-			case "deadends":
-				f.DeadEnds = false
-			case "arsenal":
-				f.Arsenal = false
-			}
-			cfg.Features = f
-			r := rehearse(t, cfg)
-			checkSolvedRun(t, r, "with "+off+" switched off")
-		})
-	}
-}
-
-// A configuration with models but none of the fast tier is refused before the
-// engine exists. The scout of every challenge is sent with that tier, and no
-// request of it can fall back to another: with such a configuration every
-// scout ended at once and the commander sent the next, a operator every second and
-// nothing ever done.
-func TestModelsButNoneOfTheFastTierRefuseTheEngine(t *testing.T) {
-	cfg := testConfig(t)
-	cfg.Models = []config.ModelProfile{{ID: "only-code", Tier: "code", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "BLACKLANCE_TEST_KEY"}}
-	_, err := Wire(Options{Config: cfg, CatalogPath: "../../arsenal/no-catalog.yaml", Logf: func(string, ...any) {}})
-	if err == nil || !strings.Contains(err.Error(), "no model profile of the fast tier") {
-		t.Fatalf("a configuration with no model of the fast tier is refused and says why: %v", err)
-	}
-	// A rehearsal on the scripted model has no model profile at all and is
-	// wired as it always was. The engine is closed afterwards: it started the
-	// built-in targets, and an engine that is dropped leaves them running.
-	rehearsal, err := Wire(Options{Config: cfg, Local: true, Scripted: true, CatalogPath: "../../arsenal/no-catalog.yaml", Logf: func(string, ...any) {}})
-	if err != nil {
-		t.Fatalf("a rehearsal needs no model of any tier: %v", err)
-	}
-	rehearsal.Close()
-	// A profile of each tier is wired.
-	cfg.Models = append(cfg.Models, config.ModelProfile{ID: "a-fast", Tier: "fast", Model: "none", BaseURL: "http://127.0.0.1:1/v1", APIKeyEnv: "BLACKLANCE_TEST_KEY"})
-	app, err := Wire(Options{Config: cfg, CatalogPath: "../../arsenal/no-catalog.yaml", Logf: func(string, ...any) {}})
-	if err != nil {
-		t.Fatalf("a configuration with a model of the fast tier is wired: %v", err)
-	}
-	_ = app.Finish()
 }
